@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Offline & CI verification suite for the Quasar repository."""
+import os
+import py_compile
+import subprocess
+import sys
+import tempfile
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+UPSTREAM_DEFAULT = os.path.abspath(
+    os.path.join(REPO, "..", "work", "quasar-build", "sglang-upstream")
+)
+
+
+def test_python_compile():
+    py_files = []
+    for sub in ("quasar", "scripts", "tests"):
+        base = os.path.join(REPO, sub)
+        if not os.path.isdir(base):
+            continue
+        for root, _, files in os.walk(base):
+            for fn in files:
+                if fn.endswith(".py"):
+                    py_files.append(os.path.join(root, fn))
+    assert len(py_files) >= 15, f"Expected >= 15 Python files, got {len(py_files)}"
+    with tempfile.TemporaryDirectory() as td:
+        for p in sorted(py_files):
+            py_compile.compile(p, cfile=os.path.join(td, "chk.pyc"), doraise=True)
+    print(f"[PASS] Compiled {len(py_files)} Python files cleanly (0 errors, 0 .pyc pollution)")
+
+
+def test_csrc_present():
+    csrc = os.path.join(REPO, "quasar", "csrc")
+    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
+        path = os.path.join(csrc, fn)
+        assert os.path.isfile(path) and os.path.getsize(path) > 500, f"Missing/empty {fn}"
+    print("[PASS] All 5 SM120 CUDA/C++ sources present in quasar/csrc/")
+
+
+def test_cli_dry_run():
+    env = dict(os.environ, PYTHONPATH=REPO)
+    out_info = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "info"], env=env, text=True
+    )
+    assert "Quasar v0.1.0" in out_info and "sm_120a" in out_info, out_info
+    out_serve = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--model-path", "/models/nvfp4", "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "--kv-cache-dtype nvfp4" in out_serve and "--context-length 524288" in out_serve, out_serve
+    print("[PASS] `quasar info` and `quasar serve --dry-run` CLI checks passed")
+
+
+def test_upstream_patches():
+    patch_dir = os.path.join(REPO, "patches", "sglang")
+    patches = sorted(
+        os.path.join(patch_dir, fn)
+        for fn in os.listdir(patch_dir)
+        if fn.endswith(".patch")
+    )
+    assert len(patches) >= 3, f"Expected >= 3 upstream patches, got {patches}"
+    upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
+    if not os.path.isdir(os.path.join(upstream, ".git")):
+        print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
+        return
+    for p in patches:
+        subprocess.run(["git", "-C", upstream, "apply", "--check", p], check=True)
+    print(f"[PASS] All {len(patches)} patches in patches/sglang/ pass `git apply --check` on upstream SGLang")
+
+
+if __name__ == "__main__":
+    test_python_compile()
+    test_csrc_present()
+    test_cli_dry_run()
+    test_upstream_patches()
+    print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

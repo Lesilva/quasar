@@ -1,0 +1,37 @@
+diff --git a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+index 8e11b2a..6e51389 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
++++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+@@ -339,6 +339,32 @@ def _run_flashinfer_cutlass(
+         )
+         if result is not None:
+             return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
++    if (
++        quant_info.quant_type == "fp4"
++        and runner_config.is_gated
++        and runner_config.activation == "silu"
++        and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
++        and x_sf is None
++        and not enable_alltoall
++        and is_sm120()
++    ):
++        try:
++            from quasar.runtime.moe import try_quasar_gated_fp4_moe
++
++            q_result = try_quasar_gated_fp4_moe(
++                x=x,
++                quant_info=quant_info,
++                topk_ids=topk_ids,
++                topk_weights=topk_weights,
++                output_dtype=output_dtype,
++                output=output,
++            )
++            if q_result is not None:
++                return _maybe_apply_routed_scaling_factor(
++                    q_result, quant_info, runner_config
++                )
++        except ImportError:
++            pass
+     if quant_info.pair_w2_weight is not None:
+         raise RuntimeError("A paired NVFP4 weight reached an unsupported MoE path")
+ 

@@ -1,0 +1,99 @@
+# syntax=docker/dockerfile:1
+# Quasar v0.1.0 — Standalone SM120 Blackwell Single-GPU LLM Inference Image
+# Built directly from upstream sgl-project/sglang + FlashInfer 0.7.5+ (zero Pennyroyal dependency).
+
+ARG CUDA_VERSION=13.0.3
+ARG PYTHON_VERSION=3.12
+ARG SGLANG_REF=79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b
+ARG FLASHINFER_VERSION=0.7.5.post1
+ARG TORCH_VERSION=2.14.1
+ARG TILELANG_VERSION=0.1.12
+
+FROM ghcr.io/astral-sh/uv:latest AS uv
+
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
+
+ARG PYTHON_VERSION
+ARG SGLANG_REF
+ARG FLASHINFER_VERSION
+ARG TORCH_VERSION
+ARG TILELANG_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    TORCH_CUDA_ARCH_LIST="12.0+PTX" \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-managed \
+    UV_LINK_MODE=copy \
+    VIRTUAL_ENV=/opt/quasar/.venv \
+    XDG_CACHE_HOME=/cache
+
+COPY --from=uv /uv /uvx /usr/local/bin/
+
+RUN --mount=type=cache,target=/var/cache/apt \
+    apt-get update && apt-get install -y --no-install-recommends \
+      git curl ca-certificates build-essential ninja-build pkg-config \
+      libnuma-dev libibverbs-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv python install ${PYTHON_VERSION} && \
+    uv venv --seed --python ${PYTHON_VERSION} ${VIRTUAL_ENV} && \
+    uv pip install --upgrade pip setuptools wheel ninja
+
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+
+WORKDIR /opt/quasar
+
+# 1. Fetch pinned upstream SGLang directly (no third-party downstream fork).
+RUN git init /opt/quasar/sglang && \
+    git -C /opt/quasar/sglang remote add origin https://github.com/sgl-project/sglang.git && \
+    git -C /opt/quasar/sglang fetch --depth 1 origin ${SGLANG_REF} && \
+    git -C /opt/quasar/sglang checkout --detach FETCH_HEAD
+
+# 2. Install PyTorch cu130, FlashInfer 0.7.5.post1 (with #9357 SM12x GDN disk cache),
+#    TileLang, and upstream SGLang Python package.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install \
+      --index-url https://download.pytorch.org/whl/cu130 \
+      --extra-index-url https://pypi.org/simple \
+      "torch==${TORCH_VERSION}" && \
+    uv pip install \
+      "flashinfer-python[cu13]==${FLASHINFER_VERSION}" \
+      "tilelang==${TILELANG_VERSION}" && \
+    uv pip install --no-deps -e /opt/quasar/sglang/python && \
+    uv pip install -e "/opt/quasar/sglang/python"
+
+# 3. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
+COPY pyproject.toml LICENSE NOTICE README.md /opt/quasar/
+COPY quasar/ /opt/quasar/quasar/
+COPY patches/ /opt/quasar/patches/
+COPY scripts/ /opt/quasar/scripts/
+COPY tests/ /opt/quasar/tests/
+
+RUN for p in /opt/quasar/patches/sglang/*.patch; do \
+      [ -f "$p" ] || continue; \
+      echo "[quasar] Applying $p"; \
+      git -C /opt/quasar/sglang apply --check "$p"; \
+      git -C /opt/quasar/sglang apply "$p"; \
+    done && \
+    uv pip install --no-deps -e /opt/quasar
+
+# 4. AOT-compile Quasar SM120 native CUDA kernels (qf_moe + qf_moe_tc).
+RUN quasar build-kernels
+
+# Default Quasar SM120 production feature flags (all individually overridable).
+ENV QUASAR_MOE=1 \
+    QUASAR_MOE_TC_MAX_T=64 \
+    QUASAR_PREFILL_HC_FP8=1 \
+    QUASAR_REASONING_EOS_GUARD=1 \
+    SGLANG_TRITON_PDL=1 \
+    FLASHINFER_GDN_FP16_ACCUM_MMA=1 \
+    FLASHINFER_GDN_WY_STRIDED_QKV=1 \
+    SGLANG_QSA_META_PAGE_PARALLEL=1 \
+    SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+EXPOSE 30000
+ENTRYPOINT ["quasar"]
+CMD ["info"]

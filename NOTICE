@@ -1,0 +1,25 @@
+Quasar — SM120 Blackwell Single-GPU LLM Inference Distribution
+Copyright 2026 Lesilva
+
+Licensed under the Apache License, Version 2.0.
+
+This distribution builds directly on upstream open-source projects and includes
+adapted Apache-2.0 components with provenance attribution:
+
+1. SGLang (sgl-project/sglang, Apache-2.0):
+   Core inference runtime, scheduler, RadixCache, QSA/GDN/PLE model support.
+2. FlashInfer (flashinfer-ai/flashinfer, Apache-2.0):
+   Blackwell SM120 FP4/FP8 quantization, XQA attention, GDN prefill/decode kernels.
+3. NVIDIA TensorRT-LLM / SGLang #53370 (Apache-2.0):
+   Hardware block-scaled FP4 Tensor-Core MMA pattern
+   (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`)
+   adapted in `quasar/csrc/qf_moe_tc.cu`.
+4. SSHdotCodes / qf_moe (Apache-2.0):
+   Single-kernel low-M W4A4 decode MoE (`quasar/csrc/qf_moe.cu`).
+5. Pennyroyal / jpezzulli/sglang-rtxpro6000 (Apache-2.0):
+   SM120 online FP8 dense quantization & W8A16 GEMV Triton base kernels
+   (`sm120_online_fp8.py`, `w8a16_gemv.py`, `hc_mix2_triton.py`), extended by
+   Quasar to 64-row wide-verify with SM120 PDL tuning.
+6. Block Verification (Sun et al., ICLR 2025, Algorithm 2):
+   Exact multi-token speculative verification extended in `quasar/kernels/block_verify.py`
+   for FR-Spec 96K hot vocabularies.

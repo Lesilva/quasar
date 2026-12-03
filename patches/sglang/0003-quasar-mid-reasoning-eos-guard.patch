@@ -1,0 +1,40 @@
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index dc0cc85..8c7b39f 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -1245,6 +1245,35 @@ class Req(ReqDllmMixin):
+                 if self.tokenizer.additional_stop_token_ids:
+                     matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
+             if matched_eos:
++                import os as _q_os
++                if (
++                    _q_os.environ.get("QUASAR_REASONING_EOS_GUARD", "0").lower() in ("1", "true", "yes", "on")
++                    or _q_os.environ.get("QWEN_S_REASONING_EOS_GUARD", "0").lower() in ("1", "true", "yes", "on")
++                ):
++                    is_user_stop = bool(
++                        self.sampling_params.stop_token_ids
++                        and token_id in self.sampling_params.stop_token_ids
++                    )
++                    if not is_user_stop and self.tokenizer is not None:
++                        think_open = self.tokenizer.convert_tokens_to_ids("<think>")
++                        think_close = self.tokenizer.convert_tokens_to_ids("</think>")
++                        if (
++                            isinstance(think_open, int)
++                            and isinstance(think_close, int)
++                            and think_open >= 0
++                            and think_close >= 0
++                        ):
++                            in_thinking = False
++                            if think_open in self.origin_input_ids and think_close not in self.origin_input_ids:
++                                in_thinking = True
++                            for tid in self.output_ids[: len(self.output_ids) - len(new_accepted_tokens) + i]:
++                                if tid == think_open:
++                                    in_thinking = True
++                                elif tid == think_close:
++                                    in_thinking = False
++                            if in_thinking:
++                                matched_eos = False
++                                continue
+                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
+                 if self.sampling_params.ignore_eos:
+                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:

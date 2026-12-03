@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quasar-llm"
+version = "0.1.0"
+description = "Quasar: Independent SM120 Blackwell single-GPU LLM inference stack (NVFP4 KV, FP4 Tensor-Core MoE, QSA, Prefill-Share) built directly on upstream SGLang."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+authors = [
+    {name = "Lesilva"}
+]
+dependencies = []
+
+[project.scripts]
+quasar = "quasar.runtime.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["quasar*"]
+
+[tool.setuptools.package-data]
+quasar = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp", "csrc/*.py", "runtime/boot/*.py"]
