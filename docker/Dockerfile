@@ -52,7 +52,7 @@ RUN git init /opt/quasar/sglang && \
     git -C /opt/quasar/sglang checkout --detach FETCH_HEAD
 
 # 2. Install PyTorch cu130, FlashInfer 0.7.5.post1 (with #9357 SM12x GDN disk cache),
-#    TileLang, and upstream SGLang Python package.
+#    and TileLang in a dedicated cached layer.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \
       --index-url https://download.pytorch.org/whl/cu130 \
@@ -60,9 +60,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       "torch==${TORCH_VERSION}" && \
     uv pip install \
       "flashinfer-python[cu13]==${FLASHINFER_VERSION}" \
-      "tilelang==${TILELANG_VERSION}" && \
-    uv pip install --no-deps -e /opt/quasar/sglang/python && \
-    uv pip install -e "/opt/quasar/sglang/python"
+      "tilelang==${TILELANG_VERSION}"
+
+# 2b. Install upstream SGLang Python package (optional Rust radix ext disabled by default).
+ARG SGLANG_BUILD_RUST_EXTS=none
+RUN --mount=type=cache,target=/root/.cache/uv \
+    SGLANG_BUILD_RUST_EXTS=${SGLANG_BUILD_RUST_EXTS} \
+    uv pip install \
+      --index-url https://download.pytorch.org/whl/cu130 \
+      --extra-index-url https://pypi.org/simple \
+      -e "/opt/quasar/sglang/python"
 
 # 3. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
 COPY pyproject.toml LICENSE NOTICE README.md /opt/quasar/
@@ -80,7 +87,7 @@ RUN for p in /opt/quasar/patches/sglang/*.patch; do \
     uv pip install --no-deps -e /opt/quasar
 
 # 4. AOT-compile Quasar SM120 native CUDA kernels (qf_moe + qf_moe_tc).
-RUN quasar build-kernels
+RUN MAX_JOBS=4 quasar build-kernels
 
 # Default Quasar SM120 production feature flags (all individually overridable).
 ENV QUASAR_MOE=1 \
