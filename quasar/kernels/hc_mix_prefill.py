@@ -22,7 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
 
 _MIN_PREFILL_M = 256
 

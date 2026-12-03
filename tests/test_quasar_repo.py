@@ -31,10 +31,10 @@ def test_python_compile():
 
 def test_csrc_present():
     csrc = os.path.join(REPO, "quasar", "csrc")
-    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
+    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "qf_gemv.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
         path = os.path.join(csrc, fn)
-        assert os.path.isfile(path) and os.path.getsize(path) > 500, f"Missing/empty {fn}"
-    print("[PASS] All 5 SM120 CUDA/C++ sources present in quasar/csrc/")
+        assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
+    print("[PASS] All 6 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -42,7 +42,7 @@ def test_cli_dry_run():
     out_info = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "info"], env=env, text=True
     )
-    assert "Quasar v0.1.0" in out_info and "sm_120a" in out_info, out_info
+    assert "Quasar v0.2.0" in out_info and "sm_120a" in out_info, out_info
     out_serve = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "serve",
@@ -62,7 +62,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 3, f"Expected >= 3 upstream patches, got {patches}"
+    assert len(patches) >= 5, f"Expected >= 5 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")

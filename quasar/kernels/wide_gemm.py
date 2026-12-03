@@ -26,7 +26,7 @@ import os
 import torch
 import triton
 import triton.language as tl
-from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
 
 MIN_M = 17
 MAX_M = 64
@@ -115,7 +115,7 @@ def _scratch(device, slot):
 
 
 def prealloc(device) -> None:
-    from sglang.srt.layers.quantization import w8a16_gemv as g
+    from quasar.kernels import w8a16_gemv as g
 
     for slot in range(g._N_SLOTS):
         _scratch(device, slot)
@@ -128,8 +128,8 @@ def _splitk_fits(N, cfg):
 
 
 def _launch_splitk(x, w, s, y, cfg):
-    from sglang.kernels.triton_pdl import PDL
-    from sglang.srt.layers.quantization import w8a16_gemv as g
+    from quasar.kernels._pdl import PDL
+    from quasar.kernels import w8a16_gemv as g
 
     _, bn, bk, splits, warps, stages, m_pad = cfg
     M, K = x.shape

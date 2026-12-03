@@ -61,8 +61,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
-from sglang.srt.environ import envs
+from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
+import os as _quasar_os
 
 
 def _env_flag(name: str, default: str = "0") -> bool:
@@ -743,9 +743,10 @@ def norm_into_gemv_enabled() -> bool:
     the accepted Flash-Next/SM120 default selection
     (``sglang.kernels.ops.gemm.sm120_online_fp8.fast_paths_enabled``).
     """
-    explicit = envs.SGLANG_NORM_INTO_GEMV.get()
+    _v = _quasar_os.environ.get("SGLANG_NORM_INTO_GEMV")
+    explicit = None if _v is None else (_v.lower() in ("1", "true", "yes", "on"))
     if explicit is None:
-        from sglang.kernels.ops.gemm.sm120_online_fp8 import fast_paths_enabled
+        from quasar.kernels.sm120_online_fp8 import fast_paths_enabled
 
         return fast_paths_enabled()
     return explicit

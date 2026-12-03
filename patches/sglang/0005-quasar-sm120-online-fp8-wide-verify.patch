@@ -1,0 +1,133 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index c5905b7..8888a0b 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -621,16 +621,29 @@ class QSAIndexer(MultiPlatformOp):
+             num_query_heads=self.index_n_heads,
+         )
+         if use_fast_topk:
+-            # Decode rows start at zero, so compressed lengths double as row lengths;
+-            # skip the generic zero-fill + subtract.
+-            from sglang.kernels.ops.attention.fast_topk import fast_topk
+-
+-            block_indices = fast_topk(
+-                logits,
+-                compressed_lengths.to(torch.int32),
+-                topk=self.block_topk,
+-                row_starts=None,
+-            )
++            import os as _q_os
++            if (
++                _q_os.environ.get("QUASAR_MC_TOPK", "0").lower() in ("1", "true", "yes", "on")
++                or _q_os.environ.get("QWEN_C_MC_TOPK", "0").lower() in ("1", "true", "yes", "on")
++            ):
++                from quasar.kernels.mc_topk import mc_topk
++
++                block_indices = mc_topk(
++                    logits,
++                    compressed_lengths.to(torch.int32),
++                    topk=self.block_topk,
++                )
++            else:
++                # Decode rows start at zero, so compressed lengths double as row lengths;
++                # skip the generic zero-fill + subtract.
++                from sglang.kernels.ops.attention.fast_topk import fast_topk
++
++                block_indices = fast_topk(
++                    logits,
++                    compressed_lengths.to(torch.int32),
++                    topk=self.block_topk,
++                    row_starts=None,
++                )
+         else:
+             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
+             block_indices = qsa_fast_topk(
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index d92771b..40f549b 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2321,6 +2321,84 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             if self.pp_group.is_last_rank
+             else PPMissingLayer()
+         )
++        self._quasar_convert_sm120_online_fp8()
++
++    def _quasar_convert_sm120_online_fp8(self) -> None:
++        """Quasar SM120 online rowwise FP8 + 1..64-row W8A16 wide-verify."""
++        try:
++            from quasar.kernels.sm120_online_fp8 import (
++                _W8A16_GEMV_DONOR_MAX_M,
++                convert_eligible_linears_to_mxfp8,
++                online_fp8_enabled,
++                w8a16_gemv_enabled,
++            )
++        except ImportError:
++            return
++        if not online_fp8_enabled():
++            return
++
++        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
++        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
++
++        def build_method():
++            class QuasarOnlineRowwiseFp8LinearMethod(Fp8LinearMethod):
++                def process_weights_after_loading(self, module) -> None:
++                    super().process_weights_after_loading(module)
++                    if w8a16_gemv_enabled():
++                        from quasar.kernels.w8a16_gemv import prealloc
++
++                        w = module.weight.t()
++                        prealloc(int(w.shape[0]), int(w.shape[1]), w.device)
++
++                def _w8a16_gemv_ok(self, layer, x) -> bool:
++                    return (
++                        w8a16_gemv_enabled()
++                        and online_fp8_enabled()
++                        and x.is_cuda
++                        and x.dtype == torch.bfloat16
++                        and x.dim() == 2
++                        and 1 <= x.shape[0] <= _W8A16_GEMV_DONOR_MAX_M
++                        and layer.weight.dtype == torch.float8_e4m3fn
++                        and layer.weight_scale is not None
++                        and layer.weight_scale.dim() == 1
++                    )
++
++                def apply(self, layer, x, bias=None):
++                    if bias is None and self._w8a16_gemv_ok(layer, x):
++                        from quasar.kernels.w8a16_gemv import w8a16_gemv
++
++                        return w8a16_gemv(x, layer.weight.t(), layer.weight_scale)
++                    if (
++                        bias is None
++                        and w8a16_gemv_enabled()
++                        and online_fp8_enabled()
++                        and x.is_cuda
++                        and x.dtype == torch.bfloat16
++                        and x.dim() == 2
++                        and _W8A16_GEMV_DONOR_MAX_M < x.shape[0] <= 64
++                        and layer.weight.dtype == torch.float8_e4m3fn
++                        and layer.weight_scale is not None
++                        and layer.weight_scale.dim() == 1
++                    ):
++                        from quasar.kernels import wide_gemm as _hw
++
++                        if _hw.enabled("QWEN_J_WIDE_FP8LIN") or _hw.enabled("QUASAR_WIDE_FP8LIN"):
++                            return _hw.w8a16_gemv_wide(x, layer.weight.t(), layer.weight_scale, tag="J")
++                    return super().apply(layer, x, bias)
++
++            return QuasarOnlineRowwiseFp8LinearMethod(
++                Fp8Config(is_checkpoint_fp8_serialized=False, weight_block_size=None)
++            )
++
++        n = convert_eligible_linears_to_mxfp8(
++            self,
++            build_method=build_method,
++            unquantized_method_cls=UnquantizedLinearMethod,
++            skip_module_types=(FusedMoE,),
++        )
++        if n:
++            logger.info("Quasar: converted %d dense BF16 linears to SM120 online rowwise FP8 (1..64 row W8A16)", n)
+ 
+     def prewarm_fused_hc(self) -> None:
+         # Every layer's HC sites share one kernel specialization; the mixer has no inject.

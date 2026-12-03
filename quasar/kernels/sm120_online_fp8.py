@@ -26,7 +26,16 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.environ import envs
+import os as _quasar_os
+
+def _env_bool(name, default=False):
+    v = _quasar_os.environ.get(name)
+    if v is None: return default
+    return v.lower() in ("1", "true", "yes", "on")
+
+def _env_int(name, default):
+    v = _quasar_os.environ.get(name)
+    return int(v) if v is not None else default
 
 #: Donor hard limit of the W8A16 GEMV (``assert M <= 16``; below that the plan
 #: table may pick the M_PAD 1 broadcast path).  ``SGLANG_FP8_W8A16_GEMV_MAX_M``
@@ -252,7 +261,7 @@ def launch_precision(
     )
     available = torch.cuda.is_available()
     return resolve_precision(
-        envs.SGLANG_SM120_ONLINE_MXFP8.get(),
+        (_env_bool("SGLANG_SM120_ONLINE_MXFP8", False) or _env_bool("QUASAR_ONLINE_FP8", False)),
         cuda_available=available,
         capability=torch.cuda.get_device_capability() if available else None,
         model_eligible=model_eligible,
@@ -523,7 +532,7 @@ def w8a16_gemv_enabled() -> bool:
     The eligible default selection turns the whole bundle on; a saved explicit
     true/false remains the private compatibility/debug override.  Larger rows
     and unsupported layouts keep the original kernel regardless."""
-    return gated_by_fast_paths(envs.SGLANG_FP8_W8A16_GEMV.get())
+    return gated_by_fast_paths(_env_bool("SGLANG_FP8_W8A16_GEMV", True))
 
 
 def _prealloc_w8a16_gemv_scratch(device: torch.device) -> None:
@@ -534,7 +543,7 @@ def _prealloc_w8a16_gemv_scratch(device: torch.device) -> None:
     """
     if not w8a16_gemv_enabled():
         return
-    from sglang.srt.layers.quantization.w8a16_gemv import prealloc
+    from quasar.kernels.w8a16_gemv import prealloc
 
     prealloc(device)
 
@@ -552,7 +561,7 @@ def w8a16_gemv_supported(
     """
     if not w8a16_gemv_enabled() or scale is None or hidden.dim() != 2:
         return False
-    max_rows = min(envs.SGLANG_FP8_W8A16_GEMV_MAX_M.get(), _W8A16_GEMV_DONOR_MAX_M)
+    max_rows = min(_env_int("SGLANG_FP8_W8A16_GEMV_MAX_M", 16), _W8A16_GEMV_DONOR_MAX_M)
     return (
         1 <= hidden.shape[0] <= max_rows
         and hidden.dtype is torch.bfloat16
@@ -594,7 +603,7 @@ def rowwise_fp8_lm_head_logits(
     # dtypes or layouts -- keeps the original kernel and dequantizing
     # fallback below, untouched for comparison.
     if w8a16_gemv_supported(hidden_2d, weight, scale):
-        from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
+        from quasar.kernels.w8a16_gemv import w8a16_gemv
 
         return w8a16_gemv(hidden_2d, weight, scale).reshape(*original_shape, columns)
     # Local patch (2026-11-24, lever I): 17..64 rows (NEXTN verify / draft extend at bs 5..16) through
@@ -602,7 +611,7 @@ def rowwise_fp8_lm_head_logits(
     import os as _hc_os
 
     if _hc_os.environ.get("QWEN_I_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on"):
-        from sglang.kernels.ops.gemm import hillclimb_wide_gemm as _hw
+        from quasar.kernels import wide_gemm as _hw
 
         if _hw.supported(hidden_2d, weight, scale):
             return _hw.w8a16_gemv_wide(hidden_2d, weight, scale, tag="I").reshape(

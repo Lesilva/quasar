@@ -1,0 +1,309 @@
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index ac214f6..8c35a96 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -1797,16 +1797,28 @@ class QwenSparseAttnBackend(AttentionBackend):
+             req_indices = torch.arange(
+                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
+             )
+-        packed_k, packed_v = pack_qsa_prefill_kv(
+-            k=pool.layer_router.read(layer.layer_id).key(),
+-            v=pool.layer_router.read(layer.layer_id).value(),
+-            req_to_token=req_to_token,
+-            req_indices=req_indices,
+-            cu_k=cu_seqlens_k,
+-            total_k=sum(sequence_lens),
+-            max_k=max(sequence_lens, default=1),
+-            output_dtype=q.dtype,
+-        )
++        _nvfp4 = self._quasar_nvfp4_buffers(layer.layer_id)
++        if _nvfp4 is not None:
++            from quasar.kernels.nvfp4_kv import nvfp4_gather_dequant_kv
++
++            _k_fp4, _v_fp4, _k_sf, _v_sf, _k_g, _v_g = _nvfp4
++            _gather_idx = torch.cat(
++                [req_to_token[req_indices[i], : sequence_lens[i]] for i in range(len(sequence_lens))]
++            )
++            packed_k, packed_v = nvfp4_gather_dequant_kv(
++                _k_fp4, _v_fp4, _k_sf, _v_sf, _k_g, _v_g, _gather_idx, self._quasar_nvfp4_scratch_dtype(q.dtype)
++            )
++        else:
++            packed_k, packed_v = pack_qsa_prefill_kv(
++                k=pool.layer_router.read(layer.layer_id).key(),
++                v=pool.layer_router.read(layer.layer_id).value(),
++                req_to_token=req_to_token,
++                req_indices=req_indices,
++                cu_k=cu_seqlens_k,
++                total_k=sum(sequence_lens),
++                max_k=max(sequence_lens, default=1),
++                output_dtype=q.dtype,
++            )
+         output = sparse_gqa_fwd_interface_triton_ck(
+             q.contiguous(),
+             packed_k,
+@@ -2053,20 +2065,27 @@ class QwenSparseAttnBackend(AttentionBackend):
+         capacity_rows = self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
+         # TRTLLM-gen takes BF16 q with FP8-E4M3 KV, so an FP8 pool stays FP8 here;
+         # validated on SM10x only, SM120 keeps the BF16 scratch.
++        _nvfp4 = self._quasar_nvfp4_buffers(layer.layer_id)
++        num_kv_heads = k_buffer.shape[1]
++        head_dim = k_buffer.shape[2] * 2 if _nvfp4 is not None else k_buffer.shape[2]
+         packed_dtype = (
+-            k_buffer.dtype
+-            if k_buffer.dtype == torch.float8_e4m3fn and is_sm100_supported()
+-            else q.dtype
++            self._quasar_nvfp4_scratch_dtype(q.dtype)
++            if _nvfp4 is not None
++            else (
++                k_buffer.dtype
++                if k_buffer.dtype == torch.float8_e4m3fn and is_sm100_supported()
++                else q.dtype
++            )
+         )
+         packed_k, packed_v = self._get_fa2_scratch(
+             max(capacity_rows, batch) * stride,
+-            k_buffer.shape[1],
+-            k_buffer.shape[2],
++            num_kv_heads,
++            head_dim,
+             packed_dtype,
+             k_buffer.device,
+             in_graph=metadata.is_cuda_graph,
+         )
+-        if new_kv is not None:
++        if new_kv is not None and _nvfp4 is None:
+             k, v, loc, width = new_kv
+             row_requests = metadata.row_req_pool_indices
+             if row_requests is None:
+@@ -2099,26 +2118,41 @@ class QwenSparseAttnBackend(AttentionBackend):
+             qwen_sparse_valid_counts_triton(
+                 sequence_lens, topk_indices, valid_counts, batch, topk
+             )
+-            qwen_sparse_kv_extraction_compact_triton(
+-                k_buffer,
+-                v_buffer,
+-                self.req_to_token_pool.req_to_token,
+-                (
+-                    metadata.row_req_pool_indices
+-                    if metadata.row_req_pool_indices is not None
+-                    else forward_batch.req_pool_indices
+-                ),
+-                topk_indices,
+-                sequence_lens,
+-                cu_strided,
+-                packed_k,
+-                packed_v,
+-                batch,
+-                topk,
+-                zero_fill_cols=stride,
++            _row_req = (
++                metadata.row_req_pool_indices
++                if metadata.row_req_pool_indices is not None
++                else forward_batch.req_pool_indices
+             )
+-        num_kv_heads = k_buffer.shape[1]
+-        head_dim = k_buffer.shape[2]
++            if _nvfp4 is not None:
++                from quasar.kernels.nvfp4_kv import qwen_sparse_kv_extraction_compact_nvfp4_triton
++
++                qwen_sparse_kv_extraction_compact_nvfp4_triton(
++                    *_nvfp4,
++                    self.req_to_token_pool.req_to_token,
++                    _row_req,
++                    topk_indices,
++                    sequence_lens,
++                    cu_strided,
++                    packed_k,
++                    packed_v,
++                    batch,
++                    topk,
++                )
++            else:
++                qwen_sparse_kv_extraction_compact_triton(
++                    k_buffer,
++                    v_buffer,
++                    self.req_to_token_pool.req_to_token,
++                    _row_req,
++                    topk_indices,
++                    sequence_lens,
++                    cu_strided,
++                    packed_k,
++                    packed_v,
++                    batch,
++                    topk,
++                    zero_fill_cols=stride,
++                )
+         kc = (
+             packed_k[: batch * stride]
+             .view(-1, page, num_kv_heads, head_dim)
+@@ -2206,6 +2240,32 @@ class QwenSparseAttnBackend(AttentionBackend):
+         )
+         return output.reshape(q.shape[0], -1)
+ 
++    def _quasar_nvfp4_scratch_dtype(self, fallback_dtype: torch.dtype) -> torch.dtype:
++        import os as _q_os
++        if _q_os.environ.get("SGLANG_QSA_NVFP4_SCRATCH", "fp8").lower() == "bf16":
++            return torch.bfloat16
++        return torch.float8_e4m3fn
++
++    def _quasar_nvfp4_buffers(self, layer_id: int):
++        pool = getattr(self, "token_to_kv_pool", None)
++        if pool is None:
++            return None
++        full_pool = getattr(pool, "full_kv_pool", pool)
++        k_scales = getattr(full_pool, "k_scale_buffer", None)
++        v_scales = getattr(full_pool, "v_scale_buffer", None)
++        if k_scales is None or v_scales is None:
++            return None
++        kv = pool.layer_router.read(layer_id)
++        k_buf, v_buf = kv.key(), kv.value()
++        if k_buf.dtype not in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", torch.uint8)):
++            return None
++        mapping = getattr(pool, "full_attention_layer_id_mapping", None)
++        idx = mapping[layer_id] if mapping is not None else layer_id - getattr(full_pool, "start_layer", 0)
++        qm = getattr(full_pool, "quant_method", None)
++        k_g = qm.k_scales_gpu[idx] if qm is not None and hasattr(qm, "k_scales_gpu") else torch.ones((), dtype=torch.float32, device=k_buf.device)
++        v_g = qm.v_scales_gpu[idx] if qm is not None and hasattr(qm, "v_scales_gpu") else torch.ones((), dtype=torch.float32, device=v_buf.device)
++        return (k_buf.view(torch.uint8), v_buf.view(torch.uint8), k_scales[idx].view(torch.uint8), v_scales[idx].view(torch.uint8), k_g, v_g)
++
+     def _get_flydsl_decode_workspace(
+         self, flydsl_decode, partials, num_q_heads, num_kv_heads, head_dim, topk, device
+     ):
+@@ -2327,31 +2387,50 @@ class QwenSparseAttnBackend(AttentionBackend):
+             if metadata.is_cuda_graph
+             else batch * topk
+         )
++        _nvfp4 = self._quasar_nvfp4_buffers(layer.layer_id)
++        _fa2_head_dim = k_buffer.shape[2] * 2 if _nvfp4 is not None else k_buffer.shape[2]
+         packed_k, packed_v = self._get_fa2_scratch(
+             scratch_capacity,
+             k_buffer.shape[1],
+-            k_buffer.shape[2],
++            _fa2_head_dim,
+             q.dtype,
+             k_buffer.device,
+             in_graph=metadata.is_cuda_graph,
+         )
+-        qwen_sparse_kv_extraction_compact_triton(
+-            k_buffer,
+-            v_buffer,
+-            self.req_to_token_pool.req_to_token,
+-            (
+-                metadata.row_req_pool_indices
+-                if metadata.row_req_pool_indices is not None
+-                else forward_batch.req_pool_indices
+-            ),
+-            topk_indices,
+-            sequence_lens,
+-            cu_seqlens_k,
+-            packed_k,
+-            packed_v,
+-            batch,
+-            topk,
++        _fa2_row_req = (
++            metadata.row_req_pool_indices
++            if metadata.row_req_pool_indices is not None
++            else forward_batch.req_pool_indices
+         )
++        if _nvfp4 is not None:
++            from quasar.kernels.nvfp4_kv import qwen_sparse_kv_extraction_compact_nvfp4_triton
++
++            qwen_sparse_kv_extraction_compact_nvfp4_triton(
++                *_nvfp4,
++                self.req_to_token_pool.req_to_token,
++                _fa2_row_req,
++                topk_indices,
++                sequence_lens,
++                cu_seqlens_k,
++                packed_k,
++                packed_v,
++                batch,
++                topk,
++            )
++        else:
++            qwen_sparse_kv_extraction_compact_triton(
++                k_buffer,
++                v_buffer,
++                self.req_to_token_pool.req_to_token,
++                _fa2_row_req,
++                topk_indices,
++                sequence_lens,
++                cu_seqlens_k,
++                packed_k,
++                packed_v,
++                batch,
++                topk,
++            )
+         if is_hip():
+             relative_indices = torch.arange(
+                 topk, dtype=torch.int32, device=q.device
+diff --git a/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py b/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
+index 1bed3b6..07aed59 100644
+--- a/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
++++ b/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
+@@ -768,6 +768,35 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
+         return fp4_size + scale_size + dq_size
+ 
+ 
++class QSANVFP4KVCacheMethod(NVFP4KVCacheMethod):
++    """Quasar storage-only NVFP4 KV cache for QSA sparse attention.
++
++    Allocates only packed E2M1 K/V and token-linear E4M3 block-16 scales (no
++    full-pool dequant workspace). QSA top-k and prefix gathers dequantize on
++    the fly via ``quasar.kernels.nvfp4_kv``.
++    """
++
++    name = "qsa_nvfp4"
++
++    def needs_dequant_workspace(self) -> bool:
++        return False
++
++    def dequant_workspace_dtype(self) -> Optional[torch.dtype]:
++        return None
++
++    def needs_native_fp4_scales(self) -> bool:
++        return False
++
++    def needs_linear_scale_buffer(self) -> bool:
++        return True
++
++    def configure_attention_backends(self, *args, **kwargs) -> None:
++        return
++
++    def configure_attention_backends_from_server_args(self, server_args) -> None:
++        return
++
++
+ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
+     """Block-16 FP4 E2M1 single-level scaling.
+ 
+@@ -1016,6 +1045,7 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
+ KV_CACHE_QUANT_REGISTRY: dict[str, type[KVCacheQuantMethodBase]] = {
+     "cpu_fp8_e4m3": CPUFP8KVCacheMethod,
+     "nvfp4": NVFP4KVCacheMethod,
++    "qsa_nvfp4": QSANVFP4KVCacheMethod,
+     "fp4_mx_block16": FP4MXBlock16KVCacheMethod,
+ }
+ 
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index ef2de0a..571355a 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -552,6 +552,17 @@ class KVCacheConfigurator:
+         quant_name = resolve_kv_cache_quant(self.kv_cache_dtype_str)
+         if quant_name is None:
+             return None
++        import os as _q_os
++        if (
++            quant_name == "nvfp4"
++            and (
++                _q_os.environ.get("SGLANG_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
++                or _q_os.environ.get("QUASAR_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
++            )
++            and getattr(self.model_config, "qsa_compress_ratio", 0) > 0
++        ):
++            quant_name = "qsa_nvfp4"
++            logger.info("Quasar: QSA NVFP4 KV enabled (storage-only FP4, zero full-pool dequant workspace)")
+         quant_method = get_kv_cache_quant_method(
+             quant_name,
+             num_layers=num_layers,

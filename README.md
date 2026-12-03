@@ -1,6 +1,5 @@
 <p align="center">
-  <!-- Drop your generated Quasar logo at assets/quasar-logo.png -->
-  <img src="assets/quasar-logo.png" alt="Quasar Logo" width="220" />
+  <img src="assets/quasar-logo-set/quasar-github-banner-16x9.png" alt="Quasar — Open-source AI inference engine" width="840" />
 </p>
 
 <h1 align="center">Quasar</h1>
@@ -61,8 +60,8 @@ python3 tests/test_quasar_repo.py
 
 ## Roadmap
 
-- **v0.1.0 (Current)**: Independent repository scaffolded on upstream `sgl-project/sglang@79bc8ce8` + `FlashInfer 0.7.5.post1`; all 17 SM120 CUDA/Triton kernels migrated; minimal patches `0001`–`0003` apply-verified; standalone `Dockerfile` & `quasar` CLI ready.
-- **v0.2.0 (Next — Phase 2 GPU Build)**: Rebase `0004-qsa-nvfp4-kv` onto upstream `qsa/fused_kv.py` + `qsa_kv_pool.py` and `0005-sm120-online-fp8-wide-verify` onto upstream `qwen4_exp.py`, build `quasar:0.2.0-sm120` off-production on the RTX PRO 6000, and run head-to-head A/B against Pennyroyal 3.1.7.
+- **v0.2.0 (Current)**: Complete independent SM120 stack on upstream `sgl-project/sglang@79bc8ce8` + `FlashInfer 0.7.5.post1` — all 5 surgical upstream patches (`0001` gated FP4 TC MoE, `0002` prefill `hc_mix` FP8-TC, `0003` `#168` EOS guard, `0004` QSA NVFP4 KV with fixed capacity planner, `0005` SM120 Online FP8 + 64-row W8A16 wide-verify + `mc_topk`) apply-verified; standalone `Dockerfile`, `quasar` CLI, and brand assets ready.
+- **v0.3.0 (Next)**: Off-production `quasar:0.2.0-sm120` GPU build + head-to-head RTX PRO 6000 A/B benchmark against Pennyroyal 3.1.7, plus optional FlashInfer `0.7.6` evaluation.
 
 ## License
 

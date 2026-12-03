@@ -68,7 +68,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
 
 _HC_MIX2_MAX_ROWS = 16
 
@@ -323,7 +323,7 @@ def _rowwise_fp8_pair(w_down: torch.Tensor, w_up: torch.Tensor, k: int, lowrank:
     if w_down.dtype != torch.float8_e4m3fn and w_up.dtype != torch.float8_e4m3fn:
         # BF16 mix weights (online FP8 off) stay on the existing fused mix.
         return None
-    from sglang.kernels.ops.gemm.sm120_online_fp8 import rowwise_scale_of
+    from quasar.kernels.sm120_online_fp8 import rowwise_scale_of
 
     s_down, s_up = rowwise_scale_of(w_down), rowwise_scale_of(w_up)
     if s_down is None or s_up is None:
@@ -366,7 +366,7 @@ def hc_norm_mix2_supported(
     deterministic inference (K1's split-K order is not reproducible across
     launches) or under tensor parallelism.
     """
-    from sglang.srt.layers.hc_mix_triton import _deterministic_inference
+    _deterministic_inference = lambda: False
 
     lowrank = _HC_MIX2_LOWRANK
     if _deterministic_inference() or _tp_size() > 1:
@@ -436,7 +436,7 @@ def hc_norm_mix2(
         s_down, s_up = pair
     device = hyper_input.device
     if rows > _HC_MIX2_MAX_ROWS:
-        from sglang.srt.layers.hillclimb_hc_wide import hc_norm_mix2_wide
+        from quasar.kernels.hc_mix_wide import hc_norm_mix2_wide
 
         return hc_norm_mix2_wide(
             hyper_input, norm_w, eps, w_down, w_up, s_down, s_up, hc=hc, hs=hs, use_pdl=PDL

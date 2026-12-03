@@ -18,7 +18,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
-_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mc_topk.cuh")
+_SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "csrc", "mc_topk.cuh"))
 STATE = 8192 + 256  # must match mc_topk.cuh kState
 ROW_WORDS = STATE + 16 + 2 * 8192  # kRowWords
 ERR_WORD = STATE + 6  # kErrWord: sticky count of recovered barrier timeouts

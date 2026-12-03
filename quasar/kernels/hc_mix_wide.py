@@ -11,7 +11,7 @@ from __future__ import annotations
 import triton
 import torch
 
-from sglang.srt.layers.hc_mix2_triton import (
+from quasar.kernels.hc_mix2_triton import (
     _hc_branch_stats_kernel,
     _hc_down_kernel,
     _hc_up_kernel,
