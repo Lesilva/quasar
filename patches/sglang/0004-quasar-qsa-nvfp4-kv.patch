@@ -300,7 +300,7 @@ index ef2de0a..571355a 100644
 +                _q_os.environ.get("SGLANG_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
 +                or _q_os.environ.get("QUASAR_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
 +            )
-+            and getattr(self.model_config, "qsa_compress_ratio", 0) > 0
++            and getattr(self.model_config, "qsa_profile", None) is not None
 +        ):
 +            quant_name = "qsa_nvfp4"
 +            logger.info("Quasar: QSA NVFP4 KV enabled (storage-only FP4, zero full-pool dequant workspace)")

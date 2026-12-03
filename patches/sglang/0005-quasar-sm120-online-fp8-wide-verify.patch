@@ -43,10 +43,10 @@ index c5905b7..8888a0b 100644
              row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
              block_indices = qsa_fast_topk(
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index d92771b..40f549b 100644
+index d92771b..1445d97 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -2321,6 +2321,84 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+@@ -2321,6 +2321,94 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
              if self.pp_group.is_last_rank
              else PPMissingLayer()
          )
@@ -54,16 +54,26 @@ index d92771b..40f549b 100644
 +
 +    def _quasar_convert_sm120_online_fp8(self) -> None:
 +        """Quasar SM120 online rowwise FP8 + 1..64-row W8A16 wide-verify."""
++        import os as _q_os
++        req = (
++            _q_os.environ.get("SGLANG_SM120_ONLINE_MXFP8", "").lower() in ("1", "true", "yes", "on")
++            or _q_os.environ.get("QUASAR_ONLINE_FP8", "").lower() in ("1", "true", "yes", "on")
++        )
++        if not req:
++            return
 +        try:
 +            from quasar.kernels.sm120_online_fp8 import (
 +                _W8A16_GEMV_DONOR_MAX_M,
++                configure_online_fp8,
 +                convert_eligible_linears_to_mxfp8,
 +                online_fp8_enabled,
 +                w8a16_gemv_enabled,
 +            )
 +        except ImportError:
 +            return
-+        if not online_fp8_enabled():
++        cuda_ok = torch.cuda.is_available()
++        cap = torch.cuda.get_device_capability() if cuda_ok else None
++        if not configure_online_fp8(True, cuda_available=cuda_ok, capability=cap, model_eligible=True):
 +            return
 +
 +        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -131,3 +141,29 @@ index d92771b..40f549b 100644
  
      def prewarm_fused_hc(self) -> None:
          # Every layer's HC sites share one kernel specialization; the mixer has no inject.
+@@ -2981,6 +3069,25 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
+ 
++        try:
++            from quasar.kernels.sm120_online_fp8 import (
++                online_fp8_enabled,
++                replace_linear_weight_rowwise_fp8,
++            )
++
++            if (
++                online_fp8_enabled()
++                and self.pp_group.is_last_rank
++                and not getattr(self.config, "tie_word_embeddings", False)
++                and hasattr(self, "lm_head")
++                and getattr(self.lm_head, "weight", None) is not None
++                and self.lm_head.weight.dtype == torch.bfloat16
++            ):
++                replace_linear_weight_rowwise_fp8(self.lm_head)
++                logger.info("Quasar: quantized lm_head to SM120 rowwise FP8")
++        except ImportError:
++            pass
++
+         return loaded_params
+ 
+     def precompile_kernels_after_loading(self) -> None:

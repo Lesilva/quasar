@@ -26,7 +26,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_PYTHON_PREFERENCE=only-managed \
     UV_LINK_MODE=copy \
     VIRTUAL_ENV=/opt/quasar/.venv \
-    XDG_CACHE_HOME=/cache
+    XDG_CACHE_HOME=/cache \
+    FLASHINFER_WORKSPACE_BASE=/cache/flashinfer
 
 COPY --from=uv /uv /uvx /usr/local/bin/
 
@@ -51,15 +52,17 @@ RUN git init /opt/quasar/sglang && \
     git -C /opt/quasar/sglang fetch --depth 1 origin ${SGLANG_REF} && \
     git -C /opt/quasar/sglang checkout --detach FETCH_HEAD
 
-# 2. Install PyTorch cu130, FlashInfer 0.7.5.post1 (with #9357 SM12x GDN disk cache),
-#    and TileLang in a dedicated cached layer.
+# 2. Install PyTorch cu130, FlashInfer 0.7.5.post1 + prebuilt SM120 flashinfer-jit-cache
+#    (eliminates runtime CUTLASS fused_moe_120 compilation), and TileLang.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \
       --index-url https://download.pytorch.org/whl/cu130 \
       --extra-index-url https://pypi.org/simple \
       "torch==${TORCH_VERSION}" && \
     uv pip install \
+      --extra-index-url https://flashinfer.ai/whl/cu130 \
       "flashinfer-python[cu13]==${FLASHINFER_VERSION}" \
+      "flashinfer-jit-cache==${FLASHINFER_VERSION}" \
       "tilelang==${TILELANG_VERSION}"
 
 # 2b. Install upstream SGLang Python package (optional Rust radix ext disabled by default).
