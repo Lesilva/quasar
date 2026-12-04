@@ -77,7 +77,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-deps \
       --extra-index-url https://flashinfer.ai/whl/cu130 \
       "flashinfer-python==${FLASHINFER_VERSION}" \
-      "flashinfer-cubin==${FLASHINFER_VERSION}" \
       "flashinfer-jit-cache==${FLASHINFER_VERSION}"
 
 # 3. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
