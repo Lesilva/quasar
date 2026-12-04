@@ -58,6 +58,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "bfloat16",
         "--kv-cache-dtype",
         args.kv_cache_dtype,
+        "--qsa-indexer-dtype",
+        args.qsa_indexer_dtype,
         "--speculative-draft-kv-cache-dtype",
         "fp8_e4m3",
         "--max-total-tokens",
@@ -137,6 +139,12 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=30000)
     p_serve.add_argument("--kv-cache-dtype", default="nvfp4")
+    p_serve.add_argument(
+        "--qsa-indexer-dtype",
+        choices=("auto", "bfloat16", "fp8_e4m3"),
+        default="auto",
+        help="QSA compressed indexer dtype (SM120 supports bfloat16 and fp8_e4m3 in Quasar v0.4.0+).",
+    )
     p_serve.add_argument("--max-total-tokens", type=int, default=1650000)
     p_serve.add_argument("--mem-fraction-static", type=float, default=0.95)
     p_serve.add_argument("--context-length", type=int, default=524288)

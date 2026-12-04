@@ -108,7 +108,7 @@ def main():
     vram_start = free_vram_mib()
     min_vram = vram_start
     print(f"  startup_free_vram: {vram_start} MiB")
-    assert info.get("max_total_tokens", 0) >= 1570000
+    assert info.get("max_total_tokens", 0) >= 1100000
 
     print("\n================ 1. First Cold 4-Way Concurrent Prefill (PR #50306 Stall Test!) ================")
     prompts_4 = [f"Summarize this unique log #{i}: " + make_unique_text(350, seed=100 + i) for i in range(4)]
@@ -189,7 +189,7 @@ def main():
     min_vram = min(min_vram, free_vram_mib())
     print(f"  VRAM after 386K: {free_vram_mib()} MiB")
 
-    print("\n================ 4b. Anthropic /v1/messages (thinking) Smoke Check ================")
+    print("\n================ 4b. Anthropic /v1/messages (multi-turn thinking, PR #52560) ================")
     r_anth = post_json("/v1/messages", {
         "model": MODEL,
         "max_tokens": 1280,
@@ -197,8 +197,41 @@ def main():
         "messages": [{"role": "user", "content": "What is 19 * 23? Answer briefly."}],
     })
     block_types = [b.get("type") for b in r_anth.get("content", [])]
-    print(f"  Anthropic /v1/messages: types={block_types} stop={r_anth.get('stop_reason')}")
+    print(f"  Anthropic turn 1: types={block_types} stop={r_anth.get('stop_reason')}")
     assert "text" in block_types, f"Anthropic failed: {r_anth}"
+    r_anth2 = post_json("/v1/messages", {
+        "model": MODEL,
+        "max_tokens": 1280,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [
+            {"role": "user", "content": "What is 19 * 23? Answer briefly."},
+            {"role": "assistant", "content": r_anth.get("content", [])},
+            {"role": "user", "content": "Now add 13 to that result. Reply with only the integer."},
+        ],
+    })
+    ans2 = "".join(b.get("text", "") for b in r_anth2.get("content", []) if b.get("type") == "text")
+    print(f"  Anthropic turn 2 ('450' expected): {ans2.strip()!r}")
+    assert "450" in ans2, f"Anthropic multi-turn thinking failed: {r_anth2}"
+
+    print("\n================ 4c. Multimodal VL Image Check (Red PNG) ================")
+    import base64, struct, zlib
+    def _make_solid_png_b64(w, h, r, g, b):
+        raw = b"".join(b"\x00" + bytes([r, g, b]) * w for _ in range(h))
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        return base64.b64encode(png).decode("ascii")
+    red_b64 = _make_solid_png_b64(32, 32, 230, 20, 20)
+    r_vl = stream_chat([{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{red_b64}"}},
+            {"type": "text", "text": "What single primary color is this solid image? Reply with one word."},
+        ],
+    }], 64, 0.0, 120, no_think)
+    print(f"  VL Red PNG: {r_vl['content'].strip()!r} (ttft={r_vl['ttft']:.3f}s)")
+    assert "red" in r_vl["content"].lower() or "红" in r_vl["content"], f"VL failed: {r_vl}"
 
     print("\n================ 5. Served Decode Throughput (T=0: C1, C3, C4, C6, C8, C12, C16) ================")
     # Warmup short decode

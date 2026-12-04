@@ -1,5 +1,24 @@
+diff --git a/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py b/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+index c9cd9a15..86756235 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
++++ b/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+@@ -78,9 +78,12 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
+     if cfg.qsa_indexer_dtype == "fp8_e4m3":
+         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
+         platform = get_platform()
+-        if not (platform.is_cuda and (platform.is_sm90 or platform.is_sm100)):
++        if not (
++            platform.is_cuda
++            and (platform.is_sm90 or platform.is_sm100 or platform.is_blackwell)
++        ):
+             raise ValueError(
+-                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100 GPU"
++                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU"
+             )
+         if profile is None:
+             raise ValueError(
 diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
-index 9a92c1b..8c8d46e 100644
+index 9a92c1bf..8c8d46eb 100644
 --- a/python/sglang/srt/layers/attention/qsa/mqa.py
 +++ b/python/sglang/srt/layers/attention/qsa/mqa.py
 @@ -255,6 +255,7 @@ if HAS_TILELANG:
@@ -49,7 +68,7 @@ index 9a92c1b..8c8d46e 100644
      kernel = (
          _tilelang_qsa_mqa_decode_grouped_kernel
 diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
-index c5905b7..8888a0b 100644
+index c5905b7c..8888a0bc 100644
 --- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 +++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 @@ -621,16 +621,29 @@ class QSAIndexer(MultiPlatformOp):
@@ -93,7 +112,7 @@ index c5905b7..8888a0b 100644
              row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
              block_indices = qsa_fast_topk(
 diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
-index 3e6d361..d76f798 100644
+index 3e6d3612..d76f798f 100644
 --- a/python/sglang/srt/layers/logits_processor.py
 +++ b/python/sglang/srt/layers/logits_processor.py
 @@ -1533,6 +1533,12 @@ class LogitsProcessor(nn.Module):
@@ -110,7 +129,7 @@ index 3e6d361..d76f798 100644
                  lhs = hidden_states.to(lm_head.weight.dtype)
                  if out is not None and out.dtype == lm_head.weight.dtype:
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index d92771b..98af346 100644
+index d92771bb..a59b6b78 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -2321,6 +2321,100 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
@@ -260,7 +279,7 @@ index d92771b..98af346 100644
          return loaded_params
  
      def precompile_kernels_after_loading(self) -> None:
-@@ -2989,6 +3122,48 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2989,6 +3122,57 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
          if precompile_splitk_tactics():
              logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
          self.model.prewarm_fused_hc()
@@ -275,6 +294,14 @@ index d92771b..98af346 100644
 +                import time as _q_time
 +
 +                _t0 = _q_time.perf_counter()
++                _qsa_dt = "bfloat16"
++                try:
++                    from sglang.srt.runtime_context import get_model as _q_get_model
++
++                    if getattr(_q_get_model(), "qsa_indexer_dtype", "auto") == "fp8_e4m3":
++                        _qsa_dt = "float8_e4m3fn"
++                except Exception:
++                    pass
 +                for _ks in _PREFILL_KEY_SPLIT_LEVELS:
 +                    _tilelang_qsa_mqa_prefill_relative_kernel(
 +                        heads=4,
@@ -283,11 +310,12 @@ index d92771b..98af346 100644
 +                        block_q=32,
 +                        key_splits=_ks,
 +                        num_stages=3,
-+                        dtype="bfloat16",
++                        dtype=_qsa_dt,
 +                    )
 +                logger.info(
-+                    "Quasar: prewarmed %d TileLang QSA prefill key_split specializations in %.1f s",
++                    "Quasar: prewarmed %d TileLang QSA prefill key_split specializations (%s) in %.1f s",
 +                    len(_PREFILL_KEY_SPLIT_LEVELS),
++                    _qsa_dt,
 +                    _q_time.perf_counter() - _t0,
 +                )
 +        except Exception as _e:
@@ -310,10 +338,10 @@ index d92771b..98af346 100644
      @classmethod
      def get_model_config_for_expert_location(cls, config):
 diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
-index 13042b6..f65a3d5 100644
+index 518fc7f6..5b261a78 100644
 --- a/python/sglang/srt/speculative/eagle_worker_v2.py
 +++ b/python/sglang/srt/speculative/eagle_worker_v2.py
-@@ -448,9 +448,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+@@ -440,9 +440,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
  
          else:
              if self.hot_token_id is not None and head is not None:
@@ -333,7 +361,7 @@ index 13042b6..f65a3d5 100644
              # Share the embedding and lm_head
              self.draft_runner.model.set_embed_and_head(embed, head)
 diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
-index 8bf7754..a7be427 100644
+index 8bf77542..a7be4273 100644
 --- a/python/sglang/srt/speculative/spec_utils.py
 +++ b/python/sglang/srt/speculative/spec_utils.py
 @@ -230,13 +230,26 @@ def renorm_draft_probs(

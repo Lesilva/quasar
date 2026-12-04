@@ -2,7 +2,7 @@
 # Production-verified Quasar launch for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.3.1-sm120}"
+IMAGE="${IMAGE:-quasar:0.4.0-sm120}"
 MODEL_DIR="${MODEL_DIR:?Set MODEL_DIR to the local model checkpoint directory}"
 CACHE_DIR="${CACHE_DIR:-/var/cache/quasar}"
 TOKEN_MAP="${TOKEN_MAP:-}"
@@ -11,6 +11,7 @@ NAME="${NAME:-quasar-pro6000}"
 MEM_FRACTION="${MEM_FRACTION:-0.950}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen38-exl3-ple8}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-2048}"
+QSA_INDEXER_DTYPE="${QSA_INDEXER_DTYPE:-auto}"
 
 mkdir -p "${CACHE_DIR}"
 
@@ -65,6 +66,7 @@ docker run -d --name "${NAME}" --restart unless-stopped \
   --model-path /models/nvfp4 \
   --port "${PORT}" \
   --kv-cache-dtype nvfp4 \
+  --qsa-indexer-dtype "${QSA_INDEXER_DTYPE}" \
   --mem-fraction-static "${MEM_FRACTION}" \
   --max-total-tokens 1650000 \
   --context-length 524288 \

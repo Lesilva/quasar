@@ -1,5 +1,5 @@
 """Quasar — Independent SM120 Blackwell Single-GPU LLM Inference Stack."""
 
-__version__ = "0.3.1"
-UPSTREAM_SGLANG_REF = "79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b"
+__version__ = "0.4.0"
+UPSTREAM_SGLANG_REF = "3f85a4d36a7c8ba06847b25a3ed042e4479e9699"
 TARGET_ARCH = "sm_120a"
