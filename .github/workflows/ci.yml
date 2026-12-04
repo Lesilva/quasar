@@ -37,7 +37,7 @@ jobs:
 
       - name: Verify sequential patch application and Python syntax of patched upstream files
         run: |
-          for p in patches/sglang/*.patch; do
+          for p in "${GITHUB_WORKSPACE}"/patches/sglang/*.patch; do
             echo "[ci] Applying $p"
             git -C /tmp/sglang-upstream apply --check "$p"
             git -C /tmp/sglang-upstream apply "$p"
