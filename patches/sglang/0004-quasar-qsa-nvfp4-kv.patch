@@ -1,5 +1,5 @@
 diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
-index ac214f6..8c35a96 100644
+index ac214f6c..8c35a966 100644
 --- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
 +++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
 @@ -1797,16 +1797,28 @@ class QwenSparseAttnBackend(AttentionBackend):
@@ -238,7 +238,7 @@ index ac214f6..8c35a96 100644
              relative_indices = torch.arange(
                  topk, dtype=torch.int32, device=q.device
 diff --git a/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py b/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
-index 1bed3b6..07aed59 100644
+index 1bed3b66..651365ea 100644
 --- a/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
 +++ b/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
 @@ -768,6 +768,35 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
@@ -277,7 +277,18 @@ index 1bed3b6..07aed59 100644
  class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
      """Block-16 FP4 E2M1 single-level scaling.
  
-@@ -1016,6 +1045,7 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
+@@ -1005,6 +1034,10 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
+         _native_fp4(_PREFILL, _NVFP4_KV_PREFILL_BACKENDS, _NVFP4_SCALE, _TORCH_FP4),
+         _native_fp4(_DECODE, _NVFP4_KV_DECODE_BACKENDS, _NVFP4_SCALE, _TORCH_FP4),
+     ),
++    QSANVFP4KVCacheMethod.name: (
++        _plain(_PREFILL, _ANY_BACKEND),
++        _plain(_DECODE, _ANY_BACKEND),
++    ),
+     FP4MXBlock16KVCacheMethod.name: (
+         _plain(_PREFILL, _FP4_MX_PREFILL_BACKENDS, _FP4_MX_SCALE, _BF16),
+         _plain(_DECODE, _FP4_MX_MHA_BACKENDS, _FP4_MX_SCALE, _BF16),
+@@ -1016,6 +1049,7 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
  KV_CACHE_QUANT_REGISTRY: dict[str, type[KVCacheQuantMethodBase]] = {
      "cpu_fp8_e4m3": CPUFP8KVCacheMethod,
      "nvfp4": NVFP4KVCacheMethod,
@@ -285,25 +296,69 @@ index 1bed3b6..07aed59 100644
      "fp4_mx_block16": FP4MXBlock16KVCacheMethod,
  }
  
+@@ -1045,6 +1079,25 @@ def resolve_kv_cache_quant(kv_cache_dtype) -> Optional[str]:
+     return None
+ 
+ 
++def maybe_qsa_nvfp4_quant_name(quant_name: Optional[str], hf_config) -> Optional[str]:
++    """Select storage-only `qsa_nvfp4` (no full-pool dequant workspace) for QSA models."""
++    import os as _q_os
++
++    if (
++        quant_name == "nvfp4"
++        and (
++            _q_os.environ.get("SGLANG_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
++            or _q_os.environ.get("QUASAR_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
++        )
++        and hf_config is not None
++    ):
++        from sglang.srt.layers.attention.qsa.glue import parse_qsa_profile
++
++        if parse_qsa_profile(hf_config) is not None:
++            return "qsa_nvfp4"
++    return quant_name
++
++
+ def get_kv_cache_quant_method(name: str, **kwargs) -> KVCacheQuantMethodBase:
+     """Instantiate a KVCacheQuantMethodBase by internal method name."""
+     if name not in KV_CACHE_QUANT_REGISTRY:
 diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-index ef2de0a..571355a 100644
+index 8e436a32..7fde69a5 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-@@ -552,6 +552,17 @@ class KVCacheConfigurator:
+@@ -552,6 +552,15 @@ class KVCacheConfigurator:
          quant_name = resolve_kv_cache_quant(self.kv_cache_dtype_str)
          if quant_name is None:
              return None
-+        import os as _q_os
-+        if (
-+            quant_name == "nvfp4"
-+            and (
-+                _q_os.environ.get("SGLANG_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
-+                or _q_os.environ.get("QUASAR_QSA_NVFP4_KV", "0").lower() in ("1", "true", "yes", "on")
-+            )
-+            and getattr(self.model_config, "qsa_profile", None) is not None
-+        ):
-+            quant_name = "qsa_nvfp4"
++        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
++            maybe_qsa_nvfp4_quant_name,
++        )
++
++        quant_name = maybe_qsa_nvfp4_quant_name(
++            quant_name, getattr(self.model_config, "hf_config", None)
++        )
++        if quant_name == "qsa_nvfp4":
 +            logger.info("Quasar: QSA NVFP4 KV enabled (storage-only FP4, zero full-pool dequant workspace)")
          quant_method = get_kv_cache_quant_method(
              quant_name,
              num_layers=num_layers,
+diff --git a/python/sglang/srt/model_executor/pool_configurator.py b/python/sglang/srt/model_executor/pool_configurator.py
+index 3f61f908..cbfeb90e 100644
+--- a/python/sglang/srt/model_executor/pool_configurator.py
++++ b/python/sglang/srt/model_executor/pool_configurator.py
+@@ -660,10 +660,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
+             if is_float4_e2m1fn_x2(kv_cache_dtype):
+                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                     get_kv_cache_quant_method,
++                    maybe_qsa_nvfp4_quant_name,
+                     resolve_kv_cache_quant,
+                 )
+ 
+-                quant_name = resolve_kv_cache_quant(kvc.kv_cache_dtype_str)
++                quant_name = maybe_qsa_nvfp4_quant_name(
++                    resolve_kv_cache_quant(kvc.kv_cache_dtype_str),
++                    getattr(model_config, "hf_config", None),
++                )
+                 if quant_name is None:
+                     raise ValueError(
+                         "FP4 storage dtype requires an explicit KV recipe name."

@@ -87,6 +87,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     context_length = args.context_length
     max_total_tokens = args.max_total_tokens
     mem_fraction_static = args.mem_fraction_static
+    max_mamba_cache_size = args.max_mamba_cache_size
+    mamba_max_states_per_path = None
     ple_offload = not args.ple_resident
     trust_remote_code = args.trust_remote_code
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
@@ -97,6 +99,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             max_total_tokens = 4000000
         if mem_fraction_static is None:
             mem_fraction_static = 0.93
+        if max_mamba_cache_size is None:
+            max_mamba_cache_size = 64
         if args.ple_resident is None:
             # Qwen4-35B-A3B-NVFP4 + FP8 PLE fits comfortably on 96 GB (~43 GB weights -> ~48 GB KV).
             ple_offload = False
@@ -106,9 +110,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if context_length is None:
             context_length = 524288
         if max_total_tokens is None:
-            max_total_tokens = 1650000
+            max_total_tokens = 1750000
         if mem_fraction_static is None:
             mem_fraction_static = 0.95
+        if max_mamba_cache_size is None:
+            max_mamba_cache_size = 64
         if args.ple_resident is None:
             ple_offload = True
         if context_length > 262144 and "--json-model-override-args" not in extra:
@@ -117,7 +123,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     print(
         f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
         f"ctx={context_length}, max_tokens={max_total_tokens}, "
-        f"mem={mem_fraction_static}, ple_offload={ple_offload})"
+        f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, ple_offload={ple_offload})"
     )
     cmd = [
         sys.executable,
@@ -161,7 +167,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--mamba-ssm-dtype",
         "bfloat16",
         "--max-mamba-cache-size",
-        "64",
+        str(max_mamba_cache_size),
+        *(
+            ["--mamba-max-states-per-path", str(mamba_max_states_per_path)]
+            if mamba_max_states_per_path is not None and "--mamba-max-states-per-path" not in extra
+            else []
+        ),
         "--hybrid-cache-checkpoints-level",
         "3",
         "--mamba-track-interval",
@@ -231,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_serve.add_argument("--max-total-tokens", type=int, default=None)
     p_serve.add_argument("--mem-fraction-static", type=float, default=None)
+    p_serve.add_argument("--max-mamba-cache-size", type=int, default=None)
     p_serve.add_argument("--context-length", type=int, default=None)
     p_serve.add_argument(
         "--ple-resident",

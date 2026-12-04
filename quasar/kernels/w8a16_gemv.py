@@ -473,6 +473,11 @@ _BY_SHAPE = {
     # server vs 7.9us for this single-launch tile (2026-09-03 gemv3 trace), so keep it.
     (2, False, 96, 2560): (32, 512, 1, True, None, 4, 3),
     (2, False, 512, 2560): (16, 128, 10, True, None, 2, 4),  # MoE router gate, 1.04x
+    # Qwen4-35B-A3B (hs=2048, shared_inter=512, E=256)
+    (1, False, 2048, 512): (32, 128, 4, True, None, 4, 3),     # shared-expert down
+    (1, False, 1024, 2048): (16, 128, 8, True, None, 2, 2),    # shared-expert gate_up
+    (1, False, 248320, 2048): (128, 256, 1, True, None, 8, 3), # target lm_head
+    (2, False, 256, 2048): (16, 128, 8, True, None, 2, 4),     # MoE router gate (256E)
     # The 2560x6144 out_proj/o_proj and the 13312x2560 attention qkv are absent at
     # M > 1 because _plan's fallback already emits the fastest tile measured for them.
 }
@@ -492,6 +497,11 @@ _BY_SHAPE_M16 = {
     # attention qkv at M=16: both the wide (128,256,8w) tile and the (64,128) qkvz tile
     # measured 27.5us in the server vs 25.6us for the narrow single-split tile; pin it.
     (1, False, 13312, 2560): (32, 128, 1, True, None, 4, 3),
+    # Qwen4-35B-A3B M=16 tiles
+    (1, False, 1024, 2048): (16, 64, 8, True, None, 4, 3),
+    (1, False, 12288, 2048): (64, 128, 1, True, None, 4, 3),
+    (1, False, 2048, 512): (32, 128, 1, True, None, 4, 4),
+    (1, False, 9216, 2048): (32, 128, 1, True, None, 4, 3),
 }
 _BY_SHAPE_M1 = {
     # USE_DOT False (the broadcast path, M_PAD 1) is only legal at M == 1.
@@ -502,6 +512,14 @@ _BY_SHAPE_M1 = {
     (1, False, 32768, 2560): (32, 256, 1, False, None, 4, 3),  # draft lm_head, 1.17x
     (2, False, 512, 2560): (16, 256, 10, False, None, 4, 3),  # MoE router gate, 1.15x
     (2, False, 2560, 2560): (16, 256, 5, False, None, 4, 2),  # MTP fc_*, 1.06x
+    # Qwen4-35B-A3B M=1 broadcast-multiply tiles (M_PAD=1)
+    (1, False, 2048, 512): (16, 256, 2, False, None, 4, 3),   # shared-expert down
+    (1, False, 1024, 2048): (16, 128, 8, False, None, 2, 3),  # shared-expert gate_up
+    (1, False, 2048, 4096): (16, 256, 4, False, None, 4, 3),  # GDN out_proj / attn o_proj
+    (1, False, 9216, 2048): (32, 256, 1, False, None, 4, 3),  # attention qkv
+    (1, False, 12288, 2048): (32, 256, 1, False, None, 4, 3), # GDN in_proj_qkvz
+    (2, False, 256, 2048): (16, 256, 8, False, None, 4, 3),   # MoE router gate
+    (2, False, 2048, 2048): (16, 256, 4, False, None, 4, 2),  # MTP fc_*
 }
 
 

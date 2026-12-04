@@ -19,7 +19,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to a **4M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.5.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.6.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE)
 
@@ -45,7 +45,7 @@
 | **386K & 414K Cold Prefill + Needle Retrieval** | **12,665 tok/s** (`30.42 s`, **HIT**) / **12,034 tok/s** (`34.39 s`, **HIT**) | **SM120 native `--qsa-indexer-dtype fp8_e4m3`** + QSA NVFP4 KV + 524K YaRN ×2 |
 | **C4 Warm 90K+4K Shared Prefix TTFT** | **1.273 s** (`114.3 tok/s` decode) | `--hybrid-cache-checkpoints-level 3` + Breakable Prefill Graph `[2048]` |
 | **Multimodal VL & Anthropic Multi-Turn Thinking** | **PASS** (`0.098 s` Red PNG / `450` Turn-2 `#52560`) | Upstream SGLang `3f85a4d3` + automated `verify-quasar.py` regression gates |
-| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,229,888 NVFP4 tokens** (`2,117 MiB` min free VRAM, 0 errors) | **+54,272 free KV tokens** via FP8 QSA Indexer + 97× FP8 HC + `mem=0.950` |
+| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,402,496 NVFP4 tokens** (`1,281 MiB` min free VRAM, 0 errors) | **Storage-only `QSANVFP4KVCacheMethod`** (+173K free KV tokens, zero dead `dq` buffer) + FP8 QSA Indexer + 97× FP8 HC + `mem=0.950` |
 
 ## Architecture & Repository Layout
 
@@ -74,7 +74,7 @@ quasar/
 ./scripts/serve-pro6000.sh --model auto      --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b`
-docker run --gpus device=0 ... quasar:0.5.1-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.6.0-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
 
 # 3. Verify repo, CLI profiles, and upstream patch integrity locally
 python3 tests/test_quasar_repo.py
@@ -82,8 +82,10 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.5.1 (Current — Unified Parameter-Switchable Dual-Model SM120 Stack)**:
-  - **One Image, One Command, Switchable via `--model` / `--profile`**: Added `--profile auto | qwen38 | qwen4-35b` auto-detection (from `config.json`) in `quasar serve` (including automatic YaRN ×2 override for `qwen38-512k` and GPU-resident FP8 PLE + `--trust-remote-code` for `qwen4-35b-1m`) and unified `scripts/serve-pro6000.sh` with `--model qwen38|qwen4-35b|auto`, `--model-dir`, `--ple-resident/--ple-offload`, `--token-map`, `--dry-run`.
+- **v0.6.0 (Current — Storage-Only QSA NVFP4 KV Fix + Dual-Model Speed Polish)**:
+  - **Eliminated `dq_k_buffer + dq_v_buffer` VRAM Leak (`0004` patch)**: Fixed `maybe_qsa_nvfp4_quant_name()` using `parse_qsa_profile(hf_config)` in BOTH `kv_cache_configurator.py` (allocator) and `pool_configurator.py` (cell-size profiler), plus registered `QSANVFP4KVCacheMethod` in `KV_CACHE_ATTENTION_ACCESS_REGISTRY`. Reclaims **`1.18 GiB`** on Qwen3.8 (**`1,229,888` → `1,402,496` NVFP4 KV tokens**, **+172,608 tokens / +14.0%** at identical `mem=0.950` & `9.53 GB` KV budget, full 16 concurrency, Breakable Prefill Graph `[2048]`, `1,281 MiB` min free VRAM, 386K needle `12,686 tok/s` HIT, `accept_length=2.920`, 0 errors) and **`3.82 GiB`** on Qwen4-35B-A3B 4M pool!
+  - **Qwen4-35B-A3B `w8a16_gemv` Tuning**: Added tuned `K=2048` `M=1/4/16` broadcast/tile entries (`USE_DOT=False` at `M=1`) to `quasar/kernels/w8a16_gemv.py`.
+- **v0.5.1**: Unified parameter-switchable dual-model deployment (`--profile/--model auto|qwen38|qwen4-35b`).
 - **v0.5.0 (Dual-Model SM120 Stack: Qwen3.8-512K + Qwen4-35B-A3B Native 1M)**:
   - **First-class `Qwen4-35B-A3B` Native 1M Support**: Clean `0006` patch ported from upstream PR `#55220` onto `sglang@3f85a4d3` plus an upstream bugfix resolving `enable_thinking=False` / `reasoning_effort="none"` precedence against server defaults.
   - **Dual-Shape SM120 Kernels**: Templated `qf_moe.cu` and `qf_moe_tc.cu` to AOT-compile BOTH `<2560, 640, 10>` (Qwen3.8) and `<2048, 512, 8>` (Qwen4-35B-A3B); generalized `hc_mix2_triton`, `hc_mix_wide`, `hc_mix_prefill`, `sm120_online_fp8`, and `wide_gemm` for `hs=2048, R=256`.
