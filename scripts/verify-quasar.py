@@ -9,13 +9,14 @@ Tests:
 """
 import concurrent.futures
 import json
+import os
 import random
 import subprocess
 import time
 import urllib.request
 
-BASE = "http://127.0.0.1:30000"
-MODEL = "qwen38-exl3-ple8"
+BASE = os.environ.get("QUASAR_VERIFY_BASE", "http://127.0.0.1:30000")
+MODEL = os.environ.get("QUASAR_VERIFY_MODEL", "qwen38-exl3-ple8")
 
 
 def post_json(path, payload, timeout=300):
@@ -124,7 +125,7 @@ def main():
     print(f"  Math ('1610' expected): {r_math['content'].strip()!r}")
     assert "1610" in r_math["content"], f"Math failed: {r_math['content']}"
 
-    r_zh = stream_chat([{"role": "user", "content": "用一句话解释什么是投机解码。"}], 128, 0.0)
+    r_zh = stream_chat([{"role": "user", "content": "用一句话解释什么是投机解码。"}], 512, 0.0)
     print(f"  Chinese: {r_zh['content'].strip()[:80]!r}")
     assert len(r_zh["content"].strip()) > 10
 
@@ -140,7 +141,7 @@ def main():
             },
         }],
         "temperature": 0.0,
-        "max_tokens": 256,
+        "max_tokens": 512,
     })
     tc = r_tool["choices"][0]["message"].get("tool_calls") or []
     print(f"  Tool call: {tc}")

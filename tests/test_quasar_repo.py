@@ -60,12 +60,14 @@ def test_cli_dry_run():
             sys.executable, "-m", "quasar.runtime.cli", "serve",
             "--profile", "qwen4-35b-1m",
             "--model-path", "/models/qwen4-35b", "--dry-run",
+            "--", "--served-model-name", "qwen4-35b-a3b",
         ],
         env=env,
         text=True,
     )
     assert "--context-length 1048576" in out_q4 and "--trust-remote-code" in out_q4, out_q4
     assert "--ple-offload-embedding" not in out_q4, out_q4
+    assert " -- --served-model-name" not in out_q4 and "--served-model-name qwen4-35b-a3b" in out_q4, out_q4
     print("[PASS] `quasar info` and `quasar serve --dry-run` (qwen38-512k + qwen4-35b-1m) CLI checks passed")
 
 

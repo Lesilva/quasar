@@ -127,10 +127,10 @@ index fc956fc8..27faa178 100644
 +        vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
 +    return normalized
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
-index 1ec0fca1..dead08a6 100644
+index 1ec0fca1..ed7746bf 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
-@@ -383,6 +383,49 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+@@ -383,6 +383,55 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
      return config or None
  
  
@@ -168,7 +168,13 @@ index 1ec0fca1..dead08a6 100644
 +    if dropped:
 +        logger.warning("Qwen4 tokenizer ignores chat_template_kwargs %s", dropped)
 +    kwargs = {k: v for k, v in kwargs.items() if k in _QWEN4_TEMPLATE_KWARGS}
-+    effort = kwargs.get("reasoning_effort", request.reasoning_effort)
++    effort = (
++        request.reasoning_effort
++        if request.reasoning_effort is not None
++        else kwargs.get("reasoning_effort")
++    )
++    if kwargs.get("enable_thinking") is False and effort is None:
++        effort = "off"
 +    if effort is not None:
 +        kwargs["reasoning_effort"] = _qwen4_reasoning_effort(effort)
 +        if kwargs["reasoning_effort"] == "off":
@@ -180,7 +186,7 @@ index 1ec0fca1..dead08a6 100644
  class OpenAIServingChat(OpenAIServingBase):
      """Handler for /v1/chat/completions requests"""
  
-@@ -457,6 +500,10 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -457,6 +506,10 @@ class OpenAIServingChat(OpenAIServingBase):
              and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
              and self.tokenizer_manager.model_config.hf_config.model_type == "gigachat4"
          )
@@ -191,7 +197,16 @@ index 1ec0fca1..dead08a6 100644
  
          # Which Python-based chat encoder (if any) bypasses apply_chat_template.
          # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
-@@ -1971,6 +2018,10 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -1960,6 +2013,8 @@ class OpenAIServingChat(OpenAIServingBase):
+             # Settle the request's own thinking and effort first; server defaults
+             # only fill what it left unset.
+             _normalize_minimax_m3_request(request)
++        if self.is_qwen4_tokenizer:
++            _normalize_qwen4_request(request)
+         if self.default_chat_template_kwargs:
+             ctk = dict(request.chat_template_kwargs or {})
+             for k, v in self.default_chat_template_kwargs.items():
+@@ -1971,6 +2026,10 @@ class OpenAIServingChat(OpenAIServingBase):
  
          if self.is_minimax_m3:
              _normalize_minimax_m3_request(request)
@@ -202,7 +217,7 @@ index 1ec0fca1..dead08a6 100644
  
          normalize_hunyuan_reasoning_effort(
              request, self.reasoning_parser, self.template_manager.reasoning_config
-@@ -2188,6 +2239,12 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -2188,6 +2247,12 @@ class OpenAIServingChat(OpenAIServingBase):
                          self.tokenizer_manager.served_model_name,
                          request.reasoning_effort,
                      )

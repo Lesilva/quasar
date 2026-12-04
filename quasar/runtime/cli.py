@@ -140,7 +140,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "qwen3",
         "--tool-call-parser",
         "qwen3_coder",
-        *args.extra,
+        *(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra),
     ]
     print("[quasar] Launching:", " ".join(cmd))
     if args.dry_run:
