@@ -48,17 +48,18 @@ def test_cli_dry_run():
     out_serve = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen38",
             "--model-path", "/models/nvfp4", "--dry-run",
         ],
         env=env,
         text=True,
     )
     assert "--kv-cache-dtype nvfp4" in out_serve and "--context-length 524288" in out_serve, out_serve
-    assert "--ple-offload-embedding" in out_serve, out_serve
+    assert "--ple-offload-embedding" in out_serve and "--json-model-override-args" in out_serve, out_serve
     out_q4 = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "serve",
-            "--profile", "qwen4-35b-1m",
+            "--profile", "qwen4-35b",
             "--model-path", "/models/qwen4-35b", "--dry-run",
             "--", "--served-model-name", "qwen4-35b-a3b",
         ],
@@ -68,7 +69,26 @@ def test_cli_dry_run():
     assert "--context-length 1048576" in out_q4 and "--trust-remote-code" in out_q4, out_q4
     assert "--ple-offload-embedding" not in out_q4, out_q4
     assert " -- --served-model-name" not in out_q4 and "--served-model-name qwen4-35b-a3b" in out_q4, out_q4
-    print("[PASS] `quasar info` and `quasar serve --dry-run` (qwen38-512k + qwen4-35b-1m) CLI checks passed")
+    import json as _json
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "config.json"), "w") as fh:
+            _json.dump({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"], "text_config": {"hidden_size": 2048, "max_position_embeddings": 1048576}}, fh)
+        out_auto_q4 = subprocess.check_output(
+            [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "auto", "--model-path", td, "--dry-run"],
+            env=env, text=True,
+        )
+        assert "Resolved profile: qwen4-35b-1m" in out_auto_q4 and "--context-length 1048576" in out_auto_q4, out_auto_q4
+    out_sh_38 = subprocess.check_output(
+        ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen38", "--model-dir", "/models/q38"],
+        text=True,
+    )
+    assert "--profile qwen38-512k" in out_sh_38 and "qwen38-exl3-ple8" in out_sh_38, out_sh_38
+    out_sh_q4 = subprocess.check_output(
+        ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen4-35b", "--model-dir", "/models/q4"],
+        text=True,
+    )
+    assert "--profile qwen4-35b-1m" in out_sh_q4 and "qwen4-35b-a3b" in out_sh_q4, out_sh_q4
+    print("[PASS] `quasar info`, `quasar serve --dry-run` (auto/qwen38/qwen4-35b), and `serve-pro6000.sh --dry-run` checks passed")
 
 
 def test_upstream_patches():

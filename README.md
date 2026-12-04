@@ -65,22 +65,26 @@ quasar/
 ## Quick Start
 
 ```bash
-# 1. Build standalone SM120 image (no downstream base image required)
+# 1. Build one unified standalone SM120 image (supports both Qwen3.8 & Qwen4-35B-A3B)
 ./scripts/build-image.sh
 
-# 2a. Launch Qwen3.8 Flash-Next 524K on 1x RTX PRO 6000 Blackwell (96 GB, 350 W)
-MODEL_DIR=/path/to/qwen38-nvfp4 ./scripts/serve-pro6000.sh
+# 2. Switch models at deploy time via --model (or auto-detect from checkpoint config.json)
+./scripts/serve-pro6000.sh --model qwen38    --model-dir /path/to/qwen38-nvfp4
+./scripts/serve-pro6000.sh --model qwen4-35b --model-dir /path/to/qwen4-35b-a3b-nvfp4
+./scripts/serve-pro6000.sh --model auto      --model-dir /path/to/any-qwen-checkpoint
 
-# 2b. Launch Qwen4-35B-A3B Native 1M (GPU-resident FP8 PLE, 4M NVFP4 KV tokens)
-MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 ./scripts/serve-qwen4-35b.sh
+# Or directly via `quasar serve --profile auto|qwen38|qwen4-35b`
+docker run --gpus device=0 ... quasar:0.5.1-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
 
-# 3. Verify repo & upstream patch integrity locally
+# 3. Verify repo, CLI profiles, and upstream patch integrity locally
 python3 tests/test_quasar_repo.py
 ```
 
 ## Releases & Production Status
 
-- **v0.5.0 (Current — Dual-Model SM120 Stack: Qwen3.8-512K + Qwen4-35B-A3B Native 1M)**:
+- **v0.5.1 (Current — Unified Parameter-Switchable Dual-Model SM120 Stack)**:
+  - **One Image, One Command, Switchable via `--model` / `--profile`**: Added `--profile auto | qwen38 | qwen4-35b` auto-detection (from `config.json`) in `quasar serve` (including automatic YaRN ×2 override for `qwen38-512k` and GPU-resident FP8 PLE + `--trust-remote-code` for `qwen4-35b-1m`) and unified `scripts/serve-pro6000.sh` with `--model qwen38|qwen4-35b|auto`, `--model-dir`, `--ple-resident/--ple-offload`, `--token-map`, `--dry-run`.
+- **v0.5.0 (Dual-Model SM120 Stack: Qwen3.8-512K + Qwen4-35B-A3B Native 1M)**:
   - **First-class `Qwen4-35B-A3B` Native 1M Support**: Clean `0006` patch ported from upstream PR `#55220` onto `sglang@3f85a4d3` plus an upstream bugfix resolving `enable_thinking=False` / `reasoning_effort="none"` precedence against server defaults.
   - **Dual-Shape SM120 Kernels**: Templated `qf_moe.cu` and `qf_moe_tc.cu` to AOT-compile BOTH `<2560, 640, 10>` (Qwen3.8) and `<2048, 512, 8>` (Qwen4-35B-A3B); generalized `hc_mix2_triton`, `hc_mix_wide`, `hc_mix_prefill`, `sm120_online_fp8`, and `wide_gemm` for `hs=2048, R=256`.
   - **Verified `Qwen4-35B-A3B-NVFP4` Benchmarks (1× 96 GB, 350 W, GPU-resident FP8 PLE)**: **4,000,000 NVFP4 KV tokens** with **33.2 GiB free VRAM**, `T=0` **C1 375 / C4 1,059 / C8 1,587 / C12 1,994 / C16 2,417 tok/s**, `T=0.7` **C16 2,183 tok/s**, **111K prefill 24,435 tok/s (`4.56 s`)**, **386K needle 22,371 tok/s (`17.22 s`, HIT)**, **845K native 1M needle 18,404 tok/s (`45.92 s`, HIT)**, VL Red PNG `0.049 s`, Anthropic multi-turn thinking PASS, 0 errors.

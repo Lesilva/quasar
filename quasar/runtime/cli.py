@@ -2,11 +2,51 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 
 from quasar import TARGET_ARCH, UPSTREAM_SGLANG_REF, __version__
+
+_QWEN38_YARN_OVERRIDE = (
+    '{"text_config":{"rope_parameters":{"mrope_interleaved":true,'
+    '"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,'
+    '"partial_rotary_factor":0.25,"factor":2.0,"original_max_position_embeddings":262144}}}'
+)
+
+_PROFILE_ALIASES = {
+    "auto": "auto",
+    "qwen38": "qwen38-512k",
+    "qwen38-512k": "qwen38-512k",
+    "qwen4": "qwen4-35b-1m",
+    "qwen4-35b": "qwen4-35b-1m",
+    "qwen4-35b-1m": "qwen4-35b-1m",
+}
+
+
+def detect_profile(model_path: str) -> str:
+    """Auto-detect Quasar model profile from <model_path>/config.json."""
+    cfg_path = os.path.join(model_path, "config.json")
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return "qwen38-512k"
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    model_types = {
+        str(cfg.get("model_type") or "").lower(),
+        str(text_cfg.get("model_type") or "").lower(),
+    }
+    archs = {str(a).lower() for a in (cfg.get("architectures") or ())}
+    if (
+        model_types & {"qwen4_moe", "qwen4_moe_text", "qwen4"}
+        or archs & {"qwen4moeforconditionalgeneration", "qwen4forconditionalgeneration"}
+        or text_cfg.get("hidden_size") == 2048
+        or int(text_cfg.get("max_position_embeddings") or 0) >= 1048576
+    ):
+        return "qwen4-35b-1m"
+    return "qwen38-512k"
 
 
 def cmd_info(_args: argparse.Namespace) -> int:
@@ -42,16 +82,21 @@ def cmd_build_kernels(_args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    profile = args.profile
+    requested = _PROFILE_ALIASES[args.profile]
+    profile = detect_profile(args.model_path) if requested == "auto" else requested
     context_length = args.context_length
     max_total_tokens = args.max_total_tokens
+    mem_fraction_static = args.mem_fraction_static
     ple_offload = not args.ple_resident
     trust_remote_code = args.trust_remote_code
+    extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
     if profile == "qwen4-35b-1m":
         if context_length is None:
             context_length = 1048576
         if max_total_tokens is None:
             max_total_tokens = 4000000
+        if mem_fraction_static is None:
+            mem_fraction_static = 0.93
         if args.ple_resident is None:
             # Qwen4-35B-A3B-NVFP4 + FP8 PLE fits comfortably on 96 GB (~43 GB weights -> ~48 GB KV).
             ple_offload = False
@@ -62,9 +107,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
             context_length = 524288
         if max_total_tokens is None:
             max_total_tokens = 1650000
+        if mem_fraction_static is None:
+            mem_fraction_static = 0.95
         if args.ple_resident is None:
             ple_offload = True
+        if context_length > 262144 and "--json-model-override-args" not in extra:
+            extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
+    print(
+        f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
+        f"ctx={context_length}, max_tokens={max_total_tokens}, "
+        f"mem={mem_fraction_static}, ple_offload={ple_offload})"
+    )
     cmd = [
         sys.executable,
         "-m",
@@ -89,7 +143,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--max-total-tokens",
         str(max_total_tokens),
         "--mem-fraction-static",
-        str(args.mem_fraction_static),
+        str(mem_fraction_static),
         "--context-length",
         str(context_length),
         "--page-size",
@@ -140,7 +194,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "qwen3",
         "--tool-call-parser",
         "qwen3_coder",
-        *(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra),
+        *extra,
     ]
     print("[quasar] Launching:", " ".join(cmd))
     if args.dry_run:
@@ -161,9 +215,9 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="Launch Quasar server with RTX PRO 6000 96 GB defaults")
     p_serve.add_argument(
         "--profile",
-        choices=("qwen38-512k", "qwen4-35b-1m"),
-        default="qwen38-512k",
-        help="Preset hardware/model profile (default: qwen38-512k; use qwen4-35b-1m for Qwen4-35B-A3B native 1M).",
+        choices=tuple(_PROFILE_ALIASES.keys()),
+        default="auto",
+        help="Model profile: auto (inspect config.json), qwen38 / qwen38-512k, or qwen4 / qwen4-35b / qwen4-35b-1m.",
     )
     p_serve.add_argument("--model-path", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
@@ -176,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         help="QSA compressed indexer dtype (SM120 defaults to fp8_e4m3 in Quasar v0.4.0+).",
     )
     p_serve.add_argument("--max-total-tokens", type=int, default=None)
-    p_serve.add_argument("--mem-fraction-static", type=float, default=0.95)
+    p_serve.add_argument("--mem-fraction-static", type=float, default=None)
     p_serve.add_argument("--context-length", type=int, default=None)
     p_serve.add_argument(
         "--ple-resident",
