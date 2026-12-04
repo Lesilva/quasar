@@ -73,11 +73,12 @@ def try_quasar_gated_fp4_moe(
         x.dim() != 2
         or x.dtype != torch.bfloat16
         or output_dtype != torch.bfloat16
-        or x.shape[1] != 2560
         or topk_ids.dim() != 2
-        or topk_ids.shape[-1] != 10
         or quant_info.w13_weight.dtype != torch.uint8
-        or quant_info.w13_weight.shape[0] != 512
+        or quant_info.w2_weight.dtype != torch.uint8
+        or not (1 <= quant_info.w13_weight.shape[0] <= 512)
+        or (int(x.shape[1]), int(quant_info.w2_weight.shape[2]) * 2, int(topk_ids.shape[-1]))
+        not in ((2560, 640, 10), (2048, 512, 8))
         or quant_info.quant_scales is None
         or len(quant_info.quant_scales) != 6
     ):

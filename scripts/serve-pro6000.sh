@@ -2,7 +2,7 @@
 # Production-verified Quasar launch for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.4.0-sm120}"
+IMAGE="${IMAGE:-quasar:0.5.0-sm120}"
 MODEL_DIR="${MODEL_DIR:?Set MODEL_DIR to the local model checkpoint directory}"
 CACHE_DIR="${CACHE_DIR:-/var/cache/quasar}"
 TOKEN_MAP="${TOKEN_MAP:-}"

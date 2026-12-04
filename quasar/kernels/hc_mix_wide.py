@@ -64,7 +64,7 @@ def hc_norm_mix2_wide(x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560,
     num_tasks, zero_span = rows * hc, rows * lowrank
     _hc_branch_stats_kernel[(num_tasks,)](
         x, norm_w, normed, t_raw, num_tasks, zero_span, k, hs, eps,
-        HC=hc, BLOCK_S=_STATS_BLOCK,
+        HC=hc, BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
         USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=_STATS_WARPS)
     _hc_down_kernel[(k // (bk * bg), triton.cdiv(lowrank, bn))](

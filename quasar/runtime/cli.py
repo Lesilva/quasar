@@ -42,6 +42,29 @@ def cmd_build_kernels(_args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    profile = args.profile
+    context_length = args.context_length
+    max_total_tokens = args.max_total_tokens
+    ple_offload = not args.ple_resident
+    trust_remote_code = args.trust_remote_code
+    if profile == "qwen4-35b-1m":
+        if context_length is None:
+            context_length = 1048576
+        if max_total_tokens is None:
+            max_total_tokens = 4000000
+        if args.ple_resident is None:
+            # Qwen4-35B-A3B-NVFP4 + FP8 PLE fits comfortably on 96 GB (~43 GB weights -> ~48 GB KV).
+            ple_offload = False
+        if not trust_remote_code:
+            trust_remote_code = True
+    else:
+        if context_length is None:
+            context_length = 524288
+        if max_total_tokens is None:
+            max_total_tokens = 1650000
+        if args.ple_resident is None:
+            ple_offload = True
+
     cmd = [
         sys.executable,
         "-m",
@@ -52,6 +75,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         args.host,
         "--port",
         str(args.port),
+        *(["--trust-remote-code"] if trust_remote_code else []),
         "--quantization",
         "modelopt_fp4",
         "--dtype",
@@ -63,11 +87,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--speculative-draft-kv-cache-dtype",
         "fp8_e4m3",
         "--max-total-tokens",
-        str(args.max_total_tokens),
+        str(max_total_tokens),
         "--mem-fraction-static",
         str(args.mem_fraction_static),
         "--context-length",
-        str(args.context_length),
+        str(context_length),
         "--page-size",
         "64",
         "--max-running-requests",
@@ -93,7 +117,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "flashinfer",
         "--linear-attn-prefill-backend",
         "flashinfer",
-        "--ple-offload-embedding",
+        *(["--ple-offload-embedding"] if ple_offload else []),
         "--speculative-algorithm",
         "NEXTN",
         "--speculative-num-steps",
@@ -135,6 +159,12 @@ def main(argv: list[str] | None = None) -> int:
     p_build.set_defaults(func=cmd_build_kernels)
 
     p_serve = sub.add_parser("serve", help="Launch Quasar server with RTX PRO 6000 96 GB defaults")
+    p_serve.add_argument(
+        "--profile",
+        choices=("qwen38-512k", "qwen4-35b-1m"),
+        default="qwen38-512k",
+        help="Preset hardware/model profile (default: qwen38-512k; use qwen4-35b-1m for Qwen4-35B-A3B native 1M).",
+    )
     p_serve.add_argument("--model-path", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=30000)
@@ -145,9 +175,16 @@ def main(argv: list[str] | None = None) -> int:
         default="fp8_e4m3",
         help="QSA compressed indexer dtype (SM120 defaults to fp8_e4m3 in Quasar v0.4.0+).",
     )
-    p_serve.add_argument("--max-total-tokens", type=int, default=1650000)
+    p_serve.add_argument("--max-total-tokens", type=int, default=None)
     p_serve.add_argument("--mem-fraction-static", type=float, default=0.95)
-    p_serve.add_argument("--context-length", type=int, default=524288)
+    p_serve.add_argument("--context-length", type=int, default=None)
+    p_serve.add_argument(
+        "--ple-resident",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep PLE embedding resident on GPU (default: off for qwen38-512k, on for qwen4-35b-1m).",
+    )
+    p_serve.add_argument("--trust-remote-code", action="store_true", default=False)
     p_serve.add_argument("--max-running-requests", type=int, default=16)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
     p_serve.add_argument(

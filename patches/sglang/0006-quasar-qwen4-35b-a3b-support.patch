@@ -1,0 +1,481 @@
+diff --git a/python/sglang/kernels/ops/attention/dsv4/fp4_rope_fake_quant.py b/python/sglang/kernels/ops/attention/dsv4/fp4_rope_fake_quant.py
+index bc103d3d..e173d25b 100644
+--- a/python/sglang/kernels/ops/attention/dsv4/fp4_rope_fake_quant.py
++++ b/python/sglang/kernels/ops/attention/dsv4/fp4_rope_fake_quant.py
+@@ -116,7 +116,7 @@ def _rope_tail_fake_quant_fp4_kernel(
+ 
+ def rope_tail_fake_quant_fp4(
+     x: torch.Tensor,
+-    freqs: torch.Tensor,
++    freqs: Optional[torch.Tensor],
+     rope_dim: int,
+     inverse: bool = False,
+     block_size: int = 32,
+@@ -127,7 +127,8 @@ def rope_tail_fake_quant_fp4(
+     """RoPE and FP4 round-trip: per-16 E4M3 for compressed KV, per-32 UE8M0 otherwise.
+ 
+     x: [T, ..., D] contiguous in the last dim; freqs: complex [T, rope_dim // 2], or with
+-    positions ([T] int) the whole table that row t reads at positions[t].
++    positions ([T] int) the whole table that row t reads at positions[t]; None with
++    rope_dim 0 for the round-trip alone.
+     """
+     x = x.contiguous()
+     if compressed_kv:
+@@ -141,7 +142,11 @@ def rope_tail_fake_quant_fp4(
+     if rows == 0:
+         return out
+     rows_per_token = rows // x.shape[0]
+-    f_real = torch.view_as_real(freqs.contiguous()).contiguous()
++    if freqs is None:
++        assert rope_dim == 0 and positions is None
++        f_real = x2
++    else:
++        f_real = torch.view_as_real(freqs.contiguous()).contiguous()
+     if positions is not None:
+         assert positions.dim() == 1 and positions.shape[0] == x.shape[0], (
+             positions.shape,
+diff --git a/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py b/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+index 86756235..296265a0 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
++++ b/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+@@ -48,6 +48,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
+         )
+ 
+     text_config = getattr(hf_config, "text_config", hf_config)
++    if cfg.enable_layernorm_sp and getattr(text_config, "num_experts", None) is None:
++        raise ValueError("--enable-layernorm-sp does not support dense Qwen4-Exp yet")
+     if (
+         getattr(text_config, "num_experts", None) is not None
+         and cfg.moe_dense_tp_size == 1
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+index fc956fc8..27faa178 100644
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -1,3 +1,6 @@
++import copy
++from typing import Optional
++
+ from transformers import PretrainedConfig
+ 
+ from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+@@ -35,6 +38,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
+         ple_offload_dir=None,
+         ple_embedding_dtype=None,
+         index_share_for_mtp_iteration=True,
++        kv_fp4_quant=False,
+         rope_parameters=None,
+         layer_types=None,
+         **kwargs,
+@@ -78,6 +82,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
+         self.ple_embedding_dtype = ple_embedding_dtype
+         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
+         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
++        self.kv_fp4_quant = kv_fp4_quant
+ 
+     @property
+     def layers_block_type(self):
+@@ -170,3 +175,51 @@ class Qwen4ExpConfig(PretrainedConfig):
+             self.text_config, "rope_parameters", {}
+         )
+         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
++
++
++class _Qwen4ConfigAlias(Qwen4ExpConfig):
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        normalized = normalize_qwen4_config_dict(
++            {**config_dict, "model_type": cls.model_type}
++        )
++        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
++
++
++class Qwen4MoeConfig(_Qwen4ConfigAlias):
++    model_type = "qwen4_moe"
++
++
++class Qwen4Config(_Qwen4ConfigAlias):
++    model_type = "qwen4"
++
++
++QWEN4_MODEL_TYPES = (Qwen4MoeConfig.model_type, Qwen4Config.model_type)
++_QWEN4_ARCHITECTURES = {
++    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
++    "Qwen4ForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
++}
++
++
++def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
++    model_type = config_dict.get("model_type")
++    if model_type not in QWEN4_MODEL_TYPES:
++        return None
++    normalized = copy.deepcopy(config_dict)
++    normalized["model_type"] = Qwen4ExpConfig.model_type
++    normalized["architectures"] = [
++        _QWEN4_ARCHITECTURES.get(arch, arch)
++        for arch in normalized.get("architectures") or []
++    ]
++    text_config = normalized.get("text_config")
++    if isinstance(text_config, dict):
++        text_config["model_type"] = Qwen4ExpTextConfig.model_type
++    else:
++        text_config = normalized
++    text_config.setdefault("kv_fp4_quant", True)
++    if model_type == "qwen4" and not text_config.get("num_experts"):
++        text_config["num_experts"] = None
++    vision_config = normalized.get("vision_config")
++    if isinstance(vision_config, dict):
++        vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
++    return normalized
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 1ec0fca1..dead08a6 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -383,6 +383,49 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+     return config or None
+ 
+ 
++_QWEN4_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "preserve_thinking")
++_QWEN4_REASONING_EFFORTS = {
++    "none": "off",
++    "off": "off",
++    "minimal": "low",
++    "low": "low",
++    "medium": "high",
++    "high": "high",
++    "xhigh": "xhigh",
++    "ultra": "xhigh",
++    "max": "xhigh",
++}
++
++
++def _qwen4_reasoning_effort(effort):
++    if isinstance(effort, str) and effort.lower() in _QWEN4_REASONING_EFFORTS:
++        return _QWEN4_REASONING_EFFORTS[effort.lower()]
++    if isinstance(effort, (int, float)) and not isinstance(effort, bool):
++        if 0 <= effort <= 1:
++            if effort == 0:
++                return "off"
++            return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
++    raise ValueError(
++        f"Unsupported reasoning_effort {effort!r} for Qwen4; expected one of "
++        f"{sorted(_QWEN4_REASONING_EFFORTS)} or a number in [0, 1]"
++    )
++
++
++def _normalize_qwen4_request(request: ChatCompletionRequest) -> None:
++    kwargs = dict(request.chat_template_kwargs or {})
++    dropped = sorted(set(kwargs) - set(_QWEN4_TEMPLATE_KWARGS) - {"thinking"})
++    if dropped:
++        logger.warning("Qwen4 tokenizer ignores chat_template_kwargs %s", dropped)
++    kwargs = {k: v for k, v in kwargs.items() if k in _QWEN4_TEMPLATE_KWARGS}
++    effort = kwargs.get("reasoning_effort", request.reasoning_effort)
++    if effort is not None:
++        kwargs["reasoning_effort"] = _qwen4_reasoning_effort(effort)
++        if kwargs["reasoning_effort"] == "off":
++            kwargs["enable_thinking"] = False
++    request.chat_template_kwargs = kwargs
++    request.reasoning_effort = None
++
++
+ class OpenAIServingChat(OpenAIServingBase):
+     """Handler for /v1/chat/completions requests"""
+ 
+@@ -457,6 +500,10 @@ class OpenAIServingChat(OpenAIServingBase):
+             and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
+             and self.tokenizer_manager.model_config.hf_config.model_type == "gigachat4"
+         )
++        self.is_qwen4_tokenizer = any(
++            cls.__name__.startswith("Qwen4Tokenizer")
++            for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
++        )
+ 
+         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
+         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
+@@ -1971,6 +2018,10 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+         if self.is_minimax_m3:
+             _normalize_minimax_m3_request(request)
++        if self.is_qwen4_tokenizer:
++            _normalize_qwen4_request(request)
++            if self.reasoning_parser:
++                request.skip_special_tokens = False
+ 
+         normalize_hunyuan_reasoning_effort(
+             request, self.reasoning_parser, self.template_manager.reasoning_config
+@@ -2188,6 +2239,12 @@ class OpenAIServingChat(OpenAIServingBase):
+                         self.tokenizer_manager.served_model_name,
+                         request.reasoning_effort,
+                     )
++            if self.is_qwen4_tokenizer:
++                extra_template_kwargs = {
++                    k: v
++                    for k, v in extra_template_kwargs.items()
++                    if k in _QWEN4_TEMPLATE_KWARGS
++                }
+ 
+             # Split apply_chat_template(tokenize=True) into render + encode so we
+             # can skip add_special_tokens=False on tokenizers that don't auto-add
+diff --git a/python/sglang/srt/hf_transformers/common.py b/python/sglang/srt/hf_transformers/common.py
+index 2319a527..4adc7363 100644
+--- a/python/sglang/srt/hf_transformers/common.py
++++ b/python/sglang/srt/hf_transformers/common.py
+@@ -111,6 +111,7 @@ from sglang.srt.configs.inkling2 import (
+     Inkling2ModelConfig,
+ )
+ from sglang.srt.configs.internvl import InternVLChatConfig
++from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
+ from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
+ from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
+ from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
+@@ -311,6 +312,16 @@ for name, cls in _CONFIG_REGISTRY.items():
+         if "already registered" not in err and "already used" not in err:
+             logger.warning("Failed to register config %s: %s", name, e)
+ 
++for _qwen4_config_cls in (Qwen4MoeConfig, Qwen4Config):
++    try:
++        AutoConfig.register(_qwen4_config_cls.model_type, _qwen4_config_cls)
++    except ValueError as e:
++        err = str(e).lower()
++        if "already registered" not in err and "already used" not in err:
++            logger.warning(
++                "Failed to register config %s: %s", _qwen4_config_cls.model_type, e
++            )
++
+ # Cosmos3 (understanding tower) reuses the Qwen3-VL config schema. Register it
+ # with AutoConfig only (not `_CONFIG_REGISTRY`), so the nested `text_config` is
+ # flattened onto the top-level config in `get_config` — the same path the base
+diff --git a/python/sglang/srt/hf_transformers/config.py b/python/sglang/srt/hf_transformers/config.py
+index 04a8876e..325197fa 100644
+--- a/python/sglang/srt/hf_transformers/config.py
++++ b/python/sglang/srt/hf_transformers/config.py
+@@ -30,6 +30,11 @@ from sglang.srt.configs.model_config_parser_registry import (
+     get_model_config_parser,
+     register_model_config_parser,
+ )
++from sglang.srt.configs.qwen4_exp import (
++    QWEN4_MODEL_TYPES,
++    Qwen4ExpConfig,
++    normalize_qwen4_config_dict,
++)
+ from sglang.srt.configs.speculators import (
+     normalize_speculators_qwen3_dense_dspark_config,
+ )
+@@ -161,6 +166,15 @@ _LONGCAT_ARCHS = {
+ }
+ 
+ 
++def _try_load_qwen4_config(model, config_dict, unused_kwargs):
++    normalized = normalize_qwen4_config_dict(config_dict)
++    if normalized is None:
++        return None
++    config = Qwen4ExpConfig.from_dict(normalized, **unused_kwargs)
++    config._name_or_path = str(model)
++    return config
++
++
+ def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
+     normalized = normalize_speculators_qwen3_dense_dspark_config(config_dict)
+     if normalized is None:
+@@ -238,9 +252,11 @@ class HfModelConfigParser(ModelConfigParserBase):
+         config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
+             model, revision=revision, **kwargs
+         )
+-        config = _try_load_speculators_qwen3_dense_config(
+-            model, config_dict, unused_kwargs
+-        )
++        config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
++        if config is None:
++            config = _try_load_speculators_qwen3_dense_config(
++                model, config_dict, unused_kwargs
++            )
+         if config is None:
+             config = _try_load_longcat_config(
+                 model, revision, config_dict=config_dict, **kwargs
+@@ -322,7 +338,9 @@ class HfModelConfigParser(ModelConfigParserBase):
+             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
+             from sglang.srt.configs.mamba2 import Mamba2Config
+ 
+-            if not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
++            if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
++                config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
++            elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
+                     model, revision=revision
+                 )
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 0d257df4..08089b57 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -240,9 +240,17 @@ def _layer_fusions(config: Qwen3_5TextConfig, is_nextn: bool):
+ def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
+     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
+     every layer of either kind alike."""
++    if config.model_type == "qwen4_exp_text":
++        return config.num_experts is not None
+     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+ 
+ 
++def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
++    if config.model_type == "qwen4_exp_text":
++        return config.num_experts is None
++    return config.model_type == "qwen3_5_text"
++
++
+ def _qwen3_5_stage_facts(
+     config: Qwen3_5TextConfig, layer_id: int, *, attn_read=NORM_QUANT_READOUT
+ ):
+@@ -1152,7 +1160,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
+                 # The stage boundary completes this stage's sum.
+                 reduce_results=False,
+             )
+-        elif config.model_type == "qwen3_5_text":
++        elif _qwen3_5_is_dense(config):
+             self.mlp = Qwen2MoeMLP(
+                 hidden_size=config.hidden_size,
+                 intermediate_size=config.intermediate_size,
+@@ -1366,7 +1374,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
+ 
+         # Dense MLP for non-MoE variant
+-        if config.model_type == "qwen3_5_text":
++        if _qwen3_5_is_dense(config):
+             self.mlp = Qwen2MoeMLP(
+                 hidden_size=config.hidden_size,
+                 intermediate_size=config.intermediate_size,
+@@ -1745,14 +1753,14 @@ class Qwen3_5ForCausalLM(nn.Module):
+         elif module_name == "gate_up_proj":
+             # MoE: shared expert uses shared_expert_intermediate_size
+             # Dense: regular MLP uses intermediate_size
+-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
++            is_moe = _qwen3_5_is_moe(config)
+             if is_moe:
+                 inter = config.shared_expert_intermediate_size
+             else:
+                 inter = config.intermediate_size
+             return config.hidden_size, inter * 2
+         elif module_name == "down_proj":
+-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
++            is_moe = _qwen3_5_is_moe(config)
+             if is_moe:
+                 inter = config.shared_expert_intermediate_size
+             else:
+@@ -3031,7 +3039,7 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
+     if not _is_hip:
+         return None
+     text_config = getattr(hf_config, "text_config", hf_config)
+-    if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
++    if not _qwen3_5_is_moe(text_config):
+         return None
+     if can_fuse_shared_expert(text_config, quant_config):
+         return None
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index a59b6b78..35fb0702 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -16,6 +16,7 @@ import triton.language as tl
+ from torch import nn
+ 
+ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
++from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+ from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+@@ -110,7 +111,14 @@ from sglang.srt.runtime_context import (
+     get_parallel,
+     linear_attn_parallel_group,
+ )
+-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
++from sglang.srt.utils import (
++    get_bool_env_var,
++    is_cuda,
++    is_gfx95_supported,
++    is_hip,
++    is_npu,
++    logger,
++)
+ 
+ _is_cuda = is_cuda()
+ _is_npu = is_npu()
+@@ -1688,6 +1696,29 @@ class _HCNorms:
+     output: Optional[torch.Tensor] = None
+ 
+ 
++def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
++    if not x.is_cuda or head_dim & (head_dim - 1) or head_dim % 16:
++        return False
++    if _is_cuda:
++        return torch.cuda.get_device_capability(x.device) >= (8, 9)
++    return is_gfx95_supported()
++
++
++def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
++    if not _fused_kv_fp4_supported(x, head_dim):
++        return fake_quant_compressed_kv(x)
++    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
++        rope_tail_fake_quant_fp4,
++    )
++
++    return rope_tail_fake_quant_fp4(
++        x.view(x.shape[0], x.shape[1] // head_dim, head_dim),
++        None,
++        0,
++        compressed_kv=True,
++    ).view(x.shape)
++
++
+ def _has_ple(layer_id, config) -> bool:
+     return (layer_id + 1) in config.ple_layer_ids
+ 
+@@ -2077,6 +2108,7 @@ class Qwen4ExpAttentionDecoderLayer(
+         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
+ 
+         self.is_qsa = is_qwen_qsa(config)
++        self.kv_fp4_quant = config.kv_fp4_quant
+         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
+         self._qsa_prefill_topk_bridges: list = []
+         if self.is_qsa:
+@@ -2196,6 +2228,9 @@ class Qwen4ExpAttentionDecoderLayer(
+             hidden_states=hidden_states,
+             forward_batch=forward_batch,
+         )
++        if self.kv_fp4_quant:
++            k = _kv_fp4_round_trip(k, self.head_dim)
++            v = _kv_fp4_round_trip(v, self.head_dim)
+ 
+         if overlap_indexer:
+             with torch.cuda.stream(self.alt_stream):
+diff --git a/python/sglang/srt/parser/template_detection.py b/python/sglang/srt/parser/template_detection.py
+index eaa654c5..6cbd4ce6 100644
+--- a/python/sglang/srt/parser/template_detection.py
++++ b/python/sglang/srt/parser/template_detection.py
+@@ -851,6 +851,21 @@ def _checkpoint_python_chat_template(server_args, template):
+     return resolve_python_chat_template(config, template)
+ 
+ 
++_QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe")
++
++
++def _is_qwen4_checkpoint(config) -> bool:
++    text_config = getattr(config, "text_config", config)
++    return any(
++        value in _QWEN4_MODEL_TYPES
++        for value in (
++            getattr(config, "model_type", None),
++            getattr(text_config, "model_type", None),
++            getattr(text_config, "source_model_type", None),
++        )
++    )
++
++
+ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str, str]:
+     """The parsers the model architecture implies, for the fields still on auto."""
+     from sglang.srt.entrypoints.openai.chat_encoding import is_deepseek_v41_arch
+@@ -891,6 +906,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
+         reasoning_parser, tool_call_parser = "minimax-m3", "minimax-m3"
+     elif arch == "MiniMaxM2ForCausalLM" or model_type == "minimax_m2":
+         reasoning_parser, tool_call_parser = "minimax", "minimax-m2"
++    elif _is_qwen4_checkpoint(config):
++        reasoning_parser, tool_call_parser = "qwen3", "qwen3_coder"
+     else:
+         return {}
+ 

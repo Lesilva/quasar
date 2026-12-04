@@ -104,12 +104,14 @@ _FP8_UP_STAGES = 4
 _STATS_BLOCK = 4096
 _STATS_WARPS = 8
 
-# The swept (hc_count, hidden_size, hc_lowrank) of this base's Flash-Next
-# runtime. The gate pins them: this port carries the donor's measured shapes,
-# not a general HC solver, and anything else keeps the existing path.
+# Supported (hc_count, hidden_size, hc_lowrank) shapes on SM120:
+# - (4, 2560, 320): Qwen3.8 Flash-Next
+# - (4, 2048, 256): Qwen4-35B-A3B
 _HC_MIX2_HC = 4
-_HC_MIX2_HS = 2560
-_HC_MIX2_LOWRANK = 320
+_HC_MIX2_SHAPES = (
+    (4, 2560, 320),
+    (4, 2048, 256),
+)
 _EXACT_SM120 = (12, 0)
 
 
@@ -371,7 +373,7 @@ def hc_norm_mix2_supported(
     """
     _deterministic_inference = lambda: False
 
-    lowrank = _HC_MIX2_LOWRANK
+    lowrank = int(w_down.shape[0]) if w_down.dim() == 2 else -1
     if _deterministic_inference() or _tp_size() > 1:
         return False
     if not (
@@ -381,8 +383,7 @@ def hc_norm_mix2_supported(
         and 1 <= hyper_input.shape[0] <= _mix2_max_rows()
         and hyper_input.shape[1] == hc * hs
         and hyper_input.is_contiguous()
-        and hc == _HC_MIX2_HC
-        and hs == _HC_MIX2_HS
+        and (hc, hs, lowrank) in _HC_MIX2_SHAPES
         and hs % (_FP8_BLOCK_K * _FP8_BLOCK_G) == 0
         and lowrank % _FP8_BLOCK_N == 0
         and _is_exact_sm120(hyper_input.device)
@@ -462,7 +463,7 @@ def hc_norm_mix2(
         hs,
         eps,
         HC=hc,
-        BLOCK_S=_STATS_BLOCK,
+        BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
         USE_PDL=PDL,
         launch_pdl=PDL,

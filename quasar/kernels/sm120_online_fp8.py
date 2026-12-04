@@ -60,6 +60,11 @@ _FLASH_NEXT_METADATA = (
     "qwen4expforconditionalgeneration",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4moeforconditionalgeneration",
+    "qwen4forconditionalgeneration",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4",
 )
 
 

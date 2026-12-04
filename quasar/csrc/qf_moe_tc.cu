@@ -13,13 +13,13 @@
 
 namespace {
 
-constexpr int32_t H = 2560;
-constexpr int32_t I = 640;
-constexpr int32_t W13_ROWS = 2 * I;  // 1280 = [up; gate]
-constexpr int32_t TOPK = 10;
+constexpr int32_t MAX_H = 2560;
+constexpr int32_t MAX_I = 640;
+constexpr int32_t MAX_W13_ROWS = 2 * MAX_I;  // 1280 = [up; gate]
+constexpr int32_t MAX_TOPK = 10;
 constexpr int32_t MAX_EXPERTS = 512;
 constexpr int32_t MAX_T = 64;
-constexpr int32_t MAX_ROWS = MAX_T * TOPK;  // 640
+constexpr int32_t MAX_ROWS = MAX_T * MAX_TOPK;  // 640
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -120,6 +120,7 @@ __device__ __forceinline__ uint2 quant16_u8(const float (&v)[16], float gs, uint
     return make_uint2(w[0], w[1]);
 }
 
+template <int32_t TOPK>
 __global__ void __launch_bounds__(512) route_meta_o1_tc_kernel(
         int32_t const* __restrict__ topk_ids,
         int32_t* __restrict__ offsets,
@@ -218,7 +219,8 @@ __global__ void __launch_bounds__(512) route_meta_o1_tc_kernel(
     pdl_trigger();
 }
 
-__global__ void __launch_bounds__(160) quant_act1_tc_kernel(
+template <int32_t H>
+__global__ void __launch_bounds__(H / 16) quant_act1_tc_kernel(
         __nv_bfloat16 const* __restrict__ x,
         int32_t const* __restrict__ offsets,
         int32_t const* __restrict__ dst_token,
@@ -404,6 +406,7 @@ __global__ void __launch_bounds__(256, 2) nvfp4_gemm_tc_8w_kernel(
     pdl_trigger();
 }
 
+template <int32_t I>
 __global__ void __launch_bounds__(64) swiglu_quant_act2_tc_kernel(
         __nv_bfloat16 const* __restrict__ w13_out,
         int32_t const* __restrict__ offsets,
@@ -413,6 +416,7 @@ __global__ void __launch_bounds__(64) swiglu_quant_act2_tc_kernel(
         int32_t n_experts,
         uint8_t* __restrict__ act2_q,
         uint8_t* __restrict__ act2_sf) {
+    constexpr int32_t W13_ROWS = 2 * I;
     pdl_wait();
     int32_t const r = blockIdx.x;
     if (r >= offsets[n_experts]) {
@@ -463,7 +467,8 @@ __global__ void __launch_bounds__(64) swiglu_quant_act2_tc_kernel(
     pdl_trigger();
 }
 
-__global__ void __launch_bounds__(320) combine_top10_tc_kernel(
+template <int32_t H, int32_t TOPK>
+__global__ void __launch_bounds__(H / 8) combine_topk_tc_kernel(
         __nv_bfloat16 const* __restrict__ down_bf16,
         int32_t const* __restrict__ src2dst,
         float const* __restrict__ topk_w,
@@ -528,6 +533,59 @@ void launch_pdl(cudaStream_t s, dim3 grid, dim3 block, bool pdl, KernelFn fn, Ar
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, args...));
 }
 
+template <int32_t H, int32_t I, int32_t TOPK>
+void launch_moe_tc_impl(
+        const at::Tensor& x, const at::Tensor& topk_ids, const at::Tensor& topk_w,
+        const at::Tensor& w13, const at::Tensor& w13_sf, const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gs, const at::Tensor& w2, const at::Tensor& w2_sf,
+        const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl,
+        at::Tensor& out, cudaStream_t s) {
+    constexpr int32_t W13_ROWS = 2 * I;
+    int32_t const T = x.size(0);
+    int32_t const E = w13.size(0);
+    int32_t const n_slots = T * TOPK;
+    int32_t const a1_stride = (a1_gs.numel() == 1) ? 0 : 1;
+    int32_t const a2_stride = (a2_gs.numel() == 1) ? 0 : 1;
+    auto td = reinterpret_cast<uint32_t const*>(g_tc_ws.tile_desc.data_ptr<int32_t>());
+    auto tn = g_tc_ws.total_ntiles.data_ptr<int32_t>();
+
+    launch_pdl(s, dim3(1), dim3(512), pdl, route_meta_o1_tc_kernel<TOPK>,
+               topk_ids.data_ptr<int32_t>(), g_tc_ws.offsets.data_ptr<int32_t>(),
+               g_tc_ws.src2dst.data_ptr<int32_t>(), g_tc_ws.dst_token.data_ptr<int32_t>(),
+               g_tc_ws.dst_expert.data_ptr<int32_t>(),
+               reinterpret_cast<uint32_t*>(g_tc_ws.tile_desc.data_ptr<int32_t>()),
+               tn, n_slots, E);
+
+    launch_pdl(s, dim3(n_slots), dim3(H / 16), pdl, quant_act1_tc_kernel<H>,
+               reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr()),
+               g_tc_ws.offsets.data_ptr<int32_t>(), g_tc_ws.dst_token.data_ptr<int32_t>(),
+               g_tc_ws.dst_expert.data_ptr<int32_t>(), a1_gs.data_ptr<float>(), a1_stride, E,
+               g_tc_ws.act1_q.data_ptr<uint8_t>(), g_tc_ws.act1_sf.data_ptr<uint8_t>());
+
+    launch_pdl(s, dim3(g_tc_ws.sm_count * 2), dim3(256), pdl, nvfp4_gemm_tc_8w_kernel,
+               g_tc_ws.act1_q.data_ptr<uint8_t>(), w13.data_ptr<uint8_t>(),
+               g_tc_ws.act1_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()),
+               reinterpret_cast<__nv_bfloat16*>(g_tc_ws.w13_out.data_ptr()),
+               td, tn, g1_alpha.data_ptr<float>(), W13_ROWS, H);
+
+    launch_pdl(s, dim3(n_slots), dim3(64), pdl, swiglu_quant_act2_tc_kernel<I>,
+               reinterpret_cast<__nv_bfloat16 const*>(g_tc_ws.w13_out.data_ptr()),
+               g_tc_ws.offsets.data_ptr<int32_t>(), g_tc_ws.dst_expert.data_ptr<int32_t>(),
+               a2_gs.data_ptr<float>(), a2_stride, E,
+               g_tc_ws.act2_q.data_ptr<uint8_t>(), g_tc_ws.act2_sf.data_ptr<uint8_t>());
+
+    launch_pdl(s, dim3(g_tc_ws.sm_count * 2), dim3(256), pdl, nvfp4_gemm_tc_8w_kernel,
+               g_tc_ws.act2_q.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
+               g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()),
+               reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
+               td, tn, g2_alpha.data_ptr<float>(), H, I);
+
+    launch_pdl(s, dim3(T), dim3(H / 8), pdl, combine_topk_tc_kernel<H, TOPK>,
+               reinterpret_cast<__nv_bfloat16 const*>(g_tc_ws.down_out.data_ptr()),
+               g_tc_ws.src2dst.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
+               reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), T, n_slots);
+}
+
 }  // namespace
 
 bool nvfp4_moe_tc_prealloc(const at::Tensor& like) {
@@ -540,12 +598,12 @@ bool nvfp4_moe_tc_prealloc(const at::Tensor& like) {
     g_tc_ws.dst_expert = at::empty({MAX_ROWS}, opts.dtype(at::kInt));
     g_tc_ws.tile_desc = at::empty({MAX_ROWS}, opts.dtype(at::kInt));
     g_tc_ws.total_ntiles = at::empty({1}, opts.dtype(at::kInt));
-    g_tc_ws.act1_q = at::empty({MAX_ROWS, H / 2}, opts.dtype(at::kByte));
-    g_tc_ws.act1_sf = at::empty({MAX_ROWS, H / 16}, opts.dtype(at::kByte));
-    g_tc_ws.w13_out = at::empty({MAX_ROWS, W13_ROWS}, opts.dtype(at::kBFloat16));
-    g_tc_ws.act2_q = at::empty({MAX_ROWS, I / 2}, opts.dtype(at::kByte));
-    g_tc_ws.act2_sf = at::empty({MAX_ROWS, I / 16}, opts.dtype(at::kByte));
-    g_tc_ws.down_out = at::empty({MAX_ROWS, H}, opts.dtype(at::kBFloat16));
+    g_tc_ws.act1_q = at::empty({MAX_ROWS, MAX_H / 2}, opts.dtype(at::kByte));
+    g_tc_ws.act1_sf = at::empty({MAX_ROWS, MAX_H / 16}, opts.dtype(at::kByte));
+    g_tc_ws.w13_out = at::empty({MAX_ROWS, MAX_W13_ROWS}, opts.dtype(at::kBFloat16));
+    g_tc_ws.act2_q = at::empty({MAX_ROWS, MAX_I / 2}, opts.dtype(at::kByte));
+    g_tc_ws.act2_sf = at::empty({MAX_ROWS, MAX_I / 16}, opts.dtype(at::kByte));
+    g_tc_ws.down_out = at::empty({MAX_ROWS, MAX_H}, opts.dtype(at::kBFloat16));
     cudaDeviceGetAttribute(&g_tc_ws.sm_count, cudaDevAttrMultiProcessorCount, like.get_device());
     return true;
 }
@@ -556,10 +614,16 @@ at::Tensor nvfp4_moe_tc_decode(
         const at::Tensor& a1_gs, const at::Tensor& w2, const at::Tensor& w2_sf,
         const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl) {
     int32_t const T = x.size(0);
+    int32_t const H = x.size(1);
+    int32_t const TOPK = topk_ids.size(1);
+    int32_t const I = w2.size(2) * 2;
+    int32_t const W13_ROWS = 2 * I;
     int32_t const E = w13.size(0);
-    int32_t const n_slots = T * TOPK;
-    TORCH_CHECK(T >= 1 && T <= MAX_T && x.size(1) == H && x.scalar_type() == at::kBFloat16 && x.is_contiguous());
-    TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.size(0) == T && topk_ids.size(1) == TOPK && topk_ids.is_contiguous());
+    bool const shape_qwen38 = (H == 2560 && I == 640 && TOPK == 10);
+    bool const shape_qwen4_35b = (H == 2048 && I == 512 && TOPK == 8);
+    TORCH_CHECK(shape_qwen38 || shape_qwen4_35b, "Unsupported qf_moe_tc shape (H, I, TOPK)");
+    TORCH_CHECK(T >= 1 && T <= MAX_T && x.scalar_type() == at::kBFloat16 && x.is_contiguous());
+    TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.size(0) == T && topk_ids.is_contiguous());
     TORCH_CHECK(topk_w.scalar_type() == at::kFloat && topk_w.is_contiguous());
     TORCH_CHECK(E >= 1 && E <= MAX_EXPERTS && w13.size(1) == W13_ROWS && w13.size(2) == H / 2 && w2.size(1) == H && w2.size(2) == I / 2);
     TORCH_CHECK(g_tc_ws.offsets.defined() && g_tc_ws.offsets.device() == x.device(), "nvfp4_moe_tc_prealloc() not called");
@@ -567,47 +631,10 @@ at::Tensor nvfp4_moe_tc_decode(
     const c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t s = at::cuda::getCurrentCUDAStream();
     auto out = at::empty({T, H}, x.options());
-
-    int32_t const a1_stride = (a1_gs.numel() == 1) ? 0 : 1;
-    int32_t const a2_stride = (a2_gs.numel() == 1) ? 0 : 1;
-    auto td = reinterpret_cast<uint32_t const*>(g_tc_ws.tile_desc.data_ptr<int32_t>());
-    auto tn = g_tc_ws.total_ntiles.data_ptr<int32_t>();
-
-    launch_pdl(s, dim3(1), dim3(512), pdl, route_meta_o1_tc_kernel,
-               topk_ids.data_ptr<int32_t>(), g_tc_ws.offsets.data_ptr<int32_t>(),
-               g_tc_ws.src2dst.data_ptr<int32_t>(), g_tc_ws.dst_token.data_ptr<int32_t>(),
-               g_tc_ws.dst_expert.data_ptr<int32_t>(),
-               reinterpret_cast<uint32_t*>(g_tc_ws.tile_desc.data_ptr<int32_t>()),
-               tn, n_slots, E);
-
-    launch_pdl(s, dim3(n_slots), dim3(160), pdl, quant_act1_tc_kernel,
-               reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr()),
-               g_tc_ws.offsets.data_ptr<int32_t>(), g_tc_ws.dst_token.data_ptr<int32_t>(),
-               g_tc_ws.dst_expert.data_ptr<int32_t>(), a1_gs.data_ptr<float>(), a1_stride, E,
-               g_tc_ws.act1_q.data_ptr<uint8_t>(), g_tc_ws.act1_sf.data_ptr<uint8_t>());
-
-    launch_pdl(s, dim3(g_tc_ws.sm_count * 2), dim3(256), pdl, nvfp4_gemm_tc_8w_kernel,
-               g_tc_ws.act1_q.data_ptr<uint8_t>(), w13.data_ptr<uint8_t>(),
-               g_tc_ws.act1_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()),
-               reinterpret_cast<__nv_bfloat16*>(g_tc_ws.w13_out.data_ptr()),
-               td, tn, g1_alpha.data_ptr<float>(), W13_ROWS, H);
-
-    launch_pdl(s, dim3(n_slots), dim3(64), pdl, swiglu_quant_act2_tc_kernel,
-               reinterpret_cast<__nv_bfloat16 const*>(g_tc_ws.w13_out.data_ptr()),
-               g_tc_ws.offsets.data_ptr<int32_t>(), g_tc_ws.dst_expert.data_ptr<int32_t>(),
-               a2_gs.data_ptr<float>(), a2_stride, E,
-               g_tc_ws.act2_q.data_ptr<uint8_t>(), g_tc_ws.act2_sf.data_ptr<uint8_t>());
-
-    launch_pdl(s, dim3(g_tc_ws.sm_count * 2), dim3(256), pdl, nvfp4_gemm_tc_8w_kernel,
-               g_tc_ws.act2_q.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
-               g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()),
-               reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
-               td, tn, g2_alpha.data_ptr<float>(), H, I);
-
-    launch_pdl(s, dim3(T), dim3(320), pdl, combine_top10_tc_kernel,
-               reinterpret_cast<__nv_bfloat16 const*>(g_tc_ws.down_out.data_ptr()),
-               g_tc_ws.src2dst.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
-               reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), T, n_slots);
-
+    if (shape_qwen38) {
+        launch_moe_tc_impl<2560, 640, 10>(x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, out, s);
+    } else {
+        launch_moe_tc_impl<2048, 512, 8>(x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, out, s);
+    }
     return out;
 }

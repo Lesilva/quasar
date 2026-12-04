@@ -54,7 +54,19 @@ def test_cli_dry_run():
         text=True,
     )
     assert "--kv-cache-dtype nvfp4" in out_serve and "--context-length 524288" in out_serve, out_serve
-    print("[PASS] `quasar info` and `quasar serve --dry-run` CLI checks passed")
+    assert "--ple-offload-embedding" in out_serve, out_serve
+    out_q4 = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b-1m",
+            "--model-path", "/models/qwen4-35b", "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "--context-length 1048576" in out_q4 and "--trust-remote-code" in out_q4, out_q4
+    assert "--ple-offload-embedding" not in out_q4, out_q4
+    print("[PASS] `quasar info` and `quasar serve --dry-run` (qwen38-512k + qwen4-35b-1m) CLI checks passed")
 
 
 def test_upstream_patches():
@@ -64,7 +76,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 5, f"Expected >= 5 upstream patches, got {patches}"
+    assert len(patches) >= 6, f"Expected >= 6 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")

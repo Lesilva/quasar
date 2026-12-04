@@ -9,11 +9,10 @@
 
 namespace {
 
-constexpr int H = 2560, I = 640, TOPK = 10;
+constexpr int MAX_H = 2560, MAX_TOPK = 10;
 constexpr int MAXT_CAP = 16;
-constexpr int HB = H / 16, IB = I / 16;          // 160, 40 scale blocks per row
-constexpr int HQ = HB / 4, IQ = IB / 4;          // 40, 10 quads (64 elements) per row
-constexpr int W13_ROWS = 2 * I;                  // [up; gate]
+constexpr int G1_THREADS = 128;
+constexpr int G2_THREADS = 256, G2_ROWS = 128, MAX_G2_TILES = MAX_H / G2_ROWS;
 
 __device__ __forceinline__ float rcp_approx(float x) {
     float y;
@@ -76,8 +75,6 @@ __device__ __forceinline__ size_t sf_quad_offset(int row, int quad, int kq) {
     return ((size_t) (row >> 7) * kq + quad) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4;
 }
 
-constexpr int G1_THREADS = 128;
-
 __device__ __forceinline__ void quant_x_block(const __nv_bfloat16 * __restrict__ src, float gs, int2 * dst8, float & sf) {
     const uint4 u0 = __ldg(reinterpret_cast<const uint4 *>(src)), u1 = __ldg(reinterpret_cast<const uint4 *>(src) + 1);
     float v[16];
@@ -93,12 +90,15 @@ __device__ __forceinline__ void quant_x_block(const __nv_bfloat16 * __restrict__
     dst8[1] = fp4x8_to_i8(q.y);
 }
 
-template <int MAXT>
+template <int MAXT, int H, int I, int TOPK>
 __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         const __nv_bfloat16 * __restrict__ x, int T, const int * __restrict__ ids,
         const uint8_t * __restrict__ w13, const uint8_t * __restrict__ w13_sf, const float * __restrict__ g1_alpha,
         const float * __restrict__ a1_gs_p, const float * __restrict__ a2_gs_p, int n_experts, int a1_stride, int a2_stride,
         uint32_t * __restrict__ hq, float * __restrict__ hsf) {
+    constexpr int HB = H / 16, IB = I / 16;
+    constexpr int HQ = HB / 4, Q_ITERS = HQ / 4;
+    constexpr int W13_ROWS = 2 * I;
     constexpr int MAXSLOT = MAXT * TOPK;
     extern __shared__ int2 s_x[];
     __shared__ int s_ids[MAXSLOT];
@@ -124,10 +124,10 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     const int grow = (r < 16 ? 0 : I) + jt * 16 + (r & 15);
     const uint8_t * wrow = w13 + ((size_t) e * W13_ROWS + grow) * (H / 2);
     const uint8_t * sfe = w13_sf + (size_t) e * W13_ROWS * HB;
-    uint4 wv[10][2];
-    uint32_t sv[10];
+    uint4 wv[Q_ITERS][2];
+    uint32_t sv[Q_ITERS];
 #pragma unroll
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < Q_ITERS; ++i) {
         const int q = q0 + 4 * i;
         const uint4 * p = reinterpret_cast<const uint4 *>(wrow + q * 32);
         wv[i][0] = __ldcs(p);
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) acc[t] = 0.f;
 #pragma unroll
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < Q_ITERS; ++i) {
         const int q = q0 + 4 * i;
         int2 wi[8];
         const uint32_t * ww = reinterpret_cast<const uint32_t *>(&wv[i][0]);
@@ -216,14 +216,14 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     }
 }
 
-constexpr int G2_THREADS = 256, G2_ROWS = 128, G2_TILES = H / G2_ROWS;
-
-template <int MAXT>
+template <int MAXT, int H, int I, int TOPK>
 __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         int T, const int * __restrict__ ids, const float * __restrict__ tw,
         const uint32_t * __restrict__ hq, const float * __restrict__ hsf,
         const uint8_t * __restrict__ w2, const uint8_t * __restrict__ w2_sf, const float * __restrict__ g2_alpha,
         float * __restrict__ part_out, unsigned * __restrict__ done, __nv_bfloat16 * __restrict__ out, int n_experts) {
+    constexpr int IB = I / 16, IQ = IB / 4, IQ_ITERS = IQ / 2;
+    constexpr int G2_TILES = H / G2_ROWS;
     constexpr int MAXSLOT = MAXT * TOPK;
     __shared__ int s_ids[MAXSLOT], s_fpos[MAXSLOT];
     __shared__ unsigned s_mask;
@@ -244,10 +244,10 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
     const int grow = tile * G2_ROWS + row;
     const uint8_t * wrow = w2 + ((size_t) e * H + grow) * (I / 2);
     const uint8_t * sfe = w2_sf + (size_t) e * H * IB;
-    uint4 wv[5][2];
-    uint32_t sv[5];
+    uint4 wv[IQ_ITERS][2];
+    uint32_t sv[IQ_ITERS];
 #pragma unroll
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < IQ_ITERS; ++i) {
         const int q = q0 + 2 * i;
         const uint4 * p = reinterpret_cast<const uint4 *>(wrow + q * 32);
         wv[i][0] = __ldcs(p);
@@ -292,7 +292,7 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
 #pragma unroll
     for (int rk = 0; rk < MAXT; ++rk) part[rk] = 0.f;
 #pragma unroll
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < IQ_ITERS; ++i) {
         const int q = q0 + 2 * i;
         int2 wi[8];
         const uint32_t * ww = reinterpret_cast<const uint32_t *>(&wv[i][0]);
@@ -354,20 +354,21 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
     }
 }
 
-template <int MAXT>
+template <int MAXT, int H, int I, int TOPK>
 void launch_moe_impl(
         const at::Tensor & x, int T, const at::Tensor & topk_ids, const at::Tensor & topk_w,
         const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
         const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
         const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl,
         at::Tensor & part_out, at::Tensor & done, at::Tensor & out, cudaStream_t s) {
+    constexpr int HB = H / 16, IB = I / 16, G2_TILES = H / G2_ROWS;
     auto opts = x.options();
     auto hq = at::empty({(int64_t)T * TOPK * MAXT * (I / 8)}, opts.dtype(at::kInt));
     auto hsf = at::empty({(int64_t)T * TOPK * MAXT * IB}, opts.dtype(at::kFloat));
     const int g1_smem = T * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float));
     static bool attr_set = false;
     if (!attr_set) {
-        cudaFuncSetAttribute(moe_gemm1_kernel<MAXT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaFuncSetAttribute(moe_gemm1_kernel<MAXT, H, I, TOPK>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              MAXT * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float)));
         attr_set = true;
     }
@@ -382,7 +383,7 @@ void launch_moe_impl(
         cfg.stream = s;
         cfg.attrs = lattr;
         cfg.numAttrs = 1;
-        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm1_kernel<MAXT>, (const __nv_bfloat16 *) x.data_ptr(), T,
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm1_kernel<MAXT, H, I, TOPK>, (const __nv_bfloat16 *) x.data_ptr(), T,
                                           (const int *) topk_ids.data_ptr<int>(), (const uint8_t *) w13.data_ptr(),
                                           (const uint8_t *) w13_sf.data_ptr(), (const float *) g1_alpha.data_ptr<float>(),
                                           (const float *) a1_gs.data_ptr<float>(), (const float *) a2_gs.data_ptr<float>(),
@@ -395,7 +396,7 @@ void launch_moe_impl(
     cfg.stream = s;
     cfg.attrs = lattr;
     cfg.numAttrs = 1;
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm2_kernel<MAXT>, T, (const int *) topk_ids.data_ptr<int>(),
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm2_kernel<MAXT, H, I, TOPK>, T, (const int *) topk_ids.data_ptr<int>(),
                                       (const float *) topk_w.data_ptr<float>(),
                                       reinterpret_cast<const uint32_t *>(hq.data_ptr<int>()), hsf.data_ptr<float>(),
                                       (const uint8_t *) w2.data_ptr(), (const uint8_t *) w2_sf.data_ptr(),
@@ -413,8 +414,8 @@ bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t) {
     max_t = (max_t <= 8) ? 8 : MAXT_CAP;
     if (g_part_out.defined() && g_part_out.device() == like.device() && g_maxt_alloc >= max_t) return false;
     auto opts = like.options();
-    g_part_out = at::empty({(int64_t) max_t * TOPK * max_t * H}, opts.dtype(at::kFloat));
-    g_done = at::zeros({G2_TILES}, opts.dtype(at::kInt));
+    g_part_out = at::empty({(int64_t) max_t * MAX_TOPK * max_t * MAX_H}, opts.dtype(at::kFloat));
+    g_done = at::zeros({MAX_G2_TILES}, opts.dtype(at::kInt));
     g_maxt_alloc = max_t;
     return true;
 }
@@ -424,8 +425,16 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
                             const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
                             const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl) {
     const int T = x.size(0);
-    TORCH_CHECK(T >= 1 && T <= MAXT_CAP && x.size(1) == H && x.scalar_type() == at::kBFloat16 && x.is_contiguous());
-    TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.size(0) == T && topk_ids.size(1) == TOPK && topk_ids.is_contiguous());
+    const int H = x.size(1);
+    const int TOPK = topk_ids.size(1);
+    const int I = w2.size(2) * 2;
+    const int W13_ROWS = 2 * I;
+    const int HB = H / 16, IB = I / 16;
+    const bool shape_qwen38 = (H == 2560 && I == 640 && TOPK == 10);
+    const bool shape_qwen4_35b = (H == 2048 && I == 512 && TOPK == 8);
+    TORCH_CHECK(shape_qwen38 || shape_qwen4_35b, "Unsupported qf_moe shape (H, I, TOPK)");
+    TORCH_CHECK(T >= 1 && T <= MAXT_CAP && x.scalar_type() == at::kBFloat16 && x.is_contiguous());
+    TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.size(0) == T && topk_ids.is_contiguous());
     TORCH_CHECK(topk_w.scalar_type() == at::kFloat && topk_w.is_contiguous());
     TORCH_CHECK(w13.size(1) == W13_ROWS && w13.size(2) == H / 2 && w2.size(1) == H && w2.size(2) == I / 2);
     TORCH_CHECK(w13_sf.numel() == w13.size(0) * W13_ROWS * HB && w2_sf.numel() == w2.size(0) * H * IB);
@@ -435,10 +444,18 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
     const c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t s = at::cuda::getCurrentCUDAStream();
     auto out = at::empty({T, H}, x.options());
-    if (T <= 8) {
-        launch_moe_impl<8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+    if (shape_qwen38) {
+        if (T <= 8) {
+            launch_moe_impl<8, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+        } else {
+            launch_moe_impl<16, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+        }
     } else {
-        launch_moe_impl<16>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+        if (T <= 8) {
+            launch_moe_impl<8, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+        } else {
+            launch_moe_impl<16, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+        }
     }
     return out;
 }

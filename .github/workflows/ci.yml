@@ -53,4 +53,5 @@ jobs:
         run: |
           bash -n scripts/build-image.sh
           bash -n scripts/serve-pro6000.sh
+          bash -n scripts/serve-qwen4-35b.sh
           bash -n scripts/rebase-sglang.sh

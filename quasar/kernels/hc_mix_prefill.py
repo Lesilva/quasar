@@ -172,14 +172,14 @@ def hc_norm_mix_prefill_supported(
 ) -> bool:
     if not prefill_hc_fp8_enabled():
         return False
+    R = int(w_down.shape[0]) if w_down.dim() == 2 else -1
     return (
         hyper_input.is_cuda
         and hyper_input.dim() == 2
         and hyper_input.dtype == torch.bfloat16
         and hyper_input.shape[0] >= _MIN_PREFILL_M
         and hyper_input.is_contiguous()
-        and hc == 4
-        and hs == 2560
+        and (hc, hs, R) in ((4, 2560, 320), (4, 2048, 256))
         and hyper_input.shape[1] == hc * hs
         and norm_w.is_cuda
         and norm_w.dtype == torch.bfloat16
@@ -187,8 +187,8 @@ def hc_norm_mix_prefill_supported(
         and norm_w.is_contiguous()
         and w_down.dtype == torch.float8_e4m3fn
         and w_up.dtype == torch.float8_e4m3fn
-        and w_down.shape == (320, hc * hs)
-        and w_up.shape == (hc * hs, 320)
+        and w_down.shape == (R, hc * hs)
+        and w_up.shape == (hc * hs, R)
         and w_down.is_contiguous()
         and w_up.is_contiguous()
     )
@@ -218,10 +218,12 @@ def hc_norm_mix_prefill(
     ts = torch.empty((M,), dtype=torch.float32, device=dev)
     out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
 
+    block_hs = 2048 if hs <= 2048 else 4096
+    block_r = 256 if R <= 256 else 512
     _fused_gemma_rmsnorm_fp8_kernel[(M,)](
         hyper_input, norm_w, normed, xq, xs, M, K, hs, eps,
         hyper_input.stride(0), normed.stride(0), xq.stride(0),
-        HC=hc, BLOCK_HS=4096, USE_PDL=PDL, launch_pdl=PDL, num_warps=8,
+        HC=hc, BLOCK_HS=block_hs, USE_PDL=PDL, launch_pdl=PDL, num_warps=8,
     )
     bm_d, bk_d = (128, 128) if M >= 4096 else (64, 256)
     bm_u = 128 if M >= 4096 else 64
@@ -231,7 +233,7 @@ def hc_norm_mix_prefill(
         BLOCK_M=bm_d, BLOCK_N=64, BLOCK_K=bk_d, USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
     )
     _quant_t_fp8_kernel[(M,)](
-        t_bf, tq, ts, M, R, t_bf.stride(0), BLOCK_R=512, USE_PDL=PDL, launch_pdl=PDL, num_warps=4,
+        t_bf, tq, ts, M, R, t_bf.stride(0), BLOCK_R=block_r, USE_PDL=PDL, launch_pdl=PDL, num_warps=4,
     )
     _hc_up_fp8tc_4x_kernel[(triton.cdiv(M, bm_u), triton.cdiv(hs, 32))](
         tq, ts, w_up, s_up, normed, out, M, K, hs, R,
