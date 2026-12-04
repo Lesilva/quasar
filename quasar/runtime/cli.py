@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=30000)
     p_serve.add_argument("--kv-cache-dtype", default="nvfp4")
     p_serve.add_argument("--max-total-tokens", type=int, default=1650000)
-    p_serve.add_argument("--mem-fraction-static", type=float, default=0.965)
+    p_serve.add_argument("--mem-fraction-static", type=float, default=0.95)
     p_serve.add_argument("--context-length", type=int, default=524288)
     p_serve.add_argument("--max-running-requests", type=int, default=16)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
@@ -146,8 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         "--prefill-cuda-graph-bs",
         type=int,
         nargs="+",
-        default=None,
-        help="Optional prefill CUDA graph batch sizes (e.g. 2048); omit to disable prefill graphs.",
+        default=[2048],
+        help="Prefill CUDA graph batch sizes (default: [2048]); pass empty / --disable-prefill-cuda-graph in extra to disable.",
     )
     p_serve.add_argument("--dry-run", action="store_true")
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
