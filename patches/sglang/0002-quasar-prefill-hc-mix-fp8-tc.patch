@@ -1,45 +1,99 @@
 diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
-index 26546cc..968b387 100644
+index 26546cc..3e06a69 100644
 --- a/python/sglang/srt/layers/hyperconnection.py
 +++ b/python/sglang/srt/layers/hyperconnection.py
-@@ -330,6 +330,41 @@ class GatedResidual(nn.Module):
+@@ -330,6 +330,95 @@ class GatedResidual(nn.Module):
          ):
              return self._fused_mix(hyper_input, sumsq=prepared_norm)
  
-+        import os as _q_os
++        # Quasar SM120 rowwise-FP8 HyperConnection fast paths (1..64 decode/verify + >=256 prefill + fallback)
 +        if (
 +            prepared_norm is None
 +            and hyper_input.is_cuda
-+            and hyper_input.shape[0] >= 128
-+            and (
-+                _q_os.environ.get("QUASAR_PREFILL_HC_FP8", "0").lower() in ("1", "true", "yes", "on")
-+                or _q_os.environ.get("QWEN_PREFILL_HC_FP8", "0").lower() in ("1", "true", "yes", "on")
-+            )
 +            and self.config.hc_per_branch_norm
++            and self.input_mix_weight_down.weight.dtype == torch.float8_e4m3fn
++            and self.input_mix_weight_up.weight.dtype == torch.float8_e4m3fn
 +        ):
-+            try:
-+                from quasar.kernels.hc_mix_prefill import (
-+                    hc_mix_prefill_fp8_tc,
-+                    hc_mix_prefill_fp8_supported,
-+                )
++            from quasar.kernels.hc_mix2_triton import (
++                hc_norm_mix2,
++                hc_norm_mix2_supported,
++            )
 +
-+                if hc_mix_prefill_fp8_supported(
++            if hc_norm_mix2_supported(
++                hyper_input,
++                self.hc_norm.weight,
++                self.input_mix_weight_down.weight,
++                self.input_mix_weight_up.weight,
++                self.hc_count,
++                self.hidden_size,
++            ):
++                mixed_input, hyper_input_normed = hc_norm_mix2(
 +                    hyper_input,
++                    self.hc_norm.weight,
++                    self.hc_norm.variance_epsilon,
 +                    self.input_mix_weight_down.weight,
 +                    self.input_mix_weight_up.weight,
-+                ):
-+                    mixed_input = hc_mix_prefill_fp8_tc(
++                    self.hc_count,
++                    self.hidden_size,
++                )
++                return mixed_input.to(self.params_dtype), (
++                    hyper_input,
++                    hyper_input_normed,
++                    None,
++                )
++
++            from quasar.kernels.hc_mix_prefill import (
++                hc_norm_mix_prefill,
++                hc_norm_mix_prefill_supported,
++            )
++            from quasar.kernels.sm120_online_fp8 import (
++                dequantize_rowwise_weight,
++                rowwise_scale_of,
++            )
++
++            if hc_norm_mix_prefill_supported(
++                hyper_input,
++                self.hc_norm.weight,
++                self.input_mix_weight_down.weight,
++                self.input_mix_weight_up.weight,
++                self.hc_count,
++                self.hidden_size,
++            ):
++                s_down = rowwise_scale_of(self.input_mix_weight_down.weight)
++                s_up = rowwise_scale_of(self.input_mix_weight_up.weight)
++                if s_down is not None and s_up is not None:
++                    mixed_input, hyper_input_normed = hc_norm_mix_prefill(
 +                        hyper_input,
 +                        self.hc_norm.weight,
 +                        self.hc_norm.variance_epsilon,
 +                        self.input_mix_weight_down.weight,
++                        s_down,
 +                        self.input_mix_weight_up.weight,
++                        s_up,
 +                        self.hc_count,
 +                        self.hidden_size,
-+                    ).to(self.params_dtype)
-+                    return mixed_input, (hyper_input, None, None)
-+            except ImportError:
-+                pass
++                    )
++                    return mixed_input.to(self.params_dtype), (
++                        hyper_input,
++                        hyper_input_normed,
++                        None,
++                    )
++
++            hyper_input_normed = self.hc_norm(hyper_input)
++            w_down_bf = dequantize_rowwise_weight(
++                self.input_mix_weight_down.weight, hyper_input_normed.dtype
++            )
++            w_up_bf = dequantize_rowwise_weight(
++                self.input_mix_weight_up.weight, hyper_input_normed.dtype
++            )
++            mixed_input = self._mix_compute(
++                hyper_input_normed,
++                w_down_bf,
++                w_up_bf,
++                self.hc_count,
++                self.hidden_size,
++            ).to(self.params_dtype)
++            return mixed_input, (hyper_input, hyper_input_normed, None)
 +
          if prepared_norm is not None:
              assert self.config.hc_per_branch_norm

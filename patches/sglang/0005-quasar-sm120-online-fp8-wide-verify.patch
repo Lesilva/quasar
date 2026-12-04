@@ -1,3 +1,25 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 9a92c1b..97e64a7 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -783,7 +783,7 @@ def tilelang_qsa_mqa_decode(
+         )
+     use_grouped = (
+         rows_per_request == 4
+-        and 64 <= q.shape[0] <= 380
++        and 16 <= q.shape[0] <= 380
+         and q.shape[0] % 4 == 0
+         and (query_heads if num_query_heads is None else num_query_heads) == 4
+         and kernel_heads == 8
+@@ -791,7 +791,7 @@ def tilelang_qsa_mqa_decode(
+         and page_size == 16
+         and not is_hip()
+         and q.is_cuda
+-        and torch.cuda.get_device_capability(q.device) == (10, 7)
++        and torch.cuda.get_device_capability(q.device) in ((10, 7), (12, 0))
+     )
+     kernel = (
+         _tilelang_qsa_mqa_decode_grouped_kernel
 diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 index c5905b7..8888a0b 100644
 --- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
@@ -60,7 +82,7 @@ index 3e6d361..d76f798 100644
                  lhs = hidden_states.to(lm_head.weight.dtype)
                  if out is not None and out.dtype == lm_head.weight.dtype:
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index d92771b..1b38b01 100644
+index d92771b..c25b17f 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -2321,6 +2321,100 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
@@ -164,7 +186,7 @@ index d92771b..1b38b01 100644
  
      def prewarm_fused_hc(self) -> None:
          # Every layer's HC sites share one kernel specialization; the mixer has no inject.
-@@ -2981,6 +3075,25 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2981,6 +3075,45 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
              if isinstance(module, Qwen3_5GatedDeltaNet):
                  module.finalize_fused_in_proj()
  
@@ -184,12 +206,67 @@ index d92771b..1b38b01 100644
 +            ):
 +                replace_linear_weight_rowwise_fp8(self.lm_head)
 +                logger.info("Quasar: quantized lm_head to SM120 rowwise FP8")
++            if online_fp8_enabled():
++                n_hc = 0
++                for _m in self.modules():
++                    if (
++                        isinstance(_m, GatedResidual)
++                        and getattr(_m, "hc_count", 0) == 4
++                        and hasattr(_m, "input_mix_weight_down")
++                        and hasattr(_m, "input_mix_weight_up")
++                        and getattr(_m.input_mix_weight_down, "weight", None) is not None
++                        and _m.input_mix_weight_down.weight.dtype == torch.bfloat16
++                        and _m.input_mix_weight_up.weight.dtype == torch.bfloat16
++                    ):
++                        replace_linear_weight_rowwise_fp8(_m.input_mix_weight_down)
++                        replace_linear_weight_rowwise_fp8(_m.input_mix_weight_up)
++                        n_hc += 1
++                if n_hc:
++                    logger.info(
++                        "Quasar: quantized %d HyperConnection mix pairs to SM120 rowwise FP8",
++                        n_hc,
++                    )
 +        except ImportError:
 +            pass
 +
          return loaded_params
  
      def precompile_kernels_after_loading(self) -> None:
+@@ -2989,6 +3122,34 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         if precompile_splitk_tactics():
+             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
+         self.model.prewarm_fused_hc()
++        try:
++            from sglang.srt.layers.attention.qsa.mqa import (
++                HAS_TILELANG,
++                _PREFILL_KEY_SPLIT_LEVELS,
++                _tilelang_qsa_mqa_prefill_relative_kernel,
++            )
++
++            if HAS_TILELANG and torch.cuda.is_available():
++                import time as _q_time
++
++                _t0 = _q_time.perf_counter()
++                for _ks in _PREFILL_KEY_SPLIT_LEVELS:
++                    _tilelang_qsa_mqa_prefill_relative_kernel(
++                        heads=4,
++                        head_dim=128,
++                        block_n=64,
++                        block_q=32,
++                        key_splits=_ks,
++                        num_stages=3,
++                        dtype="bfloat16",
++                    )
++                logger.info(
++                    "Quasar: prewarmed %d TileLang QSA prefill key_split specializations in %.1f s",
++                    len(_PREFILL_KEY_SPLIT_LEVELS),
++                    _q_time.perf_counter() - _t0,
++                )
++        except Exception as _e:
++            logger.warning("Quasar: QSA prefill prewarm skipped: %s", _e)
+ 
+     @classmethod
+     def get_model_config_for_expert_location(cls, config):
 diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
 index 13042b6..f65a3d5 100644
 --- a/python/sglang/srt/speculative/eagle_worker_v2.py

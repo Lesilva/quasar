@@ -19,16 +19,17 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (starting with **Qwen3.8 Flash-Next 524K**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and a **1.58M-token KV pool**.
 
-### Proven Production Performance (1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.3.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **316.4 tok/s** | `qf_moe<8>` + SM120 W8A16 GEMV + NEXTN 3-step |
-| **Multi-agent Decode (`T=0`, C3 / C8 / C16)** | **647 / 1,150 / 1,662 tok/s** | `qf_moe_tc` SM120 hardware `mxf4nvf4` TC MoE (100% bit-exact to CUTLASS) + 64-row wide-verify |
-| **126K Cold Prefill** | **13,018 tok/s** (peak `13,455 tok/s`) | Prefill `hc_mix` FP8-TC + 6-in-1 GDN prep + packed PLE conv |
-| **386K Cold Prefill + Needle Retrieval** | **12,172 tok/s** (`31.65 s`), **372 tok/s** decode, **HIT** | QSA NVFP4 KV + split-K fused MQA |
-| **Mid-126K Short Subagent Preemption** | **0.180 s TTFT** (`0.335 s` total) | Prefill-share mixed chunking (`#new-seq: 3`) + zero-OOM packed PLE conv |
-| **KV Cache Pool (524K YaRN, 1× 96 GB)** | **1,577,472 tokens** (`2.73 GiB` min free VRAM) | QSA NVFP4 KV (-41% KV VRAM) + SM120 Online FP8 |
+| **Single-stream Decode (`T=0`, C1)** | **303.8 tok/s** | `qf_moe<8>` + SM120 rowwise-FP8 `hc_mix2` + W8A16 GEMV + NEXTN 3-step |
+| **Multi-agent Decode (`T=0`, C4 / C6 / C8 / C12 / C16)** | **777 / 972 / 1,185 / 1,427 / 1,621 tok/s** | `qf_moe_tc` SM120 FP4 TC MoE + 64-row W8A16 wide-verify + lever E′ `hc_mix_wide` |
+| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **645 / 803 / 1,093 / 1,538 tok/s** | Rejection sampling + FR-Spec 96K (`select_rowwise_weight_rows`) + 4-row grouped SM120 QSA MQA |
+| **108K / 153K Cold Prefill** | **12,563 – 12,803 tok/s** (`335 tok/s` decode) | Prefill `hc_mix` FP8-TC + FlashInfer GDN 0.0 s prewarm + 7-bucket TileLang QSA prewarm |
+| **460K Cold Prefill + Needle Retrieval** | **11,434 tok/s** (`40.24 s`), **364.5 tok/s** decode, **HIT** | QSA NVFP4 KV + 524K YaRN ×2 |
+| **Mid-153K 2× Short Subagent Preemption** | **0.242 s TTFT** (zero head-of-line stall) | `--schedule-policy shortest-prefill-first` + `--prefill-decode-interval 1` |
+| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,228,992 NVFP4 tokens** (`2,171 MiB` min free VRAM, 0 errors) | QSA NVFP4 KV + 97× FP8 HC + Mamba 64 slots (`checkpoints-level 3`) + `mem=0.955` |
 
 ## Architecture & Repository Layout
 
@@ -58,12 +59,13 @@ MODEL_DIR=/path/to/checkpoint ./scripts/serve-pro6000.sh
 python3 tests/test_quasar_repo.py
 ```
 
-## Roadmap & Maiden Flight (RTX PRO 6000 Blackwell SM120)
+## Releases & Production Status
 
-- **v0.2.2 (Current — Maiden-Flight Verified)**: Built and live-benchmarked standalone on `1× RTX PRO 6000 Blackwell 96 GB (350 W)` directly on upstream `sgl-project/sglang@79bc8ce8` + `PyTorch 2.14.1+cu130` + `Triton 3.8.0` + `FlashInfer 0.7.5.post1` (0-dependency on Pennyroyal):
-  - **Maiden-flight A/B highlights (`quasar:0.2.1-sm120`)**: `T=0` C2 **496.3 tok/s** (+9.3%), C3 **647.9 tok/s**, C4 **736.5 tok/s** (+2.9%), C8 **1,119.4 tok/s**, C12 **1,380.5 tok/s**; `T=0.7` C4 **748.3 tok/s** (+3.8%); warm-JIT **129.6K cold prefill `13,076 tok/s`** (`9.91 s`, peak chunk `13,430 tok/s`, decode `307.2 tok/s`); **1,442,944 NVFP4 KV tokens**; full functional pass (Math, Chinese, `qwen3_coder` tool calling, Anthropic `/v1/messages` thinking HTTP 200, 0 runtime errors).
-  - **Folded into v0.2.2**: `logits_processor.py` rowwise-FP8 `lm_head` dispatch, `eagle_worker_v2.py` FR-Spec `select_rowwise_weight_rows`, `[1, N]` dense FP8 `weight_scale` dispatch for `w8a16_gemv` & `wide_gemm`, Triton 3.8 `USE_PDL` constexpr helper, `--mem-fraction-static 0.955` VRAM headroom default, and `--hybrid-cache-checkpoints-level 3` for multi-checkpoint Mamba prefix caching.
-- **v0.3.0 (Next)**: Wire decode `hc_mix2_triton` (lever E'), prewarm QSA long-context JIT buckets to eliminate first-run 65K–88K compile pauses, close the remaining C1/C16 decode delta, and run full 386K needle + 128K subagent preemption promotion gate.
+- **v0.3.0 (Current — Promoted to Production on 1× RTX PRO 6000 Blackwell 96 GB, 350 W)**:
+  - **Zero external `.py` mounts, zero downstream fork lock-in**: built directly on `CUDA 13.0.3` + `PyTorch 2.14.1+cu130` + `Triton 3.8.0` + `FlashInfer 0.7.5.post1` + `TileLang 0.1.12` + `sgl-project/sglang@79bc8ce8` + 5 surgical patches (`0001`–`0005`) + AOT SM120 `qfuse_ext.so`.
+  - **All v0.3.0 additions**: online rowwise-FP8 quantization of all 97 `GatedResidual` HyperConnection mix pairs (~635 MB VRAM saved, target weights down to `70.64 GB`), unified `hyperconnection.py` dispatch (`1..64` row `hc_norm_mix2` + lever E′ `hc_mix_wide` + `>=256` row `hc_norm_mix_prefill` FP8-TC + safe FP8 fallback), 7-level TileLang QSA prefill `key_splits` startup prewarm (`0.2 s`), SM120 4-row grouped QSA decode MQA (`16..380` rows), `--mem-fraction-static 0.955`, and `--hybrid-cache-checkpoints-level 3`.
+  - **Full promotion gate passed**: `T=0` C4 `+2.1%–8.5%`, C6 `+7.9%`, C8 `+4.8%–6.4%`, C12 `+4.0%`, C16 `1,620.6 tok/s` (`wall -3.6%`); `T=0.7` C3 `+3.7%–7.2%`, C4 `+11.4%`; 108K cold prefill `12,563 tok/s` (`dec 335.0 tok/s`, `+3.7%`); 153K mid-prefill 2× short subagent `TTFT = 0.242 s`; **460K cold prefill `11,434 tok/s` + needle HIT (`dec 364.5 tok/s`)**; `2,171 MiB` min free VRAM; `accept_length = 2.820` (`70.0%` accept rate); 0 runtime errors.
+- **v0.2.2**: Maiden-flight stabilization (`logits_processor.py` FP8 `lm_head`, FR-Spec `select_rowwise_weight_rows`, `[1, N]` dense FP8 `weight_scale`, Triton 3.8 PDL).
 
 ## License
 
