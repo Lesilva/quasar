@@ -105,7 +105,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--speculative-use-rejection-sampling",
         "--cuda-graph-bs-decode",
         "1", "2", "3", "4", "5", "6", "8", "12", "16",
-        "--disable-prefill-cuda-graph",
+        *(
+            ["--cuda-graph-bs-prefill", *[str(b) for b in args.prefill_cuda_graph_bs]]
+            if args.prefill_cuda_graph_bs
+            else ["--disable-prefill-cuda-graph"]
+        ),
         "--reasoning-parser",
         "qwen3",
         "--tool-call-parser",
@@ -134,10 +138,17 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=30000)
     p_serve.add_argument("--kv-cache-dtype", default="nvfp4")
     p_serve.add_argument("--max-total-tokens", type=int, default=1650000)
-    p_serve.add_argument("--mem-fraction-static", type=float, default=0.955)
+    p_serve.add_argument("--mem-fraction-static", type=float, default=0.965)
     p_serve.add_argument("--context-length", type=int, default=524288)
     p_serve.add_argument("--max-running-requests", type=int, default=16)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
+    p_serve.add_argument(
+        "--prefill-cuda-graph-bs",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional prefill CUDA graph batch sizes (e.g. 2048); omit to disable prefill graphs.",
+    )
     p_serve.add_argument("--dry-run", action="store_true")
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
     p_serve.set_defaults(func=cmd_serve)

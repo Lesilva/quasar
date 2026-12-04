@@ -196,6 +196,11 @@ def _fused_draft_sample_pass2(
             tl.atomic_add(rng_ctr_ptr, 1)
 
 
+def prealloc(device: torch.device, max_bs: int = 32) -> None:
+    """Materialize split-V scratch and GPU RNG counter outside CUDA graph capture."""
+    _get_scratch(device, max_bs)
+
+
 def fused_sample_draft_proposal(
     next_token_logits: torch.Tensor,
     temperatures: torch.Tensor,
@@ -204,8 +209,8 @@ def fused_sample_draft_proposal(
     B, V = next_token_logits.shape
     max_bs = max(32, B)
     p_max, p_sum, p_gmax, p_gidx, p_rmax, p_ridx, rng_ctr = _get_scratch(next_token_logits.device, max_bs)
-    probs = torch.empty((B, V), dtype=next_token_logits.dtype, device=next_token_logits.device)
-    topk_p = torch.empty((B, 1), dtype=next_token_logits.dtype, device=next_token_logits.device)
+    probs = torch.empty((B, V), dtype=torch.float32, device=next_token_logits.device)
+    topk_p = torch.empty((B, 1), dtype=torch.float32, device=next_token_logits.device)
     topk_index = torch.empty((B, 1), dtype=torch.int64, device=next_token_logits.device)
     temps_1d = temperatures.reshape(-1)
     top_ks_1d = top_ks.reshape(-1) if top_ks is not None else temps_1d

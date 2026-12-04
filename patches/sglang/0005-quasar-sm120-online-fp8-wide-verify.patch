@@ -1,8 +1,36 @@
 diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
-index 9a92c1b..97e64a7 100644
+index 9a92c1b..8c8d46e 100644
 --- a/python/sglang/srt/layers/attention/qsa/mqa.py
 +++ b/python/sglang/srt/layers/attention/qsa/mqa.py
-@@ -783,7 +783,7 @@ def tilelang_qsa_mqa_decode(
+@@ -255,6 +255,7 @@ if HAS_TILELANG:
+             Logits: T.Tensor([rows, width], T.float32),  # type: ignore
+             Starts: T.Tensor([rows], T.int32),  # type: ignore
+             Ends: T.Tensor([rows], T.int32),  # type: ignore
++            InvScale: T.float32,
+         ):
+             with T.Kernel(T.ceildiv(rows, block_q), key_splits, threads=threads) as (
+                 bx,
+@@ -299,7 +300,7 @@ if HAS_TILELANG:
+                         # its own window.
+                         if column >= 0:
+                             if column < width:
+-                                Logits[row_base + qi, column] = reduced[n, qi]
++                                Logits[row_base + qi, column] = reduced[n, qi] * InvScale
+ 
+         return kernel
+ 
+@@ -684,9 +685,9 @@ def tilelang_qsa_mqa_prefill_relative(
+         logits,
+         starts,
+         ends,
++        float(1.0 / (score_scale or math.sqrt(head_dim))),
+     )
+     logits = logits[:rows]
+-    logits.div_(score_scale or math.sqrt(head_dim))
+     return logits
+ 
+ 
+@@ -783,7 +784,7 @@ def tilelang_qsa_mqa_decode(
          )
      use_grouped = (
          rows_per_request == 4
@@ -11,7 +39,7 @@ index 9a92c1b..97e64a7 100644
          and q.shape[0] % 4 == 0
          and (query_heads if num_query_heads is None else num_query_heads) == 4
          and kernel_heads == 8
-@@ -791,7 +791,7 @@ def tilelang_qsa_mqa_decode(
+@@ -791,7 +792,7 @@ def tilelang_qsa_mqa_decode(
          and page_size == 16
          and not is_hip()
          and q.is_cuda
@@ -82,7 +110,7 @@ index 3e6d361..d76f798 100644
                  lhs = hidden_states.to(lm_head.weight.dtype)
                  if out is not None and out.dtype == lm_head.weight.dtype:
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index d92771b..c25b17f 100644
+index d92771b..98af346 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -2321,6 +2321,100 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
@@ -232,7 +260,7 @@ index d92771b..c25b17f 100644
          return loaded_params
  
      def precompile_kernels_after_loading(self) -> None:
-@@ -2989,6 +3122,34 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2989,6 +3122,48 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
          if precompile_splitk_tactics():
              logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
          self.model.prewarm_fused_hc()
@@ -264,6 +292,20 @@ index d92771b..c25b17f 100644
 +                )
 +        except Exception as _e:
 +            logger.warning("Quasar: QSA prefill prewarm skipped: %s", _e)
++        try:
++            import os as _q_os
++            if (
++                torch.cuda.is_available()
++                and _q_os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "0").lower()
++                in ("1", "true", "yes", "on")
++            ):
++                from quasar.kernels.fused_draft_sample import (
++                    prealloc as _prealloc_fds,
++                )
++
++                _prealloc_fds(torch.device("cuda", torch.cuda.current_device()))
++        except Exception as _e:
++            logger.warning("Quasar: fused_draft_sample prealloc skipped: %s", _e)
  
      @classmethod
      def get_model_config_for_expert_location(cls, config):
@@ -290,3 +332,54 @@ index 13042b6..f65a3d5 100644
  
              # Share the embedding and lm_head
              self.draft_runner.model.set_embed_and_head(embed, head)
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 8bf7754..a7be427 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -230,13 +230,26 @@ def renorm_draft_probs(
+     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
+ 
+ 
++def _quasar_fused_draft_sample_enabled() -> bool:
++    return os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "0").lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
+ def use_fused_draft_sample(vocab_size: int) -> bool:
+     """Whether `sample_draft_proposal(..., fused=True)` applies: opted in
+-    (SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE), not deterministic inference (seeded draws),
+-    Gumbel sampling on, and a device / vocabulary `softmax_sample` serves."""
++    (SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE or QUASAR_FUSED_DRAFT_SAMPLE), not
++    deterministic inference (seeded draws), Gumbel sampling on, and a supported
++    fused kernel exists."""
++    if get_exec().deterministic.enable_deterministic_inference:
++        return False
++    if _quasar_fused_draft_sample_enabled() and vocab_size > 0:
++        return True
+     return (
+         envs.SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE.get()
+-        and not get_exec().deterministic.enable_deterministic_inference
+         and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+         and can_softmax_sample(vocab_size)
+     )
+@@ -273,6 +286,16 @@ def sample_draft_proposal(
+     which is what greedy means. Drop that renorm and this stops holding.
+     """
+     if fused:
++        if (
++            _quasar_fused_draft_sample_enabled()
++            and sampling_seeds is None
++            and next_token_logits.is_cuda
++        ):
++            from quasar.kernels.fused_draft_sample import fused_sample_draft_proposal
++
++            return fused_sample_draft_proposal(
++                next_token_logits, temperatures, top_ks=top_ks
++            )
+         # One fused kernel; callers pass the `use_fused_draft_sample` decision.
+         return sampling_softmax_sample(next_token_logits, temperatures, top_ks=top_ks)
+     probs = sampling_softmax(next_token_logits, temperatures=temperatures)

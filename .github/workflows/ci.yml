@@ -1,0 +1,56 @@
+name: Quasar CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Static, CLI & Upstream SGLang Patch Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Quasar
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch pinned upstream SGLang ref
+        run: |
+          SGLANG_REF="$(python3 -c 'import quasar; print(quasar.UPSTREAM_SGLANG_REF)')"
+          echo "Pinned upstream SGLang ref: ${SGLANG_REF}"
+          git init /tmp/sglang-upstream
+          git -C /tmp/sglang-upstream remote add origin https://github.com/sgl-project/sglang.git
+          git -C /tmp/sglang-upstream fetch --depth 1 origin "${SGLANG_REF}"
+          git -C /tmp/sglang-upstream checkout --detach FETCH_HEAD
+
+      - name: Run Quasar repo verification suite
+        env:
+          QUASAR_UPSTREAM_SGLANG: /tmp/sglang-upstream
+        run: |
+          python3 tests/test_quasar_repo.py
+
+      - name: Verify sequential patch application and Python syntax of patched upstream files
+        run: |
+          for p in patches/sglang/*.patch; do
+            echo "[ci] Applying $p"
+            git -C /tmp/sglang-upstream apply --check "$p"
+            git -C /tmp/sglang-upstream apply "$p"
+          done
+          git -C /tmp/sglang-upstream diff --name-only | while read -r f; do
+            if [[ "$f" == *.py ]]; then
+              echo "[ci] py_compile /tmp/sglang-upstream/$f"
+              python3 -m py_compile "/tmp/sglang-upstream/$f"
+            fi
+          done
+
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n scripts/build-image.sh
+          bash -n scripts/serve-pro6000.sh
+          bash -n scripts/rebase-sglang.sh
