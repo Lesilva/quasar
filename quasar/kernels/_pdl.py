@@ -24,13 +24,24 @@ def _pdl_enabled() -> bool:
 PDL: bool = _pdl_enabled()
 
 
-@triton.jit
-def pdl_wait():
-    if _HAS_GDC:
-        gdc_wait()
+if _HAS_GDC:
 
+    @triton.jit
+    def pdl_wait(USE_PDL: tl.constexpr = True):
+        if USE_PDL:
+            gdc_wait()
 
-@triton.jit
-def pdl_trigger():
-    if _HAS_GDC:
-        gdc_launch_dependents()
+    @triton.jit
+    def pdl_trigger(USE_PDL: tl.constexpr = True):
+        if USE_PDL:
+            gdc_launch_dependents()
+
+else:
+
+    @triton.jit
+    def pdl_wait(USE_PDL: tl.constexpr = True):
+        pass
+
+    @triton.jit
+    def pdl_trigger(USE_PDL: tl.constexpr = True):
+        pass

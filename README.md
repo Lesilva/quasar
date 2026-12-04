@@ -58,10 +58,12 @@ MODEL_DIR=/path/to/checkpoint ./scripts/serve-pro6000.sh
 python3 tests/test_quasar_repo.py
 ```
 
-## Roadmap
+## Roadmap & Maiden Flight (RTX PRO 6000 Blackwell SM120)
 
-- **v0.2.0 (Current)**: Complete independent SM120 stack on upstream `sgl-project/sglang@79bc8ce8` + `FlashInfer 0.7.5.post1` — all 5 surgical upstream patches (`0001` gated FP4 TC MoE, `0002` prefill `hc_mix` FP8-TC, `0003` `#168` EOS guard, `0004` QSA NVFP4 KV with fixed capacity planner, `0005` SM120 Online FP8 + 64-row W8A16 wide-verify + `mc_topk`) apply-verified; standalone `Dockerfile`, `quasar` CLI, and brand assets ready.
-- **v0.3.0 (Next)**: Off-production `quasar:0.2.0-sm120` GPU build + head-to-head RTX PRO 6000 A/B benchmark against Pennyroyal 3.1.7, plus optional FlashInfer `0.7.6` evaluation.
+- **v0.2.2 (Current — Maiden-Flight Verified)**: Built and live-benchmarked standalone on `1× RTX PRO 6000 Blackwell 96 GB (350 W)` directly on upstream `sgl-project/sglang@79bc8ce8` + `PyTorch 2.14.1+cu130` + `Triton 3.8.0` + `FlashInfer 0.7.5.post1` (0-dependency on Pennyroyal):
+  - **Maiden-flight A/B highlights (`quasar:0.2.1-sm120`)**: `T=0` C2 **496.3 tok/s** (+9.3%), C3 **647.9 tok/s**, C4 **736.5 tok/s** (+2.9%), C8 **1,119.4 tok/s**, C12 **1,380.5 tok/s**; `T=0.7` C4 **748.3 tok/s** (+3.8%); warm-JIT **129.6K cold prefill `13,076 tok/s`** (`9.91 s`, peak chunk `13,430 tok/s`, decode `307.2 tok/s`); **1,442,944 NVFP4 KV tokens**; full functional pass (Math, Chinese, `qwen3_coder` tool calling, Anthropic `/v1/messages` thinking HTTP 200, 0 runtime errors).
+  - **Folded into v0.2.2**: `logits_processor.py` rowwise-FP8 `lm_head` dispatch, `eagle_worker_v2.py` FR-Spec `select_rowwise_weight_rows`, `[1, N]` dense FP8 `weight_scale` dispatch for `w8a16_gemv` & `wide_gemm`, Triton 3.8 `USE_PDL` constexpr helper, `--mem-fraction-static 0.955` VRAM headroom default, and `--hybrid-cache-checkpoints-level 3` for multi-checkpoint Mamba prefix caching.
+- **v0.3.0 (Next)**: Wire decode `hc_mix2_triton` (lever E'), prewarm QSA long-context JIT buckets to eliminate first-run 65K–88K compile pauses, close the remaining C1/C16 decode delta, and run full 386K needle + 128K subagent preemption promotion gate.
 
 ## License
 

@@ -610,7 +610,10 @@ def rowwise_fp8_lm_head_logits(
     # an M-tiled W8A16 kernel instead of the 32-row kernel (17..32) or the chunked dequant + mm (> 32).
     import os as _hc_os
 
-    if _hc_os.environ.get("QWEN_I_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on"):
+    if (
+        _hc_os.environ.get("QUASAR_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on")
+        or _hc_os.environ.get("QWEN_I_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on")
+    ):
         from quasar.kernels import wide_gemm as _hw
 
         if _hw.supported(hidden_2d, weight, scale):

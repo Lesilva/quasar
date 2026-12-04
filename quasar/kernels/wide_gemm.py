@@ -37,11 +37,11 @@ def _flag(name):
 
 
 def j_enabled() -> bool:
-    return _flag("QWEN_J_WIDE_FP8LIN")
+    return _flag("QUASAR_WIDE_FP8LIN") or _flag("QWEN_J_WIDE_FP8LIN")
 
 
 def i_enabled() -> bool:
-    return _flag("QWEN_I_WIDE_LMHEAD")
+    return _flag("QUASAR_WIDE_LMHEAD") or _flag("QWEN_I_WIDE_LMHEAD")
 
 
 # ----------------------------------------------------------------------------------------------

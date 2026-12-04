@@ -83,12 +83,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--max-mamba-cache-size",
         "64",
         "--hybrid-cache-checkpoints-level",
-        "2",
+        "3",
         "--mamba-track-interval",
         "64",
         "--enable-linear-replayssm-spec",
-        "--qsa-indexer-dtype",
-        "fp8_e4m3",
         "--linear-attn-decode-backend",
         "flashinfer",
         "--linear-attn-prefill-backend",
@@ -107,6 +105,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--speculative-use-rejection-sampling",
         "--cuda-graph-bs-decode",
         "1", "2", "3", "4", "5", "6", "8", "12", "16",
+        "--disable-prefill-cuda-graph",
         "--reasoning-parser",
         "qwen3",
         "--tool-call-parser",
@@ -135,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=30000)
     p_serve.add_argument("--kv-cache-dtype", default="nvfp4")
     p_serve.add_argument("--max-total-tokens", type=int, default=1650000)
-    p_serve.add_argument("--mem-fraction-static", type=float, default=0.98)
+    p_serve.add_argument("--mem-fraction-static", type=float, default=0.955)
     p_serve.add_argument("--context-length", type=int, default=524288)
     p_serve.add_argument("--max-running-requests", type=int, default=16)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)

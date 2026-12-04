@@ -42,7 +42,9 @@ def test_cli_dry_run():
     out_info = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "info"], env=env, text=True
     )
-    assert "Quasar v0.2.1" in out_info and "sm_120a" in out_info, out_info
+    sys.path.insert(0, REPO)
+    from quasar import __version__
+    assert f"Quasar v{__version__}" in out_info and "sm_120a" in out_info, out_info
     out_serve = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "serve",

@@ -28,7 +28,10 @@ _MIN_PREFILL_M = 256
 
 
 def prefill_hc_fp8_enabled() -> bool:
-    return os.environ.get("QWEN_PREFILL_HC_FP8", "0").lower() in ("1", "true", "yes", "on")
+    return (
+        os.environ.get("QUASAR_PREFILL_HC_FP8", "0").lower() in ("1", "true", "yes", "on")
+        or os.environ.get("QWEN_PREFILL_HC_FP8", "0").lower() in ("1", "true", "yes", "on")
+    )
 
 
 @triton.jit

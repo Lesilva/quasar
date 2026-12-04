@@ -78,7 +78,10 @@ def _hillclimb_hc_wide() -> bool:
     # three MIX2 kernels, ROWS padded to 32/64 (hillclimb_hc_wide.py). Rows <= 16 are untouched.
     import os
 
-    return os.environ.get("QWEN_EP_HC_WIDE", "0").lower() in ("1", "true", "yes", "on")
+    return (
+        os.environ.get("QUASAR_HC_WIDE", "0").lower() in ("1", "true", "yes", "on")
+        or os.environ.get("QWEN_EP_HC_WIDE", "0").lower() in ("1", "true", "yes", "on")
+    )
 
 
 def _mix2_max_rows() -> int:
