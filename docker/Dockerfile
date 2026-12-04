@@ -65,14 +65,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       "flashinfer-jit-cache==${FLASHINFER_VERSION}" \
       "tilelang==${TILELANG_VERSION}"
 
-# 2b. Install upstream SGLang Python package (optional Rust radix ext disabled by default).
+# 2b. Install upstream SGLang Python package (optional Rust radix ext disabled by default),
+#     then re-pin FlashInfer + jit-cache so SGLang's pyproject pin cannot downgrade FlashInfer.
 ARG SGLANG_BUILD_RUST_EXTS=none
 RUN --mount=type=cache,target=/root/.cache/uv \
     SGLANG_BUILD_RUST_EXTS=${SGLANG_BUILD_RUST_EXTS} \
     uv pip install \
       --index-url https://download.pytorch.org/whl/cu130 \
       --extra-index-url https://pypi.org/simple \
-      -e "/opt/quasar/sglang/python"
+      -e "/opt/quasar/sglang/python" && \
+    uv pip install --no-deps \
+      --extra-index-url https://flashinfer.ai/whl/cu130 \
+      "flashinfer-python==${FLASHINFER_VERSION}" \
+      "flashinfer-cubin==${FLASHINFER_VERSION}" \
+      "flashinfer-jit-cache==${FLASHINFER_VERSION}"
 
 # 3. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
 COPY pyproject.toml LICENSE NOTICE README.md /opt/quasar/
