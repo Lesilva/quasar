@@ -142,8 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument(
         "--qsa-indexer-dtype",
         choices=("auto", "bfloat16", "fp8_e4m3"),
-        default="auto",
-        help="QSA compressed indexer dtype (SM120 supports bfloat16 and fp8_e4m3 in Quasar v0.4.0+).",
+        default="fp8_e4m3",
+        help="QSA compressed indexer dtype (SM120 defaults to fp8_e4m3 in Quasar v0.4.0+).",
     )
     p_serve.add_argument("--max-total-tokens", type=int, default=1650000)
     p_serve.add_argument("--mem-fraction-static", type=float, default=0.95)
