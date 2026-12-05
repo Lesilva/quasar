@@ -22,6 +22,21 @@ logger = logging.getLogger(__name__)
 _EXT = None
 _EXT_TRIED = False
 _PREALLOC_DONE = False
+_SM12X_CACHE: dict[int, bool] = {}
+
+
+def _is_sm12x(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else 0
+    cached = _SM12X_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    try:
+        maj, mn = torch.cuda.get_device_capability(device)
+        ok = (maj == 12) and (mn in (0, 1))
+    except Exception:
+        ok = False
+    _SM12X_CACHE[idx] = ok
+    return ok
 
 
 def enabled() -> bool:
@@ -65,9 +80,17 @@ def try_quasar_gated_fp4_moe(
     output_dtype: torch.dtype,
     output: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """Attempt Quasar SM120 native gated SiLU NVFP4 MoE; return None to fall back."""
+    """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
     global _PREALLOC_DONE
-    if not enabled() or output is not None or torch.compiler.is_compiling():
+    if (
+        not enabled()
+        or output is not None
+        or torch.compiler.is_compiling()
+        or not x.is_cuda
+        or not _is_sm12x(x.device)
+        or getattr(quant_info, "moe_tp_size", 1) != 1
+        or getattr(quant_info, "moe_ep_size", 1) != 1
+    ):
         return None
     if (
         x.dim() != 2

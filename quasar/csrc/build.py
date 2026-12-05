@@ -1,7 +1,23 @@
-# AOT build of qfuse_ext inside the Pennyroyal v3.1.7 serving image (no GPU needed).
-import glob, os, time
-os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0a")
+# AOT build of qfuse_ext (no live GPU required).
+# Supports QUASAR_CUDA_ARCHS="12.0a" (default: RTX PRO 6000 / 6000D / 5000 / RTX 5090)
+# or multi-arch fatbin e.g. QUASAR_CUDA_ARCHS="12.0a;12.1a" (adds DGX Spark / GB10).
+import glob
+import os
+import time
+
+archs_raw = os.environ.get("QUASAR_CUDA_ARCHS", "12.0a")
+archs = [a.strip() for a in archs_raw.replace(",", ";").split(";") if a.strip()]
+gencodes = []
+for a in archs:
+    code = a.replace(".", "").replace("+PTX", "")
+    # SM12x FP4 block-scaled MMA instructions require the arch-specific 'a' suffix (sm_120a / sm_121a).
+    if code in ("120", "121"):
+        code += "a"
+    gencodes.append(f"-gencode=arch=compute_{code},code=sm_{code}")
+os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(archs)
+
 from torch.utils.cpp_extension import load
+
 d = os.path.dirname(os.path.abspath(__file__))
 bd = os.path.join(os.path.dirname(d), "build")
 os.makedirs(bd, exist_ok=True)
@@ -12,6 +28,6 @@ load(
     build_directory=bd,
     verbose=True,
     extra_cflags=["-O3"],
-    extra_cuda_cflags=["-O3", "-gencode=arch=compute_120a,code=sm_120a", "--use_fast_math", "-lineinfo"],
+    extra_cuda_cflags=["-O3", *gencodes, "--use_fast_math", "-lineinfo"],
 )
 print("built in", round(time.time() - t, 1), "s:", glob.glob(bd + "/*.so"))

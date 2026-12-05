@@ -396,7 +396,8 @@ def _hc_up_kernel(
 @functools.lru_cache(maxsize=None)
 def _is_exact_sm120(device) -> bool:
     try:
-        return torch.cuda.get_device_capability(device) == _EXACT_SM120
+        maj, mn = torch.cuda.get_device_capability(device)
+        return maj == 12 and mn in (0, 1)
     except Exception:
         return False
 

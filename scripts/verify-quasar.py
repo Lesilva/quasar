@@ -16,7 +16,7 @@ import time
 import urllib.request
 
 BASE = os.environ.get("QUASAR_VERIFY_BASE", "http://127.0.0.1:30000")
-MODEL = os.environ.get("QUASAR_VERIFY_MODEL", "qwen38-exl3-ple8")
+MODEL = os.environ.get("QUASAR_VERIFY_MODEL", "qwen38-flash-next")
 
 
 def post_json(path, payload, timeout=300):

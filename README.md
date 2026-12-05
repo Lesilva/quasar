@@ -19,7 +19,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to an **8M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.13.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.14.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -49,7 +49,7 @@
 
 ## Architecture & Repository Layout
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md), and [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md).
 
 ```text
 quasar/
@@ -68,15 +68,20 @@ quasar/
 # 1. Build one unified standalone SM120 image (supports both Qwen3.8 & Qwen4-35B-A3B)
 ./scripts/build-image.sh
 
-# 2. Switch models at deploy time via --model (or auto-detect from checkpoint config.json)
-./scripts/serve-pro6000.sh --model qwen38       --model-dir /path/to/qwen38-nvfp4
-./scripts/serve-pro6000.sh --model qwen4-35b    --model-dir /path/to/qwen4-35b-a3b-nvfp4
-./scripts/serve-pro6000.sh --model qwen4-35b-8m --model-dir /path/to/qwen4-35b-a3b-nvfp4  # 8,000,000 NVFP4 KV tokens!
-./scripts/serve-pro6000.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
+# 2. Check detected GPU(s) & recommended settings (supports PRO 6000 / PRO 6000D / PRO 5000 / RTX 5090 / --tp N)
+docker run --rm --gpus all quasar:0.14.0-sm120 doctor
+docker run --rm quasar:0.14.0-sm120 doctor --gpu-tier 84g          # simulate RTX PRO 6000D 84 GB
+
+# 3. Switch models & hardware tiers at deploy time via ./scripts/serve.sh (or serve-pro6000.sh)
+./scripts/serve.sh --model qwen38       --model-dir /path/to/qwen38-nvfp4                   # served as qwen38-flash-next (1.71M KV on 96G / ~850K on 84G PRO 6000D)
+./scripts/serve.sh --model qwen38       --tp 2 --gpus all --model-dir /path/to/qwen38-nvfp4 # multi-GPU TP=2 (2x PRO 5000 / 2x PRO 6000D)
+./scripts/serve.sh --model qwen4-35b    --model-dir /path/to/qwen4-35b-a3b-nvfp4
+./scripts/serve.sh --model qwen4-35b-8m --model-dir /path/to/qwen4-35b-a3b-nvfp4            # 8,000,000 NVFP4 KV tokens!
+./scripts/serve.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m` (plus optional `--hicache-size 32` for Host-RAM L2 NVFP4 KV)
-docker run --gpus device=0 ... quasar:0.13.0-sm120 serve --profile qwen38 --model-path /models/nvfp4
-docker run --gpus device=0 ... quasar:0.13.0-sm120 serve --profile qwen4-35b --hicache-size 32 --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.14.0-sm120 serve --profile qwen38 --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.14.0-sm120 serve --profile qwen4-35b --hicache-size 32 --model-path /models/nvfp4
 
 # 3. Run the built-in zero-dependency benchmark & automated A/B gate against any live Quasar server
 quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --compare baseline.json
@@ -90,7 +95,11 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.13.0 (Current — Qwen3.8 1.71M GPU NVFP4 KV Pool + Full NVFP4 Draft KV + QSA/MTP Draft-Extend Opts + Host-RAM NVFP4 HiCache)**:
+- **v0.14.0 (Current — Multi-GPU Auto-Sizing (`RTX PRO 6000D` / `PRO 5000` / `RTX 5090` / `--tp N`), `quasar doctor` & `qwen38-flash-next`)**:
+  - **Hardware Auto-Discovery & Tier Sizing (`quasar/runtime/hardware.py`, `quasar doctor`, [docs/HARDWARE.md](docs/HARDWARE.md))**: Auto-detects live NVIDIA GPU SKU, VRAM, SM count, compute capability, UMA status, and `--tp N`, auto-tuning PLE/token-embed offload, Mamba slots, concurrency, and `mem_fraction_static` across **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB, 156 SMs)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **GB10 (128 GB UMA)**, and multi-GPU TP=2/4/8.
+  - **SM12x Multi-Arch Build & TP Portability**: `quasar/csrc/build.py` supports `QUASAR_CUDA_ARCHS` (e.g. `12.0a` or `12.0a;12.1a` fatbin) while preserving the mandatory `sm_120a`/`sm_121a` suffix for FP4 block-scaled MMA; `quasar/runtime/moe.py` and `hc_mix2_triton.py` cleanly gate on SM12x and `tp_size == 1` with automatic fallback on TP>1 or SM90/SM100.
+  - **Unified `scripts/serve.sh` + Model ID Rename (`qwen38-exl3-ple8` → `qwen38-flash-next`)**: Standardized exposed Qwen3.8 served model ID to `qwen38-flash-next` (live-verified on `:30000`: `1,714,240` NVFP4 KV tokens, `quasar bench --suite long` **ALL GATES PASSED** with `vl_red_blue_png: R=Red B=Blue`, 128K/386K 2/2 HIT, `T=0.7` C16 `1,438.4 tok/s`, `1,981 MiB` free VRAM, `0` errors).
+- **v0.13.0 (Qwen3.8 1.71M GPU NVFP4 KV Pool + Full NVFP4 Draft KV + QSA/MTP Draft-Extend Opts + Host-RAM NVFP4 HiCache)**:
   - **Qwen3.8 GPU NVFP4 KV Pool Expanded to `1,714,240` Tokens (`+311,744` / `+22.2%`, `0015` patch `#48252` + `#48258` + NVFP4 draft KV `inherit`)**: Offloads Qwen3.8 BF16 `embed_tokens` (`1.184 GiB`) to pinned host memory (`--ple-offload-token-embedding`, bitwise identical, 0 speed loss), releases unused FlashInfer workspace (`384 MiB`), and inherits `nvfp4` for NEXTN draft KV (halving draft KV pool and slashing draft CUDA graph memory by **`-0.71 GB`** via Quasar SM120 zero-scratch in-place decode). Holds **3.27× full 524K contexts** simultaneously in VRAM with **`1,897 MiB` free VRAM even after 128K + 386K + 480K 3/3 needle HITs** (`480K: 40.35 s, 11,898 tok/s`), `5/5` functional gates (`vl_red_blue_png: R=Red B=Blue`), `T=0` C1 **`292.7 tok/s`** (`wall 0.98 s`), and `0` errors.
   - **QSA/MTP Selected-Row Draft-Extend & Split Prefill KV-Only (`0016` patch `#55533` + SM120 NVFP4 fixes)**: Runs QSA scoring/attention/MLP on `select_index` rows only during `DRAFT_EXTEND_V2`, fixes 3D reshape in `forward_kv_only()` for NVFP4 draft KV, and wires `rows` slicing into Quasar's in-place NVFP4 QSA decode kernel.
   - **Host-RAM L2 NVFP4 KV HiCache (`0017` patch `#55481` `MHATokenToKVPoolFP4Host`, `--hicache-size <GB>`)**: Verified live on `Qwen4-35B-A3B` NEXTN + `--hicache-size 32`: mounts **`4,303,488` extra L2 Host-RAM NVFP4 KV tokens** + 93 Mamba states (`173/180` write-through backups `< 5 ms`), **`40,845 MiB`** free VRAM (`+2.56 GiB`), `T=0` C1 **`439.3 tok/s`** / C3 **`1,017.6 tok/s`** (first >1,000 on NEXTN!), `128.6K` decode **`467.8 tok/s`**, `0` errors.

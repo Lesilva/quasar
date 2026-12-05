@@ -1,0 +1,508 @@
+"""Hardware discovery, GPU-tier auto-sizing, and `quasar doctor` diagnostics.
+
+Supports single- and multi-GPU deployments across NVIDIA Blackwell SM12x GPUs
+(RTX PRO 6000 96 GB, RTX PRO 6000D 84 GB, RTX PRO 5000 72/48 GB, RTX 5090/5090D 32 GB,
+DGX Spark / GB10 128 GB UMA) as well as graceful fallback on SM90/SM100 GPUs.
+"""
+from __future__ import annotations
+
+import dataclasses
+import glob
+import os
+import subprocess
+from typing import Optional
+
+
+@dataclasses.dataclass(frozen=True)
+class GpuDevice:
+    index: int
+    name: str
+    vram_gib: float
+    cc_major: int
+    cc_minor: int
+    sm_count: int
+    is_uma: bool = False
+
+    @property
+    def cc_str(self) -> str:
+        return f"sm_{self.cc_major}{self.cc_minor}"
+
+    @property
+    def is_sm12x(self) -> bool:
+        return self.cc_major == 12 and self.cc_minor in (0, 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class HardwareSnapshot:
+    gpus: tuple[GpuDevice, ...]
+    host_ram_gib: float
+    tier: str
+    tp_size: int
+    simulated: bool = False
+
+    @property
+    def primary(self) -> Optional[GpuDevice]:
+        return self.gpus[0] if self.gpus else None
+
+    @property
+    def per_gpu_vram_gib(self) -> float:
+        return self.gpus[0].vram_gib if self.gpus else 96.0
+
+    @property
+    def total_vram_gib(self) -> float:
+        return self.per_gpu_vram_gib * max(1, self.tp_size)
+
+    @property
+    def is_uma(self) -> bool:
+        return bool(self.gpus and self.gpus[0].is_uma)
+
+    @property
+    def is_sm12x(self) -> bool:
+        return bool(self.gpus and self.gpus[0].is_sm12x)
+
+
+@dataclasses.dataclass(frozen=True)
+class ProfilePlan:
+    profile: str
+    context_length: int
+    max_total_tokens: int
+    mem_fraction_static: float
+    max_mamba_cache_size: int
+    max_running_requests: int
+    ple_offload: bool
+    ple_offload_token_embedding: bool
+    dflash_block_size: int
+    tp_size: int
+    fits: bool
+    estimated_kv_note: str
+    warnings: tuple[str, ...] = ()
+
+
+_TIER_SPECS: dict[str, tuple[str, float, int, int, int, bool]] = {
+    # alias -> (display_name, vram_gib, cc_major, cc_minor, sm_count, is_uma)
+    "96g": ("NVIDIA RTX PRO 6000 Blackwell (96 GB)", 95.6, 12, 0, 188, False),
+    "pro6000": ("NVIDIA RTX PRO 6000 Blackwell (96 GB)", 95.6, 12, 0, 188, False),
+    "84g": ("NVIDIA RTX PRO 6000D Blackwell (84 GB)", 83.6, 12, 0, 156, False),
+    "pro6000d": ("NVIDIA RTX PRO 6000D Blackwell (84 GB)", 83.6, 12, 0, 156, False),
+    "72g": ("NVIDIA RTX PRO 5000 Blackwell (72 GB)", 71.6, 12, 0, 110, False),
+    "pro5000-72g": ("NVIDIA RTX PRO 5000 Blackwell (72 GB)", 71.6, 12, 0, 110, False),
+    "48g": ("NVIDIA RTX PRO 5000 Blackwell (48 GB)", 47.6, 12, 0, 110, False),
+    "pro5000-48g": ("NVIDIA RTX PRO 5000 Blackwell (48 GB)", 47.6, 12, 0, 110, False),
+    "32g": ("NVIDIA GeForce RTX 5090 / 5090D (32 GB)", 31.8, 12, 0, 170, False),
+    "rtx5090": ("NVIDIA GeForce RTX 5090 / 5090D (32 GB)", 31.8, 12, 0, 170, False),
+    "uma128g": ("NVIDIA GB10 / DGX Spark (128 GB UMA)", 128.0, 12, 1, 48, True),
+    "gb10": ("NVIDIA GB10 / DGX Spark (128 GB UMA)", 128.0, 12, 1, 48, True),
+    "sm100": ("NVIDIA Blackwell B200/B300 (180 GB)", 180.0, 10, 0, 148, False),
+    "sm90": ("NVIDIA Hopper H100/H200 (80 GB)", 80.0, 9, 0, 132, False),
+}
+
+GPU_TIER_CHOICES = ("auto", "96g", "84g", "72g", "48g", "32g", "uma128g", "sm100", "sm90")
+
+
+def _canonical_tier(vram_gib: float, cc_major: int, cc_minor: int, is_uma: bool) -> str:
+    if is_uma or (cc_major == 12 and cc_minor == 1):
+        return "uma128g"
+    if cc_major == 10:
+        return "sm100"
+    if cc_major == 9:
+        return "sm90"
+    if vram_gib >= 90.0:
+        return "96g"
+    if vram_gib >= 78.0:
+        return "84g"
+    if vram_gib >= 64.0:
+        return "72g"
+    if vram_gib >= 42.0:
+        return "48g"
+    return "32g"
+
+
+def _detect_host_ram_gib() -> float:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) / (1024.0 * 1024.0), 1)
+    except OSError:
+        pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        psize = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and psize > 0:
+            return round((pages * psize) / (1024.0**3), 1)
+    except (AttributeError, ValueError, OSError):
+        pass
+    return 0.0
+
+
+def _probe_live_gpus() -> tuple[GpuDevice, ...]:
+    # 1. Prefer torch.cuda when available (gives exact SM count and capability).
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            devs = []
+            for idx in range(torch.cuda.device_count()):
+                p = torch.cuda.get_device_properties(idx)
+                name = str(p.name)
+                is_uma = (p.major == 12 and p.minor == 1) or ("GB10" in name.upper())
+                devs.append(
+                    GpuDevice(
+                        index=idx,
+                        name=name,
+                        vram_gib=round(p.total_memory / (1024.0**3), 1),
+                        cc_major=int(p.major),
+                        cc_minor=int(p.minor),
+                        sm_count=int(p.multi_processor_count),
+                        is_uma=is_uma,
+                    )
+                )
+            return tuple(devs)
+    except Exception:
+        pass
+
+    # 2. Fallback to nvidia-smi CLI (works outside container / without torch).
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        devs = []
+        for line in out.strip().splitlines():
+            parts = [s.strip() for s in line.split(",")]
+            if len(parts) < 4:
+                continue
+            idx = int(parts[0])
+            name = parts[1]
+            vram_gib = round(float(parts[2]) / 1024.0, 1)
+            cc_parts = parts[3].split(".")
+            major = int(cc_parts[0])
+            minor = int(cc_parts[1]) if len(cc_parts) > 1 else 0
+            is_uma = (major == 12 and minor == 1) or ("GB10" in name.upper())
+            # Estimate SM count from known Blackwell SKUs when torch is absent.
+            upper = name.upper()
+            if "6000D" in upper:
+                sms = 156
+            elif "PRO 6000" in upper:
+                sms = 188
+            elif "5090" in upper:
+                sms = 170
+            elif "PRO 5000" in upper:
+                sms = 110
+            elif "GB10" in upper:
+                sms = 48
+            else:
+                sms = 0
+            devs.append(GpuDevice(idx, name, vram_gib, major, minor, sms, is_uma))
+        if devs:
+            return tuple(devs)
+    except Exception:
+        pass
+
+    return ()
+
+
+def detect_hardware(
+    gpu_tier: str = "auto",
+    tp_size: Optional[int] = None,
+) -> HardwareSnapshot:
+    """Probe live GPU hardware or construct a deterministic virtual GPU tier."""
+    host_ram = _detect_host_ram_gib()
+    tier_key = (gpu_tier or "auto").lower()
+
+    if tier_key != "auto":
+        if tier_key not in _TIER_SPECS:
+            raise ValueError(
+                f"Unknown --gpu-tier {gpu_tier!r} (expected one of {GPU_TIER_CHOICES})"
+            )
+        name, vram, maj, mn, sms, is_uma = _TIER_SPECS[tier_key]
+        tp = max(1, int(tp_size or 1))
+        gpus = tuple(GpuDevice(i, name, vram, maj, mn, sms, is_uma) for i in range(tp))
+        return HardwareSnapshot(
+            gpus=gpus,
+            host_ram_gib=host_ram,
+            tier=_canonical_tier(vram, maj, mn, is_uma),
+            tp_size=tp,
+            simulated=True,
+        )
+
+    live = _probe_live_gpus()
+    if live:
+        tp = max(1, int(tp_size or 1))
+        g0 = live[0]
+        return HardwareSnapshot(
+            gpus=live,
+            host_ram_gib=host_ram,
+            tier=_canonical_tier(g0.vram_gib, g0.cc_major, g0.cc_minor, g0.is_uma),
+            tp_size=tp,
+            simulated=False,
+        )
+
+    # No CUDA device detected (e.g. macOS/CPU CI dry-run): default to 96G reference tier.
+    name, vram, maj, mn, sms, is_uma = _TIER_SPECS["96g"]
+    tp = max(1, int(tp_size or 1))
+    gpus = tuple(GpuDevice(i, name, vram, maj, mn, sms, is_uma) for i in range(tp))
+    return HardwareSnapshot(
+        gpus=gpus,
+        host_ram_gib=host_ram,
+        tier="96g",
+        tp_size=tp,
+        simulated=True,
+    )
+
+
+def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
+    """Compute hardware-aware serving defaults for Qwen3.8 or Qwen4-35B."""
+    eff_vram = hw.total_vram_gib
+    tp = max(1, hw.tp_size)
+    warnings: list[str] = []
+
+    if hw.gpus and not hw.is_sm12x:
+        warnings.append(
+            f"GPU is {hw.gpus[0].cc_str} (non-SM12x): Quasar SM120 native CUDA MoE/HC fast paths "
+            "will automatically fall back to upstream SGLang/FlashInfer backends."
+        )
+
+    if profile in ("qwen4-35b-1m", "qwen4-35b-8m"):
+        is_8m = profile == "qwen4-35b-8m"
+        if eff_vram >= 90.0:
+            # RTX PRO 6000 96G (1x), GB10 128G UMA, or multi-GPU >= 96G total.
+            return ProfilePlan(
+                profile=profile,
+                context_length=1048576,
+                max_total_tokens=8000000 if is_8m else 4000000,
+                mem_fraction_static=(0.88 if hw.is_uma else (0.95 if is_8m else 0.93)),
+                max_mamba_cache_size=64,
+                max_running_requests=16,
+                ple_offload=False,
+                ple_offload_token_embedding=False,
+                dflash_block_size=8,
+                tp_size=tp,
+                fits=True,
+                estimated_kv_note="4M–8M NVFP4 KV (GPU-resident FP8 PLE)",
+                warnings=tuple(warnings),
+            )
+        if eff_vram >= 78.0:
+            # RTX PRO 6000D 84 GB (1x) or H100 80 GB.
+            return ProfilePlan(
+                profile=profile,
+                context_length=1048576,
+                max_total_tokens=6000000 if is_8m else 4000000,
+                mem_fraction_static=0.95 if is_8m else 0.93,
+                max_mamba_cache_size=64,
+                max_running_requests=16,
+                ple_offload=False,
+                ple_offload_token_embedding=False,
+                dflash_block_size=8,
+                tp_size=tp,
+                fits=True,
+                estimated_kv_note="~4M–6M NVFP4 KV (GPU-resident FP8 PLE)",
+                warnings=tuple(warnings),
+            )
+        if eff_vram >= 62.0:
+            # RTX PRO 5000 72 GB (1x) or 2x RTX 5090 (64 GB).
+            return ProfilePlan(
+                profile=profile,
+                context_length=1048576,
+                max_total_tokens=3000000,
+                mem_fraction_static=0.93,
+                max_mamba_cache_size=64,
+                max_running_requests=16,
+                ple_offload=False,
+                ple_offload_token_embedding=False,
+                dflash_block_size=8,
+                tp_size=tp,
+                fits=True,
+                estimated_kv_note="~2.5M–3.5M NVFP4 KV (GPU-resident FP8 PLE)",
+                warnings=tuple(warnings),
+            )
+        if eff_vram >= 44.0:
+            # RTX PRO 5000 48 GB (1x): offload FP8 PLE to host RAM (~22 GB GPU weights).
+            return ProfilePlan(
+                profile=profile,
+                context_length=1048576,
+                max_total_tokens=2500000,
+                mem_fraction_static=0.93,
+                max_mamba_cache_size=64,
+                max_running_requests=16,
+                ple_offload=True,
+                ple_offload_token_embedding=False,
+                dflash_block_size=8,
+                tp_size=tp,
+                fits=True,
+                estimated_kv_note="~2.0M–3.0M NVFP4 KV (host-offloaded PLE)",
+                warnings=tuple(warnings),
+            )
+        if eff_vram >= 28.0:
+            # RTX 5090 / 5090D 32 GB (1x): offload both PLE + BF16 embed_tokens.
+            return ProfilePlan(
+                profile=profile,
+                context_length=1048576,
+                max_total_tokens=1000000,
+                mem_fraction_static=0.92,
+                max_mamba_cache_size=32,
+                max_running_requests=8,
+                ple_offload=True,
+                ple_offload_token_embedding=not hw.is_uma,
+                dflash_block_size=4,
+                tp_size=tp,
+                fits=True,
+                estimated_kv_note="~500K–1.0M NVFP4 KV (host PLE + token-embed offload, mamba=32)",
+                warnings=tuple(warnings),
+            )
+        warnings.append(
+            f"Effective VRAM {eff_vram:.1f} GiB is below the 32 GB minimum for Qwen4-35B-A3B-NVFP4."
+        )
+        return ProfilePlan(
+            profile=profile,
+            context_length=262144,
+            max_total_tokens=512000,
+            mem_fraction_static=0.90,
+            max_mamba_cache_size=16,
+            max_running_requests=4,
+            ple_offload=True,
+            ple_offload_token_embedding=not hw.is_uma,
+            dflash_block_size=4,
+            tp_size=tp,
+            fits=False,
+            estimated_kv_note="Insufficient VRAM (needs >= 32 GB or --tp 2)",
+            warnings=tuple(warnings),
+        )
+
+    # qwen38-512k (85B-A10B: ~69.51 GB target + ~1.35 GB MTP w/ PLE & embed offload)
+    if eff_vram >= 140.0:
+        # 2x PRO 6000D (168G), 2x PRO 5000 72G (144G), 2x PRO 6000 (192G), B200 (180G).
+        return ProfilePlan(
+            profile="qwen38-512k",
+            context_length=524288,
+            max_total_tokens=4000000,
+            mem_fraction_static=0.93,
+            max_mamba_cache_size=64,
+            max_running_requests=16,
+            ple_offload=True,
+            ple_offload_token_embedding=False,
+            dflash_block_size=4,
+            tp_size=tp,
+            fits=True,
+            estimated_kv_note="4M+ NVFP4 KV (multi-GPU / high-VRAM headroom)",
+            warnings=tuple(warnings),
+        )
+    if eff_vram >= 90.0:
+        # 1x RTX PRO 6000 96G (verified 1,714,240 KV), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
+        return ProfilePlan(
+            profile="qwen38-512k",
+            context_length=524288,
+            max_total_tokens=2000000,
+            mem_fraction_static=0.88 if hw.is_uma else 0.962,
+            max_mamba_cache_size=64,
+            max_running_requests=16,
+            ple_offload=True,
+            ple_offload_token_embedding=not hw.is_uma,
+            dflash_block_size=4,
+            tp_size=tp,
+            fits=True,
+            estimated_kv_note=(
+                "1.71M NVFP4 KV (verified on 1x 96 GB, 3.27x 524K)"
+                if not hw.is_uma
+                else "1.5M+ NVFP4 KV (128 GB UMA)"
+            ),
+            warnings=tuple(warnings),
+        )
+    if eff_vram >= 78.0:
+        # 1x RTX PRO 6000D 84 GB (or H100 80 GB): trim Mamba slots 64->32 (+1.81 GiB!)
+        # 69.51 target + 1.35 MTP + 1.81 mamba(32) + 0.30 replay + 1.37 graphs = ~74.3 GiB
+        # -> ~6.5-7.5 GiB left for NVFP4 KV (~750K-1.0M tokens) with >= 1.8 GiB headroom!
+        return ProfilePlan(
+            profile="qwen38-512k",
+            context_length=524288,
+            max_total_tokens=1100000,
+            mem_fraction_static=0.955,
+            max_mamba_cache_size=32,
+            max_running_requests=12,
+            ple_offload=True,
+            ple_offload_token_embedding=not hw.is_uma,
+            dflash_block_size=4,
+            tp_size=tp,
+            fits=True,
+            estimated_kv_note="~750K–1.0M NVFP4 KV on 1x 84 GB PRO 6000D (mamba=32, max_req=12)",
+            warnings=tuple(warnings),
+        )
+
+    needed_tp = 2 if hw.per_gpu_vram_gib >= 44.0 else 4
+    warnings.append(
+        f"Qwen3.8-524K (~70 GB base weights after PLE offload) does not fit in {eff_vram:.1f} GiB "
+        f"(tp={tp}). Use --tp {needed_tp} on {hw.per_gpu_vram_gib:.0f} GB GPUs, or run --profile qwen4-35b-1m."
+    )
+    return ProfilePlan(
+        profile="qwen38-512k",
+        context_length=524288,
+        max_total_tokens=1000000,
+        mem_fraction_static=0.94,
+        max_mamba_cache_size=32,
+        max_running_requests=8,
+        ple_offload=True,
+        ple_offload_token_embedding=not hw.is_uma,
+        dflash_block_size=4,
+        tp_size=tp,
+        fits=False,
+        estimated_kv_note=f"Needs >= 84 GB single-GPU or --tp {needed_tp}",
+        warnings=tuple(warnings),
+    )
+
+
+def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None) -> int:
+    """Print hardware diagnostics, SM12x kernel status, and recommended launch commands."""
+    from quasar import TARGET_ARCH, UPSTREAM_SGLANG_REF, __version__
+
+    hw = detect_hardware(gpu_tier=gpu_tier, tp_size=tp_size)
+    build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "build"))
+    so_files = sorted(glob.glob(os.path.join(build_dir, "qfuse_ext*.so")))
+
+    print(f"Quasar Doctor v{__version__}")
+    print(f"  Upstream SGLang ref : {UPSTREAM_SGLANG_REF}")
+    print(f"  Build target arch   : {TARGET_ARCH}")
+    print(
+        f"  Hardware mode       : {'simulated (' + gpu_tier + ')' if hw.simulated else 'live CUDA probe'}"
+    )
+    print(f"  Host RAM            : {hw.host_ram_gib:.1f} GiB")
+    print(f"  Resolved GPU tier   : {hw.tier} (tp={hw.tp_size}, effective VRAM={hw.total_vram_gib:.1f} GiB)")
+    for g in hw.gpus:
+        sm_txt = f", {g.sm_count} SMs" if g.sm_count else ""
+        uma_txt = ", UMA" if g.is_uma else ""
+        print(f"    GPU {g.index}: {g.name} | {g.vram_gib:.1f} GiB | {g.cc_str}{sm_txt}{uma_txt}")
+
+    print(
+        f"  SM12x AOT qfuse_ext : {'READY (' + os.path.basename(so_files[-1]) + ')' if so_files else 'NOT BUILT (run `quasar build-kernels`)'}"
+    )
+    print(
+        f"  SM12x fast kernels  : {'ENABLED (MoE FP4 TC + Rowwise-FP8 HC + In-Place NVFP4 QSA)' if hw.is_sm12x else 'FALLBACK (upstream SGLang/FlashInfer)'}"
+    )
+    if hw.tp_size > 1:
+        print(
+            "  Multi-GPU TP note   : TP > 1 active; single-rank SM120 MoE/HC hooks auto-fallback cleanly to TP-safe SGLang kernels."
+        )
+
+    print("\nRecommended Profiles on This Hardware:")
+    for prof in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m"):
+        plan = recommend_profile_plan(prof, hw)
+        badge = "FIT " if plan.fits else "NO  "
+        print(
+            f"  [{badge}] {prof:13s} | ctx={plan.context_length:<7d} | kv_cap={plan.max_total_tokens:<7d} "
+            f"| mem={plan.mem_fraction_static:<5.3f} | mamba={plan.max_mamba_cache_size:<2d} | req={plan.max_running_requests:<2d} "
+            f"| ple_offload={str(plan.ple_offload):<5s} | embed_offload={str(plan.ple_offload_token_embedding):<5s}"
+        )
+        print(f"         -> {plan.estimated_kv_note}")
+        for w in plan.warnings:
+            print(f"         !  {w}")
+
+    if hw.host_ram_gib and hw.host_ram_gib < 64.0:
+        print(
+            f"\n  [WARN] Host RAM is {hw.host_ram_gib:.1f} GiB; Qwen3.8 PLE host offload needs ~50 GiB free RAM."
+        )
+    return 0

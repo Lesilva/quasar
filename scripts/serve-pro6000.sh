@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Unified Quasar v0.13.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
-# Supports switching between Qwen3.8 Flash-Next (524K YaRN, 1.5M+ KV) and Qwen4-35B-A3B (Native 1M/8M) via --model / --profile,
-# plus NEXTN MTP or DFlash2 block-diffusion speculative decoding via --spec-algo, and optional Host-RAM NVFP4 HiCache via --hicache-size.
+# Unified Quasar v0.14.0 deployment script for NVIDIA Blackwell SM12x GPUs
+# (RTX PRO 6000 96 GB, RTX PRO 6000D 84 GB, RTX PRO 5000 72/48 GB, RTX 5090 32 GB, multi-GPU --tp N).
+# Supports switching between Qwen3.8 Flash-Next (524K YaRN, 1.71M KV on 96G / ~850K on 84G PRO 6000D)
+# and Qwen4-35B-A3B (Native 1M/8M) via --model / --profile, plus NEXTN / DFlash2 & Host-RAM NVFP4 HiCache.
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.13.0-sm120}"
+IMAGE="${IMAGE:-quasar:0.14.0-sm120}"
 PROFILE="${PROFILE:-auto}"
+GPU_TIER="${GPU_TIER:-auto}"
+TP_SIZE="${TP_SIZE:-1}"
+GPUS="${GPUS:-}"
 MODEL_DIR="${MODEL_DIR:-}"
 DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-}"
 SPEC_ALGO="${SPEC_ALGO:-nextn}"
@@ -33,13 +37,16 @@ Usage: serve-pro6000.sh [OPTIONS] [-- EXTRA_SGLANG_ARGS...]
 
 Select model via --model / --profile (or PROFILE env var):
   --model, --profile   auto | qwen38 | qwen38-512k | qwen4-35b | qwen4-35b-1m | qwen4-35b-8m  (default: auto)
+  --gpu-tier TIER      auto | 96g | 84g | 72g | 48g | 32g | uma128g | sm100 | sm90  (default: auto; 84g=PRO 6000D)
+  --tp N               Tensor-parallel GPU count (default: 1)
+  --gpus SPEC          Docker --gpus argument (default: device=0 for tp=1, all for tp>1)
   --model-dir DIR      Local model checkpoint directory (or MODEL_DIR env var)
   --cache-dir DIR      Persistent FlashInfer/TileLang cache dir (default: /var/cache/quasar)
-  --image IMG          Docker image tag (default: quasar:0.13.0-sm120)
+  --image IMG          Docker image tag (default: quasar:0.14.0-sm120)
   --name NAME          Container name (default: quasar-qwen38 / quasar-qwen4-35b / quasar-pro6000)
   --port PORT          HTTP port (default: 30000)
-  --served-model-name  Exposed OpenAI/Anthropic model ID (auto-defaulted per profile)
-  --mem-fraction VAL   Override --mem-fraction-static (default: 0.962 for qwen38, 0.930 for qwen4-35b)
+  --served-model-name  Exposed OpenAI/Anthropic model ID (default: qwen38-flash-next / qwen4-35b-a3b)
+  --mem-fraction VAL   Override --mem-fraction-static (default: auto-sized per GPU tier)
   --token-map FILE     Optional FR-Spec token-map .pt file (e.g. mixed-96k.pt)
   --spec-algo ALGO     Speculative decoding: nextn (default) | dflash | none
   --draft-model-dir D  Local DFlash2 draft checkpoint directory (when --spec-algo dflash)
@@ -63,6 +70,9 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --model|--profile) PROFILE="$2"; shift 2 ;;
+    --gpu-tier) GPU_TIER="$2"; shift 2 ;;
+    --tp) TP_SIZE="$2"; shift 2 ;;
+    --gpus) GPUS="$2"; shift 2 ;;
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --cache-dir) CACHE_DIR="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
@@ -94,20 +104,17 @@ case "${PROFILE}" in
   qwen38|qwen38-512k)
     RESOLVED_PROFILE="qwen38-512k"
     NAME="${NAME:-quasar-qwen38}"
-    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen38-exl3-ple8}"
-    MEM_FRACTION="${MEM_FRACTION:-0.962}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen38-flash-next}"
     ;;
   qwen4|qwen4-35b|qwen4-35b-1m)
     RESOLVED_PROFILE="qwen4-35b-1m"
     NAME="${NAME:-quasar-qwen4-35b}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b}"
-    MEM_FRACTION="${MEM_FRACTION:-0.930}"
     ;;
   qwen4-8m|qwen4-35b-8m)
     RESOLVED_PROFILE="qwen4-35b-8m"
     NAME="${NAME:-quasar-qwen4-35b}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b}"
-    MEM_FRACTION="${MEM_FRACTION:-0.950}"
     ;;
   auto)
     RESOLVED_PROFILE="auto"
@@ -115,10 +122,18 @@ case "${PROFILE}" in
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-quasar-model}"
     ;;
   *)
-    echo "Unsupported --model/--profile: ${PROFILE} (expected auto | qwen38 | qwen4-35b)" >&2
+    echo "Unsupported --model/--profile: ${PROFILE} (expected auto | qwen38 | qwen4-35b | qwen4-35b-8m)" >&2
     exit 2
     ;;
 esac
+
+if [[ -z "${GPUS}" ]]; then
+  if [[ "${TP_SIZE}" -gt 1 ]]; then
+    GPUS="all"
+  else
+    GPUS="device=0"
+  fi
+fi
 
 : "${MODEL_DIR:?Set --model-dir DIR (or MODEL_DIR env var) to the local model checkpoint directory}"
 
@@ -130,6 +145,8 @@ EXTRA_MOUNTS=()
 QUASAR_ARGS=(
   serve
   --profile "${RESOLVED_PROFILE}"
+  --gpu-tier "${GPU_TIER}"
+  --tp "${TP_SIZE}"
   --model-path /models/nvfp4
   --port "${PORT}"
   --kv-cache-dtype nvfp4
@@ -185,7 +202,7 @@ fi
 
 DOCKER_CMD=(
   docker run -d --name "${NAME}" --restart "${RESTART_POLICY}"
-  --gpus device=0 --network host --ipc host --ulimit memlock=-1:-1
+  --gpus "${GPUS}" --network host --ipc host --ulimit memlock=-1:-1
   --security-opt label=disable --memory 78g --user 0:0
   --health-cmd "/opt/quasar/.venv/bin/python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=3)\""
   --health-interval=30s --health-timeout=5s --health-start-period=900s --health-retries=3

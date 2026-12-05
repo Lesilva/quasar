@@ -31,10 +31,15 @@ Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (
 - **QSA/MTP Selected-Row Draft-Extend & Split Prefill KV-Only (`0016` `#55533` + SM120 NVFP4 fix)**: Runs `DRAFT_EXTEND_V2` QSA/MLP only on `select_index` rows, fixes 3D reshape in `forward_kv_only()` for NVFP4 draft KV, and adds `rows` slicing to `qsa_fp4_sparse_decode`.
 - **Host-RAM L2 NVFP4 KV HiCache (`0017` `#55481` `MHATokenToKVPoolFP4Host`, `--hicache-size <GB>`)**: Verified live on `Qwen4-35B-A3B` (`--hicache-size 32` → **`4,303,488` extra L2 Host-RAM NVFP4 KV tokens** + 93 Mamba states, `40,845 MiB` free VRAM, `T=0` C1 `439.3` / C3 **`1,017.6 tok/s`**, `128.6K` decode `467.8`, `0` errors).
 
-## `v0.14.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & Next-Gen Qwen4 Day-0 Support
+## `v0.14.0` — Multi-GPU Hardware Auto-Sizing (`PRO 6000D` / `PRO 5000` / `5090` / `--tp N`), `quasar doctor` & `qwen38-flash-next` *(Released)*
+- **Hardware Auto-Discovery & `quasar doctor` (`quasar/runtime/hardware.py`, `docs/HARDWARE.md`)**: Auto-detects GPU SKU/VRAM/SMs/UMA and auto-sizes PLE offload, token-embed offload, Mamba slots, concurrency, and `mem_fraction_static` across **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB, 156 SMs)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090/5090D (32 GB)**, **GB10 (128 GB UMA)**, and multi-GPU `--tp N`.
+- **SM12x Multi-Arch Build & TP Portability**: `QUASAR_CUDA_ARCHS` (`12.0a` / `12.0a;12.1a` fatbin), SM12x/TP guards in `quasar/runtime/moe.py` & `hc_mix2_triton.py`, unified `scripts/serve.sh` (`--tp`, `--gpus`, `--gpu-tier`).
+- **Model ID Standardization**: Renamed default Qwen3.8 served model ID from legacy `qwen38-exl3-ple8` to **`qwen38-flash-next`** (live-verified on `:30000`, `1,714,240` KV tokens, `quasar bench --suite long` ALL GATES PASSED, `1,981 MiB` free VRAM post-386K, `0` errors).
+
+## `v0.15.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & Next-Gen Qwen4 Day-0 Support
 - **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55481`/`#55489`/`#55533` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
 - **Qwen4-35B Vision Chat Template & SM120 B12x MoE (`#55522`)**: Wire native `<|image_pad|>` vision chat template for `Qwen4-35B-A3B` checkpoints and evaluate FlashInfer B12x NVFP4 W4A4 prefill MoE once accuracy parity matures.
-- **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single-GPU 96 GB NVFP4 + PLE-offload + HiCache profile for upcoming larger Qwen4 MoE releases.
+- **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single- & multi-GPU Blackwell NVFP4 + PLE-offload + HiCache profile for upcoming larger Qwen4 MoE releases.
 
-## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.14.0` rebase stabilizes)
+## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.15.0` rebase stabilizes)
 - Prebuilt `ghcr.io/lesilva/quasar` SM120 images, built-in `quasar doctor` / `quasar switch` CLI commands, and comprehensive SM120 tuning & benchmark documentation.

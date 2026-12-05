@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | build-kernels | serve | bench`)."""
+"""Quasar CLI (`quasar info | doctor | build-kernels | serve | bench`)."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,12 @@ import subprocess
 import sys
 
 from quasar import TARGET_ARCH, UPSTREAM_SGLANG_REF, __version__
+from quasar.runtime.hardware import (
+    GPU_TIER_CHOICES,
+    detect_hardware,
+    recommend_profile_plan,
+    run_doctor,
+)
 
 _QWEN38_YARN_OVERRIDE = (
     '{"text_config":{"rope_parameters":{"mrope_interleaved":true,'
@@ -52,8 +58,15 @@ def detect_profile(model_path: str) -> str:
 
 
 def cmd_info(_args: argparse.Namespace) -> int:
+    hw = detect_hardware()
     print(f"Quasar v{__version__}")
-    print(f"  Target GPU arch     : {TARGET_ARCH} (RTX PRO 6000 Blackwell 96 GB)")
+    print(f"  Target GPU arch     : {TARGET_ARCH} (Blackwell SM12x: PRO 6000/6000D/5000, RTX 5090, GB10)")
+    if hw.primary is not None:
+        mode = "simulated" if hw.simulated else "live"
+        print(
+            f"  Detected GPU ({mode:9s}): {len(hw.gpus)}x {hw.primary.name} "
+            f"({hw.primary.vram_gib:.1f} GiB, {hw.primary.cc_str}, tier={hw.tier})"
+        )
     print(f"  Upstream SGLang ref : {UPSTREAM_SGLANG_REF}")
     for mod_name in ("torch", "triton", "flashinfer", "tilelang", "sglang"):
         try:
@@ -76,6 +89,10 @@ def cmd_info(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    return run_doctor(gpu_tier=args.gpu_tier, tp_size=args.tp)
+
+
 def cmd_build_kernels(_args: argparse.Namespace) -> int:
     csrc_build = os.path.join(os.path.dirname(__file__), "..", "csrc", "build.py")
     csrc_build = os.path.abspath(csrc_build)
@@ -86,55 +103,37 @@ def cmd_build_kernels(_args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     requested = _PROFILE_ALIASES[args.profile]
     profile = detect_profile(args.model_path) if requested == "auto" else requested
-    context_length = args.context_length
-    max_total_tokens = args.max_total_tokens
-    mem_fraction_static = args.mem_fraction_static
-    max_mamba_cache_size = args.max_mamba_cache_size
+    tp_size = max(1, int(args.tp))
+    hw = detect_hardware(gpu_tier=args.gpu_tier, tp_size=tp_size)
+    plan = recommend_profile_plan(profile, hw)
+    for w in plan.warnings:
+        print(f"[quasar] WARN: {w}", file=sys.stderr)
+
+    context_length = args.context_length if args.context_length is not None else plan.context_length
+    max_total_tokens = args.max_total_tokens if args.max_total_tokens is not None else plan.max_total_tokens
+    mem_fraction_static = (
+        args.mem_fraction_static if args.mem_fraction_static is not None else plan.mem_fraction_static
+    )
+    max_mamba_cache_size = (
+        args.max_mamba_cache_size if args.max_mamba_cache_size is not None else plan.max_mamba_cache_size
+    )
+    max_running_requests = (
+        args.max_running_requests if args.max_running_requests is not None else plan.max_running_requests
+    )
     mamba_max_states_per_path = None
-    ple_offload = not args.ple_resident
-    ple_offload_token_embedding = args.ple_offload_token_embedding
+    ple_offload = plan.ple_offload if args.ple_resident is None else (not args.ple_resident)
+    ple_offload_token_embedding = (
+        plan.ple_offload_token_embedding
+        if args.ple_offload_token_embedding is None
+        else args.ple_offload_token_embedding
+    )
     hicache_size = args.hicache_size
-    trust_remote_code = args.trust_remote_code
+    trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m"))
     spec_algo = args.spec_algo
-    dflash_block_size = args.dflash_block_size
+    dflash_block_size = args.dflash_block_size if args.dflash_block_size is not None else plan.dflash_block_size
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
-    if profile in ("qwen4-35b-1m", "qwen4-35b-8m"):
-        is_8m = profile == "qwen4-35b-8m"
-        if context_length is None:
-            context_length = 1048576
-        if max_total_tokens is None:
-            max_total_tokens = 8000000 if is_8m else 4000000
-        if mem_fraction_static is None:
-            mem_fraction_static = 0.95 if is_8m else 0.93
-        if max_mamba_cache_size is None:
-            max_mamba_cache_size = 64
-        if dflash_block_size is None:
-            dflash_block_size = 8
-        if args.ple_resident is None:
-            # Qwen4-35B-A3B-NVFP4 + FP8 PLE fits comfortably on 96 GB (~43 GB weights -> ~48 GB KV).
-            ple_offload = False
-        if ple_offload_token_embedding is None:
-            ple_offload_token_embedding = False
-        if not trust_remote_code:
-            trust_remote_code = True
-    else:
-        if context_length is None:
-            context_length = 524288
-        if max_total_tokens is None:
-            max_total_tokens = 2000000
-        if mem_fraction_static is None:
-            mem_fraction_static = 0.962
-        if max_mamba_cache_size is None:
-            max_mamba_cache_size = 64
-        if dflash_block_size is None:
-            dflash_block_size = 4
-        if args.ple_resident is None:
-            ple_offload = True
-        if ple_offload_token_embedding is None:
-            # Offload Qwen3.8 BF16 embed_tokens (1.184 GiB) to pinned host memory (+150K-200K NVFP4 KV tokens).
-            ple_offload_token_embedding = True
-        if context_length > 262144 and "--json-model-override-args" not in extra:
-            extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
+    if profile == "qwen38-512k" and context_length > 262144 and "--json-model-override-args" not in extra:
+        extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
     if spec_algo == "dflash":
         if not args.draft_model_path:
@@ -193,12 +192,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     print(
         f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
+        f"gpu_tier={hw.tier}, tp={tp_size}, eff_vram={hw.total_vram_gib:.1f}GiB, "
         f"spec={spec_algo}{f':{dflash_block_size}' if spec_algo == 'dflash' else ''}, "
         f"ctx={context_length}, max_tokens={max_total_tokens}, "
-        f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, "
+        f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, max_req={max_running_requests}, "
         f"ple_offload={ple_offload}, token_embed_offload={ple_offload_token_embedding}, "
         f"hicache_gb={hicache_size or 0})"
     )
+    decode_bs = [str(b) for b in (1, 2, 3, 4, 5, 6, 8, 12, 16) if b <= max_running_requests]
+    if str(max_running_requests) not in decode_bs:
+        decode_bs.append(str(max_running_requests))
     cmd = [
         sys.executable,
         "-m",
@@ -209,6 +212,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         args.host,
         "--port",
         str(args.port),
+        *(["--tp", str(tp_size)] if tp_size > 1 else []),
         *(["--trust-remote-code"] if trust_remote_code else []),
         "--quantization",
         "modelopt_fp4",
@@ -227,7 +231,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--page-size",
         "64",
         "--max-running-requests",
-        str(args.max_running_requests),
+        str(max_running_requests),
         "--chunked-prefill-size",
         str(args.chunked_prefill_size),
         "--schedule-policy",
@@ -259,7 +263,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         *hicache_flags,
         *spec_flags,
         "--cuda-graph-bs-decode",
-        "1", "2", "3", "4", "5", "6", "8", "12", "16",
+        *decode_bs,
         *(
             ["--cuda-graph-bs-prefill", *[str(b) for b in args.prefill_cuda_graph_bs]]
             if args.prefill_cuda_graph_bs
@@ -302,16 +306,33 @@ def main(argv: list[str] | None = None) -> int:
     p_info = sub.add_parser("info", help="Print Quasar build and environment info")
     p_info.set_defaults(func=cmd_info)
 
-    p_build = sub.add_parser("build-kernels", help="AOT-compile SM120 CUDA kernels (qf_moe + qf_moe_tc)")
+    p_doc = sub.add_parser("doctor", help="Inspect GPU hardware/SM12x readiness and recommend serving profiles")
+    p_doc.add_argument(
+        "--gpu-tier",
+        choices=GPU_TIER_CHOICES,
+        default="auto",
+        help="GPU tier to inspect or simulate (default: auto live probe).",
+    )
+    p_doc.add_argument("--tp", type=int, default=1, help="Tensor-parallel GPU count to plan for (default: 1)")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_build = sub.add_parser("build-kernels", help="AOT-compile SM12x CUDA kernels (qf_moe + qf_moe_tc)")
     p_build.set_defaults(func=cmd_build_kernels)
 
-    p_serve = sub.add_parser("serve", help="Launch Quasar server with RTX PRO 6000 96 GB defaults")
+    p_serve = sub.add_parser("serve", help="Launch Quasar server with hardware-aware SM12x defaults")
     p_serve.add_argument(
         "--profile",
         choices=tuple(_PROFILE_ALIASES.keys()),
         default="auto",
         help="Model profile: auto (inspect config.json), qwen38 / qwen38-512k, qwen4 / qwen4-35b / qwen4-35b-1m, or qwen4-8m / qwen4-35b-8m.",
     )
+    p_serve.add_argument(
+        "--gpu-tier",
+        choices=GPU_TIER_CHOICES,
+        default="auto",
+        help="Auto-size memory/PLE/Mamba defaults for detected GPU or explicit tier (96g=PRO 6000, 84g=PRO 6000D, 72g/48g=PRO 5000, 32g=RTX 5090, uma128g=GB10).",
+    )
+    p_serve.add_argument("--tp", type=int, default=1, help="Tensor-parallel GPU count (default: 1)")
     p_serve.add_argument("--model-path", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=30000)
@@ -358,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_serve.add_argument("--draft-model-path", default=None, help="Draft checkpoint path when --spec-algo dflash")
     p_serve.add_argument("--dflash-block-size", type=int, default=None, help="DFlash2 block size (default: 8 for qwen4-35b, 4 for qwen38)")
-    p_serve.add_argument("--max-running-requests", type=int, default=16)
+    p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
     p_serve.add_argument(
         "--prefill-cuda-graph-bs",

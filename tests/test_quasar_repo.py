@@ -84,7 +84,18 @@ def test_cli_dry_run():
         ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen38", "--model-dir", "/models/q38"],
         text=True,
     )
-    assert "--profile qwen38-512k" in out_sh_38 and "qwen38-exl3-ple8" in out_sh_38, out_sh_38
+    assert "--profile qwen38-512k" in out_sh_38 and "qwen38-flash-next" in out_sh_38, out_sh_38
+    assert "--gpu-tier auto" in out_sh_38 and "--tp 1" in out_sh_38, out_sh_38
+    out_sh_6000d = subprocess.check_output(
+        ["bash", os.path.join(REPO, "scripts", "serve.sh"), "--dry-run", "--model", "qwen38", "--gpu-tier", "84g", "--model-dir", "/models/q38"],
+        text=True,
+    )
+    assert "--gpu-tier 84g" in out_sh_6000d and "qwen38-flash-next" in out_sh_6000d, out_sh_6000d
+    out_sh_tp2 = subprocess.check_output(
+        ["bash", os.path.join(REPO, "scripts", "serve.sh"), "--dry-run", "--model", "qwen38", "--gpu-tier", "72g", "--tp", "2", "--model-dir", "/models/q38"],
+        text=True,
+    )
+    assert "--tp 2" in out_sh_tp2 and "--gpus all" in out_sh_tp2, out_sh_tp2
     out_sh_q4 = subprocess.check_output(
         [
             "bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"),
@@ -118,7 +129,38 @@ def test_cli_dry_run():
         ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen4-35b-8m", "--model-dir", "/models/q4"],
         text=True,
     )
-    assert "--profile qwen4-35b-8m" in out_sh_8m and "--mem-fraction-static 0.950" in out_sh_8m, out_sh_8m
+    assert "--profile qwen4-35b-8m" in out_sh_8m and "--gpu-tier auto" in out_sh_8m, out_sh_8m
+    # Multi-GPU & GPU-tier auto-sizing checks (PRO 6000D 84G, PRO 5000 72G/48G, RTX 5090 32G, GB10 UMA, TP=2)
+    out_doc_6000d = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "doctor", "--gpu-tier", "84g"],
+        env=env, text=True,
+    )
+    assert "RTX PRO 6000D" in out_doc_6000d and "156 SMs" in out_doc_6000d and "[FIT ] qwen38-512k" in out_doc_6000d, out_doc_6000d
+    out_q38_84g = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen38", "--gpu-tier", "84g", "--model-path", "/models/q38", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--max-mamba-cache-size 32" in out_q38_84g and "--max-running-requests 12" in out_q38_84g and "--ple-offload-token-embedding" in out_q38_84g, out_q38_84g
+    out_q4_48g = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b", "--gpu-tier", "48g", "--model-path", "/models/q4", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--ple-offload-embedding" in out_q4_48g and "--ple-offload-token-embedding" not in out_q4_48g, out_q4_48g
+    out_q4_32g = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b", "--gpu-tier", "32g", "--model-path", "/models/q4", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--ple-offload-embedding" in out_q4_32g and "--ple-offload-token-embedding" in out_q4_32g and "--max-mamba-cache-size 32" in out_q4_32g and "--max-running-requests 8" in out_q4_32g, out_q4_32g
+    out_q38_tp2 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen38", "--gpu-tier", "72g", "--tp", "2", "--model-path", "/models/q38", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--tp 2" in out_q38_tp2 and "--max-total-tokens 4000000" in out_q38_tp2, out_q38_tp2
+    out_q38_uma = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen38", "--gpu-tier", "uma128g", "--model-path", "/models/q38", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--ple-offload-token-embedding" not in out_q38_uma and "--mem-fraction-static 0.88" in out_q38_uma, out_q38_uma
     with tempfile.TemporaryDirectory() as td:
         base_p = os.path.join(td, "base.json")
         good_p = os.path.join(td, "good.json")
