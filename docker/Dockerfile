@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.9.0 — Standalone SM120 Blackwell Single-GPU LLM Inference Image (Qwen3.8-512K + Qwen4-35B-A3B-1M)
+# Quasar v0.10.0 — Standalone SM120 Blackwell Single-GPU LLM Inference Image (Qwen3.8-512K + Qwen4-35B-A3B-1M/8M)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3

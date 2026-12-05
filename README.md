@@ -17,9 +17,9 @@
 
 ## Why Quasar?
 
-**Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to a **4M-token NVFP4 KV pool**.
+**Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to an **8M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.9.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.10.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -69,15 +69,16 @@ quasar/
 ./scripts/build-image.sh
 
 # 2. Switch models at deploy time via --model (or auto-detect from checkpoint config.json)
-./scripts/serve-pro6000.sh --model qwen38    --model-dir /path/to/qwen38-nvfp4
-./scripts/serve-pro6000.sh --model qwen4-35b --model-dir /path/to/qwen4-35b-a3b-nvfp4
-./scripts/serve-pro6000.sh --model auto      --model-dir /path/to/any-qwen-checkpoint
+./scripts/serve-pro6000.sh --model qwen38       --model-dir /path/to/qwen38-nvfp4
+./scripts/serve-pro6000.sh --model qwen4-35b    --model-dir /path/to/qwen4-35b-a3b-nvfp4
+./scripts/serve-pro6000.sh --model qwen4-35b-8m --model-dir /path/to/qwen4-35b-a3b-nvfp4  # 8,000,000 NVFP4 KV tokens!
+./scripts/serve-pro6000.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
-# Or directly via `quasar serve --profile auto|qwen38|qwen4-35b`
-docker run --gpus device=0 ... quasar:0.9.0-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
+# Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m`
+docker run --gpus device=0 ... quasar:0.10.0-sm120 serve --profile qwen4-35b-8m --model-path /models/nvfp4
 
-# 3. Run the built-in zero-dependency benchmark & acceptance suite against any live Quasar server
-quasar bench --url http://127.0.0.1:30000 --model auto --suite quick   # or full | long (--needle-tokens 845000)
+# 3. Run the built-in zero-dependency benchmark & automated A/B gate against any live Quasar server
+quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --compare baseline.json
 
 # 4. Build a model-aligned 96K FR-Spec hot-vocab token map (.pt)
 python3 scripts/build-frspec-map.py --base-map mixed-96k.pt --tokenizer-config /models/qwen4/tokenizer_config.json --out qwen4-mixed-96k.pt
@@ -88,7 +89,11 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.9.0 (Current — SM120 In-Place NVFP4 QSA Sparse Decode + Wide-Verify `M ≤ 128` + PLE Abort Fix)**:
+- **v0.10.0 (Current — 8M NVFP4 KV Profile + Automated `quasar bench --compare` A/B Gate)**:
+  - **`--profile qwen4-35b-8m` (8,000,000 NVFP4 KV Tokens on 1× 96 GB)**: Unlocks an **8M-token NVFP4 KV cache** (`7.6×` concurrent 1M contexts, `mem=0.95`, GPU-resident FP8 PLE) for `Qwen4-35B-A3B` via `quasar serve`, `scripts/serve-pro6000.sh`, and `switch-quasar.sh`. Live verified on 1× RTX PRO 6000 96 GB (350 W, 0 errors): **`8,000,000` KV tokens allocated with `11,373 MiB` idle / `9,679 MiB` post-845K-needle free VRAM**, 5/5 `quasar bench` PASS, **128K needle HIT (`19,244 tok/s`) & 845K needle HIT (`42.37 s`, `19,944 tok/s`)**, `T=0.7` C16 `2,194.3 tok/s`.
+  - **Automated A/B Regression Gate (`quasar bench --compare <baseline.json>`)**: Supports both live (`--url ... --compare`) and offline (`--compare base.json --candidate cur.json`) diffing with functional/needle regression checks, configurable `--max-regression-pct` (default `5.0%`), `--min-gain-pct` (default `0.0%`, `3.0%` for feature adoption), Markdown diff tables, and deterministic exit codes.
+  - **Production `Qwen3.8-524K` Verified Live**: `1,402,496` NVFP4 KV tokens, `2,313 MiB` idle / `1,463 MiB` post-386K free VRAM, 5/5 functional PASS, 128K & 386K needle HIT (`14,754 tok/s`), `A/B Gate Verdict: PASS`, `healthy`, `0` errors. Upstream audit confirmed `sglang@3f85a4d3` + `FlashInfer 0.7.6.post1` remains the latest stable pairing (`0.7.7rc1` pre-release).
+- **v0.9.0 (SM120 In-Place NVFP4 QSA Sparse Decode + Wide-Verify `M ≤ 128` + PLE Abort Fix)**:
   - **SM120 In-Place NVFP4 QSA Sparse Decode (`quasar/kernels/qsa_fp4_sparse_decode.py`, `0009` patch)**: Reads packed E2M1 KV + linear E4M3 scales straight from the pool in registers with algebraic `k_g`/`v_g` global-scale folding (0 extra inner-loop FLOPs), SM120 PDL overlap, CUDA-graph-safe shared workspace, and empty-tile/split skipping — completely eliminating `_get_fa2_scratch` KV copies (`cos=0.999993–0.999998`, **1.67×–1.98× faster than `compact_ONLY` alone** at `B=32..128`). Also lifts dense online-FP8 `wide_gemm` cap in `qwen4_exp.py` from `M ≤ 64` to `M ≤ 128`.
   - **Upstream PR `#54948` & `#55079` (`0010` patch)**: Ports `Qwen4ExpPLELayer.drop_prefetch()` abort safety fix (always on) and split-plane GDN prefill fusion (`SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION`, opt-in default `0` after honest SM120 A/B showed CUDA `causal_conv1d` beats Triton split-plane conv by +12% on 123K cold prefill).
   - **Verified Live Dual-Model Gains (1× 96 GB, 350 W, 0 errors)**:

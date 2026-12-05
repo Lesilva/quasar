@@ -11,10 +11,10 @@ Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (
 - **Upstream `#54948` + `#55079` (`0010`)**: PLE abort prefetch cleanup (on) + split-plane GDN prefill fusion (opt-in default `0` after honest SM120 A/B).
 - **Wide-Verify `M ≤ 128`**: Lifted online-FP8 linear `wide_gemm` cap in `qwen4_exp.py` from `64 → 128`.
 
-## `v0.10.0` — Upstream Rebase, 8M KV Profile & Automated A/B Bench
-- **Upstream SGLang Rebase & Patch Slimming**: Rebase to latest `sgl-project/sglang` `main`, retire upstreamed patches, and evaluate `FlashInfer 0.7.7`.
-- **`--profile qwen4-35b-8m`**: Unlock **8,000,000 NVFP4 KV tokens** on 1× 96 GB for `Qwen4-35B-A3B` (8× concurrent 1M contexts / massive multi-agent prefix cache).
-- **`quasar bench --compare baseline.json`**: Automated `+3%` adoption / `-5%` regression gate diffing in Markdown and JSON.
+## `v0.10.0` — 8M NVFP4 KV Profile, Automated A/B Bench & Upstream Audit *(Released)*
+- **Upstream SGLang & FlashInfer Audit**: Audited `sgl-project/sglang` `main` and `FlashInfer` releases (`v0.7.6.post1` remains latest stable; `v0.7.7rc1` pre-release) — retained pinned zero-conflict `3f85a4d3` + `0.7.6.post1` base with all 10 sequential patches verified in CI.
+- **`--profile qwen4-35b-8m`**: Unlocked **8,000,000 NVFP4 KV tokens** on 1× 96 GB for `Qwen4-35B-A3B` (`9,679 MiB` free VRAM even after 845K needle HIT at `19,944 tok/s`, 0 errors).
+- **`quasar bench --compare baseline.json`**: Automated live & offline A/B diff engine enforcing functional/needle gates, `-5%` max single-metric regression, and geometric-mean adoption thresholds in Markdown and JSON.
 
 ## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.8–v0.10` stabilize)
 - Prebuilt `ghcr.io/lesilva/quasar` SM120 images, `quasar doctor` / `quasar profile` / `quasar switch` CLI, and next-gen Qwen4 flagship MoE Day-0 profiles.

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Unified Quasar v0.9.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
+# Unified Quasar v0.10.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
 # Supports switching between Qwen3.8 Flash-Next (524K YaRN) and Qwen4-35B-A3B (Native 1M) via --model / --profile,
 # plus NEXTN MTP or DFlash2 block-diffusion speculative decoding via --spec-algo.
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.9.0-sm120}"
+IMAGE="${IMAGE:-quasar:0.10.0-sm120}"
 PROFILE="${PROFILE:-auto}"
 MODEL_DIR="${MODEL_DIR:-}"
 DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-}"
@@ -29,10 +29,10 @@ usage() {
 Usage: serve-pro6000.sh [OPTIONS] [-- EXTRA_SGLANG_ARGS...]
 
 Select model via --model / --profile (or PROFILE env var):
-  --model, --profile   auto | qwen38 | qwen38-512k | qwen4-35b | qwen4-35b-1m  (default: auto)
+  --model, --profile   auto | qwen38 | qwen38-512k | qwen4-35b | qwen4-35b-1m | qwen4-35b-8m  (default: auto)
   --model-dir DIR      Local model checkpoint directory (or MODEL_DIR env var)
   --cache-dir DIR      Persistent FlashInfer/TileLang cache dir (default: /var/cache/quasar)
-  --image IMG          Docker image tag (default: quasar:0.9.0-sm120)
+  --image IMG          Docker image tag (default: quasar:0.10.0-sm120)
   --name NAME          Container name (default: quasar-qwen38 / quasar-qwen4-35b / quasar-pro6000)
   --port PORT          HTTP port (default: 30000)
   --served-model-name  Exposed OpenAI/Anthropic model ID (auto-defaulted per profile)
@@ -92,6 +92,12 @@ case "${PROFILE}" in
     NAME="${NAME:-quasar-qwen4-35b}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b}"
     MEM_FRACTION="${MEM_FRACTION:-0.930}"
+    ;;
+  qwen4-8m|qwen4-35b-8m)
+    RESOLVED_PROFILE="qwen4-35b-8m"
+    NAME="${NAME:-quasar-qwen4-35b}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b}"
+    MEM_FRACTION="${MEM_FRACTION:-0.950}"
     ;;
   auto)
     RESOLVED_PROFILE="auto"

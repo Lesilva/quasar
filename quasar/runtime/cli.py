@@ -22,6 +22,8 @@ _PROFILE_ALIASES = {
     "qwen4": "qwen4-35b-1m",
     "qwen4-35b": "qwen4-35b-1m",
     "qwen4-35b-1m": "qwen4-35b-1m",
+    "qwen4-8m": "qwen4-35b-8m",
+    "qwen4-35b-8m": "qwen4-35b-8m",
 }
 
 
@@ -94,13 +96,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     spec_algo = args.spec_algo
     dflash_block_size = args.dflash_block_size
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
-    if profile == "qwen4-35b-1m":
+    if profile in ("qwen4-35b-1m", "qwen4-35b-8m"):
+        is_8m = profile == "qwen4-35b-8m"
         if context_length is None:
             context_length = 1048576
         if max_total_tokens is None:
-            max_total_tokens = 4000000
+            max_total_tokens = 8000000 if is_8m else 4000000
         if mem_fraction_static is None:
-            mem_fraction_static = 0.93
+            mem_fraction_static = 0.95 if is_8m else 0.93
         if max_mamba_cache_size is None:
             max_mamba_cache_size = 64
         if dflash_block_size is None:
@@ -255,6 +258,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
         max_tokens=args.max_tokens,
         needle_tokens=args.needle_tokens,
         out_path=args.out,
+        compare_path=args.compare,
+        candidate_path=args.candidate,
+        max_regression_pct=args.max_regression_pct,
+        min_gain_pct=args.min_gain_pct,
         dry_run=args.dry_run,
     )
 
@@ -274,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         choices=tuple(_PROFILE_ALIASES.keys()),
         default="auto",
-        help="Model profile: auto (inspect config.json), qwen38 / qwen38-512k, or qwen4 / qwen4-35b / qwen4-35b-1m.",
+        help="Model profile: auto (inspect config.json), qwen38 / qwen38-512k, qwen4 / qwen4-35b / qwen4-35b-1m, or qwen4-8m / qwen4-35b-8m.",
     )
     p_serve.add_argument("--model-path", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
@@ -325,6 +332,10 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for concurrency sweeps")
     p_bench.add_argument("--needle-tokens", type=int, default=None, help="Optional extra long-context needle length (e.g. 845000)")
     p_bench.add_argument("--out", default=None, help="Optional output JSON report path")
+    p_bench.add_argument("--compare", default=None, help="Baseline JSON report path for automated A/B diff & regression gating")
+    p_bench.add_argument("--candidate", default=None, help="Optional existing candidate JSON report path (offline diff with --compare)")
+    p_bench.add_argument("--max-regression-pct", type=float, default=5.0, help="Fail A/B gate if any single throughput metric regresses more than this percent (default: 5.0)")
+    p_bench.add_argument("--min-gain-pct", type=float, default=0.0, help="Fail A/B gate if geometric-mean gain is below this percent (default: 0.0; use 3.0 for feature adoption bar)")
     p_bench.add_argument("--dry-run", action="store_true", help="Print planned suite without sending HTTP requests")
     p_bench.set_defaults(func=cmd_bench)
 

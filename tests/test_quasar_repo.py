@@ -106,7 +106,49 @@ def test_cli_dry_run():
         env=env, text=True,
     )
     assert "suite=full" in out_bench and "845000" in out_bench, out_bench
-    print("[PASS] `quasar info`, `quasar serve --dry-run`, `quasar bench --dry-run`, and `serve-pro6000.sh --dry-run` checks passed")
+    out_q4_8m = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--max-total-tokens 8000000" in out_q4_8m and "--mem-fraction-static 0.95" in out_q4_8m and "--context-length 1048576" in out_q4_8m, out_q4_8m
+    out_sh_8m = subprocess.check_output(
+        ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen4-35b-8m", "--model-dir", "/models/q4"],
+        text=True,
+    )
+    assert "--profile qwen4-35b-8m" in out_sh_8m and "--mem-fraction-static 0.950" in out_sh_8m, out_sh_8m
+    with tempfile.TemporaryDirectory() as td:
+        base_p = os.path.join(td, "base.json")
+        good_p = os.path.join(td, "good.json")
+        bad_p = os.path.join(td, "bad.json")
+        with open(base_p, "w") as fh:
+            _json.dump({
+                "functional": [{"name": "math", "ok": True}],
+                "sweeps": [{"temperature": 0.0, "concurrency": 1, "agg_tok_s": 400.0}, {"temperature": 0.0, "concurrency": 16, "agg_tok_s": 2400.0}],
+                "needles": [{"target_tokens": 128000, "prefill_tok_s": 24000.0, "hit": True}],
+            }, fh)
+        with open(good_p, "w") as fh:
+            _json.dump({
+                "functional": [{"name": "math", "ok": True}],
+                "sweeps": [{"temperature": 0.0, "concurrency": 1, "agg_tok_s": 420.0}, {"temperature": 0.0, "concurrency": 16, "agg_tok_s": 2500.0}],
+                "needles": [{"target_tokens": 128000, "prefill_tok_s": 25000.0, "hit": True}],
+            }, fh)
+        with open(bad_p, "w") as fh:
+            _json.dump({
+                "functional": [{"name": "math", "ok": True}],
+                "sweeps": [{"temperature": 0.0, "concurrency": 1, "agg_tok_s": 360.0}, {"temperature": 0.0, "concurrency": 16, "agg_tok_s": 2500.0}],
+                "needles": [{"target_tokens": 128000, "prefill_tok_s": 25000.0, "hit": True}],
+            }, fh)
+        out_cmp_ok = subprocess.check_output(
+            [sys.executable, "-m", "quasar.runtime.cli", "bench", "--compare", base_p, "--candidate", good_p, "--min-gain-pct", "3.0"],
+            env=env, text=True,
+        )
+        assert "A/B Gate Verdict: PASS" in out_cmp_ok, out_cmp_ok
+        r_bad = subprocess.run(
+            [sys.executable, "-m", "quasar.runtime.cli", "bench", "--compare", base_p, "--candidate", bad_p],
+            env=env, text=True, capture_output=True,
+        )
+        assert r_bad.returncode == 1 and "A/B Gate Verdict: FAIL" in r_bad.stdout, r_bad.stdout
+    print("[PASS] `quasar info`, `quasar serve --dry-run` (incl. 8M), `quasar bench --compare`, and `serve-pro6000.sh --dry-run` checks passed")
 
 
 def test_upstream_patches():

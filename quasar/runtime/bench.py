@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import struct
 import time
 import urllib.error
@@ -272,6 +273,128 @@ def _run_needle_test(base_url: str, model: str, target_tokens: int) -> dict[str,
     }
 
 
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    max_regression_pct: float = 5.0,
+    min_gain_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Compare a candidate `quasar bench` JSON report against a baseline report.
+
+    Enforces:
+      - Zero functional/protocol or needle-hit regressions (PASS -> FAIL / HIT -> MISS).
+      - Worst single throughput metric delta >= -max_regression_pct.
+      - Geometric-mean throughput delta >= min_gain_pct (when >=1 metric matched).
+    """
+    rows: list[dict[str, Any]] = []
+    gate_regressions: list[str] = []
+
+    base_func = {r["name"]: bool(r.get("ok")) for r in baseline.get("functional", [])}
+    cand_func = {r["name"]: bool(r.get("ok")) for r in candidate.get("functional", [])}
+    for name, was_ok in base_func.items():
+        now_ok = cand_func.get(name)
+        if was_ok and now_ok is False:
+            gate_regressions.append(f"functional:{name} PASS->FAIL")
+
+    base_sweeps = {
+        (round(float(r["temperature"]), 2), int(r["concurrency"])): r
+        for r in baseline.get("sweeps", [])
+    }
+    for r in candidate.get("sweeps", []):
+        key = (round(float(r["temperature"]), 2), int(r["concurrency"]))
+        br = base_sweeps.get(key)
+        if not br:
+            continue
+        b_val = float(br.get("agg_tok_s") or 0.0)
+        c_val = float(r.get("agg_tok_s") or 0.0)
+        if b_val > 0.0 and c_val > 0.0:
+            ratio = c_val / b_val
+            delta_pct = (ratio - 1.0) * 100.0
+            rows.append({
+                "metric": f"T={key[0]:.1f} C{key[1]} agg tok/s",
+                "baseline": round(b_val, 1),
+                "candidate": round(c_val, 1),
+                "ratio": round(ratio, 4),
+                "delta_pct": round(delta_pct, 2),
+                "regressed": delta_pct < -max_regression_pct,
+            })
+
+    base_needles = {int(r["target_tokens"]): r for r in baseline.get("needles", [])}
+    for r in candidate.get("needles", []):
+        nt = int(r["target_tokens"])
+        br = base_needles.get(nt)
+        if not br:
+            continue
+        if bool(br.get("hit")) and not bool(r.get("hit")):
+            gate_regressions.append(f"needle:{nt} HIT->MISS")
+        b_val = float(br.get("prefill_tok_s") or 0.0)
+        c_val = float(r.get("prefill_tok_s") or 0.0)
+        if b_val > 0.0 and c_val > 0.0:
+            ratio = c_val / b_val
+            delta_pct = (ratio - 1.0) * 100.0
+            rows.append({
+                "metric": f"Needle {nt // 1000}K prefill tok/s",
+                "baseline": round(b_val, 1),
+                "candidate": round(c_val, 1),
+                "ratio": round(ratio, 4),
+                "delta_pct": round(delta_pct, 2),
+                "regressed": delta_pct < -max_regression_pct,
+            })
+
+    if rows:
+        geomean_ratio = math.exp(sum(math.log(r["ratio"]) for r in rows) / len(rows))
+        geomean_pct = (geomean_ratio - 1.0) * 100.0
+        worst_delta_pct = min(r["delta_pct"] for r in rows)
+    else:
+        geomean_ratio = 1.0
+        geomean_pct = 0.0
+        worst_delta_pct = 0.0
+
+    regressions = [r["metric"] for r in rows if r["regressed"]]
+    passed = (
+        not gate_regressions
+        and not regressions
+        and (not rows or geomean_pct >= min_gain_pct)
+    )
+    return {
+        "matched_metrics": len(rows),
+        "rows": rows,
+        "geomean_ratio": round(geomean_ratio, 4),
+        "geomean_pct": round(geomean_pct, 2),
+        "worst_delta_pct": round(worst_delta_pct, 2),
+        "max_regression_pct": max_regression_pct,
+        "min_gain_pct": min_gain_pct,
+        "gate_regressions": gate_regressions,
+        "metric_regressions": regressions,
+        "passed": passed,
+    }
+
+
+def _print_comparison(comp: dict[str, Any]) -> None:
+    print("\n## A/B Comparison vs Baseline")
+    if comp["rows"]:
+        print("| Metric | Baseline | Candidate | Delta (%) | Gate |")
+        print("|--------|---------:|----------:|----------:|------|")
+        for r in comp["rows"]:
+            sign = "+" if r["delta_pct"] >= 0 else ""
+            status = "REGRESS" if r["regressed"] else "OK"
+            print(
+                f"| {r['metric']:<26s} | {r['baseline']:8.1f} | {r['candidate']:9.1f} | "
+                f"{sign}{r['delta_pct']:8.2f}% | {status} |"
+            )
+    else:
+        print("  (No overlapping sweep or needle metrics between baseline and candidate.)")
+    sign = "+" if comp["geomean_pct"] >= 0 else ""
+    print(
+        f"  Geomean: {comp['geomean_ratio']:.4f}x ({sign}{comp['geomean_pct']:.2f}%) | "
+        f"Worst delta: {comp['worst_delta_pct']:+.2f}% (limit -{comp['max_regression_pct']:.1f}%) | "
+        f"Min gain: {comp['min_gain_pct']:+.1f}%"
+    )
+    if comp["gate_regressions"]:
+        print("  Gate regressions:", ", ".join(comp["gate_regressions"]))
+    print(f"  A/B Gate Verdict: {'PASS' if comp['passed'] else 'FAIL'}")
+
+
 def run_bench_suite(
     url: str,
     model: str = "auto",
@@ -279,8 +402,32 @@ def run_bench_suite(
     max_tokens: int = 256,
     needle_tokens: int | None = None,
     out_path: str | None = None,
+    compare_path: str | None = None,
+    candidate_path: str | None = None,
+    max_regression_pct: float = 5.0,
+    min_gain_pct: float = 0.0,
     dry_run: bool = False,
 ) -> int:
+    if candidate_path is not None:
+        if not compare_path:
+            raise SystemExit("ERROR: --candidate requires --compare <baseline.json>")
+        with open(compare_path, encoding="utf-8") as fh:
+            base_rep = json.load(fh)
+        with open(candidate_path, encoding="utf-8") as fh:
+            cand_rep = json.load(fh)
+        comp = compare_reports(
+            base_rep,
+            cand_rep,
+            max_regression_pct=max_regression_pct,
+            min_gain_pct=min_gain_pct,
+        )
+        _print_comparison(comp)
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump(comp, fh, indent=2, ensure_ascii=False)
+            print(f"\n[quasar bench] Wrote A/B diff JSON -> {out_path}")
+        return 0 if comp["passed"] else 1
+
     base_url = url.rstrip("/")
     plan = {
         "quick": {"t0": [1, 4], "t07": [], "needles": []},
@@ -292,7 +439,11 @@ def run_bench_suite(
         needles.append(needle_tokens)
 
     if dry_run:
-        print(f"[quasar bench] dry-run: url={base_url} model={model} suite={suite} t0={plan['t0']} t07={plan['t07']} needles={needles} max_tokens={max_tokens}")
+        print(
+            f"[quasar bench] dry-run: url={base_url} model={model} suite={suite} "
+            f"t0={plan['t0']} t07={plan['t07']} needles={needles} max_tokens={max_tokens}"
+            + (f" compare={compare_path}" if compare_path else "")
+        )
         return 0
 
     resolved_model = _discover_model(base_url, model)
@@ -343,6 +494,19 @@ def run_bench_suite(
         and all(r["ok"] for r in report["sweeps"])
         and all(r["hit"] for r in report["needles"])
     )
+    if compare_path:
+        with open(compare_path, encoding="utf-8") as fh:
+            base_rep = json.load(fh)
+        comp = compare_reports(
+            base_rep,
+            report,
+            max_regression_pct=max_regression_pct,
+            min_gain_pct=min_gain_pct,
+        )
+        report["comparison"] = comp
+        _print_comparison(comp)
+        all_ok = all_ok and bool(comp["passed"])
+
     report["passed"] = all_ok
     if out_path:
         with open(out_path, "w", encoding="utf-8") as fh:
