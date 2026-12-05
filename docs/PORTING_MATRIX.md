@@ -1,18 +1,23 @@
-# Quasar Upstream Porting Matrix (Pennyroyal 3.1.7 → SGLang `79bc8ce8`)
+# Quasar Upstream Patch Matrix (`sgl-project/sglang@3f85a4d3`)
 
-Base pinned upstream SGLang commit: `79bc8ce8d4df09234c9c0d7cb63bb9f459205c2b` (2026-12-03 `main`, `torch==2.14.1`, `flashinfer_python[cu13]==0.7.5.post1`, `tilelang==0.1.12`).
+Pinned upstream base: `sgl-project/sglang@3f85a4d36a7c8ba06847b25a3ed042e4479e9699` + `CUDA 13.0.3` + `PyTorch 2.14.1+cu130` + `FlashInfer 0.7.6.post1` + `TileLang 0.1.12`. Every patch below is verified sequentially in GitHub Actions CI (`tests/test_quasar_repo.py`).
 
-| Capability | Status in Upstream `79bc8ce8` | Quasar Status | Notes |
+| Patch | Upstream PR / Source | Purpose | Default Status |
 |---|---|---|---|
-| **SGLang `#50306` GDN 0-sync + 4-variant prewarm** | Native upstream | **Inherited (0 lines)** | Plus FlashInfer `0.7.5.post1` `#9357` disk cache |
-| **SGLang `#43032` Packed varlen PLE short conv** | Native upstream (`qwen4_short_conv.py`) | **Inherited (0 lines)** | Zero >2.2 GiB mixed-prefill OOM |
-| **SGLang `#50622` / `#53163` QSA sync & FA2 scratch** | Native upstream | **Inherited (0 lines)** | `qwen_sparse_attn_backend.py` |
-| **SGLang `#54463` `causal_conv1d_triton` prefetch ring** | Native upstream | **Inherited (0 lines)** | 100% bit-exact |
-| **SGLang `#50449` / `#176` `qwen3_coder` JSON guard** | Native upstream | **Inherited (0 lines)** | Brace arrays & NaN/Inf safe |
-| **Multi-agent Prefill Share (`#41273` successor)** | Native upstream (`shortest_prefill_chunk_limit`) | **Inherited (0 lines)** | Built into `SchedulePolicy` |
-| **SM120 Gated FP4 Tensor-Core MoE (`qf_moe` + `qf_moe_tc`)** | Missing (upstream only handles ReLU² non-gated) | **Ported (`patches/sglang/0001` + `quasar/csrc/`)** | `git apply --check` PASS (37 lines) |
-| **Prefill `hc_mix` Fused RMSNorm + FP8-TC** | Missing (`hc_mix_splitk` only covers `M ≤ 24`) | **Ported (`patches/sglang/0002` + `quasar/kernels/hc_mix_prefill.py`)** | `git apply --check` PASS (46 lines) |
-| **Mid-reasoning EOS guard (`#168`)** | Missing (`req.py:_check_token_based_finish`) | **Ported (`patches/sglang/0003`)** | `git apply --check` PASS (40 lines) |
-| **QSA NVFP4 KV Cache (41% VRAM savings)** | Missing (`qwen_sparse_attn_backend.py` FP8/BF16 only) | **Ported (`patches/sglang/0004` + `quasar/kernels/nvfp4_kv.py`)** | `git apply --check` PASS (309 lines; includes exact storage-only `QSANVFP4KVCacheMethod` capacity planner!) |
-| **SM120 Online FP8 Dense + W8A16 Wide-Verify (1–64 rows) + `mc_topk`** | Missing (`qwen4_exp.py` BF16 dense, `qsa_indexer.py` 4-CTA) | **Ported (`patches/sglang/0005` + `quasar/kernels/{sm120_online_fp8,w8a16_gemv,wide_gemm,mc_topk}.py`)** | `git apply --check` PASS (133 lines; fits 71 GiB model + 1.58M KV in 96 GB) |
-| **FR-Spec 96K Block Verify + 4-Row Grouped QSA MQA + 6-in-1 GDN** | Partial (`block_verify` & `hot_token_id` upstream) | **Kernels ready (`quasar/kernels/{block_verify,fused_draft_sample,gdn_prep}.py`), Phase 2 benchmark** | Benchmark upstream `79bc8ce8` first; only port paths that beat upstream |
+| `0001-quasar-sm120-gated-fp4-moe.patch` | Quasar native (`quasar/csrc/`) | Dual-shape SM12x gated SiLU NVFP4 MoE (`qf_moe` T=1..8 + `qf_moe_tc` T=9..64, auto-fallback on TP>1/SM90/SM100) | **ON** (`QUASAR_MOE=1`) |
+| `0002-quasar-prefill-hc-mix-fp8-tc.patch` | Quasar native (`hc_mix_prefill.py`) | Prefill fused RMSNorm + FP8-TC `hc_mix` for `hs=2560` & `hs=2048` | **ON** (`QUASAR_PREFILL_HC_FP8=1`) |
+| `0003-quasar-mid-reasoning-eos-guard.patch` | Quasar native (`#168`) | Mid-reasoning EOS stop-sequence guard in `req.py` | **ON** (`QUASAR_REASONING_EOS_GUARD=1`) |
+| `0004-quasar-qsa-nvfp4-kv.patch` | Quasar native (`nvfp4_kv.py`) | Storage-only `QSANVFP4KVCacheMethod` (zero `dq_k/dq_v` dead workspace) + vectorized PDL KV extraction | **ON** (`QUASAR_QSA_NVFP4_KV=1`) |
+| `0005-quasar-sm120-online-fp8-wide-verify.patch` | Quasar native (`sm120_online_fp8.py`, `wide_gemm.py`, `mc_topk`) | Online rowwise-FP8 dense linears/HC/`lm_head`, W8A16 wide-verify (`M≤128`), multi-CTA `mc_topk`, SM120 FP8 QSA indexer prewarm | **ON** (`QUASAR_ONLINE_FP8=1`, `QUASAR_MC_TOPK=1`) |
+| `0006-quasar-qwen4-35b-a3b-support.patch` | Upstream `#55220` + Quasar fix | Native `Qwen4-35B-A3B` 1M context support + `enable_thinking=False` precedence fix | **ON** |
+| `0007-quasar-dflash2-frspec.patch` | Quasar native | Dual-model DFlash2 hidden-state capture, 96K FP8 FR-Spec candidate scoring, YaRN draft config fix | **ON** (`--spec-algo dflash`) |
+| `0008-quasar-qsa-ring-size.patch` | Quasar native | Dynamic QSA pending index-key ring supporting `DFlash2 block_size=8` | **ON** |
+| `0009-quasar-sm120-inplace-qsa-decode.patch` | Quasar native (`qsa_fp4_sparse_decode.py`) | In-place NVFP4 QSA sparse decode straight from KV pool (zero scratch, PDL, empty-split skip) | **ON** (`QUASAR_QSA_INPLACE_FP4_DECODE=1`) |
+| `0010-quasar-gdn-prefill-ple-fix.patch` | Upstream `#54948` + `#55079` | PLE prefetch abort cleanup (ON) + split-plane GDN prefill fusion (opt-in default `0` after SM120 A/B) | PLE fix **ON** / GDN fusion `0` |
+| `0011-quasar-gdn-verify-wave.patch` | Upstream `#55370` + `#55489` + Quasar `fb_view` fix | SM120 GDN verify `BV=8` tiling, CUDA verify conv, ReplaySSM active-row commit, one-pass PLE verify conv | **ON** |
+| `0012-quasar-dflash-aux-graph-grammar-flush.patch` | Upstream `#55462` + `#55540` | DFlash2 startup pre-captured aux draft-KV graphs (9 decode buckets) + grammar stream flush | **ON** (`SGLANG_OPT_DFLASH_AUX_GRAPH=1`) |
+| `0013-quasar-fp8-hc-boundary-fusion.patch` | Quasar native (`hc_mix2_triton.py`, `hc_mix_wide.py`) | Rowwise-FP8 HC layer-boundary fusion (K0 registers, `cos=1.000000`, `1.17×–1.21×` faster) + DFlash capture guard | **ON** (`QUASAR_HC_BOUNDARY=1`) |
+| `0014-quasar-sm120-sparse-prefill-router.patch` | Upstream `#55377` + `#55496` subset | SM120 CUDA sparse GQA prefill (`max_diff=0`, `1.51×–1.53×` faster) + small-M `tiny_gemm_bf16` MoE router | **ON** (`QUASAR_SM120_SPARSE_PREFILL=1`, `QUASAR_TINY_ROUTER=1`) |
+| `0015-quasar-vram-reclaim-embed-offload-fi-workspace.patch` | Upstream `#48252` + `#48258` | `--ple-offload-token-embedding` (`+1.184 GiB` VRAM, bitwise identical) + release unused `384 MiB` FlashInfer workspace | **ON** (auto on `qwen38` & `32g`) |
+| `0016-quasar-qsa-mtp-draft-extend-opts.patch` | Upstream `#55533` + Quasar NVFP4 fixes | Selected-row `DRAFT_EXTEND_V2` QSA/MTP + KV-only prefill split + 3D reshape fix for NVFP4 draft KV + in-place decode `rows` slice | **ON** |
+| `0017-quasar-hicache-nvfp4-kv-host.patch` | Upstream `#55481` | `MHATokenToKVPoolFP4Host` L2 Host-RAM HiCache for token-scaled NVFP4 KV pools | Opt-in (`--hicache-size <GB>`) |

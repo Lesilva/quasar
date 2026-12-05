@@ -52,7 +52,7 @@ RUN git init /opt/quasar/sglang && \
     git -C /opt/quasar/sglang fetch --depth 1 origin ${SGLANG_REF} && \
     git -C /opt/quasar/sglang checkout --detach FETCH_HEAD
 
-# 2. Install PyTorch cu130, FlashInfer 0.7.5.post1 + prebuilt SM120 flashinfer-jit-cache
+# 2. Install PyTorch cu130, FlashInfer 0.7.6+ + prebuilt SM120 flashinfer-jit-cache
 #    (eliminates runtime CUTLASS fused_moe_120 compilation), and TileLang.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \
