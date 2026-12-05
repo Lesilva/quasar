@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | build-kernels | verify | serve`)."""
+"""Quasar CLI (`quasar info | build-kernels | serve | bench`)."""
 from __future__ import annotations
 
 import argparse
@@ -213,6 +213,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    from quasar.runtime.bench import run_bench_suite
+
+    return run_bench_suite(
+        url=args.url,
+        model=args.model,
+        suite=args.suite,
+        max_tokens=args.max_tokens,
+        needle_tokens=args.needle_tokens,
+        out_path=args.out,
+        dry_run=args.dry_run,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="quasar", description="Quasar SM120 LLM Runtime CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -263,6 +277,16 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--dry-run", action="store_true")
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
     p_serve.set_defaults(func=cmd_serve)
+
+    p_bench = sub.add_parser("bench", help="Run built-in Quasar functional + throughput + needle benchmark suite")
+    p_bench.add_argument("--url", default="http://127.0.0.1:30000", help="Server base URL")
+    p_bench.add_argument("--model", default="auto", help="Model ID or 'auto' to query /v1/models")
+    p_bench.add_argument("--suite", choices=("quick", "full", "long"), default="quick", help="Benchmark suite depth")
+    p_bench.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for concurrency sweeps")
+    p_bench.add_argument("--needle-tokens", type=int, default=None, help="Optional extra long-context needle length (e.g. 845000)")
+    p_bench.add_argument("--out", default=None, help="Optional output JSON report path")
+    p_bench.add_argument("--dry-run", action="store_true", help="Print planned suite without sending HTTP requests")
+    p_bench.set_defaults(func=cmd_bench)
 
     args = parser.parse_args(argv)
     return args.func(args)

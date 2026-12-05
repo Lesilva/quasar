@@ -19,20 +19,20 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to a **4M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.6.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.7.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
-#### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE)
+#### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **375.2 tok/s** (`wall 0.73 s`) | Dual-shape SM120 `qf_moe<2048,512,8>` + FP8 `hc_mix2` + W8A16 GEMV + GPU-resident FP8 PLE |
-| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,059 / 1,587 / 1,994 / 2,417 tok/s** (`wall 1.81 s`) | Dual-shape SM120 FP4 TC `qf_moe_tc<2048,512,8>` + 64-row W8A16 wide-verify + `hc_mix_wide` |
-| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **793 / 982 / 1,466 / 2,183 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer 0.7.6.post1 |
-| **111K Cold Prefill** | **24,435 tok/s** (`4.56 s`, `398.6 tok/s` decode) | Breakable Prefill CUDA Graph `[2048]` + FP8 QSA Indexer + FP8-TC `hc_mix` (`hs=2048`) |
-| **386K & 845K (Native 1M) Cold Needle Retrieval** | **22,371 tok/s** (`17.22 s`, **HIT**) / **18,404 tok/s** (`45.92 s`, **HIT**) | Native 1,048,576 ctx + SM120 `--qsa-indexer-dtype fp8_e4m3` + QSA NVFP4 KV |
-| **C4 Warm 90K+4K Shared Prefix TTFT** | **0.621 s** (`173.2 tok/s` decode) | `--hybrid-cache-checkpoints-level 3` + Breakable Prefill Graph `[2048]` |
-| **Multimodal VL & Anthropic Multi-Turn Thinking** | **PASS** (`0.049 s` Red PNG / `450` Turn-2 `#52560`) | Native `Qwen4Tokenizer` + thinking/effort precedence fix |
-| **KV Pool & VRAM Margin (Native 1M, 1× 96 GB)** | **4,000,000 NVFP4 tokens** (**33.2 GiB free VRAM**, 0 errors) | GPU-resident FP8 PLE + 81× FP8 HC + 177× online FP8 linears (`101 s` cold boot) |
+| **Single-stream Decode (`T=0`, C1)** | **421.0 tok/s** (`wall 0.66 s`, **+12.2% vs v0.5.0**) | Dual-shape SM120 `qf_moe<2048,512,8>` + **96K FR-Spec (`qwen4-mixed-96k.pt`)** + `K=2048` W8A16 GEMV + vectorized PDL `nvfp4_kv` |
+| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,077 / 1,719 / 2,109 / 2,492 tok/s** (`wall 1.76 s`) | Dual-shape SM120 FP4 TC `qf_moe_tc<2048,512,8>` + 64-row W8A16 wide-verify + `hc_mix_wide` + vectorized PDL `nvfp4_kv` |
+| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **839 / 1,002 / 1,588 / 2,267 tok/s** (`accept_length 2.338`) | Upstream `3f85a4d3` + PR `#55220` + FlashInfer 0.7.6.post1 + `qwen4-mixed-96k.pt` |
+| **108K Cold Prefill** | **24,863 tok/s** (`4.34 s`, **`437.7 tok/s` decode**) | Breakable Prefill CUDA Graph `[2048]` + FP8 QSA Indexer + FP8-TC `hc_mix` (`hs=2048`) |
+| **562K & 1.01M (Native 1M) Cold Needle Retrieval** | **20,594 tok/s** (`27.31 s`, **HIT**) / **18,405 tok/s** (`55.1 s`, **1,014,076 tok HIT**) | Native 1,048,576 ctx + SM120 `--qsa-indexer-dtype fp8_e4m3` + vectorized PDL QSA NVFP4 KV |
+| **C4 Warm 90K+4K Shared Prefix TTFT** | **0.608 s** (`179.3 tok/s` decode) | `--hybrid-cache-checkpoints-level 3` + Breakable Prefill Graph `[2048]` |
+| **Multimodal VL & Anthropic Multi-Turn Thinking** | **5/5 PASS** (`quasar bench`, `0.056 s` Red PNG / `500` Turn-2) | Native `Qwen4Tokenizer` + thinking/effort precedence fix |
+| **KV Pool & VRAM Margin (Native 1M, 1× 96 GB)** | **4,000,000 NVFP4 tokens** (**37.6 GiB idle / 35.6 GiB min free VRAM**, 0 errors) | Storage-only `QSANVFP4KVCacheMethod` (+5.3 GiB free vs v0.5.0) + GPU-resident FP8 PLE |
 
 #### B. `Qwen3.8 Flash-Next 524K NVFP4` (`--profile qwen38-512k`, YaRN ×2, Host-Offloaded PLE)
 
@@ -74,15 +74,25 @@ quasar/
 ./scripts/serve-pro6000.sh --model auto      --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b`
-docker run --gpus device=0 ... quasar:0.6.0-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.7.0-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
 
-# 3. Verify repo, CLI profiles, and upstream patch integrity locally
+# 3. Run the built-in zero-dependency benchmark & acceptance suite against any live Quasar server
+quasar bench --url http://127.0.0.1:30000 --model auto --suite quick   # or full | long (--needle-tokens 845000)
+
+# 4. Build a model-aligned 96K FR-Spec hot-vocab token map (.pt)
+python3 scripts/build-frspec-map.py --base-map mixed-96k.pt --tokenizer-config /models/qwen4/tokenizer_config.json --out qwen4-mixed-96k.pt
+
+# 5. Verify repo, CLI profiles, and upstream patch integrity locally
 python3 tests/test_quasar_repo.py
 ```
 
 ## Releases & Production Status
 
-- **v0.6.0 (Current — Storage-Only QSA NVFP4 KV Fix + Dual-Model Speed Polish)**:
+- **v0.7.0 (Current — `Qwen4-35B-A3B` 96K FR-Spec + SM120 Vectorized PDL `nvfp4_kv` + `quasar bench` CLI)**:
+  - **`Qwen4-35B-A3B` 96K FR-Spec Builder (`scripts/build-frspec-map.py`)**: Aligns `mixed-96k.pt` with all 33 Qwen4 special/FIM/tool/vision tokens (`248044..248076`, exact `98,304` sorted unique IDs), shrinking draft `lm_head` HBM traffic by **2.53×** (`970 → 384 MB`). Live `Qwen4-35B-A3B-NVFP4` jumps across every concurrency: `T=0` **C1 `421.0` (+12.2%) / C3 `872.6` (+9.4%) / C8 `1,719.2` (+8.3%) / C12 `2,109.3` (+5.8%) / C16 `2,492.2 tok/s` (+3.1%)**, `T=0.7` **C8 `1,588` (+8.3%) / C16 `2,267` (+3.8%)**, **108K cold decode `437.7 tok/s` (+9.8%)**, **562K needle HIT (`20,594 tok/s`)**, **1,014,076-token full 1M needle HIT (`55.1 s`, `18,405 tok/s`)**, and **38,513 MiB free VRAM (+5.31 GiB vs v0.5.0)** with 0 errors.
+  - **SM120 Vectorized + PDL `quasar/kernels/nvfp4_kv.py`**: Upgraded `_compact_kv_nvfp4`, `_gather_dequant_kv_vec`, and `_gather_dequant` to contiguous `DIM/2` + `DIM/16` loads unpacked via `tl.interleave` (preserving L2 reuse across NEXTN draft positions) + SM120 `pdl_wait`/`pdl_trigger` overlap; 100.0% bit-exact (`diff=0`), **1.14×–1.24× faster** on SM120 at `B=1..16`; pushes `Qwen3.8-524K` `T=0.7` C16 to **`1,550.3 tok/s` (+2.4%)** with `1,402,496` KV tokens and 386K needle HIT (`1,223 MiB` min free VRAM, 0 errors).
+  - **Built-in `quasar bench` CLI (`quasar/runtime/bench.py`)**: Zero-dependency stdlib benchmark & acceptance suite covering 5 functional/VL/Anthropic 2-turn thinking gates, `T=0`/`T=0.7` sweeps, and long-context needle tests (`quick|full|long`, JSON export).
+- **v0.6.0 (Storage-Only QSA NVFP4 KV Fix + Dual-Model Speed Polish)**:
   - **Eliminated `dq_k_buffer + dq_v_buffer` VRAM Leak (`0004` patch)**: Fixed `maybe_qsa_nvfp4_quant_name()` using `parse_qsa_profile(hf_config)` in BOTH `kv_cache_configurator.py` (allocator) and `pool_configurator.py` (cell-size profiler), plus registered `QSANVFP4KVCacheMethod` in `KV_CACHE_ATTENTION_ACCESS_REGISTRY`. Reclaims **`1.18 GiB`** on Qwen3.8 (**`1,229,888` → `1,402,496` NVFP4 KV tokens**, **+172,608 tokens / +14.0%** at identical `mem=0.950` & `9.53 GB` KV budget, full 16 concurrency, Breakable Prefill Graph `[2048]`, `1,281 MiB` min free VRAM, 386K needle `12,686 tok/s` HIT, `accept_length=2.920`, 0 errors) and **`3.82 GiB`** on Qwen4-35B-A3B 4M pool!
   - **Qwen4-35B-A3B `w8a16_gemv` Tuning**: Added tuned `K=2048` `M=1/4/16` broadcast/tile entries (`USE_DOT=False` at `M=1`) to `quasar/kernels/w8a16_gemv.py`.
 - **v0.5.1**: Unified parameter-switchable dual-model deployment (`--profile/--model auto|qwen38|qwen4-35b`).

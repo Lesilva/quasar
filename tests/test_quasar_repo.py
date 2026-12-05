@@ -88,7 +88,12 @@ def test_cli_dry_run():
         text=True,
     )
     assert "--profile qwen4-35b-1m" in out_sh_q4 and "qwen4-35b-a3b" in out_sh_q4, out_sh_q4
-    print("[PASS] `quasar info`, `quasar serve --dry-run` (auto/qwen38/qwen4-35b), and `serve-pro6000.sh --dry-run` checks passed")
+    out_bench = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "bench", "--suite", "full", "--needle-tokens", "845000", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "suite=full" in out_bench and "845000" in out_bench, out_bench
+    print("[PASS] `quasar info`, `quasar serve --dry-run`, `quasar bench --dry-run`, and `serve-pro6000.sh --dry-run` checks passed")
 
 
 def test_upstream_patches():
