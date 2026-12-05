@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Unified Quasar v0.12.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
-# Supports switching between Qwen3.8 Flash-Next (524K YaRN) and Qwen4-35B-A3B (Native 1M) via --model / --profile,
-# plus NEXTN MTP or DFlash2 block-diffusion speculative decoding via --spec-algo.
+# Unified Quasar v0.13.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
+# Supports switching between Qwen3.8 Flash-Next (524K YaRN, 1.5M+ KV) and Qwen4-35B-A3B (Native 1M/8M) via --model / --profile,
+# plus NEXTN MTP or DFlash2 block-diffusion speculative decoding via --spec-algo, and optional Host-RAM NVFP4 HiCache via --hicache-size.
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.12.0-sm120}"
+IMAGE="${IMAGE:-quasar:0.13.0-sm120}"
 PROFILE="${PROFILE:-auto}"
 MODEL_DIR="${MODEL_DIR:-}"
 DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-}"
@@ -19,6 +19,9 @@ SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-2048}"
 QSA_INDEXER_DTYPE="${QSA_INDEXER_DTYPE:-fp8_e4m3}"
 PLE_RESIDENT="${PLE_RESIDENT:-}"
+TOKEN_EMBED_OFFLOAD="${TOKEN_EMBED_OFFLOAD:-}"
+HICACHE_SIZE="${HICACHE_SIZE:-}"
+DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 REASONING_EFFORT="${REASONING_EFFORT:-medium}"
 DRY_RUN=0
@@ -32,17 +35,20 @@ Select model via --model / --profile (or PROFILE env var):
   --model, --profile   auto | qwen38 | qwen38-512k | qwen4-35b | qwen4-35b-1m | qwen4-35b-8m  (default: auto)
   --model-dir DIR      Local model checkpoint directory (or MODEL_DIR env var)
   --cache-dir DIR      Persistent FlashInfer/TileLang cache dir (default: /var/cache/quasar)
-  --image IMG          Docker image tag (default: quasar:0.12.0-sm120)
+  --image IMG          Docker image tag (default: quasar:0.13.0-sm120)
   --name NAME          Container name (default: quasar-qwen38 / quasar-qwen4-35b / quasar-pro6000)
   --port PORT          HTTP port (default: 30000)
   --served-model-name  Exposed OpenAI/Anthropic model ID (auto-defaulted per profile)
-  --mem-fraction VAL   Override --mem-fraction-static (default: 0.950 for qwen38, 0.930 for qwen4-35b)
+  --mem-fraction VAL   Override --mem-fraction-static (default: 0.962 for qwen38, 0.930 for qwen4-35b)
   --token-map FILE     Optional FR-Spec token-map .pt file (e.g. mixed-96k.pt)
   --spec-algo ALGO     Speculative decoding: nextn (default) | dflash | none
   --draft-model-dir D  Local DFlash2 draft checkpoint directory (when --spec-algo dflash)
   --dflash-block-size  Override DFlash2 block size (default: 8 for qwen4-35b, 4 for qwen38)
   --ple-resident       Force GPU-resident PLE embedding (default on for qwen4-35b)
   --ple-offload        Force host-RAM offloaded PLE embedding (default on for qwen38)
+  --token-embed-offload / --no-token-embed-offload  Control BF16 embed_tokens pinned host offload (default on for qwen38)
+  --hicache-size GB    Optional Host-RAM L2 NVFP4 KV HiCache size in GB (e.g. 16 or 48)
+  --draft-kv-dtype DT  Override NEXTN/DFlash draft KV cache dtype (default: fp8_e4m3 / bf16)
   --restart POLICY     Docker restart policy (default: unless-stopped)
   --dry-run            Print resolved docker run command without executing
   -h, --help           Show this help
@@ -72,6 +78,10 @@ while [[ $# -gt 0 ]]; do
     --prefill-graph-bs) PREFILL_GRAPH_BS="$2"; shift 2 ;;
     --ple-resident) PLE_RESIDENT="1"; shift ;;
     --ple-offload) PLE_RESIDENT="0"; shift ;;
+    --token-embed-offload) TOKEN_EMBED_OFFLOAD="1"; shift ;;
+    --no-token-embed-offload) TOKEN_EMBED_OFFLOAD="0"; shift ;;
+    --hicache-size) HICACHE_SIZE="$2"; shift 2 ;;
+    --draft-kv-dtype) DRAFT_KV_DTYPE="$2"; shift 2 ;;
     --restart) RESTART_POLICY="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -85,7 +95,7 @@ case "${PROFILE}" in
     RESOLVED_PROFILE="qwen38-512k"
     NAME="${NAME:-quasar-qwen38}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen38-exl3-ple8}"
-    MEM_FRACTION="${MEM_FRACTION:-0.950}"
+    MEM_FRACTION="${MEM_FRACTION:-0.962}"
     ;;
   qwen4|qwen4-35b|qwen4-35b-1m)
     RESOLVED_PROFILE="qwen4-35b-1m"
@@ -143,6 +153,17 @@ if [[ "${PLE_RESIDENT}" == "1" ]]; then
   QUASAR_ARGS+=(--ple-resident)
 elif [[ "${PLE_RESIDENT}" == "0" ]]; then
   QUASAR_ARGS+=(--no-ple-resident)
+fi
+if [[ "${TOKEN_EMBED_OFFLOAD}" == "1" ]]; then
+  QUASAR_ARGS+=(--ple-offload-token-embedding)
+elif [[ "${TOKEN_EMBED_OFFLOAD}" == "0" ]]; then
+  QUASAR_ARGS+=(--no-ple-offload-token-embedding)
+fi
+if [[ -n "${HICACHE_SIZE}" ]]; then
+  QUASAR_ARGS+=(--hicache-size "${HICACHE_SIZE}")
+fi
+if [[ -n "${DRAFT_KV_DTYPE}" ]]; then
+  QUASAR_ARGS+=(--draft-kv-cache-dtype "${DRAFT_KV_DTYPE}")
 fi
 if [[ -n "${PREFILL_GRAPH_BS}" ]]; then
   read -r -a _pbs <<< "${PREFILL_GRAPH_BS}"

@@ -26,10 +26,15 @@ Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (
 - **SM120 Native CUDA Sparse GQA Prefill & `tiny_gemm` Router (`0014`, `#55377` + `#55496` subset)**: Bit-identical (`max_diff=0.000000`) `1.51×–1.53×` faster SM120 sparse GQA prefill + PDL small-M BF16 router GEMM (`1 ≤ M ≤ 16`).
 - **Dual-Color VL Gate (`vl_red_blue_png`) & `InterpreticAI` Uncensored Audit**: Hardened `quasar bench` to test both Red and Blue PNGs after RGB diagnostics revealed broken constant-color vision towers in both `Heretic-NVFP4` (`-> Blue`) and `InterpreticAI-Uncensored-v2-NVFP4` (`-> Red`).
 
-## `v0.13.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & HiCache Host-RAM NVFP4 KV
-- **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55489` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
-- **HiCache Host-RAM NVFP4 KV Tiering (`#55481` `MHATokenToKVPoolFP4Host`)**: Unlocks ~15–20M additional persistent NVFP4 prefix-cache tokens in host RAM (`~70 GiB` idle RAM on `Qwen4-35B-A3B` with GPU-resident PLE).
-- **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single-GPU 96 GB NVFP4 + PLE-offload support for upcoming larger Qwen4 MoE releases.
+## `v0.13.0` — Qwen3.8 1.71M GPU NVFP4 KV Pool, QSA/MTP Draft-Extend Opts & Host-RAM NVFP4 HiCache *(Released)*
+- **Qwen3.8 GPU NVFP4 KV Pool → `1,714,240` Tokens (`+22.2%`, `0015` `#48252` + `#48258` + NVFP4 draft KV `inherit`)**: Offloads Qwen3.8 BF16 `embed_tokens` (`1.184 GiB`) to pinned host RAM, releases unused FlashInfer workspace (`384 MiB`), and inherits `nvfp4` for NEXTN draft KV (`-0.71 GB` draft CUDA graph memory via Quasar in-place NVFP4 decode) — delivering **1.71M GPU NVFP4 KV tokens** with **`1,897 MiB` free VRAM after 128K + 386K + 480K 3/3 needle HITs** and `0` errors.
+- **QSA/MTP Selected-Row Draft-Extend & Split Prefill KV-Only (`0016` `#55533` + SM120 NVFP4 fix)**: Runs `DRAFT_EXTEND_V2` QSA/MLP only on `select_index` rows, fixes 3D reshape in `forward_kv_only()` for NVFP4 draft KV, and adds `rows` slicing to `qsa_fp4_sparse_decode`.
+- **Host-RAM L2 NVFP4 KV HiCache (`0017` `#55481` `MHATokenToKVPoolFP4Host`, `--hicache-size <GB>`)**: Verified live on `Qwen4-35B-A3B` (`--hicache-size 32` → **`4,303,488` extra L2 Host-RAM NVFP4 KV tokens** + 93 Mamba states, `40,845 MiB` free VRAM, `T=0` C1 `439.3` / C3 **`1,017.6 tok/s`**, `128.6K` decode `467.8`, `0` errors).
 
-## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.11–v0.13` stabilize)
+## `v0.14.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & Next-Gen Qwen4 Day-0 Support
+- **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55481`/`#55489`/`#55533` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
+- **Qwen4-35B Vision Chat Template & SM120 B12x MoE (`#55522`)**: Wire native `<|image_pad|>` vision chat template for `Qwen4-35B-A3B` checkpoints and evaluate FlashInfer B12x NVFP4 W4A4 prefill MoE once accuracy parity matures.
+- **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single-GPU 96 GB NVFP4 + PLE-offload + HiCache profile for upcoming larger Qwen4 MoE releases.
+
+## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.14.0` rebase stabilizes)
 - Prebuilt `ghcr.io/lesilva/quasar` SM120 images, built-in `quasar doctor` / `quasar switch` CLI commands, and comprehensive SM120 tuning & benchmark documentation.

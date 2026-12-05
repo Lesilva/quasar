@@ -1,0 +1,386 @@
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index e1013427..e6a31abf 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -607,5 +607,6 @@ POSITIONAL_FIELD_ORDER = (
+     "prefill_delayer_kv_high_watermark",
+     "disable_mamba_decode_tracking",
+     "allowed_local_media_paths",
++    "ple_offload_token_embedding",
+ )
+ # fmt: on
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index addbacbf..1fcc8763 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -1317,6 +1317,15 @@ class ExecOffload(msgspec.Struct):
+             "local storage (NVMe).",
+         ),
+     ] = None
++    ple_offload_token_embedding: A[
++        bool,
++        "Keep the Qwen4 token embedding table (vocab x hidden) in page-locked "
++        "host memory, whatever --ple-offload-backend is, and gather its rows "
++        "with the PLE offload kernel, leaving its device memory to the KV cache. "
++        "An MTP draft model gathers from the same host table. Not supported "
++        "with tied word embeddings. Frees nothing on unified-memory devices "
++        "(e.g. GB10), where host and device memory are one pool.",
++    ] = False
+     engram_config: A[
+         Optional[Dict[str, Any]],
+         Arg(
+diff --git a/python/sglang/srt/arg_groups/memory_hook.py b/python/sglang/srt/arg_groups/memory_hook.py
+index 7bb2d413..7b8cd0e6 100644
+--- a/python/sglang/srt/arg_groups/memory_hook.py
++++ b/python/sglang/srt/arg_groups/memory_hook.py
+@@ -53,14 +53,16 @@ def finalize_prefill_token_budget(server_args: Any) -> None:
+ def handle_offload_compatibility(server_args: Any) -> None:
+     """Flag-only check; re-run after the model overrides fill in the PLE default."""
+     cfg = resolving_view(server_args)
+-    if cfg.ple_offload_embedding and (
+-        cfg.cpu_offload_gb > 0 or cfg.offload_group_size > 0
++    for flag, enabled in (
++        ("--ple-offload-embedding", cfg.ple_offload_embedding),
++        ("--ple-offload-token-embedding", cfg.ple_offload_token_embedding),
+     ):
+-        raise ValueError(
+-            "--ple-offload-embedding cannot be combined with "
+-            "--cpu-offload-gb or --offload-group-size: generic layer offload "
+-            "would stage the pinned PLE embedding back to the device."
+-        )
++        if enabled and (cfg.cpu_offload_gb > 0 or cfg.offload_group_size > 0):
++            raise ValueError(
++                f"{flag} cannot be combined with "
++                "--cpu-offload-gb or --offload-group-size: generic layer offload "
++                "would stage the pinned embedding back to the device."
++            )
+ 
+     if cfg.ple_offload_backend == "file" and cfg.ple_offload_embedding is False:
+         raise ValueError(
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+index 27faa178..20a61ecc 100644
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -36,6 +36,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
+         ple_offload_embedding=False,
+         ple_offload_backend="pinned",
+         ple_offload_dir=None,
++        ple_offload_token_embedding=False,
+         ple_embedding_dtype=None,
+         index_share_for_mtp_iteration=True,
+         kv_fp4_quant=False,
+@@ -78,6 +79,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
+         # file-backed mmap for unified-memory devices); see --ple-offload-backend.
+         self.ple_offload_backend = ple_offload_backend
+         self.ple_offload_dir = ple_offload_dir
++        self.ple_offload_token_embedding = ple_offload_token_embedding
+         # "float8_e4m3fn" keeps fp8 PLE tables fp8-resident; text_config-scoped.
+         self.ple_embedding_dtype = ple_embedding_dtype
+         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
+diff --git a/python/sglang/srt/layers/attention/flashinfer_backend.py b/python/sglang/srt/layers/attention/flashinfer_backend.py
+index 58534632..7976a522 100644
+--- a/python/sglang/srt/layers/attention/flashinfer_backend.py
++++ b/python/sglang/srt/layers/attention/flashinfer_backend.py
+@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
+     get_exec,
+     get_parallel,
+     get_platform,
++    pop_buffer,
+ )
+ 
+ """
+@@ -14,7 +15,9 @@ FlashInfer is faster and Triton is easier to customize.
+ Each backend supports two operators: extend (i.e. prefill with cached prefix) and decode.
+ """
+ 
++import gc
+ import logging
++import weakref
+ from dataclasses import dataclass
+ from enum import Enum, auto
+ from functools import partial
+@@ -354,6 +357,44 @@ def fast_prefill_plan(
+     self._plan_info = self._cached_module.plan(*args)
+ 
+ 
++# Backends that share the process-wide "flashinfer_workspace" buffer.
++_global_workspace_users: weakref.WeakSet = weakref.WeakSet()
++
++
++def get_workspace_buffer(init_new_workspace: bool, device) -> torch.Tensor:
++    """A private workspace, or the process-wide shared one.
++
++    A backend with its own workspace never creates the shared one, so a shared
++    workspace dropped by release_unused_global_workspace stays dropped.
++    """
++    # different from flashinfer zero_init_global_workspace_buffer
++    allocate = lambda: torch.empty(
++        envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(), dtype=torch.uint8, device=device
++    )
++    if init_new_workspace:
++        return allocate()
++    return get_buffer("flashinfer_workspace", allocate)
++
++
++def release_unused_global_workspace() -> int:
++    """Drop the shared FlashInfer workspace once no backend uses it.
++
++    A model-level wrapper can replace the full-attention backend it was handed
++    (hybrid QSA models do), which leaves the workspace allocated for nobody.
++    Returns the number of bytes released.
++    """
++    # A discarded backend can sit in a reference cycle.
++    gc.collect()
++    if _global_workspace_users:
++        return 0
++    workspace = pop_buffer("flashinfer_workspace")
++    if workspace is None:
++        return 0
++    nbytes = workspace.numel() * workspace.element_size()
++    logger.info("Released the unused FlashInfer workspace (%.3f GiB).", nbytes / 2**30)
++    return nbytes
++
++
+ class FlashInferAttnBackend(AttentionBackend):
+     """Flashinfer attention kernels."""
+ 
+@@ -496,23 +537,11 @@ class FlashInferAttnBackend(AttentionBackend):
+         self._model_config = model_runner.model_config
+ 
+         # Allocate buffers
+-        # different from flashinfer zero_init_global_workspace_buffer
+-        global_workspace_buffer = get_buffer(
+-            "flashinfer_workspace",
+-            lambda: torch.empty(
+-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+-                dtype=torch.uint8,
+-                device=model_runner.device,
+-            ),
++        self.workspace_buffer = get_workspace_buffer(
++            init_new_workspace=init_new_workspace, device=model_runner.device
+         )
+-        if init_new_workspace:
+-            self.workspace_buffer = torch.empty(
+-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+-                dtype=torch.uint8,
+-                device=model_runner.device,
+-            )
+-        else:
+-            self.workspace_buffer = global_workspace_buffer
++        if not init_new_workspace:
++            _global_workspace_users.add(self)
+         max_bs = get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
+         if kv_indptr_buf is None:
+             self.kv_indptr = [
+diff --git a/python/sglang/srt/model_executor/model_runner_components/attention_backend_setup.py b/python/sglang/srt/model_executor/model_runner_components/attention_backend_setup.py
+index a76714f7..32953f4b 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/attention_backend_setup.py
++++ b/python/sglang/srt/model_executor/model_runner_components/attention_backend_setup.py
+@@ -122,6 +122,14 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
+         attn_backend = _build_resolved_backend(
+             model_runner=model_runner, resolved=resolved, init_new_workspace=False
+         )
++    # TRTLLMHAAttnBackend subclasses FlashInferAttnBackend and shares its workspace.
++    if {"flashinfer", "trtllm_mha"} & {resolved.prefill, resolved.decode}:
++        from sglang.srt.layers.attention.flashinfer_backend import (
++            release_unused_global_workspace,
++        )
++
++        # A model-level wrapper may have replaced the FlashInfer backend.
++        release_unused_global_workspace()
+ 
+     if (
+         model_runner.device == "npu"
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index 539e6ddc..b7719104 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -394,8 +394,16 @@ def load_model_with_memory_saver(
+             raise ValueError(
+                 "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+             )
++        if get_exec().offload.ple_offload_token_embedding and not is_qwen4_exp:
++            raise ValueError(
++                "--ple-offload-token-embedding only supports "
++                "Qwen4ExpForConditionalGeneration"
++            )
+         if is_qwen4_exp:
+             model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
++            model_config.hf_text_config.ple_offload_token_embedding = (
++                get_exec().offload.ple_offload_token_embedding
++            )
+             model_config.hf_text_config.ple_offload_backend = (
+                 get_exec().offload.ple_offload_backend
+             )
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 5f9b7796..32ffbe33 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -735,6 +735,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                 ngram_embedding,
+                 backend=getattr(config, "ple_offload_backend", "pinned"),
+                 table_dir=getattr(config, "ple_offload_dir", None),
++                weight_scale=ngram_embedding.weight_scale,
+             )
+         self.ngram_embedding = ngram_embedding
+ 
+@@ -1015,6 +1016,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         *,
+         backend: str = "pinned",
+         table_dir: Optional[str] = None,
++        host_table: Optional[torch.Tensor] = None,
++        weight_scale: Optional[torch.Tensor] = None,
+     ) -> None:
+         nn.Module.__init__(self)
+         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
+@@ -1037,17 +1040,26 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         self.quant_method = None
+ 
+         source_weight = embedding.weight
+-        host_table = allocate_ple_host_table(
+-            shape=source_weight.shape,
+-            dtype=source_weight.dtype,
+-            backend=backend,
+-            table_dir=table_dir,
+-            # Each TP rank holds a different vocabulary shard of the same shape.
+-            tag=(
+-                f"rows{self.shard_indices.org_vocab_start_index}"
+-                f"-{self.shard_indices.org_vocab_end_index}"
+-            ),
+-        )
++        if host_table is None:
++            host_table = allocate_ple_host_table(
++                shape=source_weight.shape,
++                dtype=source_weight.dtype,
++                backend=backend,
++                table_dir=table_dir,
++                # Each TP rank holds a different vocabulary shard of the same shape.
++                tag=(
++                    f"rows{self.shard_indices.org_vocab_start_index}"
++                    f"-{self.shard_indices.org_vocab_end_index}"
++                ),
++            )
++        elif not host_table.is_pinned() or (host_table.shape, host_table.dtype) != (
++            source_weight.shape,
++            source_weight.dtype,
++        ):
++            raise ValueError(
++                "a shared host embedding table must be pinned and match the "
++                "embedding's shape and dtype"
++            )
+         # CUDA prefill gathers may stage file-backed rows on the host.
+         table_path = getattr(host_table, "_sglang_ple_file_path", None)
+         self._stages_on_host = (
+@@ -1076,8 +1088,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+             self._file_prefetcher = make_ple_file_prefetcher(host_table)
+         self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
+         # The scale is tiny; keep it with the model instead of offloading it
+-        # with the table.
+-        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
++        # with the table. Only the n-gram table has one.
++        self.register_buffer("weight_scale", weight_scale, persistent=True)
+         del embedding.weight
+         self._block_d = triton.next_power_of_2(self.embedding_dim)
+ 
+@@ -1180,7 +1192,13 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         return staged, local.pin_memory().to(device, non_blocking=True)
+ 
+     def reduce(self, output: torch.Tensor) -> torch.Tensor:
+-        if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
++        # As in VocabParallelEmbedding.forward: every attention-TP peer of an
++        # empty idle batch is empty too, so all of them skip the collective.
++        if (
++            output.numel() > 0
++            and self.tp_size > 1
++            and not get_attn_tp_context().input_scattered
++        ):
+             if self.use_attn_tp_group:
+                 return attn_tp_all_reduce(output)
+             return tensor_model_parallel_all_reduce(output)
+@@ -2334,12 +2352,24 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
+         if not self.pp_group.is_first_rank:
+             return PPMissingLayer()
+-        return VocabParallelEmbedding(
+-            config.vocab_size,
+-            config.hidden_size,
+-            org_num_embeddings=config.vocab_size,
+-            use_attn_tp_group=is_dp_attention_enabled(),
+-        )
++        offload = config.ple_offload_token_embedding
++        if offload and config.tie_word_embeddings:
++            raise ValueError(
++                "--ple-offload-token-embedding needs untied word embeddings: "
++                "the lm_head reads the same table on the device"
++            )
++        # Offload only needs the embedding's metadata: build it on meta so the
++        # table is never allocated on the device.
++        with torch.device("meta") if offload else nullcontext():
++            embed_tokens = VocabParallelEmbedding(
++                config.vocab_size,
++                config.hidden_size,
++                org_num_embeddings=config.vocab_size,
++                use_attn_tp_group=is_dp_attention_enabled(),
++            )
++        if offload:
++            embed_tokens = Qwen4ExpPinnedHostEmbedding(embed_tokens)
++        return embed_tokens
+ 
+     def __init__(
+         self,
+diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
+index 42af14cd..84d8ac14 100644
+--- a/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -18,7 +18,7 @@ from sglang.srt.layers.utils.common import add_prefix
+ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+-from sglang.srt.models.qwen4_exp import Qwen4ExpModel
++from sglang.srt.models.qwen4_exp import Qwen4ExpModel, Qwen4ExpPinnedHostEmbedding
+ from sglang.srt.runtime_context import get_model, get_parallel
+ from sglang.srt.utils import is_npu
+ 
+@@ -159,6 +159,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             input_embeds = self.model.embed_tokens(input_ids)
+         return input_embeds
+ 
++    def set_embed_and_head(self, embed, head):
++        if embed is not None and embed.device.type == "cpu":
++            # The target keeps its token embedding in pinned host memory
++            # (--ple-offload-token-embedding): gather from the same table.
++            self.model.embed_tokens = Qwen4ExpPinnedHostEmbedding(
++                self.model.embed_tokens, host_table=embed
++            )
++            embed = None
++        super().set_embed_and_head(embed, head)
++
+     def _set_hc_logits_hidden_states(
+         self,
+         logits_output,
+diff --git a/python/sglang/srt/runtime_context.py b/python/sglang/srt/runtime_context.py
+index 94d83b72..9d6be034 100644
+--- a/python/sglang/srt/runtime_context.py
++++ b/python/sglang/srt/runtime_context.py
+@@ -1063,6 +1063,10 @@ class RuntimeContext:
+             self.resources.buffers[name] = buf
+         return buf
+ 
++    def pop_buffer(self, name: str) -> Any:
++        """Forget a named persistent buffer; returns it, or None if absent."""
++        return self.resources.buffers.pop(name, None)
++
+     @property
+     def server_args(self) -> ServerArgs:
+         """The process-wide ``ServerArgs`` (context-owned slot)."""
+@@ -1731,6 +1735,10 @@ def get_buffer(name: str, factory: Any) -> Any:
+     return _CONTEXT.get_buffer(name, factory)
+ 
+ 
++def pop_buffer(name: str) -> Any:
++    return _CONTEXT.pop_buffer(name)
++
++
+ _GLOBAL_DWDP_MANAGER: Any = None
+ 
+ 

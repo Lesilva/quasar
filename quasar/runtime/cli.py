@@ -92,6 +92,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     max_mamba_cache_size = args.max_mamba_cache_size
     mamba_max_states_per_path = None
     ple_offload = not args.ple_resident
+    ple_offload_token_embedding = args.ple_offload_token_embedding
+    hicache_size = args.hicache_size
     trust_remote_code = args.trust_remote_code
     spec_algo = args.spec_algo
     dflash_block_size = args.dflash_block_size
@@ -111,27 +113,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if args.ple_resident is None:
             # Qwen4-35B-A3B-NVFP4 + FP8 PLE fits comfortably on 96 GB (~43 GB weights -> ~48 GB KV).
             ple_offload = False
+        if ple_offload_token_embedding is None:
+            ple_offload_token_embedding = False
         if not trust_remote_code:
             trust_remote_code = True
     else:
         if context_length is None:
             context_length = 524288
         if max_total_tokens is None:
-            max_total_tokens = 1750000
+            max_total_tokens = 2000000
         if mem_fraction_static is None:
-            mem_fraction_static = 0.95
+            mem_fraction_static = 0.962
         if max_mamba_cache_size is None:
             max_mamba_cache_size = 64
         if dflash_block_size is None:
             dflash_block_size = 4
         if args.ple_resident is None:
             ple_offload = True
+        if ple_offload_token_embedding is None:
+            # Offload Qwen3.8 BF16 embed_tokens (1.184 GiB) to pinned host memory (+150K-200K NVFP4 KV tokens).
+            ple_offload_token_embedding = True
         if context_length > 262144 and "--json-model-override-args" not in extra:
             extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
     if spec_algo == "dflash":
         if not args.draft_model_path:
             raise SystemExit("ERROR: --spec-algo dflash requires --draft-model-path")
+        draft_kv_dtype = args.draft_kv_cache_dtype or "bf16"
         spec_flags = [
             "--speculative-algorithm",
             "DFLASH",
@@ -144,12 +152,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "--speculative-draft-model-quantization",
             "unquant",
             "--speculative-draft-kv-cache-dtype",
-            "bf16",
+            draft_kv_dtype,
             "--speculative-use-block-verification",
         ]
     elif spec_algo == "none":
         spec_flags = []
     else:
+        draft_kv_dtype = args.draft_kv_cache_dtype
+        if draft_kv_dtype is None:
+            draft_kv_dtype = "inherit" if (args.kv_cache_dtype == "nvfp4" or (hicache_size and hicache_size > 0)) else "fp8_e4m3"
+        draft_kv_flags = (
+            []
+            if draft_kv_dtype == "inherit"
+            else ["--speculative-draft-kv-cache-dtype", draft_kv_dtype]
+        )
         spec_flags = [
             "--speculative-algorithm",
             "NEXTN",
@@ -161,16 +177,27 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "4",
             "--speculative-draft-model-quantization",
             "unquant",
-            "--speculative-draft-kv-cache-dtype",
-            "fp8_e4m3",
+            *draft_kv_flags,
             "--speculative-use-rejection-sampling",
+        ]
+
+    hicache_flags: list[str] = []
+    if hicache_size and hicache_size > 0 and "--enable-hierarchical-cache" not in extra:
+        hicache_flags = [
+            "--enable-hierarchical-cache",
+            "--hicache-size",
+            str(hicache_size),
+            "--hicache-write-policy",
+            "write_through",
         ]
 
     print(
         f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
         f"spec={spec_algo}{f':{dflash_block_size}' if spec_algo == 'dflash' else ''}, "
         f"ctx={context_length}, max_tokens={max_total_tokens}, "
-        f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, ple_offload={ple_offload})"
+        f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, "
+        f"ple_offload={ple_offload}, token_embed_offload={ple_offload_token_embedding}, "
+        f"hicache_gb={hicache_size or 0})"
     )
     cmd = [
         sys.executable,
@@ -228,6 +255,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--linear-attn-prefill-backend",
         "flashinfer",
         *(["--ple-offload-embedding"] if ple_offload else []),
+        *(["--ple-offload-token-embedding"] if ple_offload_token_embedding else []),
+        *hicache_flags,
         *spec_flags,
         "--cuda-graph-bs-decode",
         "1", "2", "3", "4", "5", "6", "8", "12", "16",
@@ -302,6 +331,23 @@ def main(argv: list[str] | None = None) -> int:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Keep PLE embedding resident on GPU (default: off for qwen38-512k, on for qwen4-35b-1m).",
+    )
+    p_serve.add_argument(
+        "--ple-offload-token-embedding",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Offload Qwen4-Exp BF16 embed_tokens (1.184 GiB) to pinned host RAM (default: on for qwen38-512k, off for qwen4-35b).",
+    )
+    p_serve.add_argument(
+        "--hicache-size",
+        type=int,
+        default=None,
+        help="Optional L2 Host-RAM HiCache size in GB for NVFP4 KV cache offload (e.g. 16 or 48).",
+    )
+    p_serve.add_argument(
+        "--draft-kv-cache-dtype",
+        default=None,
+        help="Optional override for speculative draft KV cache dtype (default: fp8_e4m3 for nextn, bf16 for dflash).",
     )
     p_serve.add_argument("--trust-remote-code", action="store_true", default=False)
     p_serve.add_argument(

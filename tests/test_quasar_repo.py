@@ -55,7 +55,9 @@ def test_cli_dry_run():
         text=True,
     )
     assert "--kv-cache-dtype nvfp4" in out_serve and "--context-length 524288" in out_serve, out_serve
-    assert "--ple-offload-embedding" in out_serve and "--json-model-override-args" in out_serve, out_serve
+    assert "--ple-offload-embedding" in out_serve and "--ple-offload-token-embedding" in out_serve and "--json-model-override-args" in out_serve, out_serve
+    assert "--max-total-tokens 2000000" in out_serve and "--mem-fraction-static 0.962" in out_serve, out_serve
+    assert "--speculative-draft-kv-cache-dtype" not in out_serve, out_serve
     out_q4 = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "serve",
@@ -107,10 +109,11 @@ def test_cli_dry_run():
     )
     assert "suite=full" in out_bench and "845000" in out_bench, out_bench
     out_q4_8m = subprocess.check_output(
-        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--dry-run"],
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--hicache-size", "32", "--dry-run"],
         env=env, text=True,
     )
     assert "--max-total-tokens 8000000" in out_q4_8m and "--mem-fraction-static 0.95" in out_q4_8m and "--context-length 1048576" in out_q4_8m, out_q4_8m
+    assert "--enable-hierarchical-cache" in out_q4_8m and "--hicache-size 32" in out_q4_8m and "--ple-offload-token-embedding" not in out_q4_8m, out_q4_8m
     out_sh_8m = subprocess.check_output(
         ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen4-35b-8m", "--model-dir", "/models/q4"],
         text=True,
@@ -158,7 +161,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 14, f"Expected >= 14 upstream patches, got {patches}"
+    assert len(patches) >= 17, f"Expected >= 17 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")

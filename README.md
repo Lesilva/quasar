@@ -19,7 +19,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to an **8M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.12.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.13.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -45,7 +45,7 @@
 | **386K & 414K Cold Prefill + Needle Retrieval** | **12,665 tok/s** (`30.42 s`, **HIT**) / **12,034 tok/s** (`34.39 s`, **HIT**) | **SM120 native `--qsa-indexer-dtype fp8_e4m3`** + QSA NVFP4 KV + 524K YaRN ×2 |
 | **C4 Warm 90K+4K Shared Prefix TTFT** | **1.273 s** (`114.3 tok/s` decode) | `--hybrid-cache-checkpoints-level 3` + Breakable Prefill Graph `[2048]` |
 | **Multimodal VL & Anthropic Multi-Turn Thinking** | **PASS** (`0.098 s` Red PNG / `450` Turn-2 `#52560`) | Upstream SGLang `3f85a4d3` + automated `verify-quasar.py` regression gates |
-| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,402,496 NVFP4 tokens** (`1,281 MiB` min free VRAM, 0 errors) | **Storage-only `QSANVFP4KVCacheMethod`** (+173K free KV tokens, zero dead `dq` buffer) + FP8 QSA Indexer + 97× FP8 HC + `mem=0.950` |
+| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,714,240 NVFP4 tokens** (**+22.2% vs v0.12.0**, `1,897 MiB` min free VRAM post-480K needle, 0 errors) | **`--ple-offload-token-embedding` (`#48252`)** + **full NVFP4 draft KV (`inherit`, `-0.71 GB` draft CUDA graph)** + storage-only `QSANVFP4KVCacheMethod` + FP8 QSA Indexer + `mem=0.962` |
 
 ## Architecture & Repository Layout
 
@@ -74,8 +74,9 @@ quasar/
 ./scripts/serve-pro6000.sh --model qwen4-35b-8m --model-dir /path/to/qwen4-35b-a3b-nvfp4  # 8,000,000 NVFP4 KV tokens!
 ./scripts/serve-pro6000.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
-# Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m`
-docker run --gpus device=0 ... quasar:0.12.0-sm120 serve --profile qwen4-35b-8m --model-path /models/nvfp4
+# Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m` (plus optional `--hicache-size 32` for Host-RAM L2 NVFP4 KV)
+docker run --gpus device=0 ... quasar:0.13.0-sm120 serve --profile qwen38 --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.13.0-sm120 serve --profile qwen4-35b --hicache-size 32 --model-path /models/nvfp4
 
 # 3. Run the built-in zero-dependency benchmark & automated A/B gate against any live Quasar server
 quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --compare baseline.json
@@ -89,7 +90,11 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.12.0 (Current — Quasar Rowwise-FP8 HC Boundary Fusion + SM120 CUDA Sparse GQA Prefill + `tiny_gemm` Router)**:
+- **v0.13.0 (Current — Qwen3.8 1.71M GPU NVFP4 KV Pool + Full NVFP4 Draft KV + QSA/MTP Draft-Extend Opts + Host-RAM NVFP4 HiCache)**:
+  - **Qwen3.8 GPU NVFP4 KV Pool Expanded to `1,714,240` Tokens (`+311,744` / `+22.2%`, `0015` patch `#48252` + `#48258` + NVFP4 draft KV `inherit`)**: Offloads Qwen3.8 BF16 `embed_tokens` (`1.184 GiB`) to pinned host memory (`--ple-offload-token-embedding`, bitwise identical, 0 speed loss), releases unused FlashInfer workspace (`384 MiB`), and inherits `nvfp4` for NEXTN draft KV (halving draft KV pool and slashing draft CUDA graph memory by **`-0.71 GB`** via Quasar SM120 zero-scratch in-place decode). Holds **3.27× full 524K contexts** simultaneously in VRAM with **`1,897 MiB` free VRAM even after 128K + 386K + 480K 3/3 needle HITs** (`480K: 40.35 s, 11,898 tok/s`), `5/5` functional gates (`vl_red_blue_png: R=Red B=Blue`), `T=0` C1 **`292.7 tok/s`** (`wall 0.98 s`), and `0` errors.
+  - **QSA/MTP Selected-Row Draft-Extend & Split Prefill KV-Only (`0016` patch `#55533` + SM120 NVFP4 fixes)**: Runs QSA scoring/attention/MLP on `select_index` rows only during `DRAFT_EXTEND_V2`, fixes 3D reshape in `forward_kv_only()` for NVFP4 draft KV, and wires `rows` slicing into Quasar's in-place NVFP4 QSA decode kernel.
+  - **Host-RAM L2 NVFP4 KV HiCache (`0017` patch `#55481` `MHATokenToKVPoolFP4Host`, `--hicache-size <GB>`)**: Verified live on `Qwen4-35B-A3B` NEXTN + `--hicache-size 32`: mounts **`4,303,488` extra L2 Host-RAM NVFP4 KV tokens** + 93 Mamba states (`173/180` write-through backups `< 5 ms`), **`40,845 MiB`** free VRAM (`+2.56 GiB`), `T=0` C1 **`439.3 tok/s`** / C3 **`1,017.6 tok/s`** (first >1,000 on NEXTN!), `128.6K` decode **`467.8 tok/s`**, `0` errors.
+- **v0.12.0 (Quasar Rowwise-FP8 HC Boundary Fusion + SM120 CUDA Sparse GQA Prefill + `tiny_gemm` Router)**:
   - **Quasar Rowwise-FP8 HC Layer-Boundary Fusion (`hc_mix2_triton.py`, `hc_mix_wide.py`, `0013` patch)**: Fuses deferred `hc_combine` + per-branch RMSNorm + 4-way `inject` dots directly into K0 registers across **both** `Qwen3.8` (`H=2560, R=320`) and `Qwen4-35B` (`H=2048, R=256`) for all `M = 1..64` (zero extra kernel launch, zero atomics, deterministic, `cos=1.000000`, **1.17×–1.21× faster** across all shapes).
   - **SM120 Native CUDA Sparse GQA Prefill + Small-M MoE Router (`0014` patch, `#55377` + `#55496` subset)**: Adds bit-identical (`max_diff=0.000000`) warp-level `mma.m16n8k16` SM120 sparse GQA prefill (**1.51×–1.53× faster** than Triton at `L=2048..4096`) and `tiny_gemm_bf16` PDL router GEMM (`1 ≤ M ≤ 16`). Also hardens `quasar bench` VL gate to test both Red and Blue PNGs (`vl_red_blue_png`).
   - **Verified Live All-Time Records (1× RTX PRO 6000 96 GB, 350 W, 0 errors)**:
