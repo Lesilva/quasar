@@ -1,6 +1,6 @@
 # Quasar Roadmap (`v0.8.0` → `v1.0.0`)
 
-Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (`1× RTX PRO 6000 96 GB`, 350 W) built directly on upstream `sgl-project/sglang` + `FlashInfer`. Every milestone is gated on bit-exact/KL verification, `min_free_vram >= 1,024 MiB`, zero runtime errors, and honest A/B pruning.
+Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (`1× RTX PRO 6000 96 GB`, 350 W) built directly on upstream `sgl-project/sglang` + `FlashInfer`. Every milestone is gated on bit-exact/KL verification, `min_free_vram >= 1,024 MiB`, zero runtime errors, and honest A/B pruning (`quasar bench --compare`).
 
 ## `v0.8.0` — DFlash2 Block-Diffusion Speculative Decoding *(Released)*
 - **Parallel Block Drafting (`DFLASH`)**: First-class `--spec-algo dflash` + `--draft-model-path` support for `RadixArk/Qwen4-35B-A3B-Dflash2` (`block_size=8`, 395M BF16, 1-pass parallel draft) and `incoai/Qwen3.8-Flash-Next-DFlash2` (`block_size=4`).
@@ -16,5 +16,20 @@ Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (
 - **`--profile qwen4-35b-8m`**: Unlocked **8,000,000 NVFP4 KV tokens** on 1× 96 GB for `Qwen4-35B-A3B` (`9,679 MiB` free VRAM even after 845K needle HIT at `19,944 tok/s`, 0 errors).
 - **`quasar bench --compare baseline.json`**: Automated live & offline A/B diff engine enforcing functional/needle gates, `-5%` max single-metric regression, and geometric-mean adoption thresholds in Markdown and JSON.
 
-## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.8–v0.10` stabilize)
-- Prebuilt `ghcr.io/lesilva/quasar` SM120 images, `quasar doctor` / `quasar profile` / `quasar switch` CLI, and next-gen Qwen4 flagship MoE Day-0 profiles.
+## `v0.11.0` — GDN Linear-Attention Verify Wave & DFlash2 Pre-Captured Aux Graphs *(Released)*
+- **SM120 GDN Verify `BV=8` Tiling + CUDA Verify Conv + Tiled ReplaySSM (`0011`, `#55370` + `#55489`)**: Lifted `Qwen3.8-524K` `T=0` C16 to **`1,770.0 tok/s`** (+24.7% vs v0.9.0) & C8 to `1,243.5` (+9.6%), and `Qwen4-35B` NEXTN to **`2,523.9 tok/s`** (`T=0.7` C16 **`2,498.9 tok/s`**).
+- **DFlash2 Startup Pre-Captured Aux Draft-KV Graphs + Grammar Stream Flush (`0012`, `#55462` + `#55540`)**: Pre-captures all 9 decode-bucket aux graphs at startup (`SGLANG_OPT_DFLASH_AUX_GRAPH=1`, 0 errors), pushing `Qwen4-35B` DFlash2 to `T=0` C2 `853.2` / C8 `1,770.9` and `T=0.7` C4 `1,173.5` (+19.8%) / C16 `2,226.0` (+9.3%).
+- **Uncensored `Qwen4-35B-A3B-Heretic-NVFP4` Audit**: Verified drop-in text/tool/Anthropic/DFlash2 compatibility (`accept_len 2.60–3.83`, 0 errors), while `quasar bench` caught broken vision alignment (`RGB -> Blue`) in the community Heretic checkpoint.
+
+## `v0.12.0` — SM120 Rowwise-FP8 HC Boundary Fusion & Sparse Prefill CUDA
+- **Quasar Rowwise-FP8 HC Layer-Boundary Fusion (adapted from `#55378`)**: Fuses `hc_combine` + next-stage `hc_norm` + `down_proj` + `up_proj` with PDL weight prefetch directly over Quasar's half-bandwidth rowwise-FP8 HC weights across all 81–97 boundaries.
+- **SM120 Native CUDA Sparse GQA Prefill (`#55377`)**: Evaluates SM120 CUDA sparse GQA prefill and in-place NVFP4 cached-prefix prefill for 100K–1M TTFT speedups.
+- **Small-M MoE Router `tiny_gemm` & Deferred Finalize Audit (`#55496`)**: Benchmarks small-M BF16 router GEMM and fused shared-expert sigmoid-gate add alongside `qf_moe`/`qf_moe_tc`.
+
+## `v0.13.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & HiCache Host-RAM NVFP4 KV
+- **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55489` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
+- **HiCache Host-RAM NVFP4 KV Tiering (`#55481` `MHATokenToKVPoolFP4Host`)**: Unlocks ~15–20M additional persistent NVFP4 prefix-cache tokens in host RAM (`~70 GiB` idle RAM on `Qwen4-35B-A3B` with GPU-resident PLE).
+- **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single-GPU 96 GB NVFP4 + PLE-offload support for upcoming larger Qwen4 MoE releases.
+
+## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.11–v0.13` stabilize)
+- Prebuilt `ghcr.io/lesilva/quasar` SM120 images, built-in `quasar doctor` / `quasar switch` CLI commands, and comprehensive SM120 tuning & benchmark documentation.

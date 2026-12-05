@@ -19,7 +19,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to an **8M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.10.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.11.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -75,7 +75,7 @@ quasar/
 ./scripts/serve-pro6000.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m`
-docker run --gpus device=0 ... quasar:0.10.0-sm120 serve --profile qwen4-35b-8m --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.11.0-sm120 serve --profile qwen4-35b-8m --model-path /models/nvfp4
 
 # 3. Run the built-in zero-dependency benchmark & automated A/B gate against any live Quasar server
 quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --compare baseline.json
@@ -89,7 +89,13 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.10.0 (Current — 8M NVFP4 KV Profile + Automated `quasar bench --compare` A/B Gate)**:
+- **v0.11.0 (Current — GDN Linear-Attention Verify Wave + DFlash2 Pre-Captured Aux Graphs)**:
+  - **GDN Linear-Attention Verify Wave (`0011` patch, `#55370` + `#55489` + `fb_view` fix)**: Enables SM120 bit-identical `BV=8` GDN verify tiling (`+24%` kernel speedup across all 75% linear-attention layers), CUDA target-verify conv (`gdn_verify_conv.cuh`), ReplaySSM tiled active-row commit, one-pass PLE verify conv, BF16 greedy draft logits, and batch-level `query_start_loc_i64` caching.
+  - **DFlash2 Startup Pre-Captured Aux Graphs + Grammar Stream Flush (`0012` patch, `#55462` + `#55540`)**: Pre-captures all 9 DFlash2 draft-KV append CUDA graphs (`bs [1..16]`) at startup so `SGLANG_OPT_DFLASH_AUX_GRAPH=1` runs safely with zero lazy-capture graph-pool crashes, plus streams resolved speculative tokens at the grammar sampling barrier.
+  - **Verified Live All-Time Records (1× RTX PRO 6000 96 GB, 350 W, 0 errors)**:
+    - **`Qwen3.8-524K` (Production, 1.40M NVFP4 KV)**: `T=0` **C1 `319.8` (+5.6%) / C4 `810.0` (+9.3%) / C8 `1,243.5` (+9.6%) / C16 `1,770.0 tok/s` (+24.7% vs v0.9.0, first >1,700!)**, `T=0.7` **C3 `654.5` / C16 `1,575.5`**, **110K cold prefill `12,665 tok/s` (+18.1%)**, 128K & 386K needle **2/2 HIT**, `2,315 MiB` idle / `1,463 MiB` post-386K free VRAM, 5/5 `quasar bench` PASS.
+    - **`Qwen4-35B-A3B` (NEXTN + DFlash2, 4M NVFP4 KV, 1M ctx)**: NEXTN `T=0` **C3 `939.9` / C12 `2,207.3` (+9.3%) / C16 `2,523.9 tok/s` (first >2,500!)**, `T=0.7` **C4 `1,113.9` (+14.0%) / C16 `2,498.9 tok/s` (+9.7%)**; DFlash2 (`AUX_GRAPH=1`, 0 errors) **`quasar bench` C1 `463.3`**, `T=0` **C2 `853.2` / C3 `901.8` (+15.3%) / C8 `1,770.9`**, `T=0.7` **C4 `1,173.5` (+19.8%) / C8 `1,678.8` (+9.8%) / C16 `2,226.0` (+9.3%)**, 115K cold prefill `24,436 tok/s` (dec `424.2` +26.1%).
+- **v0.10.0 (8M NVFP4 KV Profile + Automated `quasar bench --compare` A/B Gate)**:
   - **`--profile qwen4-35b-8m` (8,000,000 NVFP4 KV Tokens on 1× 96 GB)**: Unlocks an **8M-token NVFP4 KV cache** (`7.6×` concurrent 1M contexts, `mem=0.95`, GPU-resident FP8 PLE) for `Qwen4-35B-A3B` via `quasar serve`, `scripts/serve-pro6000.sh`, and `switch-quasar.sh`. Live verified on 1× RTX PRO 6000 96 GB (350 W, 0 errors): **`8,000,000` KV tokens allocated with `11,373 MiB` idle / `9,679 MiB` post-845K-needle free VRAM**, 5/5 `quasar bench` PASS, **128K needle HIT (`19,244 tok/s`) & 845K needle HIT (`42.37 s`, `19,944 tok/s`)**, `T=0.7` C16 `2,194.3 tok/s`.
   - **Automated A/B Regression Gate (`quasar bench --compare <baseline.json>`)**: Supports both live (`--url ... --compare`) and offline (`--compare base.json --candidate cur.json`) diffing with functional/needle regression checks, configurable `--max-regression-pct` (default `5.0%`), `--min-gain-pct` (default `0.0%`, `3.0%` for feature adoption), Markdown diff tables, and deterministic exit codes.
   - **Production `Qwen3.8-524K` Verified Live**: `1,402,496` NVFP4 KV tokens, `2,313 MiB` idle / `1,463 MiB` post-386K free VRAM, 5/5 functional PASS, 128K & 386K needle HIT (`14,754 tok/s`), `A/B Gate Verdict: PASS`, `healthy`, `0` errors. Upstream audit confirmed `sglang@3f85a4d3` + `FlashInfer 0.7.6.post1` remains the latest stable pairing (`0.7.7rc1` pre-release).

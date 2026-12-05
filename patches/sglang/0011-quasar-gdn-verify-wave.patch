@@ -1,0 +1,1773 @@
+diff --git a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+new file mode 100644
+index 00000000..61bdb73f
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+@@ -0,0 +1,191 @@
++// GDN target verify: width-4 causal conv + SiLU over each request's kS (4 or 8) draft tokens,
++// deduplicated conv window and all-accepted state (bit-identical to Triton).
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++
++namespace sglang {
++
++namespace gdn_verify_conv {
++
++constexpr int kThreads = 128;
++
++struct Params {
++  const uint32_t* x;      // bf16 pairs [rows * kS, dim / 2], row stride s_x pairs
++  const uint32_t* w;      // bf16 pairs [dim, 4] as [dim / 2, 4]
++  uint32_t* state;        // bf16 pairs [slots, dim, 3] as [slots, 3 dim / 2]
++  uint32_t* win;          // bf16 pairs [window rows, dim, kS + 2]
++  uint32_t* out;          // bf16 pairs [rows * kS, dim / 2]
++  const void* state_idx;  // [rows]
++  const void* win_idx;    // [rows]
++  int64_t s_x, s_out, s_state, s_win;
++  int32_t pairs, pad_slot;
++  bool si64, wi64;
++};
++
++SGL_DEVICE int64_t load_index(const void* p, const int64_t i, const bool is64) {
++  return is64 ? static_cast<const int64_t*>(p)[i] : static_cast<int64_t>(static_cast<const int32_t*>(p)[i]);
++}
++
++SGL_DEVICE float lo(const uint32_t v) {
++  return __uint_as_float(v << 16);
++}
++
++SGL_DEVICE float hi(const uint32_t v) {
++  return __uint_as_float(v & 0xffff0000u);
++}
++
++SGL_DEVICE uint32_t to_bf(const float x) {
++  return __bfloat16_as_ushort(__float2bfloat16_rn(x));
++}
++
++SGL_DEVICE uint32_t pack(const uint32_t a, const uint32_t b) {
++  return a | (b << 16);
++}
++
++SGL_DEVICE float tap(const float x, const float w) {
++  return lo(to_bf(x * w));
++}
++
++SGL_DEVICE uint32_t silu(const float acc) {
++  return to_bf(__fdividef(acc, 1.f + __expf(-acc)));
++}
++
++template <bool kUsePDL, int kS>
++__global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ Params p) {
++  static_assert(kS == 4 || kS == 8, "kS must be 4 or 8");
++  const int c = blockIdx.x * kThreads + threadIdx.x;
++  const int64_t n = blockIdx.y;
++  if (c >= p.pairs) return;
++  uint32_t w[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i)
++    w[i] = p.w[4 * c + i];
++  device::PDLWaitPrimary<kUsePDL>();
++  device::PDLTriggerSecondary<kUsePDL>();
++  const int64_t slot = load_index(p.state_idx, n, p.si64);
++  if (slot == p.pad_slot) return;
++  const int64_t wrow = load_index(p.win_idx, n, p.wi64);
++  uint32_t* const st = p.state + slot * p.s_state + 3 * c;
++  uint32_t s[3], x[kS];
++#pragma unroll
++  for (int i = 0; i < 3; ++i)
++    s[i] = st[i];
++#pragma unroll
++  for (int t = 0; t < kS; ++t)
++    x[t] = p.x[(n * kS + t) * p.s_x + c];
++  float col[2][3 + kS];
++  col[0][0] = lo(s[0]);
++  col[0][1] = hi(s[0]);
++  col[0][2] = lo(s[1]);
++  col[1][0] = hi(s[1]);
++  col[1][1] = lo(s[2]);
++  col[1][2] = hi(s[2]);
++#pragma unroll
++  for (int t = 0; t < kS; ++t) {
++    col[0][3 + t] = lo(x[t]);
++    col[1][3 + t] = hi(x[t]);
++  }
++  const float wc[2][4] = {{lo(w[0]), hi(w[0]), lo(w[1]), hi(w[1])}, {lo(w[2]), hi(w[2]), lo(w[3]), hi(w[3])}};
++  uint32_t o[2][kS];
++#pragma unroll
++  for (int e = 0; e < 2; ++e) {
++#pragma unroll
++    for (int t = 0; t < kS; ++t) {
++      float acc = 0.f + tap(col[e][t], wc[e][0]);
++      acc += tap(col[e][t + 1], wc[e][1]);
++      acc += tap(col[e][t + 2], wc[e][2]);
++      acc += tap(col[e][t + 3], wc[e][3]);
++      o[e][t] = silu(acc);
++    }
++  }
++#pragma unroll
++  for (int t = 0; t < kS; ++t)
++    p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
++  constexpr int kWinPairs = (kS + 2) / 2;
++  uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
++  wdst[0] = (s[0] >> 16) | (s[1] << 16);
++#pragma unroll
++  for (int i = 0; i < kS / 2; ++i)
++    wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
++  wdst[kWinPairs] = s[2];
++#pragma unroll
++  for (int i = 0; i < kS / 2; ++i)
++    wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
++  st[0] = (x[kS - 3] & 0xffffu) | (x[kS - 2] << 16);
++  st[1] = (x[kS - 1] & 0xffffu) | (x[kS - 3] & 0xffff0000u);
++  st[2] = (x[kS - 2] >> 16) | (x[kS - 1] & 0xffff0000u);
++}
++
++}  // namespace gdn_verify_conv
++
++template <bool kUsePDL, int kS>
++struct GdnVerifyConv {
++  static void
++  run(const tvm::ffi::TensorView x,
++      const tvm::ffi::TensorView weight,
++      const tvm::ffi::TensorView state,
++      const tvm::ffi::TensorView window,
++      const tvm::ffi::TensorView out,
++      const tvm::ffi::TensorView state_idx,
++      const tvm::ffi::TensorView win_idx,
++      int64_t pad_slot) {
++    using namespace host;
++    using namespace gdn_verify_conv;
++    auto T_ = SymbolicSize{"tokens"};
++    auto C_ = SymbolicSize{"dim"};
++    auto B_ = SymbolicSize{"rows"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    TensorMatcher({T_, C_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(x);
++    TensorMatcher({T_, C_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(out);
++    TensorMatcher({C_, 4}).with_dtype<bf16_t>().with_device(device).with_strides({4, 1}).verify(weight);
++    TensorMatcher({-1, C_, 3}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 3, 1}).verify(state);
++    TensorMatcher({-1, C_, kS + 2})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .with_strides({-1, kS + 2, 1})
++        .verify(window);
++    TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(state_idx);
++    TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(win_idx);
++    const int64_t rows = B_.unwrap();
++    const int64_t dim = C_.unwrap();
++    RuntimeCheck(T_.unwrap() == rows * kS, "the conv takes kS draft tokens per request");
++    RuntimeCheck(dim % 2 == 0, "dim must be even");
++    const auto aligned = [](const tvm::ffi::TensorView t) {
++      return reinterpret_cast<uintptr_t>(t.data_ptr()) % 4 == 0 && t.stride(0) % 2 == 0;
++    };
++    RuntimeCheck(
++        aligned(x) && aligned(out) && aligned(state) && aligned(window) && aligned(weight),
++        "conv operands must be 4-byte aligned per row");
++    if (rows == 0) return;
++    const auto params = Params{
++        .x = static_cast<const uint32_t*>(x.data_ptr()),
++        .w = static_cast<const uint32_t*>(weight.data_ptr()),
++        .state = static_cast<uint32_t*>(state.data_ptr()),
++        .win = static_cast<uint32_t*>(window.data_ptr()),
++        .out = static_cast<uint32_t*>(out.data_ptr()),
++        .state_idx = state_idx.data_ptr(),
++        .win_idx = win_idx.data_ptr(),
++        .s_x = x.stride(0) / 2,
++        .s_out = out.stride(0) / 2,
++        .s_state = state.stride(0) / 2,
++        .s_win = window.stride(0) / 2,
++        .pairs = static_cast<int32_t>(dim / 2),
++        .pad_slot = static_cast<int32_t>(pad_slot),
++        .si64 = state_idx.dtype().bits == 64,
++        .wi64 = win_idx.dtype().bits == 64,
++    };
++    const dim3 grid(static_cast<uint32_t>((dim / 2 + kThreads - 1) / kThreads), static_cast<uint32_t>(rows));
++    LaunchKernel(grid, kThreads, device.unwrap()).enable_pdl(kUsePDL)(conv_kernel<kUsePDL, kS>, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
+index ed0f1a96..3eda0e27 100644
+--- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
++++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
+@@ -23,6 +23,7 @@ _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
+ _is_sm90 = is_sm90_supported()
+ _is_sm103 = is_cuda() and get_device_sm() == 103
+ _is_sm107 = is_cuda() and get_device_sm() == 107
++_is_sm120 = is_cuda() and get_device_sm() == 120
+ 
+ 
+ def _select_recurrent_launch_config(
+@@ -99,6 +100,17 @@ def _select_recurrent_launch_config(
+         # with narrow tiles but not bit-identical to BV=32. Only the dense
+         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
+         return 4, 1
++    if (
++        _is_sm120
++        and target_verify
++        and not is_kda
++        and 0 < n <= 16
++        and k == 128
++        and v == 128
++    ):
++        # RTX PRO 6000, 32 value heads, 4..8-token verify: BV=8 is 24% faster than
++        # BV=32 and bit-identical to it; BV=4 is faster still but not bit-identical.
++        return 8, 1
+     if (
+         _is_sm103
+         and is_kda
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+index e1d6e9cc..b2505277 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+@@ -39,15 +39,49 @@ mask, so this kernel is valid only for linear draft chains
+ 
+ from __future__ import annotations
+ 
++import math
++
+ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.numerics import mul_rn_f32
+ from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
++from sglang.srt.environ import envs
+ from sglang.srt.utils import is_gfx95_supported
++from sglang.srt.utils.device import is_sm100_supported
+ 
+ _IS_GFX95 = is_gfx95_supported()
+ 
++_TILED_COMMIT_BV = 32
++_TILED_COMMIT_HEADS_PER_PROGRAM = 4
++_TILED_COMMIT_STAGES = 2
++_TILED_COMMIT_WARPS = 1
++_TILED_COMMIT_ROWS_BV = 32
++_TILED_COMMIT_ROWS_HEADS_PER_PROGRAM = 24
++_TILED_COMMIT_ROWS_WARPS = 1
++
++
++def _use_tiled_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K) -> bool:
++    return (
++        (
++            envs.SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT.get()
++            or envs.SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS.get()
++        )
++        and is_sm100_supported()
++        # FP32 state keeps the stock commit (the tiled fold differs there by an ULP).
++        and checkpoint_state.dtype in (torch.bfloat16, torch.float16)
++        and d_cache.is_cuda
++        and torch.version.hip is None
++        and d_cache.dtype in (torch.bfloat16, torch.float16)
++        and k_cache.dtype == d_cache.dtype
++        and K >= 16
++        and K == triton.next_power_of_2(K)
++        and V % _TILED_COMMIT_BV == 0
++        and HV % H == 0
++        and HV % _TILED_COMMIT_HEADS_PER_PROGRAM == 0
++    )
++
+ 
+ @triton.jit
+ def gdn_replayssm_spec_circular_kernel(
+@@ -812,6 +846,497 @@ def gdn_replayssm_compact_commit_kernel(
+             )
+ 
+ 
++@triton.jit
++def _compact_commit_tile(
++    old_state,  # [BV, K] checkpoint tile (h0 dtype)
++    dst,  # [BV, K] destination pointers
++    gates,  # [MAX_CACHE_LEN] fp32 ring gates in logical order
++    o_t,
++    n_active,
++    phys,
++    k_base,
++    k_residual_base,
++    d_base,
++    d_residual_base,
++    o_k,
++    o_v,
++    mask_v,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    SEPARATE_MUL: tl.constexpr,
++):
++    """Fold the first ``n_active`` ring records into one checkpoint tile (stock commit math)."""
++    ring = o_t < n_active
++    keys = tl.load(
++        k_base + phys[:, None] * K + o_k[None, :], mask=ring[:, None], other=0.0
++    )
++    if HAS_RESIDUAL:
++        key_residual = tl.load(
++            k_residual_base + phys[:, None] * K + o_k[None, :],
++            mask=ring[:, None],
++            other=0.0,
++        )
++    upd_mask = ring[:, None] & mask_v[None, :]
++    updates = tl.load(
++        d_base + phys[:, None] * V + o_v[None, :], mask=upd_mask, other=0.0
++    ).to(tl.float32)
++    if HAS_RESIDUAL:
++        updates += tl.load(
++            d_residual_base + phys[:, None] * V + o_v[None, :],
++            mask=upd_mask,
++            other=0.0,
++        ).to(tl.float32)
++    active_g = tl.where(ring, gates, 0.0)
++    active_prefix = tl.cumsum(active_g, axis=0)
++    active_total = tl.sum(active_g, axis=0)
++    active_decay = tl.where(ring, tl.exp(active_total - active_prefix), 0.0)
++    active_updates = updates * active_decay[:, None]
++    active_hi = active_updates.to(keys.dtype)
++    active_lo = (active_updates - active_hi.to(tl.float32)).to(keys.dtype)
++    # [BV, K] = D^T K: same products and k16 accumulation order in row layout.
++    active_delta = tl.dot(tl.trans(active_hi), keys)
++    active_delta += tl.dot(tl.trans(active_lo), keys)
++    if HAS_RESIDUAL:
++        active_delta += tl.dot(tl.trans(active_hi), key_residual)
++        active_delta += tl.dot(tl.trans(active_lo), key_residual)
++    # HAS_TRACK rounds the product separately; no-track contracts the FMA.
++    if SEPARATE_MUL:
++        combined = (
++            mul_rn_f32(
++                old_state.to(tl.float32),
++                tl.zeros_like(active_delta) + tl.exp(active_total),
++            )
++            + active_delta
++        )
++    else:
++        combined = tl.fma(old_state.to(tl.float32), tl.exp(active_total), active_delta)
++    tl.store(dst, combined.to(dst.dtype.element_ty), mask=mask_v[:, None])
++
++
++@triton.jit
++def _compact_commit_tiled_item(
++    i_v,
++    i_n,
++    i_g,
++    h0,
++    d_cache,
++    k_cache,
++    g_cache,
++    d_residual_cache,
++    k_residual_cache,
++    ssm_state_indices,
++    replay_indices,
++    write_pos,
++    cache_base,
++    is_flush_flags,
++    accept_lens,
++    mamba_track_indices,
++    mamba_steps_to_track,
++    stride_state_slot: tl.constexpr,
++    stride_d_slot: tl.constexpr,
++    stride_k_slot: tl.constexpr,
++    stride_g_slot: tl.constexpr,
++    stride_d_residual_slot: tl.constexpr,
++    stride_k_residual_slot: tl.constexpr,
++    stride_state_layer: tl.constexpr,
++    stride_d_layer: tl.constexpr,
++    stride_k_layer: tl.constexpr,
++    stride_g_layer: tl.constexpr,
++    stride_d_residual_layer: tl.constexpr,
++    stride_k_residual_layer: tl.constexpr,
++    stride_indices: tl.constexpr,
++    stride_replay_indices: tl.constexpr,
++    stride_accept: tl.constexpr,
++    stride_track: tl.constexpr,
++    stride_steps: tl.constexpr,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BV: tl.constexpr,
++    HEADS_PER_PROGRAM: tl.constexpr,
++    NUM_STAGES: tl.constexpr,
++    MAX_CACHE_LEN: tl.constexpr,
++    NULL_BLOCK_ID: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    FOLD: tl.constexpr = True,
++    # Element strides between the replay rows of each cursor, as in the stock kernel.
++    STRIDE_WP: tl.constexpr = 1,
++    STRIDE_CB: tl.constexpr = 1,
++    STRIDE_FL: tl.constexpr = 1,
++):
++    """One (V tile, request, layer x HEADS_PER_PROGRAM heads) item of the tiled commit."""
++    i_layer = (i_g // (HV // HEADS_PER_PROGRAM)).to(tl.int64)
++    hv0 = (i_g % (HV // HEADS_PER_PROGRAM)) * HEADS_PER_PROGRAM
++
++    state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
++    replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
++    valid = state_idx > NULL_BLOCK_ID
++    n_history = tl.load(write_pos + replay_idx * STRIDE_WP, mask=valid, other=0).to(
++        tl.int32
++    )
++    flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL, mask=valid, other=0)
++    fold_active = valid & (flush != 0) & FOLD
++    if HAS_TRACK:
++        track_idx = tl.load(
++            mamba_track_indices + i_n * stride_track, mask=valid, other=NULL_BLOCK_ID
++        ).to(tl.int64)
++        track_step = tl.load(
++            mamba_steps_to_track + i_n * stride_steps, mask=valid, other=-1
++        ).to(tl.int32)
++        has_track = valid & (track_idx > NULL_BLOCK_ID) & (track_step >= 0)
++        n_accepted = tl.load(accept_lens + i_n * stride_accept, mask=valid, other=0).to(
++            tl.int32
++        )
++        track_len = n_history - n_accepted + track_step + 1
++        active = fold_active | has_track
++    else:
++        track_idx = NULL_BLOCK_ID
++        has_track = False
++        track_len = 0
++        active = fold_active
++    if active:
++        h0 += i_layer * stride_state_layer
++        state_base = h0 + state_idx * stride_state_slot
++        d_cache += i_layer * stride_d_layer + replay_idx * stride_d_slot
++        k_cache += i_layer * stride_k_layer + replay_idx * stride_k_slot
++        g_cache += i_layer * stride_g_layer + replay_idx * stride_g_slot
++        d_residual_cache += (
++            i_layer * stride_d_residual_layer + replay_idx * stride_d_residual_slot
++        )
++        k_residual_cache += (
++            i_layer * stride_k_residual_layer + replay_idx * stride_k_residual_slot
++        )
++        base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
++        o_t = tl.arange(0, MAX_CACHE_LEN)
++        phys = (base + o_t) & (MAX_CACHE_LEN - 1)
++        o_k = tl.arange(0, K)
++        o_v = i_v * BV + tl.arange(0, BV)
++        mask_v = o_v < V
++        tile = o_v[:, None] * K + o_k[None, :]
++
++        if HAS_TRACK:
++            if has_track:
++                track_base = h0 + track_idx * stride_state_slot
++                for j in range(HEADS_PER_PROGRAM):
++                    i_hv = hv0 + j
++                    i_h = i_hv // (HV // H)
++                    gates = tl.load(g_cache + i_hv * MAX_CACHE_LEN + phys).to(
++                        tl.float32
++                    )
++                    old_state = tl.load(
++                        state_base + i_hv * V * K + tile,
++                        mask=mask_v[:, None],
++                        other=0.0,
++                    )
++                    _compact_commit_tile(
++                        old_state,
++                        track_base + i_hv * V * K + tile,
++                        gates,
++                        o_t,
++                        track_len,
++                        phys,
++                        k_cache + i_h * MAX_CACHE_LEN * K,
++                        k_residual_cache + i_h * MAX_CACHE_LEN * K,
++                        d_cache + i_hv * MAX_CACHE_LEN * V,
++                        d_residual_cache + i_hv * MAX_CACHE_LEN * V,
++                        o_k,
++                        o_v,
++                        mask_v,
++                        K,
++                        V,
++                        HAS_RESIDUAL,
++                        True,
++                    )
++        if fold_active:
++            # Software-pipelined over heads: load next head while folding this one.
++            for j in tl.range(0, HEADS_PER_PROGRAM, num_stages=NUM_STAGES):
++                i_hv = hv0 + j
++                i_h = i_hv // (HV // H)
++                gates = tl.load(g_cache + i_hv * MAX_CACHE_LEN + phys).to(tl.float32)
++                old_state = tl.load(
++                    state_base + i_hv * V * K + tile, mask=mask_v[:, None], other=0.0
++                )
++                _compact_commit_tile(
++                    old_state,
++                    state_base + i_hv * V * K + tile,
++                    gates,
++                    o_t,
++                    n_history,
++                    phys,
++                    k_cache + i_h * MAX_CACHE_LEN * K,
++                    k_residual_cache + i_h * MAX_CACHE_LEN * K,
++                    d_cache + i_hv * MAX_CACHE_LEN * V,
++                    d_residual_cache + i_hv * MAX_CACHE_LEN * V,
++                    o_k,
++                    o_v,
++                    mask_v,
++                    K,
++                    V,
++                    HAS_RESIDUAL,
++                    HAS_TRACK,
++                )
++
++
++@triton.jit
++def gdn_replayssm_compact_commit_tiled_kernel(
++    h0,
++    d_cache,
++    k_cache,
++    g_cache,
++    d_residual_cache,
++    k_residual_cache,
++    ssm_state_indices,
++    replay_indices,
++    write_pos,
++    cache_base,
++    is_flush_flags,
++    accept_lens,
++    mamba_track_indices,
++    mamba_steps_to_track,
++    stride_state_slot: tl.constexpr,
++    stride_d_slot: tl.constexpr,
++    stride_k_slot: tl.constexpr,
++    stride_g_slot: tl.constexpr,
++    stride_d_residual_slot: tl.constexpr,
++    stride_k_residual_slot: tl.constexpr,
++    stride_state_layer: tl.constexpr,
++    stride_d_layer: tl.constexpr,
++    stride_k_layer: tl.constexpr,
++    stride_g_layer: tl.constexpr,
++    stride_d_residual_layer: tl.constexpr,
++    stride_k_residual_layer: tl.constexpr,
++    stride_indices: tl.constexpr,
++    stride_replay_indices: tl.constexpr,
++    stride_accept: tl.constexpr,
++    stride_track: tl.constexpr,
++    stride_steps: tl.constexpr,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BV: tl.constexpr,
++    HEADS_PER_PROGRAM: tl.constexpr,
++    NUM_STAGES: tl.constexpr,
++    MAX_CACHE_LEN: tl.constexpr,
++    NULL_BLOCK_ID: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    FOLD: tl.constexpr = True,
++    # Element strides between the replay rows of each cursor, as in the stock kernel.
++    STRIDE_WP: tl.constexpr = 1,
++    STRIDE_CB: tl.constexpr = 1,
++    STRIDE_FL: tl.constexpr = 1,
++):
++    """Bit-identical ``gdn_replayssm_compact_commit_kernel`` over (V tile, req, head group)."""
++    _compact_commit_tiled_item(
++        tl.program_id(0),
++        tl.program_id(1),
++        tl.program_id(2),
++        h0,
++        d_cache,
++        k_cache,
++        g_cache,
++        d_residual_cache,
++        k_residual_cache,
++        ssm_state_indices,
++        replay_indices,
++        write_pos,
++        cache_base,
++        is_flush_flags,
++        accept_lens,
++        mamba_track_indices,
++        mamba_steps_to_track,
++        stride_state_slot,
++        stride_d_slot,
++        stride_k_slot,
++        stride_g_slot,
++        stride_d_residual_slot,
++        stride_k_residual_slot,
++        stride_state_layer,
++        stride_d_layer,
++        stride_k_layer,
++        stride_g_layer,
++        stride_d_residual_layer,
++        stride_k_residual_layer,
++        stride_indices,
++        stride_replay_indices,
++        stride_accept,
++        stride_track,
++        stride_steps,
++        H,
++        HV,
++        K,
++        V,
++        BV,
++        HEADS_PER_PROGRAM,
++        NUM_STAGES,
++        MAX_CACHE_LEN,
++        NULL_BLOCK_ID,
++        HAS_TRACK,
++        HAS_RESIDUAL,
++        FOLD,
++        STRIDE_WP,
++        STRIDE_CB,
++        STRIDE_FL,
++    )
++
++
++@triton.jit
++def gdn_replayssm_compact_commit_rows_kernel(
++    h0,
++    d_cache,
++    k_cache,
++    g_cache,
++    d_residual_cache,
++    k_residual_cache,
++    ssm_state_indices,
++    replay_indices,
++    write_pos,
++    cache_base,
++    is_flush_flags,
++    accept_lens,
++    mamba_track_indices,
++    mamba_steps_to_track,
++    stride_state_slot: tl.constexpr,
++    stride_d_slot: tl.constexpr,
++    stride_k_slot: tl.constexpr,
++    stride_g_slot: tl.constexpr,
++    stride_d_residual_slot: tl.constexpr,
++    stride_k_residual_slot: tl.constexpr,
++    stride_state_layer: tl.constexpr,
++    stride_d_layer: tl.constexpr,
++    stride_k_layer: tl.constexpr,
++    stride_g_layer: tl.constexpr,
++    stride_d_residual_layer: tl.constexpr,
++    stride_k_residual_layer: tl.constexpr,
++    stride_indices: tl.constexpr,
++    stride_replay_indices: tl.constexpr,
++    stride_accept: tl.constexpr,
++    stride_track: tl.constexpr,
++    stride_steps: tl.constexpr,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BV: tl.constexpr,
++    HEADS_PER_PROGRAM: tl.constexpr,
++    NUM_STAGES: tl.constexpr,
++    MAX_CACHE_LEN: tl.constexpr,
++    NULL_BLOCK_ID: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    FOLD: tl.constexpr = True,
++    # Element strides between the replay rows of each cursor, as in the stock kernel.
++    STRIDE_WP: tl.constexpr = 1,
++    STRIDE_CB: tl.constexpr = 1,
++    STRIDE_FL: tl.constexpr = 1,
++    fold_rows=None,
++):
++    """Tiled commit over the active rows listed in ``fold_rows`` ([count, rows...])."""
++    i_r = tl.program_id(1)
++    if i_r < tl.load(fold_rows):
++        i_n = tl.load(fold_rows + 1 + i_r)
++        _compact_commit_tiled_item(
++            tl.program_id(0),
++            i_n,
++            tl.program_id(2),
++            h0,
++            d_cache,
++            k_cache,
++            g_cache,
++            d_residual_cache,
++            k_residual_cache,
++            ssm_state_indices,
++            replay_indices,
++            write_pos,
++            cache_base,
++            is_flush_flags,
++            accept_lens,
++            mamba_track_indices,
++            mamba_steps_to_track,
++            stride_state_slot,
++            stride_d_slot,
++            stride_k_slot,
++            stride_g_slot,
++            stride_d_residual_slot,
++            stride_k_residual_slot,
++            stride_state_layer,
++            stride_d_layer,
++            stride_k_layer,
++            stride_g_layer,
++            stride_d_residual_layer,
++            stride_k_residual_layer,
++            stride_indices,
++            stride_replay_indices,
++            stride_accept,
++            stride_track,
++            stride_steps,
++            H,
++            HV,
++            K,
++            V,
++            BV,
++            HEADS_PER_PROGRAM,
++            NUM_STAGES,
++            MAX_CACHE_LEN,
++            NULL_BLOCK_ID,
++            HAS_TRACK,
++            HAS_RESIDUAL,
++            FOLD,
++            STRIDE_WP,
++            STRIDE_CB,
++            STRIDE_FL,
++        )
++
++
++@triton.jit
++def _gdn_replayssm_commit_rows_kernel(
++    ssm_state_indices,
++    replay_indices,
++    is_flush_flags,
++    mamba_track_indices,
++    mamba_steps_to_track,
++    fold_rows,
++    n_rows,
++    stride_indices: tl.constexpr,
++    stride_replay_indices: tl.constexpr,
++    stride_track: tl.constexpr,
++    stride_steps: tl.constexpr,
++    BLOCK: tl.constexpr,
++    NULL_BLOCK_ID: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
++    FOLD: tl.constexpr,
++    STRIDE_FL: tl.constexpr = 1,
++):
++    """fold_rows = [count, the request rows the tiled commit folds or tracks...]."""
++    offs = tl.arange(0, BLOCK)
++    row_mask = offs < n_rows
++    state_idx = tl.load(
++        ssm_state_indices + offs * stride_indices, mask=row_mask, other=NULL_BLOCK_ID
++    ).to(tl.int64)
++    valid = row_mask & (state_idx > NULL_BLOCK_ID)
++    replay_idx = tl.load(
++        replay_indices + offs * stride_replay_indices, mask=valid, other=0
++    ).to(tl.int64)
++    flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL, mask=valid, other=0)
++    active = valid & (flush != 0) & FOLD
++    if HAS_TRACK:
++        track_idx = tl.load(
++            mamba_track_indices + offs * stride_track, mask=valid, other=NULL_BLOCK_ID
++        ).to(tl.int64)
++        track_step = tl.load(
++            mamba_steps_to_track + offs * stride_steps, mask=valid, other=-1
++        ).to(tl.int32)
++        active = active | (valid & (track_idx > NULL_BLOCK_ID) & (track_step >= 0))
++    flag = active.to(tl.int32)
++    slot = tl.cumsum(flag, axis=0) - flag
++    tl.store(fold_rows + 1 + slot, offs, mask=active)
++    tl.store(fold_rows, tl.sum(flag, axis=0))
++
++
+ @triton.jit
+ def _finish_gdn_replayssm_circular_fold_kernel(
+     write_pos,
+@@ -1389,6 +1914,7 @@ def commit_gdn_replayssm_circular(
+     k_residual_buf = k_residual_cache if has_residual else k_cache
+     BV = min(triton.next_power_of_2(V), 64)
+     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
++    tiled = _use_tiled_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K)
+     if has_track:
+         track_indices = mamba_track_indices
+         track_steps = mamba_steps_to_track
+@@ -1399,8 +1925,48 @@ def commit_gdn_replayssm_circular(
+         track_steps = accept_lens
+         stride_track = 0
+         stride_steps = 0
+-    grid = (triton.cdiv(V, BV), B, HV * num_layers)
+-    gdn_replayssm_compact_commit_kernel[grid](
++    if tiled:
++        grid = (
++            V // _TILED_COMMIT_BV,
++            B,
++            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
++        )
++        kernel = gdn_replayssm_compact_commit_tiled_kernel
++        extra = dict(
++            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
++            NUM_STAGES=_TILED_COMMIT_STAGES,
++        )
++    else:
++        grid = (triton.cdiv(V, BV), B, HV * num_layers)
++        kernel = gdn_replayssm_compact_commit_kernel
++        extra = {}
++    rows_kwargs = {}
++    if tiled and envs.SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS.get():
++        fold_rows = torch.empty(B + 1, dtype=torch.int32, device=d_cache.device)
++        _gdn_replayssm_commit_rows_kernel[(1,)](
++            state_batch_indices,
++            replay_indices,
++            is_flush,
++            track_indices,
++            track_steps,
++            fold_rows,
++            B,
++            stride_indices=state_batch_indices.stride(0),
++            stride_replay_indices=replay_indices.stride(0),
++            stride_track=stride_track,
++            stride_steps=stride_steps,
++            BLOCK=triton.next_power_of_2(max(1, B)),
++            NULL_BLOCK_ID=null_block_id,
++            HAS_TRACK=has_track,
++            FOLD=True,
++            STRIDE_FL=is_flush.stride(0),
++        )
++        kernel = gdn_replayssm_compact_commit_rows_kernel
++        heads = math.gcd(HV, _TILED_COMMIT_ROWS_HEADS_PER_PROGRAM)
++        extra = dict(HEADS_PER_PROGRAM=heads, NUM_STAGES=_TILED_COMMIT_STAGES)
++        rows_kwargs = dict(fold_rows=fold_rows)
++        grid = (V // _TILED_COMMIT_ROWS_BV, B, HV * num_layers // heads)
++    kernel[grid](
+         checkpoint_state,
+         d_cache,
+         k_cache,
+@@ -1436,16 +2002,26 @@ def commit_gdn_replayssm_circular(
+         HV=HV,
+         K=K,
+         V=V,
+-        BV=BV,
++        BV=(
++            (_TILED_COMMIT_ROWS_BV if rows_kwargs else _TILED_COMMIT_BV)
++            if tiled
++            else BV
++        ),
+         MAX_CACHE_LEN=max_cache_len,
+         NULL_BLOCK_ID=null_block_id,
+         HAS_TRACK=has_track,
+         HAS_RESIDUAL=has_residual,
+-        num_warps=4,
+-        num_stages=2,
++        num_warps=(
++            (_TILED_COMMIT_ROWS_WARPS if rows_kwargs else _TILED_COMMIT_WARPS)
++            if tiled
++            else 4
++        ),
++        num_stages=1 if tiled else 2,
+         STRIDE_WP=write_pos.stride(0),
+         STRIDE_CB=cache_base.stride(0),
+         STRIDE_FL=is_flush.stride(0),
++        **extra,
++        **rows_kwargs,
+     )
+     block = triton.next_power_of_2(max(1, B))
+     _finish_gdn_replayssm_circular_fold_kernel[(1,)](
+diff --git a/python/sglang/kernels/ops/mamba/__init__.py b/python/sglang/kernels/ops/mamba/__init__.py
+index 688a55a8..20b3ec4a 100644
+--- a/python/sglang/kernels/ops/mamba/__init__.py
++++ b/python/sglang/kernels/ops/mamba/__init__.py
+@@ -171,6 +171,14 @@ register_kernel(
+     )
+ )
+ 
++register_kernel(
++    KernelSpec(
++        op="mamba.gdn_verify_conv",
++        backend=KernelBackend.JIT,
++        target="sglang.kernels.ops.mamba.gdn_verify_conv:gdn_verify_conv",
++        capabilities=CUDA_ONLY,
++    )
++)
+ register_kernel(
+     KernelSpec(
+         op="mamba.fill_track_conv_indices",
+diff --git a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+new file mode 100644
+index 00000000..c97f3523
+--- /dev/null
++++ b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+@@ -0,0 +1,120 @@
++"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 4 or 8 tokens)."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_SUPPORTED_DRAFT_TOKENS = (4, 8)
++_WIDTH = 4
++_INDEX_DTYPES = (torch.int32, torch.int64)
++
++
++@cache_once
++def _jit_gdn_verify_conv_module(draft_tokens: int = 4) -> Module:
++    if draft_tokens not in _SUPPORTED_DRAFT_TOKENS:
++        raise ValueError(
++            f"Unsupported draft_tokens={draft_tokens}; expected one of {_SUPPORTED_DRAFT_TOKENS}"
++        )
++    args = make_cpp_args(is_arch_support_pdl(), draft_tokens)
++    return load_jit(
++        "gdn_verify_conv",
++        *args,
++        cuda_files=["mamba/gdn_verify_conv.cuh"],
++        cuda_wrappers=[("conv", f"GdnVerifyConv<{args}>::run")],
++    )
++
++
++def _aligned_rows(t: torch.Tensor) -> bool:
++    return t.data_ptr() % 4 == 0 and t.stride(0) % 2 == 0
++
++
++def gdn_verify_conv_window(
++    intermediate_conv_window: torch.Tensor,
++) -> torch.Tensor | None:
++    """Return the [rows, dim, draft_tokens + 2] storage behind the deduplicated window view, or None."""
++    w = intermediate_conv_window
++    if (
++        w.ndim != 4
++        or w.shape[1] not in _SUPPORTED_DRAFT_TOKENS
++        or w.shape[3] != _WIDTH - 1
++    ):
++        return None
++    cols = w.shape[1] + _WIDTH - 2
++    if w.stride(1) != 1 or w.stride(3) != 1 or w.stride(2) != cols:
++        return None
++    return w.as_strided((w.shape[0], w.shape[2], cols), (w.stride(0), cols, 1))
++
++
++def gdn_verify_conv_supported(
++    x: torch.Tensor,
++    conv_states: torch.Tensor,
++    weight: torch.Tensor,
++    bias: torch.Tensor | None,
++    activation,
++    window: torch.Tensor | None,
++    draft_token_num: int,
++    retrieve_next_token: torch.Tensor | None,
++    conv_state_indices: torch.Tensor,
++    window_indices: torch.Tensor,
++) -> bool:
++    dim = x.shape[-1]
++    return (
++        x.is_cuda
++        and window is not None
++        and bias is None
++        and activation in ("silu", "swish", True)
++        and retrieve_next_token is None
++        and draft_token_num in _SUPPORTED_DRAFT_TOKENS
++        and all(t.dtype == torch.bfloat16 for t in (x, conv_states, weight, window))
++        and dim % 2 == 0
++        and x.stride(-1) == 1
++        and tuple(weight.shape) == (dim, _WIDTH)
++        and weight.is_contiguous()
++        and conv_states.ndim == 3
++        and tuple(conv_states.shape[1:]) == (dim, _WIDTH - 1)
++        and conv_states.stride(1) == _WIDTH - 1
++        and conv_states.stride(2) == 1
++        and window.shape[1] == dim
++        and window.shape[2] == draft_token_num + _WIDTH - 2
++        and conv_state_indices.dtype in _INDEX_DTYPES
++        and window_indices.dtype in _INDEX_DTYPES
++        and conv_state_indices.is_contiguous()
++        and window_indices.is_contiguous()
++        and all(_aligned_rows(t) for t in (x, weight, conv_states, window))
++    )
++
++
++def gdn_verify_conv(
++    x: torch.Tensor,  # [rows * draft_tokens, dim] bf16, rows of draft_tokens
++    conv_states: torch.Tensor,  # [slots, dim, 3] bf16
++    weight: torch.Tensor,  # [dim, 4] bf16
++    window: torch.Tensor,  # [window rows, dim, draft_tokens + 2] bf16
++    conv_state_indices: torch.Tensor,  # [rows]
++    window_indices: torch.Tensor,  # [rows]
++    pad_slot_id: int = -1,
++    draft_token_num: int = 4,
++) -> torch.Tensor:
++    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
++    _jit_gdn_verify_conv_module(draft_token_num).conv(
++        x,
++        weight,
++        conv_states,
++        window,
++        out,
++        conv_state_indices,
++        window_indices,
++        pad_slot_id,
++    )
++    return out
+diff --git a/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py b/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py
+index 977dacb6..380c093b 100644
+--- a/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py
++++ b/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py
+@@ -13,6 +13,7 @@ import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.ops.memory.ptr_table import make_ptr_table
++from sglang.srt.environ import envs
+ from sglang.srt.utils.device import get_device_core_count
+ 
+ 
+@@ -542,7 +543,10 @@ def fused_conv_window_scatter_with_mask(
+     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
+     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+ 
+-    BLOCK_SIZE = 1024
++    if envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get():
++        BLOCK_SIZE, num_warps = 8192, 8
++    else:
++        BLOCK_SIZE, num_warps = 1024, 4
+     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
+ 
+     _fused_conv_window_scatter_with_mask_kernel[grid](
+@@ -564,6 +568,7 @@ def fused_conv_window_scatter_with_mask(
+         src_step_size,
+         dst_req_size,
+         BLOCK_SIZE=BLOCK_SIZE,
++        num_warps=num_warps,
+     )
+ 
+ 
+diff --git a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+index 34962d2c..5718a6f2 100644
+--- a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
++++ b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+@@ -5,6 +5,7 @@ import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.numerics import round_bf16_to_fp32
++from sglang.srt.environ import envs
+ 
+ _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
+ 
+@@ -505,6 +506,147 @@ def _qwen4_verify_conv_finish_kernel(
+     tl.store(output_ptr + offsets, tl.where(valid, activated + residual, 0), mask)
+ 
+ 
++@triton.jit
++def _qwen4_verify_conv_one_pass_kernel(
++    x_ptr,
++    residual_ptr,
++    weight_ptr,
++    state_ptr,
++    indices_ptr,
++    intermediate_indices_ptr,
++    valid_ptr,
++    output_ptr,
++    intermediate_ptr,
++    state_stride0,
++    state_stride1,
++    state_stride2,
++    index_stride,
++    intermediate_index_stride,
++    cache_stride0,
++    cache_stride1,
++    cache_stride2,
++    cache_stride3,
++    CHANNELS: tl.constexpr,
++    WIDTH: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    KERNEL: tl.constexpr,
++    DILATION: tl.constexpr,
++    HAS_INTERMEDIATE: tl.constexpr,
++    HAS_INTERMEDIATE_INDICES: tl.constexpr,
++    CONV_PROGRAMS: tl.constexpr,
++    BLOCK: tl.constexpr,
++    CACHE_BLOCK: tl.constexpr,
++):
++    req = tl.program_id(0).to(tl.int64)
++    pid = tl.program_id(1)
++    slot = tl.load(indices_ptr + req * index_stride)
++    if pid < CONV_PROGRAMS:
++        _qwen4_verify_conv_one_pass_rows(
++            x_ptr,
++            residual_ptr,
++            weight_ptr,
++            state_ptr + slot * state_stride0,
++            valid_ptr,
++            output_ptr,
++            state_stride1,
++            state_stride2,
++            req,
++            pid * BLOCK + tl.arange(0, BLOCK),
++            CHANNELS,
++            WIDTH,
++            STATE_LEN,
++            KERNEL,
++            DILATION,
++            BLOCK,
++        )
++    elif HAS_INTERMEDIATE and STATE_LEN > 0:
++        cache_row = req
++        if HAS_INTERMEDIATE_INDICES:
++            cache_row = tl.load(
++                intermediate_indices_ptr + req * intermediate_index_stride
++            ).to(tl.int64)
++        flat = (pid - CONV_PROGRAMS) * CACHE_BLOCK + tl.arange(0, CACHE_BLOCK)
++        mask = flat < CHANNELS * STATE_LEN
++        channel = flat // STATE_LEN
++        state_col = flat % STATE_LEN
++        for step in tl.static_range(WIDTH):
++            col = step + 1 + state_col
++            valid = tl.load(valid_ptr + req * WIDTH + step)
++            state = tl.load(
++                state_ptr
++                + slot * state_stride0
++                + channel * state_stride1
++                + col * state_stride2,
++                mask & (col < STATE_LEN),
++                other=0,
++            ).to(x_ptr.dtype.element_ty)
++            x = tl.load(
++                x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + channel,
++                mask & (col >= STATE_LEN),
++                other=0,
++            )
++            tl.store(
++                intermediate_ptr
++                + cache_row * cache_stride0
++                + step * cache_stride1
++                + channel * cache_stride2
++                + state_col * cache_stride3,
++                tl.where(valid, tl.where(col < STATE_LEN, state, x), 0),
++                mask,
++            )
++
++
++@triton.jit
++def _qwen4_verify_conv_one_pass_rows(
++    x_ptr,
++    residual_ptr,
++    weight_ptr,
++    state_row_ptr,
++    valid_ptr,
++    output_ptr,
++    state_stride1,
++    state_stride2,
++    req,
++    channel,
++    CHANNELS: tl.constexpr,
++    WIDTH: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    KERNEL: tl.constexpr,
++    DILATION: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    mask = channel < CHANNELS
++    state_base = state_row_ptr + channel * state_stride1
++    for step in tl.static_range(WIDTH):
++        acc = tl.zeros((BLOCK,), dtype=tl.float32)
++        for tap in tl.static_range(KERNEL):
++            col = step + tap * DILATION
++            if col < STATE_LEN:
++                value = tl.load(state_base + col * state_stride2, mask, other=0).to(
++                    x_ptr.dtype.element_ty
++                )
++            else:
++                value = tl.load(
++                    x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + channel,
++                    mask,
++                    other=0,
++                )
++            weight = tl.load(weight_ptr + channel * KERNEL + tap, mask, other=0)
++            acc = tl.fma(weight.to(tl.float32), value.to(tl.float32), acc)
++        conv = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
++        activated = round_bf16_to_fp32(conv * tl.sigmoid(conv))
++        token = req * WIDTH + step
++        residual = tl.load(residual_ptr + token * CHANNELS + channel, mask, other=0).to(
++            tl.float32
++        )
++        valid = tl.load(valid_ptr + token)
++        tl.store(
++            output_ptr + token * CHANNELS + channel,
++            tl.where(valid, activated + residual, 0),
++            mask,
++        )
++
++
+ def can_fuse_qwen4_verify_conv(
+     x, residual, weight, state, state_indices, valid, width, dilation, intermediate
+ ):
+@@ -580,6 +722,43 @@ def fused_qwen4_verify_conv(
+         return output
+     requests = state_indices.numel()
+     channels, state_len = state.shape[1:]
++    if envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get():
++        block, cache_block = 256, 1024
++        conv_programs = triton.cdiv(channels, block)
++        cache_programs = (
++            triton.cdiv(channels * state_len, cache_block)
++            if intermediate is not None
++            else 0
++        )
++        _qwen4_verify_conv_one_pass_kernel[(requests, conv_programs + cache_programs)](
++            x,
++            residual,
++            weight,
++            state,
++            state_indices,
++            intermediate_state_indices,
++            valid,
++            output,
++            intermediate if intermediate is not None else x,
++            *state.stride(),
++            state_indices.stride(0),
++            intermediate_state_indices.stride(0)
++            if intermediate_state_indices is not None
++            else 0,
++            *(intermediate.stride() if intermediate is not None else (0, 0, 0, 0)),
++            CHANNELS=channels,
++            WIDTH=width,
++            STATE_LEN=state_len,
++            KERNEL=weight.shape[2],
++            DILATION=dilation,
++            HAS_INTERMEDIATE=intermediate is not None,
++            HAS_INTERMEDIATE_INDICES=intermediate_state_indices is not None,
++            CONV_PROGRAMS=conv_programs,
++            BLOCK=block,
++            CACHE_BLOCK=cache_block,
++            enable_fp_fusion=False,
++        )
++        return output
+     conv_input = torch.empty(
+         (requests, channels, state_len + width), dtype=x.dtype, device=x.device
+     )
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0081b7c7..ce47e0ac 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2821,6 +2821,15 @@ class Envs:
+     # With the FlashInfer GDN prefill, the conv writes separate q, k and v planes.
+     # A tracked prefill on the native kernel stores only the checkpoints it reads.
+     SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION = EnvBool(False)
++    # GDN ReplaySSM tiled compact commit (bit-identical to stock commit for bf16/fp16).
++    SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT = EnvBool(False)
++    # GDN ReplaySSM tiled commit: list active fold/track rows, then fold only those rows.
++    SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS = EnvBool(False)
++    # GDN target verify: run draft-window causal conv in a CUDA kernel instead of Triton.
++    SGLANG_OPT_GDN_VERIFY_CONV_CUDA = EnvBool(False)
++    # Verify cycle fusion for hybrid GDN models: strided verify QKV views, one-pass PLE
++    # verify conv, wider conv-window scatter, and BF16 greedy draft logits.
++    SGLANG_OPT_SPEC_VERIFY_FUSION = EnvBool(False)
+ 
+     # ===================================================================
+     # Plugin system
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index afe30bd1..b02fb4bc 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -63,6 +63,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
+ from sglang.srt.runtime_context import (
+     get_exec,
+     get_memory,
++    get_spec,
+     mamba_cache_chunk_size,
+ )
+ from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
+@@ -647,6 +648,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+     supports_mis: bool = True
+     requires_contiguous_prefill_state: bool = True
+     kernel_prefill_metadata = None
++    _verify_conv_cuda: bool = False
+     # SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION with the FlashInfer extend kernel.
+     _flashinfer_prefill_fusion: bool = False
+     # FlashInfer may run a batch of up to this many sequences context-parallel;
+@@ -705,6 +707,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         # Checked once at the first lossless verify (see
+         # _assert_lossless_verify_kernel).
+         self._lossless_kernel_checked = False
++        self._verify_conv_cuda = (
++            envs.SGLANG_OPT_GDN_VERIFY_CONV_CUDA.get() and is_cuda()
++        )
++        if self._verify_conv_cuda:
++            from sglang.kernels.ops.mamba.gdn_verify_conv import (
++                _jit_gdn_verify_conv_module,
++            )
++
++            spec_draft_tokens = get_spec().speculative_num_draft_tokens or 4
++            _jit_gdn_verify_conv_module(4 if spec_draft_tokens <= 4 else 8)
+         if envs.SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION.get():
+             from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                 FlashInferGDNKernel,
+@@ -932,6 +944,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             dst=forward_batch.mamba_track_indices,
+         )
+ 
++    def _maybe_populate_query_start_loc_i64(self, forward_batch: ForwardBatch) -> None:
++        extend_kernel = self.kernel_dispatcher.extend_kernel
++        mode = getattr(forward_batch, "logical_forward_mode", None) or getattr(
++            forward_batch, "forward_mode", None
++        )
++        if (
++            extend_kernel is not None
++            and extend_kernel.wants_int64_query_start_loc
++            and mode is not None
++            and mode.is_extend_without_speculative()
++        ):
++            self.forward_metadata.query_start_loc_i64 = (
++                self.forward_metadata.query_start_loc.to(torch.int64)
++            )
++
+     def init_forward_metadata_out_graph(
+         self,
+         forward_batch: ForwardBatch,
+@@ -940,12 +963,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         # Graph replay must not reuse an eager batch's schedule.
+         self.kernel_prefill_metadata = None
+         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
++        self._maybe_populate_query_start_loc_i64(forward_batch)
+         self._init_target_verify_qkv_routing(forward_batch)
+ 
+     def init_forward_metadata(self, forward_batch: ForwardBatch):
+         # An eager forward never runs on a graph bucket's tables.
+         self.prefill_graph_metadata = None
+         super().init_forward_metadata(forward_batch)
++        self._maybe_populate_query_start_loc_i64(forward_batch)
+         self._init_target_verify_qkv_routing(forward_batch)
+         self.mis_metadata = None
+         self.kernel_prefill_metadata = None
+@@ -1620,23 +1645,36 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         if is_target_verify:
+             batch_size = seq_len // forward_batch.spec_info.draft_token_num
+             draft_token_num = forward_batch.spec_info.draft_token_num
+-            mixed_qkv_reshaped = mixed_qkv.view(
+-                batch_size, draft_token_num, -1
+-            ).transpose(1, 2)
+-            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+-                mixed_qkv_reshaped,
++            verify_conv_out = self._verify_conv_cuda_or_none(
++                layer,
++                mixed_qkv,
+                 conv_states,
+-                layer.conv_weights,
+-                layer.bias,
+-                layer.activation,
+-                conv_state_indices=cache_indices[:batch_size],
+-                intermediate_conv_window=intermediate_conv_window_cache,
+-                intermediate_state_indices=intermediate_state_indices[:batch_size],
+-                retrieve_next_token=retrieve_next_token,
+-                retrieve_next_sibling=retrieve_next_sibling,
+-                retrieve_parent_token=retrieve_parent_token,
++                intermediate_conv_window_cache,
++                cache_indices[:batch_size],
++                intermediate_state_indices[:batch_size],
++                draft_token_num,
++                retrieve_next_token,
+             )
+-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
++            if verify_conv_out is not None:
++                mixed_qkv = verify_conv_out
++            else:
++                mixed_qkv_reshaped = mixed_qkv.view(
++                    batch_size, draft_token_num, -1
++                ).transpose(1, 2)
++                mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
++                    mixed_qkv_reshaped,
++                    conv_states,
++                    layer.conv_weights,
++                    layer.bias,
++                    layer.activation,
++                    conv_state_indices=cache_indices[:batch_size],
++                    intermediate_conv_window=intermediate_conv_window_cache,
++                    intermediate_state_indices=intermediate_state_indices[:batch_size],
++                    retrieve_next_token=retrieve_next_token,
++                    retrieve_next_sibling=retrieve_next_sibling,
++                    retrieve_parent_token=retrieve_parent_token,
++                )
++                mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+         else:
+             if forward_metadata.has_mamba_track_mask:
+                 mixed_qkv_to_track = mixed_qkv[
+@@ -1807,6 +1845,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 A_log=layer.A_log,
+                 dt_bias=layer.dt_bias,
+                 output=kwargs.get("linear_attn_output"),
++                query_start_loc_i64=forward_metadata.query_start_loc_i64,
+                 prefill_metadata=self.kernel_prefill_metadata,
+                 layer_id=layer.layer_id,
+                 extend_prefix_lens=forward_batch.extend_prefix_lens,
+@@ -1848,6 +1887,50 @@ class GDNAttnBackend(MambaAttnBackendBase):
+ 
+         return core_attn_out
+ 
++    def _verify_conv_cuda_or_none(
++        self,
++        layer: RadixLinearAttention,
++        mixed_qkv: torch.Tensor,
++        conv_states: torch.Tensor,
++        intermediate_conv_window: torch.Tensor,
++        conv_state_indices: torch.Tensor,
++        window_indices: torch.Tensor,
++        draft_token_num: int,
++        retrieve_next_token: Optional[torch.Tensor],
++    ) -> Optional[torch.Tensor]:
++        """The target-verify conv by the CUDA kernel, or None where it does not apply."""
++        if not self._verify_conv_cuda:
++            return None
++        from sglang.kernels.ops.mamba.gdn_verify_conv import (
++            gdn_verify_conv,
++            gdn_verify_conv_supported,
++            gdn_verify_conv_window,
++        )
++
++        window = gdn_verify_conv_window(intermediate_conv_window)
++        if not gdn_verify_conv_supported(
++            mixed_qkv,
++            conv_states,
++            layer.conv_weights,
++            layer.bias,
++            layer.activation,
++            window,
++            draft_token_num,
++            retrieve_next_token,
++            conv_state_indices,
++            window_indices,
++        ):
++            return None
++        return gdn_verify_conv(
++            mixed_qkv,
++            conv_states,
++            layer.conv_weights,
++            window,
++            conv_state_indices,
++            window_indices,
++            draft_token_num=draft_token_num,
++        )
++
+     def _forward_extend_mis(
+         self,
+         *,
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index 0f903657..30bbd288 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -263,6 +263,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+     """
+ 
+     uses_state_checkpoints = True
++    wants_int64_query_start_loc = True
+     # extend() gathers each request's state by pool index and scatters the
+     # final state back the same way, so any slot pitch works.
+     extend_honors_slot_pitch = True
+@@ -624,7 +625,12 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         initial_state_fi = initial_state_fi.to(
+             self._prefill_state_dtype(initial_state_fi.dtype)
+         )
+-        cu_seqlens = query_start_loc.to(torch.int64)
++        query_start_loc_i64 = kwargs.get("query_start_loc_i64")
++        cu_seqlens = (
++            query_start_loc_i64
++            if query_start_loc_i64 is not None
++            else query_start_loc.to(torch.int64)
++        )
+ 
+         # Keep final state and checkpoints in the same kernel state dtype.
+         state_checkpoints = (
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index d76f798f..154955a7 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -601,6 +601,7 @@ class LogitsProcessor(nn.Module):
+         # full-vocabulary gather even when the runtime master switch is on.
+         self.sharded_verify = False
+         self._sharded_verify_temperature_keys = False
++        self.keep_decode_logits_dtype = False
+         self.final_logit_softcapping = getattr(
+             self.config, "final_logit_softcapping", None
+         )
+@@ -1709,7 +1710,9 @@ class LogitsProcessor(nn.Module):
+                 return cast_to_float32_logits(logits, logits_buffer)
+             logits_buffer.copy_(logits)
+             logits = logits_buffer
+-        else:
++        elif not (
++            self.keep_decode_logits_dtype and logits_metadata.forward_mode.is_decode()
++        ):
+             logits = logits.float()
+         return logits
+ 
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 08089b57..31ebe88f 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -383,6 +383,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+         self.activation = config.hidden_act
+         self.output_gate_type = config.output_gate_type
+         self.layer_norm_epsilon = config.rms_norm_eps
++        self._gdn_verify_proj_views = (
++            _is_cuda and envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get()
++        )
+ 
+         # Conv1d layer
+         self.conv_dim = self.key_dim * 2 + self.value_dim
+@@ -1004,12 +1007,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+ 
+         use_strided_prefill_z = False
+         packed_verify = False
++        strided_verify_qkv = False
+         if forward_batch.forward_mode.is_target_verify():
++            from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+             from sglang.srt.model_executor.forward_context import get_attn_backend
+ 
+             backend = get_attn_backend()
+             backend = getattr(backend, "linear_attn_backend", backend)
+             packed_verify = getattr(backend, "supports_packed_verify", False)
++            if isinstance(backend, GDNAttnBackend):
++                strided_verify_qkv = backend._use_strided_target_verify_qkv
+         use_fused_proj_conv = (
+             _gdn_decode_fused_proj_conv
+             and (forward_batch.forward_mode.is_decode() or packed_verify)
+@@ -1033,11 +1040,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+             else:
+                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
+                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
+-            # The strided views feed only prefill GDN; DP-relabeled decode rows
+-            # run the decode kernels, so pick the layout from the logical mode.
+-            use_strided_prefill_z = (
+-                _is_cuda or _is_hip
+-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
++            # Strided views feed prefill GDN and, when opted in, target verify
++            # when the backend accepts strided QKV (DP-relabeled decode runs decode).
++            use_strided_prefill_z = (_is_cuda or _is_hip) and (
++                forward_batch.logical_forward_mode.is_extend_without_speculative()
++                or (
++                    self._gdn_verify_proj_views
++                    and forward_batch.forward_mode.is_target_verify()
++                    and strided_verify_qkv
++                )
++            )
+             split_fn = (
+                 qwen3_5_gdn_prefill_projection_views
+                 if use_strided_prefill_z
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 5b261a78..16c4d7e3 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -932,105 +932,124 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+ 
+         # Forward multiple steps
+         scores = None
+-        with IndexTopKShareState.mtp_iteration(
+-            forward_batch,
+-            enabled=self.index_share_for_mtp_iteration,
+-            keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
+-        ):
+-            for i in range(self.speculative_num_steps):
+-                if draft_tokens_topk1 is not None:
+-                    input_ids = topk_index.flatten()
+-                else:
+-                    input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
+-                        i, topk_p, topk_index, hidden_states, scores, self.topk
+-                    )
+-                    score_list.append(tree_info[0])
+-                    token_list.append(tree_info[1])
+-                    parents_list.append(tree_info[2])
++        keep_bf16_logits = (
++            envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get()
++            and draft_tokens_topk1 is not None
++            and fold is None
++            and (_is_cuda or _is_hip)
++        )
++        draft_logits_processor = (
++            self.draft_runner.model._modules.get("logits_processor")
++            if keep_bf16_logits
++            else None
++        )
++        if draft_logits_processor is not None:
++            draft_logits_processor.keep_decode_logits_dtype = True
++        try:
++            with IndexTopKShareState.mtp_iteration(
++                forward_batch,
++                enabled=self.index_share_for_mtp_iteration,
++                keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
++            ):
++                for i in range(self.speculative_num_steps):
++                    if draft_tokens_topk1 is not None:
++                        input_ids = topk_index.flatten()
++                    else:
++                        input_ids, hidden_states, scores, tree_info = (
++                            select_top_k_tokens(
++                                i, topk_p, topk_index, hidden_states, scores, self.topk
++                            )
++                        )
++                        score_list.append(tree_info[0])
++                        token_list.append(tree_info[1])
++                        parents_list.append(tree_info[2])
+ 
+-                if i == self.speculative_num_steps - 1:
+-                    break
++                    if i == self.speculative_num_steps - 1:
++                        break
+ 
+-                forward_batch.input_ids = input_ids
+-                forward_batch.out_cache_loc = out_cache_loc[i]
+-                spec_info.hidden_states = hidden_states
++                    forward_batch.input_ids = input_ids
++                    forward_batch.out_cache_loc = out_cache_loc[i]
++                    spec_info.hidden_states = hidden_states
+ 
+-                canary_index_ctx = (
+-                    c.with_active_single_forward_manager(i)
+-                    if (c := self.draft_runner.canary_manager) is not None
+-                    else contextlib.nullcontext()
+-                )
+-                with (
+-                    forward_context(
+-                        ForwardContext(
+-                            attn_backend=self.draft_attn_backend.attn_backends[i]
++                    canary_index_ctx = (
++                        c.with_active_single_forward_manager(i)
++                        if (c := self.draft_runner.canary_manager) is not None
++                        else contextlib.nullcontext()
++                    )
++                    with (
++                        forward_context(
++                            ForwardContext(
++                                attn_backend=self.draft_attn_backend.attn_backends[i]
++                            ),
++                            forward_batch=forward_batch,
+                         ),
+-                        forward_batch=forward_batch,
+-                    ),
+-                    canary_index_ctx,
+-                ):
+-                    logits_output = self.draft_runner.forward(
+-                        forward_batch
+-                    ).logits_output
+-                maybe_detect_nan(
+-                    logits_output.next_token_logits, f"draft_forward step {i}"
+-                )
+-                maybe_detect_inf(
+-                    logits_output.next_token_logits, f"draft_forward step {i}"
+-                )
+-                if needs_draft_probs:
+-                    probs, topk_p, topk_index = sample_draft_proposal(
+-                        logits_output.next_token_logits,
+-                        forward_batch.sampling_info.temperatures,
+-                        forward_batch.sampling_info.top_ks,
+-                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
+-                        positions=forward_batch.positions + 1,
+-                        draft_step=i + 1,
+-                        fused=self.use_fused_draft_sample,
++                        canary_index_ctx,
++                    ):
++                        logits_output = self.draft_runner.forward(
++                            forward_batch
++                        ).logits_output
++                    maybe_detect_nan(
++                        logits_output.next_token_logits, f"draft_forward step {i}"
+                     )
+-                    draft_probs_list.append(probs)
+-                    forward_batch.positions.add_(1)
+-                elif self.topk == 1:
+-                    if fold is not None:
+-                        topk_p, topk_index = fold.finalize(
+-                            logits_output.next_token_logits,
+-                            forward_batch.positions,
+-                            draft_tokens_topk1,
+-                            i + 1,
+-                            mrope,
+-                        )
+-                    elif _is_cuda or _is_hip:
+-                        topk_p, topk_index = draft_topk1_postprocess(
++                    maybe_detect_inf(
++                        logits_output.next_token_logits, f"draft_forward step {i}"
++                    )
++                    if needs_draft_probs:
++                        probs, topk_p, topk_index = sample_draft_proposal(
+                             logits_output.next_token_logits,
+-                            forward_batch.positions,
+-                            draft_tokens_topk1,
+-                            i + 1,
++                            forward_batch.sampling_info.temperatures,
++                            forward_batch.sampling_info.top_ks,
++                            sampling_seeds=forward_batch.sampling_info.sampling_seeds,
++                            positions=forward_batch.positions + 1,
++                            draft_step=i + 1,
++                            fused=self.use_fused_draft_sample,
+                         )
++                        draft_probs_list.append(probs)
++                        forward_batch.positions.add_(1)
++                    elif self.topk == 1:
++                        if fold is not None:
++                            topk_p, topk_index = fold.finalize(
++                                logits_output.next_token_logits,
++                                forward_batch.positions,
++                                draft_tokens_topk1,
++                                i + 1,
++                                mrope,
++                            )
++                        elif _is_cuda or _is_hip:
++                            topk_p, topk_index = draft_topk1_postprocess(
++                                logits_output.next_token_logits,
++                                forward_batch.positions,
++                                draft_tokens_topk1,
++                                i + 1,
++                            )
++                        else:
++                            topk_index = torch.argmax(
++                                logits_output.next_token_logits, dim=-1, keepdim=True
++                            )
++                            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
++                            forward_batch.positions.add_(1)
+                     else:
+-                        topk_index = torch.argmax(
+-                            logits_output.next_token_logits, dim=-1, keepdim=True
++                        probs = renorm_draft_probs(
++                            logits_output.next_token_logits,
++                            forward_batch.sampling_info,
++                            needs_draft_probs,
+                         )
+-                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
++                        topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+                         forward_batch.positions.add_(1)
+-                else:
+-                    probs = renorm_draft_probs(
+-                        logits_output.next_token_logits,
+-                        forward_batch.sampling_info,
+-                        needs_draft_probs,
++                    if self.draft_runner.model_config.model_is_mrope and mrope is None:
++                        forward_batch.mrope_positions.add_(1)
++                    maybe_detect_oob(
++                        topk_index,
++                        0,
++                        logits_output.next_token_logits.shape[-1],
++                        f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                     )
+-                    topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+-                    forward_batch.positions.add_(1)
+-                if self.draft_runner.model_config.model_is_mrope and mrope is None:
+-                    forward_batch.mrope_positions.add_(1)
+-                maybe_detect_oob(
+-                    topk_index,
+-                    0,
+-                    logits_output.next_token_logits.shape[-1],
+-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+-                )
+-                if self.hot_token_id is not None:
+-                    topk_index = self.hot_token_id[topk_index]
+-                hidden_states = logits_output.hidden_states
++                    if self.hot_token_id is not None:
++                        topk_index = self.hot_token_id[topk_index]
++                    hidden_states = logits_output.hidden_states
++        finally:
++            if draft_logits_processor is not None:
++                draft_logits_processor.keep_decode_logits_dtype = False
+         forward_batch.draft_step_fold = captured_fold
+ 
+         # Organize the results
