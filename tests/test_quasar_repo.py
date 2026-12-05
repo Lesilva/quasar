@@ -116,14 +116,31 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 7, f"Expected >= 7 upstream patches, got {patches}"
+    assert len(patches) >= 10, f"Expected >= 10 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
         return
-    for p in patches:
-        subprocess.run(["git", "-C", upstream, "apply", "--check", p], check=True)
-    print(f"[PASS] All {len(patches)} patches in patches/sglang/ pass `git apply --check` on upstream SGLang")
+    with tempfile.TemporaryDirectory() as td:
+        wt = os.path.join(td, "wt")
+        subprocess.run(
+            ["git", "-C", upstream, "worktree", "add", "--detach", wt, "HEAD"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for p in patches:
+                subprocess.run(["git", "-C", wt, "apply", "--check", p], check=True)
+                subprocess.run(["git", "-C", wt, "apply", p], check=True)
+        finally:
+            subprocess.run(
+                ["git", "-C", upstream, "worktree", "remove", "--force", wt],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    print(f"[PASS] All {len(patches)} patches in patches/sglang/ apply sequentially on upstream SGLang")
 
 
 if __name__ == "__main__":

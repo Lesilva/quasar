@@ -1,0 +1,119 @@
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 1df17b63..c95cc65b 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -399,6 +399,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+         self._trtllm_workspace = None
+         self._trtllm_counters = {}
+         self._flydsl_decode_workspace = None
++        self._quasar_fp4_decode_workspace = None
++        self._quasar_inplace_fp4_decode = None
+         self._graph_extend_lens = None
+         self._graph_extend_lens_pin = None
+         self._verify_mask = None
+@@ -2274,6 +2276,43 @@ class QwenSparseAttnBackend(AttentionBackend):
+         v_g = qm.v_scales_gpu[idx] if qm is not None and hasattr(qm, "v_scales_gpu") else torch.ones((), dtype=torch.float32, device=v_buf.device)
+         return (k_buf.view(torch.uint8), v_buf.view(torch.uint8), k_scales[idx].view(torch.uint8), v_scales[idx].view(torch.uint8), k_g, v_g)
+ 
++    def _quasar_inplace_fp4_decode_enabled(self) -> bool:
++        if self._quasar_inplace_fp4_decode is None:
++            import os as _q_os
++
++            self._quasar_inplace_fp4_decode = (
++                _q_os.environ.get("QUASAR_QSA_INPLACE_FP4_DECODE", "1").lower()
++                not in ("0", "false", "no", "off")
++            )
++            if self._quasar_inplace_fp4_decode and not getattr(
++                QwenSparseAttnBackend, "_quasar_inplace_fp4_logged", False
++            ):
++                QwenSparseAttnBackend._quasar_inplace_fp4_logged = True
++                logger.info(
++                    "Quasar: SM120 in-place NVFP4 QSA sparse decode active (zero KV scratch)"
++                )
++        return self._quasar_inplace_fp4_decode
++
++    def _get_quasar_fp4_decode_workspace(
++        self, max_rows: int, heads_q: int, head_dim: int, topk: int, device: torch.device
++    ):
++        from quasar.kernels.qsa_fp4_sparse_decode import workspace_partials
++
++        needed = workspace_partials(max_rows, heads_q, topk)
++        if self._quasar_fp4_decode_workspace is None:
++            capacity = max(
++                needed,
++                workspace_partials(self._cuda_graph_max_tokens, heads_q, topk),
++            )
++            self._quasar_fp4_decode_workspace = (
++                torch.empty(capacity, dtype=torch.float32, device=device),
++                torch.empty(capacity, dtype=torch.float32, device=device),
++                torch.empty((capacity, head_dim), dtype=torch.float32, device=device),
++            )
++        if self._quasar_fp4_decode_workspace[0].numel() < needed:
++            return None
++        return self._quasar_fp4_decode_workspace
++
+     def _get_flydsl_decode_workspace(
+         self, flydsl_decode, partials, num_q_heads, num_kv_heads, head_dim, topk, device
+     ):
+@@ -2342,6 +2381,48 @@ class QwenSparseAttnBackend(AttentionBackend):
+             return output.reshape(q.shape[0], -1)
+ 
+         topk_indices = topk_indices.to(torch.int32).contiguous()
++        _nvfp4 = self._quasar_nvfp4_buffers(layer.layer_id)
++        if (
++            _nvfp4 is not None
++            and q.dtype == torch.bfloat16
++            and self._quasar_inplace_fp4_decode_enabled()
++        ):
++            _k_fp4, _v_fp4, _k_sf, _v_sf, _k_g, _v_g = _nvfp4
++            if (
++                _k_fp4.is_contiguous()
++                and _v_fp4.is_contiguous()
++                and _k_sf.is_contiguous()
++                and _v_sf.is_contiguous()
++                and q.shape[0] == topk_indices.shape[0]
++                and q.shape[2] == _k_fp4.shape[2] * 2
++                and q.shape[1] % _k_fp4.shape[1] == 0
++            ):
++                from quasar.kernels.qsa_fp4_sparse_decode import qsa_fp4_sparse_decode
++
++                _row_req = (
++                    metadata.row_req_pool_indices
++                    if metadata.row_req_pool_indices is not None
++                    else forward_batch.req_pool_indices
++                )
++                _ws = self._get_quasar_fp4_decode_workspace(
++                    q.shape[0], q.shape[1], q.shape[2], topk_indices.shape[1], q.device
++                )
++                output = qsa_fp4_sparse_decode(
++                    q.contiguous(),
++                    _k_fp4,
++                    _v_fp4,
++                    _k_sf,
++                    _v_sf,
++                    _k_g,
++                    _v_g,
++                    self.req_to_token_pool.req_to_token,
++                    _row_req,
++                    topk_indices,
++                    metadata.sequence_lengths,
++                    layer.scaling,
++                    workspace=_ws,
++                )
++                return output.reshape(q.shape[0], -1)
+         trtllm_decode = _resolve_trtllm_sparse_decode()
+         if trtllm_decode is not None:
+             return self._forward_trtllm_sparse(
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 8a4f09fe..f0ebbd16 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2435,7 +2435,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                         and x.is_cuda
+                         and x.dtype == torch.bfloat16
+                         and x.dim() == 2
+-                        and _W8A16_GEMV_DONOR_MAX_M < x.shape[0] <= 64
++                        and _W8A16_GEMV_DONOR_MAX_M < x.shape[0] <= 128
+                         and layer.weight.dtype == torch.float8_e4m3fn
+                         and layer.weight_scale is not None
+                         and layer.weight_scale.numel() == layer.weight.shape[1]

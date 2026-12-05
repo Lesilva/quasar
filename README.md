@@ -19,7 +19,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to a **4M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.7.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.9.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -74,7 +74,7 @@ quasar/
 ./scripts/serve-pro6000.sh --model auto      --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b`
-docker run --gpus device=0 ... quasar:0.7.0-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.9.0-sm120 serve --profile qwen4-35b --model-path /models/nvfp4
 
 # 3. Run the built-in zero-dependency benchmark & acceptance suite against any live Quasar server
 quasar bench --url http://127.0.0.1:30000 --model auto --suite quick   # or full | long (--needle-tokens 845000)
@@ -88,7 +88,13 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.8.0 (Current — DFlash2 Parallel Block-Diffusion Speculative Decoding + Dynamic QSA Ring)**:
+- **v0.9.0 (Current — SM120 In-Place NVFP4 QSA Sparse Decode + Wide-Verify `M ≤ 128` + PLE Abort Fix)**:
+  - **SM120 In-Place NVFP4 QSA Sparse Decode (`quasar/kernels/qsa_fp4_sparse_decode.py`, `0009` patch)**: Reads packed E2M1 KV + linear E4M3 scales straight from the pool in registers with algebraic `k_g`/`v_g` global-scale folding (0 extra inner-loop FLOPs), SM120 PDL overlap, CUDA-graph-safe shared workspace, and empty-tile/split skipping — completely eliminating `_get_fa2_scratch` KV copies (`cos=0.999993–0.999998`, **1.67×–1.98× faster than `compact_ONLY` alone** at `B=32..128`). Also lifts dense online-FP8 `wide_gemm` cap in `qwen4_exp.py` from `M ≤ 64` to `M ≤ 128`.
+  - **Upstream PR `#54948` & `#55079` (`0010` patch)**: Ports `Qwen4ExpPLELayer.drop_prefetch()` abort safety fix (always on) and split-plane GDN prefill fusion (`SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION`, opt-in default `0` after honest SM120 A/B showed CUDA `causal_conv1d` beats Triton split-plane conv by +12% on 123K cold prefill).
+  - **Verified Live Dual-Model Gains (1× 96 GB, 350 W, 0 errors)**:
+    - **`Qwen3.8-524K` (NEXTN, 1.40M KV)**: Idle free VRAM **`2,313 MiB`** (`+242 MiB`), post-load min free **`1,785 MiB`** / post-386K needle **`1,463 MiB`** (`+240–562 MiB` headroom), **110K cold decode `395.7 tok/s` (+29.7%)**, `T=0.7` C16 `1,549.2`, **386K needle HIT (`12,467 tok/s`)**, 5/5 `quasar bench` PASS.
+    - **`Qwen4-35B-A3B` (NEXTN + DFlash2, 4M KV, 1M ctx)**: NEXTN **123.5K fresh cold prefill `25,152 tok/s` (`4.91 s`)**, **663K needle HIT (`20,113 tok/s`, 580K dec `468.7` +7.0%)**, `T=0` C1 `434.7–462.7` / C4 `1,229.0`, `38,773 MiB` free VRAM (`+260 MiB`); **DFlash2 (`block_size=8`)** gains **`+910 MiB` free VRAM (`22,883 MiB`)**, `T=0` **C8 `1,677.2` (+13.3%) / C16 `2,215.4` (+19.7%)**, `T=0.7` **C16 `2,036.7` (+13.1%)**, and **C4 warm 90K+4K decode `230.8 tok/s` (+24.8%)**.
+- **v0.8.0 (DFlash2 Parallel Block-Diffusion Speculative Decoding + Dynamic QSA Ring)**:
   - **DFlash2 + 96K Rowwise-FP8 FR-Spec (`0007` + `0008` patches)**: Unlocked `--spec-algo dflash` for both `RadixArk/Qwen4-35B-A3B-Dflash2` (`block_size=8`, via dynamic QSA pending index-key ring `0008`) and `incoai/Qwen3.8-Flash-Next-DFlash2` (`block_size=4`), scoring DFlash2 candidates directly through Quasar's 96K rowwise-FP8 `lm_head` (**192 MB** vs 970 MB BF16 — **5.05× less HBM**), plus fixed upstream `model_config.py` passing VL YaRN `json_model_override_args` to standalone DFlash drafts and extended `wide_gemm` to `M ≤ 128`.
   - **Verified Live `Qwen4-35B-A3B` + DFlash2 (`block_size=8`, 4M NVFP4 KV, 1M ctx, 350 W, 0 errors)**: `T=0` warm **C1 `451.8–465.3` (+10.5% vs v0.7.0 / +24.0% vs v0.5.0)**, **C2 `807.2` (+15.5%)**, `T=0.7` **C3 `886.4` (+5.7%) / C4 `1,051.1` (+4.9%)**, C4 warm TTFT **`0.570 s` (-6.3%)**, **580K needle HIT (`21,882 tok/s`, dec `440.9`)**, `accept_length=2.88–3.40`, `min_free_vram=21,973 MiB`. `NEXTN` remains selectable for peak C12–C16 (`2,492 tok/s`) & 38.5 GiB free VRAM; `Qwen3.8-524K` keeps `NEXTN` as default after honest A/B (preserves 1.40M KV pool & >1.2 GiB VRAM headroom).
 - **v0.7.0 (`Qwen4-35B-A3B` 96K FR-Spec + SM120 Vectorized PDL `nvfp4_kv` + `quasar bench` CLI)**:

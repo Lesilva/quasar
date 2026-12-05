@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.5.0 — Standalone SM120 Blackwell Single-GPU LLM Inference Image (Qwen3.8-512K + Qwen4-35B-A3B-1M)
+# Quasar v0.9.0 — Standalone SM120 Blackwell Single-GPU LLM Inference Image (Qwen3.8-512K + Qwen4-35B-A3B-1M)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3
@@ -111,6 +111,7 @@ ENV QUASAR_MOE=1 \
     QUASAR_MC_TOPK=1 \
     QUASAR_FUSED_DRAFT_SAMPLE=0 \
     QUASAR_QSA_NVFP4_KV=1 \
+    QUASAR_QSA_INPLACE_FP4_DECODE=1 \
     SGLANG_QSA_NVFP4_KV=1 \
     SGLANG_FP8_W8A16_GEMV=1 \
     SGLANG_SM120_ONLINE_MXFP8=true \
@@ -118,6 +119,8 @@ ENV QUASAR_MOE=1 \
     FLASHINFER_GDN_FP16_ACCUM_MMA=1 \
     FLASHINFER_GDN_WY_STRIDED_QKV=1 \
     SGLANG_QSA_META_PAGE_PARALLEL=1 \
+    SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION=0 \
+    SGLANG_OPT_DFLASH_AUX_GRAPH=0 \
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 

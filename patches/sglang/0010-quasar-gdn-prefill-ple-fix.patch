@@ -1,0 +1,672 @@
+diff --git a/python/sglang/kernels/ops/attention/fla/l2norm.py b/python/sglang/kernels/ops/attention/fla/l2norm.py
+index 4264ec80..6a68e307 100644
+--- a/python/sglang/kernels/ops/attention/fla/l2norm.py
++++ b/python/sglang/kernels/ops/attention/fla/l2norm.py
+@@ -202,8 +202,10 @@ def gdn_prefill_qkv_prepare_fwd(
+     k: torch.Tensor,
+     v: torch.Tensor,
+     eps: float = 1e-6,
++    qk_planes: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+-    """Prepare Q/K/V for FlashInfer, materializing only strided inputs."""
++    """Prepare Q/K/V for FlashInfer, materializing only strided inputs. ``qk_planes``:
++    q and k may be adjacent planes of one buffer (the split conv), normalized in one launch."""
+     if q.ndim != 3 or k.shape != q.shape or v.ndim != 3:
+         raise ValueError(
+             "GDN fused prepare requires equal Q/K [T, Hqk, D] shapes and "
+@@ -225,6 +227,14 @@ def gdn_prefill_qkv_prepare_fwd(
+     if D > 512:
+         raise ValueError(f"GDN fused prepare supports head dim <= 512, got {D}")
+     if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
++        if (
++            qk_planes
++            and k.untyped_storage().data_ptr() == q.untyped_storage().data_ptr()
++            and k.storage_offset() == q.storage_offset() + q.numel()
++        ):
++            qk = q.as_strided((2, *q.shape), (q.numel(), *q.stride()))
++            q_out, k_out = l2norm_fwd(qk, eps)
++            return q_out, k_out, v
+         return l2norm_fwd(q, eps), l2norm_fwd(k, eps), v
+ 
+     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+diff --git a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+index af08a3f5..c585f9ec 100644
+--- a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
++++ b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+@@ -6,7 +6,7 @@
+ 
+ import functools
+ import logging
+-from typing import Callable, List, Optional, Union
++from typing import Callable, List, Optional, Tuple, Union
+ 
+ import torch
+ import triton
+@@ -24,6 +24,8 @@ PAD_SLOT_ID = -1
+ # Tokens per program of _causal_conv1d_fwd_kernel; a block_table enumerates
+ # (sequence, chunk) pairs in these units.
+ CAUSAL_CONV1D_FWD_BLOCK_M = 16
++# Channels per program; output_split_tail needs the other planes in multiples of it.
++CAUSAL_CONV1D_FWD_BLOCK_N = 256
+ 
+ 
+ @triton.jit(do_not_specialize=["num_cache_lines"])
+@@ -71,6 +73,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
+     BLOCK_N: tl.constexpr,
+     USE_BLOCK_TABLE: tl.constexpr = False,
+     OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
++    OUTPUT_SPLIT_TAIL: tl.constexpr = 0,
+ ):
+     conv_states_ptr = initial_states_ptr
+     conv_state_indices_ptr = cache_indices_ptr
+@@ -439,7 +442,24 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
+             output_token = (sequence_start_index + token_offset + idx_token).to(
+                 tl.int64
+             )
+-            if OUTPUT_SPLIT_SIZE:
++            if OUTPUT_SPLIT_TAIL:
++                # OUTPUT_SPLIT_SIZE planes as below, but the last is OUTPUT_SPLIT_TAIL wide.
++                tl.static_assert(OUTPUT_SPLIT_SIZE % BLOCK_N == 0)
++                tl.static_assert((dim - OUTPUT_SPLIT_TAIL) % BLOCK_N == 0)
++                block_start = tl.program_id(2) * BLOCK_N
++                plane_start = (block_start // OUTPUT_SPLIT_SIZE) * OUTPUT_SPLIT_SIZE
++                plane_width = OUTPUT_SPLIT_SIZE
++                if block_start >= dim - OUTPUT_SPLIT_TAIL:
++                    plane_start = dim - OUTPUT_SPLIT_TAIL
++                    plane_width = OUTPUT_SPLIT_TAIL
++                o_ptrs = (
++                    o_ptr
++                    + plane_start.to(tl.int64) * total_tokens
++                    + output_token * plane_width
++                    + (block_start - plane_start)
++                    + tl.arange(0, BLOCK_N)
++                )
++            elif OUTPUT_SPLIT_SIZE:
+                 # Store each channel group as a contiguous [tokens, channels] plane.
+                 # KDA can consume Q/K/V directly without three materialization copies.
+                 o_ptrs = (
+@@ -472,6 +492,7 @@ def _causal_conv1d_fn_triton(
+     validate_data=False,
+     block_table: Optional[torch.Tensor] = None,
+     output_split_size: int = 0,
++    output_split_tail: int = 0,
+     **kwargs,
+ ):
+     """support varlen + continuous batching when x is 2D tensor
+@@ -517,16 +538,24 @@ def _causal_conv1d_fn_triton(
+         indices 0 and 3
+ 
+     output_split_size: channel width of each independently contiguous output
+-        plane, or zero for the original layout. Must divide dim.
++        plane, or zero for the original layout. Must divide dim, or
++        dim - output_split_tail with a tail.
++    output_split_tail: width of one last plane after the output_split_size
++        ones (GDN: q and k, then v).
+     out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
+-        output_split_size) when output_split_size is nonzero.
++        output_split_size) when output_split_size is nonzero, or, with
++        output_split_tail, a tuple of (cu_seq_len, width) planes.
+     """
+     if isinstance(activation, bool) and activation:
+         activation = "silu"
+ 
+     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
+     dim, cu_seqlen = x.shape
+-    if output_split_size:
++    if output_split_tail:
++        if output_split_size <= 0 or (dim - output_split_tail) % output_split_size:
++            raise ValueError("output_split_size must divide dim - output_split_tail")
++        out = torch.empty(dim * cu_seqlen, dtype=x.dtype, device=x.device)
++    elif output_split_size:
+         if output_split_size < 0 or dim % output_split_size:
+             raise ValueError("output_split_size must be positive and divide dim")
+         out = torch.empty(
+@@ -652,12 +681,22 @@ def _causal_conv1d_fn_triton(
+         NP2_STATELEN=np2_statelen,
+         # launch_cooperative_grid=True
+         BLOCK_M=CAUSAL_CONV1D_FWD_BLOCK_M,
+-        BLOCK_N=256,
++        BLOCK_N=CAUSAL_CONV1D_FWD_BLOCK_N,
+         USE_BLOCK_TABLE=block_table is not None,
+         OUTPUT_SPLIT_SIZE=output_split_size,
++        OUTPUT_SPLIT_TAIL=output_split_tail,
+         num_stages=2,
+         num_warps=2,
+     )
++    if output_split_tail:
++        widths = [output_split_size] * ((dim - output_split_tail) // output_split_size)
++        planes = out.split(
++            [width * cu_seqlen for width in (*widths, output_split_tail)]
++        )
++        return tuple(
++            plane.view(cu_seqlen, width)
++            for plane, width in zip(planes, (*widths, output_split_tail))
++        )
+     return out
+ 
+ 
+@@ -741,8 +780,9 @@ class CausalConv1dOp(BaseFusedOp):
+         validate_data=False,
+         block_table: Optional[torch.Tensor] = None,
+         output_split_size: int = 0,
++        output_split_tail: int = 0,
+         **kwargs,
+-    ) -> torch.Tensor:
++    ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+         return _causal_conv1d_fn_triton(
+             x,
+             weight,
+@@ -757,6 +797,7 @@ class CausalConv1dOp(BaseFusedOp):
+             validate_data=validate_data,
+             block_table=block_table,
+             output_split_size=output_split_size,
++            output_split_tail=output_split_tail,
+             **kwargs,
+         )
+ 
+@@ -776,7 +817,7 @@ class CausalConv1dOp(BaseFusedOp):
+         block_table: Optional[torch.Tensor] = None,
+         output_split_size: int = 0,
+         **kwargs,
+-    ) -> torch.Tensor:
++    ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+         flydsl_conv = _flydsl_causal_conv1d()
+         if flydsl_conv is None:
+             raise NotImplementedError(f"{self._op_label()}: FlyDSL is unavailable")
+@@ -840,8 +881,11 @@ def causal_conv1d_fn(
+     validate_data=False,
+     block_table: Optional[torch.Tensor] = None,
+     output_split_size: int = 0,
++    output_split_tail: int = 0,
+     **kwargs,
+-) -> torch.Tensor:
++) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
++    if output_split_tail:
++        kwargs["output_split_tail"] = output_split_tail
+     return _CAUSAL_CONV1D_OP(
+         x,
+         weight,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 61c0fb4a..0081b7c7 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2818,6 +2818,9 @@ class Envs:
+     # Qwen3.5 and GDN
+     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
+     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
++    # With the FlashInfer GDN prefill, the conv writes separate q, k and v planes.
++    # A tracked prefill on the native kernel stores only the checkpoints it reads.
++    SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION = EnvBool(False)
+ 
+     # ===================================================================
+     # Plugin system
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/eagle_binding.py b/python/sglang/srt/kernel_plugins/nvidia/eagle_binding.py
+index a28fc974..1e9c3d5e 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/eagle_binding.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/eagle_binding.py
+@@ -171,6 +171,9 @@ class LinearPrefillView(msgspec.Struct, frozen=True):
+     state_checkpoint_cu_starts: Optional[torch.Tensor]
+     num_state_checkpoints: int
+     state_checkpoint_every_n_tokens: int
++    # Stored row of each packed checkpoint, -1 if skipped; None stores all in packed
++    # order. num_state_checkpoints and track_ssm_h_src refer to the stored rows.
++    state_checkpoint_indices: Optional[torch.Tensor]
+     output: Optional[torch.Tensor] = None
+     # A prefill graph bucket's static tables (GDNPrefillGraphMetadata for GDN).
+     prefill_graph_metadata: Optional[msgspec.Struct] = None
+@@ -315,6 +318,7 @@ class EagleBinding:
+             state_checkpoint_cu_starts=meta.state_checkpoint_cu_starts,
+             num_state_checkpoints=meta.num_state_checkpoints,
+             state_checkpoint_every_n_tokens=meta.state_checkpoint_every_n_tokens,
++            state_checkpoint_indices=meta.state_checkpoint_indices,
+             prefill_graph_metadata=graph,
+         )
+ 
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 23e7b7ce..afe30bd1 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -7,6 +7,7 @@ import torch
+ from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+     CAUSAL_CONV1D_FWD_BLOCK_M,
++    CAUSAL_CONV1D_FWD_BLOCK_N,
+ )
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+@@ -646,6 +647,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
+     supports_mis: bool = True
+     requires_contiguous_prefill_state: bool = True
+     kernel_prefill_metadata = None
++    # SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION with the FlashInfer extend kernel.
++    _flashinfer_prefill_fusion: bool = False
++    # FlashInfer may run a batch of up to this many sequences context-parallel;
++    # that kernel takes no sparse checkpoints.
++    _max_context_parallel_prefill_seqs: int = 0
+ 
+     # Set while a breakable prefill CUDA graph captures or replays a bucket:
+     # forward_extend then runs the graph-safe chain on these static tables.
+@@ -699,6 +705,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         # Checked once at the first lossless verify (see
+         # _assert_lossless_verify_kernel).
+         self._lossless_kernel_checked = False
++        if envs.SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION.get():
++            from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
++                FlashInferGDNKernel,
++                max_context_parallel_prefill_seqs,
++            )
++
++            if isinstance(self.kernel_dispatcher.extend_kernel, FlashInferGDNKernel):
++                self._flashinfer_prefill_fusion = True
++                # The state pool's heads are FlashInfer's max(q heads, v heads).
++                self._max_context_parallel_prefill_seqs = (
++                    max_context_parallel_prefill_seqs(
++                        self.state_pool.mamba_cache.temporal.shape[-3],
++                        torch.device(self.device),
++                    )
++                )
+         # A prefill batch never holds more requests than the pool.
+         self.prefill_graph_max_seqs = min(
+             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
+@@ -755,6 +776,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 io_dtype=self._model_runner.dtype,
+                 pool_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
++                sparse_checkpoints=self._max_dense_checkpoint_seqs() is not None,
+                 device=torch.device(self.device),
+             )
+             for num_qk_heads, num_v_heads, head_k_dim, head_v_dim in geometries
+@@ -969,9 +991,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                     use_host_metadata=self._has_cpu_prefill_track_metadata(
+                         forward_batch
+                     ),
++                    max_dense_seqs=self._max_dense_checkpoint_seqs(),
+                 )
+         self._init_prefill_conv_block_table(forward_batch)
+ 
++    def _max_dense_checkpoint_seqs(self) -> Optional[int]:
++        """A tracked prefill of more sequences than this stores only the
++        checkpoints it reads; None keeps every batch dense."""
++        if not self._flashinfer_prefill_fusion:
++            return None
++        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
++            external_prefill_body,
++        )
++
++        # A kernel plugin's prefill body may index the packed checkpoints.
++        if external_prefill_body(self._model_runner.model) is not None:
++            return None
++        return self._max_context_parallel_prefill_seqs
++
+     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
+         metadata = self.forward_metadata
+         metadata.conv_block_table = None
+@@ -1334,16 +1371,23 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         mixed_qkv: torch.Tensor,
+         conv_states: torch.Tensor,
+         cache_indices: torch.Tensor,
+-    ) -> torch.Tensor:
++    ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
++        """The [tokens, dim] conv output, or contiguous q, k and v planes."""
+         block_table = self.forward_metadata.conv_block_table
+         conv_kwargs = {"block_table": block_table} if block_table is not None else {}
+-        # The compiled CUDA conv assumes packed slots; Triton follows the strides.
++        split_qkv = self._splits_prefill_conv(layer)
++        if split_qkv:
++            conv_kwargs.update(
++                output_split_size=layer.q_dim, output_split_tail=layer.v_dim
++            )
++        # Only the Triton conv writes split planes or follows strided slots;
++        # the compiled CUDA conv assumes packed ones.
+         conv_fn = (
+             causal_conv1d_fn_triton
+-            if not conv_states.is_contiguous() and not is_cpu()
++            if split_qkv or (not conv_states.is_contiguous() and not is_cpu())
+             else causal_conv1d_fn
+         )
+-        return conv_fn(
++        output = conv_fn(
+             mixed_qkv.transpose(0, 1),
+             layer.conv_weights,
+             layer.bias,
+@@ -1354,7 +1398,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             query_start_loc=self.forward_metadata.query_start_loc,
+             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+             **conv_kwargs,
+-        ).transpose(0, 1)[: mixed_qkv.shape[0]]
++        )
++        return output if split_qkv else output.transpose(0, 1)[: mixed_qkv.shape[0]]
++
++    def _splits_prefill_conv(self, layer: RadixLinearAttention) -> bool:
++        return (
++            self._flashinfer_prefill_fusion
++            and layer.q_dim == layer.k_dim
++            and layer.q_dim % CAUSAL_CONV1D_FWD_BLOCK_N == 0
++        )
+ 
+     @staticmethod
+     def _prefill_gates(
+@@ -1604,9 +1656,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 state_cache_indices,
+             )
+ 
+-        actual_seq_len = mixed_qkv.shape[0]
+         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+-        if (
++        qk_planes = isinstance(mixed_qkv, tuple)
++        if qk_planes:
++            query, key, value = mixed_qkv
++            query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
++            key = key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim)
++            value = value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim)
++        elif (
+             (is_cuda() or is_hip() or is_xpu())
+             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+             and not self._use_strided_target_verify_qkv
+@@ -1621,6 +1678,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 layer.head_v_dim,
+             )
+         else:
++            actual_seq_len = mixed_qkv.shape[0]
+             query, key, value = torch.split(
+                 mixed_qkv,
+                 [layer.q_dim, layer.k_dim, layer.v_dim],
+@@ -1742,6 +1800,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 state_checkpoint_every_n_tokens=(
+                     forward_metadata.state_checkpoint_every_n_tokens
+                 ),
++                state_checkpoint_indices=forward_metadata.state_checkpoint_indices,
++                qk_planes=qk_planes,
+                 a=a,
+                 b=b,
+                 A_log=layer.A_log,
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index 75e1a139..0f903657 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -106,8 +106,10 @@ def maybe_build_flashinfer_checkpoint_plan(
+     forward_metadata: ForwardMetadata,
+     device: str,
+     use_host_metadata: bool,
++    max_dense_seqs: Optional[int] = None,
+ ) -> None:
+-    """Populate packed FlashInfer checkpoint metadata when tracking requires it."""
++    """Populate packed FlashInfer checkpoint metadata when tracking requires it.
++    With more than ``max_dense_seqs`` sequences, only tracked checkpoints are stored."""
+     if (
+         forward_metadata.track_ssm_h_src is None
+         or forward_metadata.track_ssm_h_src.numel() == 0
+@@ -131,13 +133,22 @@ def maybe_build_flashinfer_checkpoint_plan(
+         raise ValueError("Tracked GDN state precedes the first FlashInfer checkpoint.")
+     assert track_checkpoint_src.numel() == forward_metadata.track_ssm_h_dst.numel()
+ 
++    num_state_checkpoints = int(checkpoint_cu_starts[-1])
++    if max_dense_seqs is not None and checkpoint_counts.numel() > max_dense_seqs:
++        rows = torch.full((num_state_checkpoints,), -1, dtype=torch.int32)
++        rows[track_checkpoint_src] = torch.arange(
++            track_checkpoint_src.numel(), dtype=torch.int32
++        )
++        forward_metadata.state_checkpoint_indices = rows.to(device, non_blocking=True)
++        track_checkpoint_src = torch.arange(track_checkpoint_src.numel())
++        num_state_checkpoints = track_checkpoint_src.numel()
+     forward_metadata.track_ssm_h_src = track_checkpoint_src.to(
+         device, non_blocking=True
+     )
+     forward_metadata.state_checkpoint_cu_starts = checkpoint_cu_starts.to(
+         device, non_blocking=True
+     )
+-    forward_metadata.num_state_checkpoints = int(checkpoint_cu_starts[-1])
++    forward_metadata.num_state_checkpoints = num_state_checkpoints
+     forward_metadata.state_checkpoint_every_n_tokens = checkpoint_every_n_tokens
+ 
+ 
+@@ -192,10 +203,10 @@ def _get_flashinfer_gdn_kernels():
+ _MAX_PREWARM_CP_SEQUENCES = 64
+ 
+ 
+-def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> list:
+-    """The sequence counts for which FlashInfer's automatic policy
++def max_context_parallel_prefill_seqs(num_heads: int, device: torch.device) -> int:
++    """The largest sequence count for which FlashInfer's automatic policy
+     (``use_cp="auto"``) runs the context-parallel prefill with ``num_heads``
+-    local heads on ``device``; empty when it never does."""
++    local heads on ``device``; zero when it never does."""
+     try:
+         from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+             should_use_cp_host,
+@@ -210,21 +221,25 @@ def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> l
+     if should_use_cp_host is None:
+         # Every automatic threshold keeps the parallel work below the SM count.
+         num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+-        return list(
+-            range(1, max(1, min(num_sms // num_heads, _MAX_PREWARM_CP_SEQUENCES)) + 1)
+-        )
++        return max(1, num_sms // num_heads)
+     capability = get_compute_capability(device)
++    if capability[0] not in (9, 10, 12):
++        return 0
+     num_sms = get_device_sm_count(device)
+     name = get_device_name(device)
+-    counts = [
+-        num_seqs
+-        for num_seqs in range(1, _MAX_PREWARM_CP_SEQUENCES + 1)
+-        if capability[0] in (9, 10, 12)
+-        and should_use_cp_host(
+-            num_seqs * num_heads, num_sms, name, device_capability=capability
+-        )
+-    ]
+-    return counts
++    # The policy admits num_seqs * num_heads up to a threshold below the SM count.
++    num_seqs = 0
++    while num_seqs < num_sms and should_use_cp_host(
++        (num_seqs + 1) * num_heads, num_sms, name, device_capability=capability
++    ):
++        num_seqs += 1
++    return num_seqs
++
++
++def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> list:
++    """The sequence counts the prewarm runs on the context-parallel prefill."""
++    max_seqs = max_context_parallel_prefill_seqs(num_heads, device)
++    return list(range(1, min(max_seqs, _MAX_PREWARM_CP_SEQUENCES) + 1))
+ 
+ 
+ def is_flashinfer_gdn_prefill_available() -> bool:
+@@ -571,7 +586,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         num_v_heads = v.shape[2]
+         head_v_dim = v.shape[3]
+ 
+-        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
++        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(
++            q[0], k[0], v[0], qk_planes=kwargs.get("qk_planes", False)
++        )
+ 
+         output = kwargs.get("output")
+         output_fi = None
+@@ -629,6 +646,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             state_checkpoints=state_checkpoints,
+             checkpoint_cu_starts=state_checkpoint_cu_starts,
+             checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
++            checkpoint_state_indices=kwargs.get("state_checkpoint_indices"),
+         )
+ 
+         # Write back state to pool
+@@ -661,6 +679,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         checkpoint_cu_starts: Optional[torch.Tensor],
+         checkpoint_every_n_tokens: int,
+         use_cp: str | bool = "auto",
++        checkpoint_state_indices: Optional[torch.Tensor] = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         return self._prefill_fn(
+             q=q,
+@@ -679,6 +698,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             checkpoint_cu_starts=checkpoint_cu_starts,
+             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+             use_cp=use_cp,
++            checkpoint_state_indices=checkpoint_state_indices,
+         )
+ 
+     def prewarm_extend(
+@@ -692,6 +712,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         pool_state_dtype: torch.dtype,
+         checkpoint_every_n_tokens: int,
+         device: torch.device,
++        sparse_checkpoints: bool = False,
+     ) -> int:
+         """Run extend()'s prefill once per kernel variant, outside graph capture,
+         so that no serving batch waits on FlashInfer's lazy per-process compile.
+@@ -702,8 +723,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         kernel also specializes its final-state fixup on the number of states
+         it reduces (sequences times heads), so it runs once per sequence count
+         that FlashInfer's automatic policy sends to it, and is skipped, with a
+-        warning, for a checkpoint mode FlashInfer cannot run it in. Returns how
+-        many prefills ran.
++        warning, for a checkpoint mode FlashInfer cannot run it in. With
++        ``sparse_checkpoints``, the native kernel also runs once with sparse
++        checkpoints. Returns how many prefills ran.
+         """
+         assert not torch.cuda.is_current_stream_capturing()
+         seq_len = max(checkpoint_every_n_tokens, 64)
+@@ -765,6 +787,21 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+                 use_cp=False,
+             )
+             num_runs += 1
++        if sparse_checkpoints and checkpoint_every_n_tokens > 0:
++            checkpoints = modes[checkpoint_every_n_tokens]
++            self._run_prefill(
++                **inputs,
++                **checkpoints,
++                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
++                use_cp=False,
++                checkpoint_state_indices=torch.full(
++                    (checkpoints["state_checkpoints"].shape[0],),
++                    -1,
++                    dtype=torch.int32,
++                    device=device,
++                ),
++            )
++            num_runs += 1
+ 
+         # The context-parallel kernel is optional: when FlashInfer cannot run it
+         # for these inputs, a forced call raises ValueError while serving's
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index f0ebbd16..e8f972c4 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1539,6 +1539,13 @@ class Qwen4ExpPLELayer(nn.Module):
+         self._prefetch_state = None
+         return embeddings
+ 
++    def drop_prefetch(self) -> None:
++        if self._prefetch_state is not None:
++            torch.get_device_module().current_stream().wait_stream(
++                self._prefetch_stream
++            )
++            self._prefetch_state = None
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -2522,51 +2529,59 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             )
+         aux_hidden_states = AuxHiddenStateList()
+         prepared_norm = None
+-        for i in range(self.start_layer, self.end_layer):
+-            layer = self.layers[i]
+-            if i + 1 < self.end_layer:
+-                next_ple = self.layers[i + 1].ple
+-                if next_ple is not None:
+-                    if breakable_ple:
+-                        _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
+-                    else:
+-                        next_ple.start_prefetch(
+-                            batch=ple_batch, forward_batch=forward_batch
+-                        )
+-            next_norm = None
+-            if i + 1 < self.end_layer:
+-                next_layer = self.layers[i + 1]
+-                if next_layer.ple is None:
+-                    next_norm = next_layer.attn_hyper_connection.hc_norm
+-            elif self.pp_group.is_last_rank:
+-                next_norm = self.hyper_connection_mixer.hc_norm
+-            with (
+-                get_global_expert_distribution_recorder().with_current_layer(i),
+-                layer.hc_norms(prepared_norm, next_norm) as norms,
+-            ):
+-                hidden_states = layer(
+-                    positions=positions,
+-                    hidden_states=hidden_states,
+-                    forward_batch=forward_batch,
+-                    ple_batch=ple_batch,
+-                    captured_last_layer_outputs=(
+-                        aux_hidden_states
+-                        if getattr(layer, "_is_layer_to_capture", False)
+-                        else None
+-                    ),
+-                )
++        try:
++            for i in range(self.start_layer, self.end_layer):
++                layer = self.layers[i]
++                if i + 1 < self.end_layer:
++                    next_ple = self.layers[i + 1].ple
++                    if next_ple is not None:
++                        if breakable_ple:
++                            _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
++                        else:
++                            next_ple.start_prefetch(
++                                batch=ple_batch, forward_batch=forward_batch
++                            )
++                next_norm = None
++                if i + 1 < self.end_layer:
++                    next_layer = self.layers[i + 1]
++                    if next_layer.ple is None:
++                        next_norm = next_layer.attn_hyper_connection.hc_norm
++                elif self.pp_group.is_last_rank:
++                    next_norm = self.hyper_connection_mixer.hc_norm
++                with (
++                    get_global_expert_distribution_recorder().with_current_layer(i),
++                    layer.hc_norms(prepared_norm, next_norm) as norms,
++                ):
++                    hidden_states = layer(
++                        positions=positions,
++                        hidden_states=hidden_states,
++                        forward_batch=forward_batch,
++                        ple_batch=ple_batch,
++                        captured_last_layer_outputs=(
++                            aux_hidden_states
++                            if getattr(layer, "_is_layer_to_capture", False)
++                            else None
++                        ),
++                    )
+ 
+-            prepared_norm = norms.output
+-            if i in getattr(self, "_dflash_completed_layer_ids", ()):
+-                # Qwen3.8 incoai DFlash2 captures completed zero-based layer outputs
+-                # averaged across the four hyper-connection streams.
+-                assert not shards_rows, "DFlash2 completed-layer capture requires TP1/CP1"
+-                assert hidden_states.shape[-1] == self.hc_count * self.hidden_size
+-                aux_hidden_states.capture(
+-                    hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
+-                        dim=-2
++                prepared_norm = norms.output
++                if i in getattr(self, "_dflash_completed_layer_ids", ()):
++                    # Qwen3.8 incoai DFlash2 captures completed zero-based layer outputs
++                    # averaged across the four hyper-connection streams.
++                    assert not shards_rows, "DFlash2 completed-layer capture requires TP1/CP1"
++                    assert hidden_states.shape[-1] == self.hc_count * self.hidden_size
++                    aux_hidden_states.capture(
++                        hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
++                            dim=-2
++                        )
+                     )
+-                )
++        except Exception:
++            # Callers may catch a failed forward and reuse the model.
++            for i in range(self.start_layer, self.end_layer):
++                ple = self.layers[i].ple
++                if ple is not None:
++                    ple.drop_prefetch()
++            raise
+ 
+         if breakable_ple:
+             _breakable_commit_ple_batch(batch=ple_batch)
