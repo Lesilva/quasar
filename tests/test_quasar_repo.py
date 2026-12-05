@@ -158,7 +158,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 12, f"Expected >= 12 upstream patches, got {patches}"
+    assert len(patches) >= 14, f"Expected >= 14 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")

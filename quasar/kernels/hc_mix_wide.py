@@ -43,7 +43,8 @@ _SEEN = set()
 
 
 def hc_norm_mix2_wide(x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560,
-                      geom=None, use_pdl=False):
+                      geom=None, use_pdl=False, inject_w=None, combine=None, x_out=None):
+    boundary_mode = inject_w is not None or combine is not None
     rows, k = x.shape
     if rows not in _SEEN:
         _SEEN.add(rows)
@@ -61,11 +62,31 @@ def hc_norm_mix2_wide(x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560,
     mixed = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
     normed = torch.empty_like(x)
     t_raw = torch.empty((rp, lowrank), dtype=torch.float32, device=x.device)
+    has_combine = combine is not None
+    has_inject = inject_w is not None
+    if has_combine:
+        y_in, gate_in = combine
+        y_in = y_in.contiguous()
+        if x_out is None:
+            x_out = torch.empty_like(x)
+        combined_x = x_out
+    else:
+        y_in, gate_in, x_out = x, t_raw, x
+        combined_x = x
+    if has_inject:
+        gate_part = torch.empty((rows, hc, hc), dtype=torch.float32, device=x.device)
+        w_inj_arg = inject_w
+    else:
+        gate_part = None
+        w_inj_arg = norm_w
     num_tasks, zero_span = rows * hc, rows * lowrank
     _hc_branch_stats_kernel[(num_tasks,)](
-        x, norm_w, normed, t_raw, num_tasks, zero_span, k, hs, eps,
+        x, norm_w, normed, t_raw, y_in, gate_in, x_out, w_inj_arg,
+        gate_part if has_inject else t_raw,
+        num_tasks, zero_span, k, hs, eps,
         HC=hc, BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
+        COMBINE=has_combine, HAS_INJECT=has_inject,
         USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=_STATS_WARPS)
     _hc_down_kernel[(k // (bk * bg), triton.cdiv(lowrank, bn))](
         w_down, normed, t_raw, s_down, rows, k, lowrank,
@@ -75,4 +96,6 @@ def hc_norm_mix2_wide(x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560,
         normed, w_up, t_raw, mixed, s_up, rows, k, hs, lowrank, 1.0 / hc,
         ROWS=rp, HC=hc, BLOCK_J=bj, BLOCK_R=br, NUM_STAGES=us,
         USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=uw)
+    if boundary_mode:
+        return mixed, combined_x, normed, gate_part
     return mixed, normed

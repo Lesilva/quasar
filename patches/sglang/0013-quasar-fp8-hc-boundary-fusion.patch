@@ -1,0 +1,193 @@
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 3e06a698..1812fd44 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -1,5 +1,5 @@
+ from functools import lru_cache
+-from typing import Optional
++from typing import NamedTuple, Optional
+ 
+ import msgspec
+ import torch
+@@ -20,6 +20,20 @@ _use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+ _is_npu = is_npu()
+ 
+ 
++class _QuasarGate(NamedTuple):
++    """Per-branch partial inject dots [rows, HC, HC] fp32 from Quasar K0."""
++
++    parts: torch.Tensor
++
++
++class _QuasarPendingCombine(NamedTuple):
++    """Deferred HC combine fused into the next stage's Quasar FP8 K0."""
++
++    block_output: torch.Tensor
++    residual: torch.Tensor
++    gate: _QuasarGate
++
++
+ @lru_cache(None)
+ def _hc_gate_stream(device: int) -> torch.cuda.Stream:
+     return torch.cuda.Stream(device=device)
+@@ -330,27 +344,66 @@ class GatedResidual(nn.Module):
+         ):
+             return self._fused_mix(hyper_input, sumsq=prepared_norm)
+ 
+-        # Quasar SM120 rowwise-FP8 HyperConnection fast paths (1..64 decode/verify + >=256 prefill + fallback)
++        # Quasar SM120 rowwise-FP8 HyperConnection fast paths (1..64 decode/verify + boundary fusion + >=256 prefill + fallback)
++        _q_pending = (
++            prepared_norm if isinstance(prepared_norm, _QuasarPendingCombine) else None
++        )
+         if (
+-            prepared_norm is None
++            (prepared_norm is None or _q_pending is not None)
+             and hyper_input.is_cuda
+             and self.config.hc_per_branch_norm
+             and self.input_mix_weight_down.weight.dtype == torch.float8_e4m3fn
+             and self.input_mix_weight_up.weight.dtype == torch.float8_e4m3fn
+         ):
+             from quasar.kernels.hc_mix2_triton import (
++                hc_boundary_apply,
++                hc_boundary_enabled,
+                 hc_norm_mix2,
+                 hc_norm_mix2_supported,
+             )
+ 
++            _q_src = _q_pending.residual if _q_pending is not None else hyper_input
+             if hc_norm_mix2_supported(
+-                hyper_input,
++                _q_src,
+                 self.hc_norm.weight,
+                 self.input_mix_weight_down.weight,
+                 self.input_mix_weight_up.weight,
+                 self.hc_count,
+                 self.hidden_size,
+             ):
++                _q_inject_w = None
++                if hc_boundary_enabled():
++                    _inj_mod = getattr(self, "block_inject_weight", None)
++                    if (
++                        _inj_mod is not None
++                        and _inj_mod.weight.dtype == torch.bfloat16
++                        and _inj_mod.weight.is_contiguous()
++                        and tuple(_inj_mod.weight.shape)
++                        == (self.hc_count, self.hc_count * self.hidden_size)
++                    ):
++                        _q_inject_w = _inj_mod.weight
++                if _q_pending is not None or _q_inject_w is not None:
++                    mixed_input, combined_x, hyper_input_normed, gate_part = hc_norm_mix2(
++                        _q_src,
++                        self.hc_norm.weight,
++                        self.hc_norm.variance_epsilon,
++                        self.input_mix_weight_down.weight,
++                        self.input_mix_weight_up.weight,
++                        self.hc_count,
++                        self.hidden_size,
++                        inject_w=_q_inject_w,
++                        combine=(
++                            (_q_pending.block_output, _q_pending.gate.parts)
++                            if _q_pending is not None
++                            else None
++                        ),
++                        x_out=hyper_input if _q_pending is not None else None,
++                    )
++                    return mixed_input.to(self.params_dtype), (
++                        combined_x,
++                        hyper_input_normed,
++                        _QuasarGate(gate_part) if gate_part is not None else None,
++                    )
+                 mixed_input, hyper_input_normed = hc_norm_mix2(
+                     hyper_input,
+                     self.hc_norm.weight,
+@@ -366,6 +419,18 @@ class GatedResidual(nn.Module):
+                     None,
+                 )
+ 
++            if _q_pending is not None:
++                hc_boundary_apply(
++                    _q_pending.block_output,
++                    _q_pending.residual,
++                    _q_pending.gate.parts,
++                    self.hc_count,
++                    self.hidden_size,
++                    out=hyper_input,
++                )
++                prepared_norm = None
++                _q_pending = None
++
+             from quasar.kernels.hc_mix_prefill import (
+                 hc_norm_mix_prefill,
+                 hc_norm_mix_prefill_supported,
+@@ -419,6 +484,19 @@ class GatedResidual(nn.Module):
+             ).to(self.params_dtype)
+             return mixed_input, (hyper_input, hyper_input_normed, None)
+ 
++        if _q_pending is not None:
++            from quasar.kernels.hc_mix2_triton import hc_boundary_apply
++
++            hc_boundary_apply(
++                _q_pending.block_output,
++                _q_pending.residual,
++                _q_pending.gate.parts,
++                self.hc_count,
++                self.hidden_size,
++                out=hyper_input,
++            )
++            prepared_norm = None
++
+         if prepared_norm is not None:
+             assert self.config.hc_per_branch_norm
+             assert prepared_norm.shape == hyper_input.shape
+@@ -525,6 +603,16 @@ class GatedResidual(nn.Module):
+         Pass ``next_norm`` only when no PLE or other update touches the residual first.
+         """
+         hyper_input, _, partials = residuals
++        if isinstance(partials, _QuasarGate):
++            if (
++                next_norm is not None
++                and block_output.shape[0] > 0
++                and block_output.dtype == torch.bfloat16
++            ):
++                return torch.empty_like(hyper_input), _QuasarPendingCombine(
++                    block_output, hyper_input, partials
++                )
++            return self.combine(block_output, residuals), None
+         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
+         # This check tells them apart only because ROCm never sets _gate_stream.
+         if self._fused_hc_ok and partials is not None:
+@@ -563,6 +651,12 @@ class GatedResidual(nn.Module):
+         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+     ) -> torch.Tensor:
+         hyper_input, hyper_input_normed, partials = residuals
++        if isinstance(partials, _QuasarGate):
++            from quasar.kernels.hc_mix2_triton import hc_boundary_apply
++
++            return hc_boundary_apply(
++                block_output, hyper_input, partials.parts, self.hc_count, self.hidden_size
++            ).to(self.params_dtype)
+         if self._fused_hc_ok and partials is not None:
+             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
+ 
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index e8f972c4..5f9b7796 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2544,9 +2544,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 next_norm = None
+                 if i + 1 < self.end_layer:
+                     next_layer = self.layers[i + 1]
+-                    if next_layer.ple is None:
++                    if (
++                        next_layer.ple is None
++                        and not getattr(next_layer, "_is_layer_to_capture", False)
++                        and i not in getattr(self, "_dflash_completed_layer_ids", ())
++                    ):
+                         next_norm = next_layer.attn_hyper_connection.hc_norm
+-                elif self.pp_group.is_last_rank:
++                elif self.pp_group.is_last_rank and i not in getattr(
++                    self, "_dflash_completed_layer_ids", ()
++                ):
+                     next_norm = self.hyper_connection_mixer.hc_norm
+                 with (
+                     get_global_expert_distribution_recorder().with_current_layer(i),

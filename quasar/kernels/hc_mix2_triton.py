@@ -115,12 +115,28 @@ _HC_MIX2_SHAPES = (
 _EXACT_SM120 = (12, 0)
 
 
+def hc_boundary_enabled() -> bool:
+    import os
+
+    return os.environ.get("QUASAR_HC_BOUNDARY", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 @triton.jit
 def _hc_branch_stats_kernel(
     x_ptr,
     norm_w_ptr,
     normed_ptr,
     t_raw_ptr,
+    y_ptr,
+    gate_in_ptr,
+    x_out_ptr,
+    w_inject_ptr,
+    gate_part_ptr,
     num_tasks,
     zero_span,
     K,
@@ -129,6 +145,8 @@ def _hc_branch_stats_kernel(
     HC: tl.constexpr,
     BLOCK_S: tl.constexpr,
     ZERO_BLOCK: tl.constexpr,
+    COMBINE: tl.constexpr = False,
+    HAS_INJECT: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -136,7 +154,7 @@ def _hc_branch_stats_kernel(
     c = pid % HC
     base = m * K + c * HS
     offs = tl.arange(0, BLOCK_S)
-    # `x` is the previous kernel's output; nothing above this point touches
+    # `x` / `y` is the previous kernel's output; nothing above this point touches
     # memory, so the CTAs can be scheduled while that kernel drains.
     pdl_wait(USE_PDL)
 
@@ -146,9 +164,36 @@ def _hc_branch_stats_kernel(
     mask_s = offs < HS
     x = tl.load(x_ptr + base + offs, mask=mask_s, other=0.0).to(tl.float32)
     w = tl.load(norm_w_ptr + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+    if COMBINE:
+        y = tl.load(y_ptr + m * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+        g_base = m * (HC * HC) + c
+        g_dot = (
+            tl.load(gate_in_ptr + g_base)
+            + tl.load(gate_in_ptr + g_base + HC)
+            + tl.load(gate_in_ptr + g_base + 2 * HC)
+            + tl.load(gate_in_ptr + g_base + 3 * HC)
+        )
+        a = 2.0 * tl.sigmoid(g_dot / HC)
+        x_bf = (x + a * y).to(x_out_ptr.dtype.element_ty)
+        tl.store(x_out_ptr + base + offs, x_bf, mask=mask_s)
+        x = x_bf.to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HS + eps)
     nrm = (x * inv_rms * (1.0 + w)).to(normed_ptr.dtype.element_ty)
     tl.store(normed_ptr + base + offs, nrm, mask=mask_s)
+
+    if HAS_INJECT:
+        # Compute this branch's 4 partial inject dots while `nrm` is live in registers.
+        # Zero atomics, zero extra kernel launch, 100% deterministic.
+        nrm_f = nrm.to(tl.float32)
+        gp_base = pid * HC
+        w0 = tl.load(w_inject_ptr + 0 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+        w1 = tl.load(w_inject_ptr + 1 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+        w2 = tl.load(w_inject_ptr + 2 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+        w3 = tl.load(w_inject_ptr + 3 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+        tl.store(gate_part_ptr + gp_base + 0, tl.sum(nrm_f * w0, axis=0))
+        tl.store(gate_part_ptr + gp_base + 1, tl.sum(nrm_f * w1, axis=0))
+        tl.store(gate_part_ptr + gp_base + 2, tl.sum(nrm_f * w2, axis=0))
+        tl.store(gate_part_ptr + gp_base + 3, tl.sum(nrm_f * w3, axis=0))
 
     offs_z = tl.arange(0, ZERO_BLOCK)
     for z0 in range(pid * ZERO_BLOCK, zero_span, num_tasks * ZERO_BLOCK):
@@ -157,6 +202,71 @@ def _hc_branch_stats_kernel(
     # K1 atomically accumulates into t_raw; its own gdc_wait keeps its stores
     # behind this clear, so triggering here only lets it start scheduling.
     pdl_trigger(USE_PDL)
+
+
+@triton.jit
+def _hc_boundary_apply_kernel(
+    y_ptr,
+    r_ptr,
+    gate_part_ptr,
+    out_ptr,
+    K,
+    HS,
+    HC: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    m = pid // HC
+    c = pid % HC
+    base = m * K + c * HS
+    offs = tl.arange(0, BLOCK_S)
+    mask_s = offs < HS
+    pdl_wait(USE_PDL)
+    r = tl.load(r_ptr + base + offs, mask=mask_s, other=0.0).to(tl.float32)
+    y = tl.load(y_ptr + m * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+    g_base = m * (HC * HC) + c
+    g_dot = (
+        tl.load(gate_part_ptr + g_base)
+        + tl.load(gate_part_ptr + g_base + HC)
+        + tl.load(gate_part_ptr + g_base + 2 * HC)
+        + tl.load(gate_part_ptr + g_base + 3 * HC)
+    )
+    a = 2.0 * tl.sigmoid(g_dot / HC)
+    out = (r + a * y).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + base + offs, out, mask=mask_s)
+    pdl_trigger(USE_PDL)
+
+
+def hc_boundary_apply(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    gate_part: torch.Tensor,
+    hc: int,
+    hs: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Standalone apply of deferred combine when no mix immediately follows (e.g. PLE)."""
+    rows, k = residual.shape
+    if out is None:
+        out = torch.empty_like(residual)
+    if rows == 0:
+        return out
+    y = block_output.contiguous()
+    _hc_boundary_apply_kernel[(rows * hc,)](
+        y,
+        residual,
+        gate_part,
+        out,
+        k,
+        hs,
+        HC=hc,
+        BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
+        USE_PDL=PDL,
+        launch_pdl=PDL,
+        num_warps=_STATS_WARPS,
+    )
+    return out
 
 
 @triton.jit
@@ -414,20 +524,17 @@ def hc_norm_mix2(
     hs: int,
     s_down: Optional[torch.Tensor] = None,
     s_up: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    inject_w: Optional[torch.Tensor] = None,
+    combine: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    x_out: Optional[torch.Tensor] = None,
+):
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
-    Returns ``(mixed[M, hs], normed[M, hc * hs])`` in the input dtype. ``t_raw``
-    is accumulated with device-scope atomics, so the summation order of the
-    down projection is not reproducible across launches.
-
-    ``w_down``/``w_up`` are fp8 e4m3 (weight-only), in which case ``s_down``
-    (one fp32 scale per lowrank row) and ``s_up`` (one per hc*hs row) are
-    required; pass them to test the kernels against explicit scales, otherwise
-    they are read off the resident Parameters. Every buffer is allocated per
-    call, so two in-flight calls never share the split-K workspace and a
-    captured graph keeps them in its own pool.
+    When ``inject_w`` is None and ``combine`` is None, returns ``(mixed, normed)``
+    (legacy API). When either is supplied (Quasar v0.12.0 boundary fusion),
+    returns ``(mixed, combined_x, normed, gate_part)``.
     """
+    boundary_mode = inject_w is not None or combine is not None
     rows, k = hyper_input.shape
     lowrank = w_down.shape[0]
     if s_down is None or s_up is None:
@@ -443,13 +550,43 @@ def hc_norm_mix2(
         from quasar.kernels.hc_mix_wide import hc_norm_mix2_wide
 
         return hc_norm_mix2_wide(
-            hyper_input, norm_w, eps, w_down, w_up, s_down, s_up, hc=hc, hs=hs, use_pdl=PDL
+            hyper_input,
+            norm_w,
+            eps,
+            w_down,
+            w_up,
+            s_down,
+            s_up,
+            hc=hc,
+            hs=hs,
+            use_pdl=PDL,
+            inject_w=inject_w,
+            combine=combine,
+            x_out=x_out,
         )
     rows_pad = _HC_MIX2_MAX_ROWS
 
     mixed = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
     normed = torch.empty_like(hyper_input)
     t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
+    has_combine = combine is not None
+    has_inject = inject_w is not None
+    if has_combine:
+        y_in, gate_in = combine
+        y_in = y_in.contiguous()
+        if x_out is None:
+            x_out = torch.empty_like(hyper_input)
+        combined_x = x_out
+    else:
+        y_in, gate_in, x_out = hyper_input, t_raw, hyper_input
+        combined_x = hyper_input
+    if has_inject:
+        gate_part = torch.empty((rows, hc, hc), dtype=torch.float32, device=device)
+        w_inj_arg = inject_w
+    else:
+        gate_part = None
+        w_inj_arg = norm_w
+
     num_tasks = rows * hc
     zero_span = rows * lowrank
     _hc_branch_stats_kernel[(num_tasks,)](
@@ -457,6 +594,11 @@ def hc_norm_mix2(
         norm_w,
         normed,
         t_raw,
+        y_in,
+        gate_in,
+        x_out,
+        w_inj_arg,
+        gate_part if has_inject else t_raw,
         num_tasks,
         zero_span,
         k,
@@ -465,6 +607,8 @@ def hc_norm_mix2(
         HC=hc,
         BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
+        COMBINE=has_combine,
+        HAS_INJECT=has_inject,
         USE_PDL=PDL,
         launch_pdl=PDL,
         num_warps=_STATS_WARPS,
@@ -508,4 +652,6 @@ def hc_norm_mix2(
         launch_pdl=PDL,
         num_warps=_FP8_UP_WARPS,
     )
+    if boundary_mode:
+        return mixed, combined_x, normed, gate_part
     return mixed, normed

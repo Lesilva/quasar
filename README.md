@@ -19,7 +19,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution tailored for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** and **Qwen4-35B-A3B Native 1M**) on a **single 96 GB NVIDIA RTX PRO 6000 Blackwell (SM120, 350 W)** with room for **16 concurrent agents** and up to an **8M-token NVFP4 KV pool**.
 
-### Proven Production Performance (`Quasar v0.11.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.12.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -75,7 +75,7 @@ quasar/
 ./scripts/serve-pro6000.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m`
-docker run --gpus device=0 ... quasar:0.11.0-sm120 serve --profile qwen4-35b-8m --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.12.0-sm120 serve --profile qwen4-35b-8m --model-path /models/nvfp4
 
 # 3. Run the built-in zero-dependency benchmark & automated A/B gate against any live Quasar server
 quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --compare baseline.json
@@ -89,7 +89,13 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.11.0 (Current — GDN Linear-Attention Verify Wave + DFlash2 Pre-Captured Aux Graphs)**:
+- **v0.12.0 (Current — Quasar Rowwise-FP8 HC Boundary Fusion + SM120 CUDA Sparse GQA Prefill + `tiny_gemm` Router)**:
+  - **Quasar Rowwise-FP8 HC Layer-Boundary Fusion (`hc_mix2_triton.py`, `hc_mix_wide.py`, `0013` patch)**: Fuses deferred `hc_combine` + per-branch RMSNorm + 4-way `inject` dots directly into K0 registers across **both** `Qwen3.8` (`H=2560, R=320`) and `Qwen4-35B` (`H=2048, R=256`) for all `M = 1..64` (zero extra kernel launch, zero atomics, deterministic, `cos=1.000000`, **1.17×–1.21× faster** across all shapes).
+  - **SM120 Native CUDA Sparse GQA Prefill + Small-M MoE Router (`0014` patch, `#55377` + `#55496` subset)**: Adds bit-identical (`max_diff=0.000000`) warp-level `mma.m16n8k16` SM120 sparse GQA prefill (**1.51×–1.53× faster** than Triton at `L=2048..4096`) and `tiny_gemm_bf16` PDL router GEMM (`1 ≤ M ≤ 16`). Also hardens `quasar bench` VL gate to test both Red and Blue PNGs (`vl_red_blue_png`).
+  - **Verified Live All-Time Records (1× RTX PRO 6000 96 GB, 350 W, 0 errors)**:
+    - **`Qwen4-35B-A3B` (DFlash2 + NEXTN, 4M KV, 1M ctx)**: DFlash2 **`T=0` C1 `532.8 tok/s` (first >500!) / C3 `946.0` / C4 `1,297.8` (+13.9%) / C6 `1,646.8` (+16.9%)**, `T=0.7` **C3 `1,055.8` (first >1,000!) / C4 `1,201.5` / C8 `1,819.9` (+8.4%)**, 115K prefill `24,685 tok/s` (dec `480.7` +13.3%); NEXTN **`T=0` C1 warm `427.3` (+13.3%) / C3 `994.4` / C4 `1,245.5` (+8.9%) / C16 `2,646.2 tok/s` (`wall 1.67s`, +4.8%)**, `T=0.7` C16 `2,432.1`, `38,287 MiB` free VRAM.
+    - **`Qwen3.8-524K` (Production, 1.40M KV)**: `quasar bench` `T=0` **C1 `236.9` (+7.8%) / C16 `1,302.0`**, `T=0.7` **C8 `1,015.3` (+6.1%)**; `ab_bench` `T=0` **C3 `675.9` (+4.9%) / C16 `1,685.3`**, `T=0.7` **C16 `1,589.3 tok/s` (85B all-time high!)**, 128K & 386K needle **2/2 HIT (`26.09s`, `14,797 tok/s`)**, `2,315 → 1,459 MiB` free VRAM, `healthy`.
+- **v0.11.0 (GDN Linear-Attention Verify Wave + DFlash2 Pre-Captured Aux Graphs)**:
   - **GDN Linear-Attention Verify Wave (`0011` patch, `#55370` + `#55489` + `fb_view` fix)**: Enables SM120 bit-identical `BV=8` GDN verify tiling (`+24%` kernel speedup across all 75% linear-attention layers), CUDA target-verify conv (`gdn_verify_conv.cuh`), ReplaySSM tiled active-row commit, one-pass PLE verify conv, BF16 greedy draft logits, and batch-level `query_start_loc_i64` caching.
   - **DFlash2 Startup Pre-Captured Aux Graphs + Grammar Stream Flush (`0012` patch, `#55462` + `#55540`)**: Pre-captures all 9 DFlash2 draft-KV append CUDA graphs (`bs [1..16]`) at startup so `SGLANG_OPT_DFLASH_AUX_GRAPH=1` runs safely with zero lazy-capture graph-pool crashes, plus streams resolved speculative tokens at the grammar sampling barrier.
   - **Verified Live All-Time Records (1× RTX PRO 6000 96 GB, 350 W, 0 errors)**:

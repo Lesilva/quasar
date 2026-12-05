@@ -132,9 +132,10 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
     ok_tc = st == 200 and len(tc) > 0 and tc[0].get("function", {}).get("name") == "get_weather"
     results.append({"name": "tool_call", "ok": ok_tc, "latency_s": round(dt, 3), "detail": f"calls={len(tc)}"})
 
-    # 4. Vision (32x32 pure red PNG)
+    # 4. Vision (32x32 pure red + pure blue PNGs — catches constant-color broken vision towers)
     red_b64 = _make_solid_png_b64(32, 32, (255, 0, 0))
-    st, body, dt = _chat(
+    blue_b64 = _make_solid_png_b64(32, 32, (0, 0, 255))
+    st_r, body_r, dt_r = _chat(
         base_url,
         model,
         [
@@ -150,8 +151,31 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
         temperature=0.0,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
     )
-    txt = (((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st == 200 else ""
-    results.append({"name": "vl_red_png", "ok": st == 200 and ("red" in txt.lower() or "红" in txt), "latency_s": round(dt, 3), "detail": txt[:40]})
+    st_b, body_b, dt_b = _chat(
+        base_url,
+        model,
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{blue_b64}"}},
+                    {"type": "text", "text": "What single primary color is this image? Reply with one word."},
+                ],
+            }
+        ],
+        max_tokens=32,
+        temperature=0.0,
+        extra={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    txt_r = (((body_r.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st_r == 200 else ""
+    txt_b = (((body_b.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st_b == 200 else ""
+    ok_vl = (
+        st_r == 200
+        and st_b == 200
+        and ("red" in txt_r.lower() or "红" in txt_r)
+        and ("blue" in txt_b.lower() or "蓝" in txt_b)
+    )
+    results.append({"name": "vl_red_blue_png", "ok": ok_vl, "latency_s": round(dt_r + dt_b, 3), "detail": f"R={txt_r[:16]} B={txt_b[:16]}"})
 
     # 5. Anthropic /v1/messages 2-turn thinking continuity (budget_tokens >= 1024)
     t1_payload = {

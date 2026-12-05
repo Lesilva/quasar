@@ -21,10 +21,10 @@ Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (
 - **DFlash2 Startup Pre-Captured Aux Draft-KV Graphs + Grammar Stream Flush (`0012`, `#55462` + `#55540`)**: Pre-captures all 9 decode-bucket aux graphs at startup (`SGLANG_OPT_DFLASH_AUX_GRAPH=1`, 0 errors), pushing `Qwen4-35B` DFlash2 to `T=0` C2 `853.2` / C8 `1,770.9` and `T=0.7` C4 `1,173.5` (+19.8%) / C16 `2,226.0` (+9.3%).
 - **Uncensored `Qwen4-35B-A3B-Heretic-NVFP4` Audit**: Verified drop-in text/tool/Anthropic/DFlash2 compatibility (`accept_len 2.60–3.83`, 0 errors), while `quasar bench` caught broken vision alignment (`RGB -> Blue`) in the community Heretic checkpoint.
 
-## `v0.12.0` — SM120 Rowwise-FP8 HC Boundary Fusion & Sparse Prefill CUDA
-- **Quasar Rowwise-FP8 HC Layer-Boundary Fusion (adapted from `#55378`)**: Fuses `hc_combine` + next-stage `hc_norm` + `down_proj` + `up_proj` with PDL weight prefetch directly over Quasar's half-bandwidth rowwise-FP8 HC weights across all 81–97 boundaries.
-- **SM120 Native CUDA Sparse GQA Prefill (`#55377`)**: Evaluates SM120 CUDA sparse GQA prefill and in-place NVFP4 cached-prefix prefill for 100K–1M TTFT speedups.
-- **Small-M MoE Router `tiny_gemm` & Deferred Finalize Audit (`#55496`)**: Benchmarks small-M BF16 router GEMM and fused shared-expert sigmoid-gate add alongside `qf_moe`/`qf_moe_tc`.
+## `v0.12.0` — SM120 Rowwise-FP8 HC Boundary Fusion & Sparse Prefill CUDA *(Released)*
+- **Quasar Rowwise-FP8 HC Layer-Boundary Fusion (`0013`, `hc_mix2_triton.py` + `hc_mix_wide.py`)**: Fuses deferred `hc_combine` + RMSNorm + 4-way `inject` dots directly in K0 registers for both `Qwen3.8` (`H=2560`) & `Qwen4-35B` (`H=2048`) across `M=1..64` (`cos=1.000000`, `1.17×–1.21×` faster), pushing `Qwen4-35B` DFlash2 C1 to **`532.8 tok/s`** / C4 `1,297.8` / `T=0.7` C8 `1,819.9`, NEXTN C16 to **`2,646.2 tok/s`**, and `Qwen3.8` `T=0.7` C16 to **`1,589.3 tok/s`**.
+- **SM120 Native CUDA Sparse GQA Prefill & `tiny_gemm` Router (`0014`, `#55377` + `#55496` subset)**: Bit-identical (`max_diff=0.000000`) `1.51×–1.53×` faster SM120 sparse GQA prefill + PDL small-M BF16 router GEMM (`1 ≤ M ≤ 16`).
+- **Dual-Color VL Gate (`vl_red_blue_png`) & `InterpreticAI` Uncensored Audit**: Hardened `quasar bench` to test both Red and Blue PNGs after RGB diagnostics revealed broken constant-color vision towers in both `Heretic-NVFP4` (`-> Blue`) and `InterpreticAI-Uncensored-v2-NVFP4` (`-> Red`).
 
 ## `v0.13.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & HiCache Host-RAM NVFP4 KV
 - **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55489` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
