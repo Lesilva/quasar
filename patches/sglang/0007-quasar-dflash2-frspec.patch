@@ -1,0 +1,340 @@
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index b0db2c72..06afdd38 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -153,6 +153,21 @@ def _project_candidate_logits(
+     """Project draft hiddens through the target head, restricted to the org vocab."""
+     if not use_quant_head:
+         weight = lm_head.weight
++        if hasattr(weight, "_sm120_rowwise_scale"):
++            from quasar.kernels.sm120_online_fp8 import (
++                rowwise_fp8_lm_head_logits,
++                select_rowwise_weight_rows,
++            )
++
++            w = (
++                select_rowwise_weight_rows(
++                    weight,
++                    torch.arange(num_org, device=weight.device, dtype=torch.long),
++                )
++                if num_org < weight.shape[0]
++                else weight
++            )
++            return rowwise_fp8_lm_head_logits(hidden, w)
+         h = hidden.to(weight.dtype)
+         if _muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
+             # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
+@@ -1912,6 +1927,26 @@ class CandidateSelector(nn.Module):
+         return tokens, q_rows
+ 
+ 
++def _check_hot_token_ids(
++    token_ids: torch.Tensor, *, vocab_size: int, top_k: int
++) -> None:
++    if token_ids.ndim != 1 or token_ids.dtype.is_floating_point:
++        raise ValueError("--speculative-token-map must be a 1-D list of token ids.")
++    if token_ids.numel() < top_k:
++        raise ValueError(
++            f"--speculative-token-map has {token_ids.numel()} ids; DFLASH draws "
++            f"{top_k} candidates per position and needs at least that many."
++        )
++    lo, hi = int(token_ids.min()), int(token_ids.max())
++    if lo < 0 or hi >= vocab_size:
++        raise ValueError(
++            f"--speculative-token-map ids must lie in [0, {vocab_size}); "
++            f"got [{lo}, {hi}]."
++        )
++    if torch.unique(token_ids).numel() != token_ids.numel():
++        raise ValueError("--speculative-token-map has repeated ids.")
++
++
+ class DFlash2DraftModel(DFlashDraftModel):
+     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
+ 
+@@ -1938,6 +1973,10 @@ class DFlash2DraftModel(DFlashDraftModel):
+         # The draft has no head of its own; the worker points this at the target's
+         # before capture.
+         self.lm_head: Optional[nn.Module] = None
++        # --speculative-token-map: restrict draft candidates to hot vocabulary rows
++        # (supports both BF16 and Quasar SM120 rowwise-FP8 lm_head).
++        self.hot_token_ids: Optional[torch.Tensor] = None
++        self.hot_head_weight: Optional[torch.Tensor] = None
+         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
+         # travel in one all-gather and one kernel merges them and applies the transform.
+         # The head's shard count is checked per call: the head is attached later.
+@@ -1956,12 +1995,60 @@ class DFlash2DraftModel(DFlashDraftModel):
+             logits.div_(softcap).tanh_().mul_(softcap)
+         return logits
+ 
++    def set_hot_vocab(self, token_ids: torch.Tensor) -> None:
++        """Restrict draft candidates to token_ids (unsharded BF16 or rowwise-FP8 head)."""
++        head = self.lm_head
++        assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
++        if getattr(head, "tp_size", 1) != 1 or not is_dense_head_weight(head.weight):
++            raise ValueError(
++                "--speculative-token-map with DFLASH needs a dense or rowwise-FP8 "
++                f"unsharded lm_head; got tp_size={getattr(head, 'tp_size', 1)}."
++            )
++        _check_hot_token_ids(
++            token_ids,
++            vocab_size=head.org_vocab_size,
++            top_k=self.candidate_selector.top_k,
++        )
++        weight = head.weight
++        ids = token_ids.to(device=weight.device, dtype=torch.long)
++        self.hot_token_ids = ids
++        if hasattr(weight, "_sm120_rowwise_scale"):
++            from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
++
++            self.hot_head_weight = select_rowwise_weight_rows(weight, ids)
++        else:
++            self.hot_head_weight = weight[ids].contiguous()
++        head._derived_weight_cache_error = (
++            "Online weight updates are not supported while DFLASH restricts draft "
++            "candidates with --speculative-token-map: the draft keeps a copy of the "
++            "target lm_head rows."
++        )
++
+     def compute_candidates(
+         self, hidden: torch.Tensor
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
+         candidate_ids / unary_logits [N, K]."""
+         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
++        if self.hot_head_weight is not None:
++            w = self.hot_head_weight
++            if hasattr(w, "_sm120_rowwise_scale"):
++                from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++                logits = rowwise_fp8_lm_head_logits(hidden, w)
++            else:
++                h = hidden.to(w.dtype)
++                backend = get_bf16_gemm_backend()
++                if (
++                    (backend.is_cutedsl() or backend.is_gemv())
++                    and h.is_cuda
++                    and w.dtype == torch.bfloat16
++                ):
++                    logits = bf16_gemm_dispatch(h, w, None)
++                else:
++                    logits = torch.matmul(h, w.T)
++            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
++            return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
+         fused = self.merge_candidates_fused and _is_pow2_above_one(
+             getattr(self.lm_head, "tp_size", 1)
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 35fb0702..047dd144 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1967,16 +1967,21 @@ class Qwen4ExpLayerExtensionMixin:
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
++        captured: Optional[AuxHiddenStateList] = None,
+     ) -> torch.Tensor:
+         # The read runs inside prepare and reaches the PLE batch through the
+         # layer for the duration of that call.
+         if self.ple is None:
+-            return self.attn_boundary.prepare(hidden_states, forward_batch)
+-        self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
+-        try:
+-            return self.attn_boundary.prepare(hidden_states, forward_batch)
+-        finally:
+-            self._ple_forward_batch = self._ple_batch = None
++            hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
++        else:
++            self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
++            try:
++                hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
++            finally:
++                self._ple_forward_batch = self._ple_batch = None
++        if captured is not None:
++            captured.capture(hidden_states)
++        return hidden_states
+ 
+     def _run_ffn_stage(
+         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+@@ -2065,7 +2070,10 @@ class Qwen4ExpLinearDecoderLayer(
+         forward_batch = kwargs.get("forward_batch", None)
+ 
+         hidden_states = self._prepare_attn_stage(
+-            hidden_states, forward_batch, kwargs.get("ple_batch")
++            hidden_states,
++            forward_batch,
++            kwargs.get("ple_batch"),
++            kwargs.get("captured_last_layer_outputs"),
+         )
+ 
+         if not forward_batch.forward_mode.is_idle():
+@@ -2277,7 +2285,10 @@ class Qwen4ExpAttentionDecoderLayer(
+         **kwargs: Any,
+     ):
+         hidden_states = self._prepare_attn_stage(
+-            hidden_states, forward_batch, kwargs.get("ple_batch")
++            hidden_states,
++            forward_batch,
++            kwargs.get("ple_batch"),
++            kwargs.get("captured_last_layer_outputs"),
+         )
+ 
+         if not forward_batch.forward_mode.is_idle():
+@@ -2546,6 +2557,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 )
+ 
+             prepared_norm = norms.output
++            if i in getattr(self, "_dflash_completed_layer_ids", ()):
++                # Qwen3.8 incoai DFlash2 captures completed zero-based layer outputs
++                # averaged across the four hyper-connection streams.
++                assert not shards_rows, "DFlash2 completed-layer capture requires TP1/CP1"
++                assert hidden_states.shape[-1] == self.hc_count * self.hidden_size
++                aux_hidden_states.capture(
++                    hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
++                        dim=-2
++                    )
++                )
+ 
+         if breakable_ple:
+             _breakable_commit_ple_batch(batch=ple_batch)
+@@ -2576,6 +2597,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 else None
+             )
+         if not forward_batch.forward_mode.is_idle():
++            self.last_aux_hidden_states = aux_hidden_states
+             return hidden_states, hc_hidden_states
+ 
+         if len(aux_hidden_states) == 0:
+@@ -2642,6 +2664,10 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+                 input_ids,
+                 forward_batch,
+             )
++            if getattr(self, "_dflash_completed_layer_ids", ()) or getattr(
++                self, "layers_to_capture", None
++            ):
++                return hidden_states, self.last_aux_hidden_states
+             return hidden_states
+         return model_output
+ 
+@@ -2682,6 +2708,32 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             self.visual.deepstack_visual_indexes if self.visual is not None else []
+         )
+ 
++    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
++        if not self.pp_group.is_last_rank:
++            return
++        if layer_ids is None:
++            raise ValueError(
++                "DFLASH requires explicit layer_ids for aux hidden capture."
++            )
++        text_cfg = getattr(self.config, "text_config", self.config)
++        # incoai/Qwen3.8-Flash-Next-DFlash2 was trained on completed HC-mean taps
++        # at [5, 15, 25, 35, 45]; RadixArk/Qwen4-35B-A3B-Dflash2 uses standard
++        # SGLang pre-layer attn_boundary.prepare taps at [val + 1 for val in layer_ids].
++        if (
++            getattr(text_cfg, "hidden_size", None) == 2560
++            and list(layer_ids) == [5, 15, 25, 35, 45]
++        ):
++            self.capture_aux_hidden_states = True
++            self.model._dflash_completed_layer_ids = tuple(layer_ids)
++            for layer in self.model.layers:
++                layer._is_layer_to_capture = False
++            logger.info(
++                "Quasar: Qwen3.8 DFlash2 completed-layer HC-mean capture enabled for %s",
++                list(layer_ids),
++            )
++            return
++        super().set_dflash_layers_to_capture(layer_ids)
++
+     def get_embed_and_head(self):
+         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
+         head = self.lm_head.weight if self.pp_group.is_last_rank else None
+@@ -2704,7 +2756,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             pp_proxy_tensors=pp_proxy_tensors,
+         )
+         hc_hidden_states = self.model.last_hc_hidden_states
+-        if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
++        if (
++            hc_hidden_states is not None
++            and not getattr(self, "capture_aux_hidden_states", False)
++            and isinstance(output, LogitsProcessorOutput)
++        ):
+             output.hidden_states = hc_hidden_states
+         return output
+ 
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index 31b8aeca..a0c40164 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -969,7 +969,9 @@ def is_dense_head_weight(weight: Any) -> bool:
+     """Whether an lm_head weight can be read as a plain matrix. A quantized head
+     stores packed values, which a dense matmul would read as if they were
+     activations."""
+-    return weight is not None and weight.dtype in _DENSE_HEAD_DTYPES
++    return weight is not None and (
++        weight.dtype in _DENSE_HEAD_DTYPES or hasattr(weight, "_sm120_rowwise_scale")
++    )
+ 
+ 
+ def can_dflash_slice_qkv_weight(qkv_proj: Any) -> Tuple[bool, str]:
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index dfdc5cfc..915c2f7f 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1364,6 +1364,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             if not head_supported:
+                 return _eager("unsupported quantized lm_head")
+             self.draft_model.lm_head = lm_head
++            self._bind_hot_vocab()
+             if self._runtime is not None:
+                 sampler = self._runtime.draft_sampler(lm_head)
+                 if sampler is not None:
+@@ -2004,6 +2005,24 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         return int(resolved_id)
+ 
++    def _bind_hot_vocab(self) -> None:
++        token_map = get_spec().speculative_token_map
++        if token_map is None or getattr(self.draft_model, "hot_token_ids", None) is not None:
++            return
++        if not hasattr(self.draft_model, "set_hot_vocab"):
++            return
++        from sglang.srt.speculative.spec_utils import load_token_map
++
++        self.draft_model.set_hot_vocab(
++            torch.as_tensor(load_token_map(token_map), dtype=torch.long)
++        )
++        if self._target_tp_rank == 0:
++            logger.info(
++                "Quasar: DFLASH draft candidates restricted to %d hot tokens from %s.",
++                self.draft_model.hot_token_ids.numel(),
++                token_map,
++            )
++
+     def _propose_selector_block(
+         self,
+         *,
+@@ -2017,6 +2036,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+         draft_model = self.draft_model
+         if draft_model.lm_head is None:
+             draft_model.lm_head = lm_head
++            self._bind_hot_vocab()
+ 
+         draft_hidden = draft_logits_output.hidden_states
+         if draft_hidden is None:
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index 0000000..1111111 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -1138,7 +1138,11 @@ class ModelConfig:
+             context_length=(
+                 context_length if context_length is not None else cfg.context_length
+             ),
+-            model_override_args=cfg.json_model_override_args,
++            model_override_args=(
++                "{}"
++                if is_draft_model and str(cfg.speculative_algorithm or "").upper() == "DFLASH"
++                else cfg.json_model_override_args
++            ),
+             is_embedding=cfg.is_embedding,
+             enable_multimodal=(
+                 False if cfg.disable_multimodal else cfg.enable_multimodal

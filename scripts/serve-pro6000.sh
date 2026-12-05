@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Unified Quasar v0.7.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
-# Supports switching between Qwen3.8 Flash-Next (524K YaRN) and Qwen4-35B-A3B (Native 1M) via --model / --profile.
+# Unified Quasar v0.8.0 deployment script for 1x RTX PRO 6000 Blackwell 96 GB (SM120, 350 W).
+# Supports switching between Qwen3.8 Flash-Next (524K YaRN) and Qwen4-35B-A3B (Native 1M) via --model / --profile,
+# plus NEXTN MTP or DFlash2 block-diffusion speculative decoding via --spec-algo.
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.7.0-sm120}"
+IMAGE="${IMAGE:-quasar:0.8.0-sm120}"
 PROFILE="${PROFILE:-auto}"
 MODEL_DIR="${MODEL_DIR:-}"
+DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-}"
+SPEC_ALGO="${SPEC_ALGO:-nextn}"
+DFLASH_BLOCK_SIZE="${DFLASH_BLOCK_SIZE:-}"
 CACHE_DIR="${CACHE_DIR:-/var/cache/quasar}"
 TOKEN_MAP="${TOKEN_MAP:-}"
 PORT="${PORT:-30000}"
@@ -28,12 +32,15 @@ Select model via --model / --profile (or PROFILE env var):
   --model, --profile   auto | qwen38 | qwen38-512k | qwen4-35b | qwen4-35b-1m  (default: auto)
   --model-dir DIR      Local model checkpoint directory (or MODEL_DIR env var)
   --cache-dir DIR      Persistent FlashInfer/TileLang cache dir (default: /var/cache/quasar)
-  --image IMG          Docker image tag (default: quasar:0.7.0-sm120)
+  --image IMG          Docker image tag (default: quasar:0.8.0-sm120)
   --name NAME          Container name (default: quasar-qwen38 / quasar-qwen4-35b / quasar-pro6000)
   --port PORT          HTTP port (default: 30000)
   --served-model-name  Exposed OpenAI/Anthropic model ID (auto-defaulted per profile)
   --mem-fraction VAL   Override --mem-fraction-static (default: 0.950 for qwen38, 0.930 for qwen4-35b)
   --token-map FILE     Optional FR-Spec token-map .pt file (e.g. mixed-96k.pt)
+  --spec-algo ALGO     Speculative decoding: nextn (default) | dflash | none
+  --draft-model-dir D  Local DFlash2 draft checkpoint directory (when --spec-algo dflash)
+  --dflash-block-size  Override DFlash2 block size (default: 8 for qwen4-35b, 4 for qwen38)
   --ple-resident       Force GPU-resident PLE embedding (default on for qwen4-35b)
   --ple-offload        Force host-RAM offloaded PLE embedding (default on for qwen38)
   --restart POLICY     Docker restart policy (default: unless-stopped)
@@ -58,6 +65,9 @@ while [[ $# -gt 0 ]]; do
     --served-model-name) SERVED_MODEL_NAME="$2"; shift 2 ;;
     --mem-fraction) MEM_FRACTION="$2"; shift 2 ;;
     --token-map) TOKEN_MAP="$2"; shift 2 ;;
+    --spec-algo) SPEC_ALGO="$2"; shift 2 ;;
+    --draft-model-dir) DRAFT_MODEL_DIR="$2"; shift 2 ;;
+    --dflash-block-size) DFLASH_BLOCK_SIZE="$2"; shift 2 ;;
     --qsa-indexer-dtype) QSA_INDEXER_DTYPE="$2"; shift 2 ;;
     --prefill-graph-bs) PREFILL_GRAPH_BS="$2"; shift 2 ;;
     --ple-resident) PLE_RESIDENT="1"; shift ;;
@@ -108,7 +118,17 @@ QUASAR_ARGS=(
   --port "${PORT}"
   --kv-cache-dtype nvfp4
   --qsa-indexer-dtype "${QSA_INDEXER_DTYPE}"
+  --spec-algo "${SPEC_ALGO}"
 )
+
+if [[ "${SPEC_ALGO}" == "dflash" ]]; then
+  : "${DRAFT_MODEL_DIR:?Set --draft-model-dir DIR when using --spec-algo dflash}"
+  EXTRA_MOUNTS+=(-v "${DRAFT_MODEL_DIR}:/models/draft:ro")
+  QUASAR_ARGS+=(--draft-model-path /models/draft)
+  if [[ -n "${DFLASH_BLOCK_SIZE}" ]]; then
+    QUASAR_ARGS+=(--dflash-block-size "${DFLASH_BLOCK_SIZE}")
+  fi
+fi
 
 if [[ -n "${MEM_FRACTION}" ]]; then
   QUASAR_ARGS+=(--mem-fraction-static "${MEM_FRACTION}")
@@ -167,6 +187,7 @@ DOCKER_CMD=(
   -e FLASHINFER_GDN_FP16_ACCUM_MMA=1
   -e FLASHINFER_GDN_WY_STRIDED_QKV=1
   -e SGLANG_QSA_META_PAGE_PARALLEL=1
+  -e SGLANG_OPT_DFLASH_AUX_GRAPH=0
   -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -v "${MODEL_DIR}:/models/nvfp4:ro"

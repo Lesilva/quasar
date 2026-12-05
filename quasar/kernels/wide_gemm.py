@@ -29,7 +29,7 @@ import triton.language as tl
 from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
 
 MIN_M = 17
-MAX_M = 64
+MAX_M = 128
 
 
 def _flag(name):
@@ -206,9 +206,13 @@ def plan(M: int, N: int, K: int):
     mb = m_bucket(M)
     cfg = TUNED.get((N, K, mb)) or (TUNED.get((N, K, 64)) if mb == 48 else None)
     if cfg is not None:
+        # For M > 64 (e.g. DFlash2 block_size=8 at C12/C16: M=96..128), splitk's
+        # static scratch only sizes up to M_PAD=64, so fall back to scratch-free tile.
+        if M > 64 and cfg[0] == "splitk":
+            return ("tile", 32, 64, 128, 4, 3)
         return cfg
     # untuned shape: the scratch-free tile family with a generic tile
-    return ("tile", 16, 64, 128, 4, 3)
+    return ("tile", 32 if M > 64 else 16, 64, 128, 4, 3)
 
 
 def supported(x, w, scale) -> bool:

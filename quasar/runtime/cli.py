@@ -91,6 +91,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     mamba_max_states_per_path = None
     ple_offload = not args.ple_resident
     trust_remote_code = args.trust_remote_code
+    spec_algo = args.spec_algo
+    dflash_block_size = args.dflash_block_size
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
     if profile == "qwen4-35b-1m":
         if context_length is None:
@@ -101,6 +103,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             mem_fraction_static = 0.93
         if max_mamba_cache_size is None:
             max_mamba_cache_size = 64
+        if dflash_block_size is None:
+            dflash_block_size = 8
         if args.ple_resident is None:
             # Qwen4-35B-A3B-NVFP4 + FP8 PLE fits comfortably on 96 GB (~43 GB weights -> ~48 GB KV).
             ple_offload = False
@@ -115,13 +119,53 @@ def cmd_serve(args: argparse.Namespace) -> int:
             mem_fraction_static = 0.95
         if max_mamba_cache_size is None:
             max_mamba_cache_size = 64
+        if dflash_block_size is None:
+            dflash_block_size = 4
         if args.ple_resident is None:
             ple_offload = True
         if context_length > 262144 and "--json-model-override-args" not in extra:
             extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
+    if spec_algo == "dflash":
+        if not args.draft_model_path:
+            raise SystemExit("ERROR: --spec-algo dflash requires --draft-model-path")
+        spec_flags = [
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-model-path",
+            args.draft_model_path,
+            "--speculative-num-draft-tokens",
+            str(dflash_block_size),
+            "--speculative-dflash-block-size",
+            str(dflash_block_size),
+            "--speculative-draft-model-quantization",
+            "unquant",
+            "--speculative-draft-kv-cache-dtype",
+            "bf16",
+            "--speculative-use-block-verification",
+        ]
+    elif spec_algo == "none":
+        spec_flags = []
+    else:
+        spec_flags = [
+            "--speculative-algorithm",
+            "NEXTN",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-eagle-topk",
+            "1",
+            "--speculative-num-draft-tokens",
+            "4",
+            "--speculative-draft-model-quantization",
+            "unquant",
+            "--speculative-draft-kv-cache-dtype",
+            "fp8_e4m3",
+            "--speculative-use-rejection-sampling",
+        ]
+
     print(
         f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
+        f"spec={spec_algo}{f':{dflash_block_size}' if spec_algo == 'dflash' else ''}, "
         f"ctx={context_length}, max_tokens={max_total_tokens}, "
         f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, ple_offload={ple_offload})"
     )
@@ -144,8 +188,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         args.kv_cache_dtype,
         "--qsa-indexer-dtype",
         args.qsa_indexer_dtype,
-        "--speculative-draft-kv-cache-dtype",
-        "fp8_e4m3",
         "--max-total-tokens",
         str(max_total_tokens),
         "--mem-fraction-static",
@@ -183,17 +225,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--linear-attn-prefill-backend",
         "flashinfer",
         *(["--ple-offload-embedding"] if ple_offload else []),
-        "--speculative-algorithm",
-        "NEXTN",
-        "--speculative-num-steps",
-        "3",
-        "--speculative-eagle-topk",
-        "1",
-        "--speculative-num-draft-tokens",
-        "4",
-        "--speculative-draft-model-quantization",
-        "unquant",
-        "--speculative-use-rejection-sampling",
+        *spec_flags,
         "--cuda-graph-bs-decode",
         "1", "2", "3", "4", "5", "6", "8", "12", "16",
         *(
@@ -265,6 +297,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Keep PLE embedding resident on GPU (default: off for qwen38-512k, on for qwen4-35b-1m).",
     )
     p_serve.add_argument("--trust-remote-code", action="store_true", default=False)
+    p_serve.add_argument(
+        "--spec-algo",
+        choices=("nextn", "dflash", "none"),
+        default="nextn",
+        help="Speculative decoding algorithm: nextn (built-in 3-step MTP), dflash (DFlash2 parallel block diffusion), or none.",
+    )
+    p_serve.add_argument("--draft-model-path", default=None, help="Draft checkpoint path when --spec-algo dflash")
+    p_serve.add_argument("--dflash-block-size", type=int, default=None, help="DFlash2 block size (default: 8 for qwen4-35b, 4 for qwen38)")
     p_serve.add_argument("--max-running-requests", type=int, default=16)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
     p_serve.add_argument(

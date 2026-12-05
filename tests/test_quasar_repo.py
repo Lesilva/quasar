@@ -84,10 +84,23 @@ def test_cli_dry_run():
     )
     assert "--profile qwen38-512k" in out_sh_38 and "qwen38-exl3-ple8" in out_sh_38, out_sh_38
     out_sh_q4 = subprocess.check_output(
-        ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen4-35b", "--model-dir", "/models/q4"],
+        [
+            "bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"),
+            "--dry-run", "--model", "qwen4-35b", "--model-dir", "/models/q4",
+            "--spec-algo", "dflash", "--draft-model-dir", "/models/q4-dflash2",
+        ],
         text=True,
     )
-    assert "--profile qwen4-35b-1m" in out_sh_q4 and "qwen4-35b-a3b" in out_sh_q4, out_sh_q4
+    assert "--profile qwen4-35b-1m" in out_sh_q4 and "--spec-algo dflash" in out_sh_q4 and "/models/draft" in out_sh_q4, out_sh_q4
+    out_q4_df = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b", "--model-path", "/models/q4",
+            "--spec-algo", "dflash", "--draft-model-path", "/models/draft", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--speculative-algorithm DFLASH" in out_q4_df and "--speculative-dflash-block-size 8" in out_q4_df and "--speculative-draft-kv-cache-dtype bf16" in out_q4_df, out_q4_df
     out_bench = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "bench", "--suite", "full", "--needle-tokens", "845000", "--dry-run"],
         env=env, text=True,
@@ -103,7 +116,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 6, f"Expected >= 6 upstream patches, got {patches}"
+    assert len(patches) >= 7, f"Expected >= 7 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
