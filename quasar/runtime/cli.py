@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -100,6 +102,72 @@ def cmd_build_kernels(_args: argparse.Namespace) -> int:
     return subprocess.call([sys.executable, csrc_build])
 
 
+def _has_nvcc_ge_128() -> bool:
+    """Return True if nvcc >= 12.8 is available for SM120 JIT CUDA kernels."""
+    try:
+        out = subprocess.check_output(["nvcc", "--version"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        m = re.search(r"release\s+(\d+)\.(\d+)", out)
+        if m:
+            return (int(m.group(1)), int(m.group(2))) >= (12, 8)
+    except Exception:
+        pass
+    return False
+
+
+def _build_native_runtime_env(hw) -> dict[str, str]:
+    """Populate Quasar SM12x production defaults for native (Colab / bare-metal) launches.
+
+    Every variable uses setdefault so explicit user environment overrides always win.
+    """
+    env = dict(os.environ)
+    defaults = {
+        "QUASAR_MOE": "1",
+        "QUASAR_MOE_MAX_T": "8",
+        "QUASAR_MOE_TC_MIN_T": "9",
+        "QUASAR_MOE_TC_MAX_T": "64",
+        "QUASAR_PREFILL_HC_FP8": "1",
+        "QUASAR_REASONING_EOS_GUARD": "1",
+        "QUASAR_ONLINE_FP8": "1",
+        "QUASAR_WIDE_LMHEAD": "1",
+        "QUASAR_WIDE_FP8LIN": "1",
+        "QUASAR_HC_WIDE": "1",
+        "QUASAR_HC_BOUNDARY": "1",
+        "QUASAR_MC_TOPK": "1",
+        "QUASAR_FUSED_DRAFT_SAMPLE": "0",
+        "QUASAR_QSA_NVFP4_KV": "1",
+        "QUASAR_QSA_INPLACE_FP4_DECODE": "1",
+        "QUASAR_TINY_ROUTER": "1",
+        "SGLANG_QSA_NVFP4_KV": "1",
+        "SGLANG_FP8_W8A16_GEMV": "1",
+        "SGLANG_SM120_ONLINE_MXFP8": "true",
+        "SGLANG_TRITON_PDL": "1",
+        "FLASHINFER_GDN_FP16_ACCUM_MMA": "1",
+        "FLASHINFER_GDN_WY_STRIDED_QKV": "1",
+        "SGLANG_QSA_META_PAGE_PARALLEL": "1",
+        "SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION": "0",
+        "SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT": "1",
+        "SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS": "1",
+        "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
+        "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
+        "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    }
+    # JIT CUDA kernels (sparse_gqa_prefill_sm120, gdn_verify_conv) need nvcc >= 12.8 on SM12x.
+    jit_ok = "1" if (hw.is_sm12x and _has_nvcc_ge_128()) else "0"
+    defaults["QUASAR_SM120_SPARSE_PREFILL"] = jit_ok
+    defaults["SGLANG_OPT_GDN_VERIFY_CONV_CUDA"] = jit_ok
+    for k, v in defaults.items():
+        env.setdefault(k, v)
+
+    # Ensure bundled PyTorch cu13 libcudart.so.13 is discoverable on hosts without /usr/local/cuda 13.
+    venv_cu13 = glob.glob(os.path.join(sys.prefix, "lib", "python*", "site-packages", "nvidia", "cu13", "lib"))
+    if venv_cu13:
+        cur_ld = env.get("LD_LIBRARY_PATH", "")
+        if venv_cu13[0] not in cur_ld.split(":"):
+            env["LD_LIBRARY_PATH"] = f"{venv_cu13[0]}:{cur_ld}" if cur_ld else venv_cu13[0]
+    return env
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     requested = _PROFILE_ALIASES[args.profile]
     profile = detect_profile(args.model_path) if requested == "auto" else requested
@@ -132,6 +200,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
     spec_algo = args.spec_algo
     dflash_block_size = args.dflash_block_size if args.dflash_block_size is not None else plan.dflash_block_size
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
+    if args.served_model_name and "--served-model-name" not in extra:
+        extra.extend(["--served-model-name", args.served_model_name])
+    if args.api_key and "--api-key" not in extra:
+        extra.extend(["--api-key", args.api_key])
+    if args.token_map and "--speculative-token-map" not in extra:
+        extra.extend(["--speculative-token-map", args.token_map])
     if profile == "qwen38-512k" and context_length > 262144 and "--json-model-override-args" not in extra:
         extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
@@ -275,10 +349,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "qwen3_coder",
         *extra,
     ]
+    runtime_env = _build_native_runtime_env(hw)
     print("[quasar] Launching:", " ".join(cmd))
     if args.dry_run:
         return 0
-    return subprocess.call(cmd)
+    return subprocess.call(cmd, env=runtime_env)
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -295,6 +370,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         candidate_path=args.candidate,
         max_regression_pct=args.max_regression_pct,
         min_gain_pct=args.min_gain_pct,
+        api_key=args.api_key,
         dry_run=args.dry_run,
     )
 
@@ -388,6 +464,9 @@ def main(argv: list[str] | None = None) -> int:
         default=[2048],
         help="Prefill CUDA graph batch sizes (default: [2048]); pass empty / --disable-prefill-cuda-graph in extra to disable.",
     )
+    p_serve.add_argument("--served-model-name", default=None, help="Exposed OpenAI/Anthropic model ID (e.g. qwen4-35b-a3b or qwen38-flash-next)")
+    p_serve.add_argument("--api-key", default=None, help="Optional Bearer API key required for HTTP endpoints (recommended for Colab tunnels)")
+    p_serve.add_argument("--token-map", default=None, help="Optional FR-Spec 96K hot-vocab .pt token map path")
     p_serve.add_argument("--dry-run", action="store_true")
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
     p_serve.set_defaults(func=cmd_serve)
@@ -403,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--candidate", default=None, help="Optional existing candidate JSON report path (offline diff with --compare)")
     p_bench.add_argument("--max-regression-pct", type=float, default=5.0, help="Fail A/B gate if any single throughput metric regresses more than this percent (default: 5.0)")
     p_bench.add_argument("--min-gain-pct", type=float, default=0.0, help="Fail A/B gate if geometric-mean gain is below this percent (default: 0.0; use 3.0 for feature adoption bar)")
+    p_bench.add_argument("--api-key", default=None, help="Optional Bearer / x-api-key token for authenticated servers")
     p_bench.add_argument("--dry-run", action="store_true", help="Print planned suite without sending HTTP requests")
     p_bench.set_defaults(func=cmd_bench)
 

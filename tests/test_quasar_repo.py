@@ -115,10 +115,19 @@ def test_cli_dry_run():
     )
     assert "--speculative-algorithm DFLASH" in out_q4_df and "--speculative-dflash-block-size 8" in out_q4_df and "--speculative-draft-kv-cache-dtype bf16" in out_q4_df, out_q4_df
     out_bench = subprocess.check_output(
-        [sys.executable, "-m", "quasar.runtime.cli", "bench", "--suite", "full", "--needle-tokens", "845000", "--dry-run"],
+        [sys.executable, "-m", "quasar.runtime.cli", "bench", "--suite", "full", "--needle-tokens", "845000", "--api-key", "sk-test", "--dry-run"],
         env=env, text=True,
     )
     assert "suite=full" in out_bench and "845000" in out_bench, out_bench
+    out_native = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b", "--model-path", "/models/q4",
+            "--served-model-name", "qwen4-35b-a3b", "--api-key", "sk-quasar-test", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--served-model-name qwen4-35b-a3b" in out_native and "--api-key sk-quasar-test" in out_native, out_native
     out_q4_8m = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--hicache-size", "32", "--dry-run"],
         env=env, text=True,
@@ -230,9 +239,30 @@ def test_upstream_patches():
     print(f"[PASS] All {len(patches)} patches in patches/sglang/ apply sequentially on upstream SGLang")
 
 
+def test_colab_notebook_and_installer():
+    import ast
+    import json
+
+    nb_path = os.path.join(REPO, "notebooks", "Quasar_Colab_G4.ipynb")
+    assert os.path.isfile(nb_path), f"Missing Colab notebook: {nb_path}"
+    with open(nb_path, encoding="utf-8") as fh:
+        nb = json.load(fh)
+    assert nb.get("nbformat") == 4 and len(nb.get("cells", [])) >= 5, "Invalid notebook structure"
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 4
+    for i, cell in enumerate(code_cells):
+        src = "".join(cell.get("source", []))
+        ast.parse(src, filename=f"Quasar_Colab_G4.ipynb:cell_{i}")
+    inst = os.path.join(REPO, "scripts", "install-native.sh")
+    assert os.path.isfile(inst), f"Missing installer: {inst}"
+    subprocess.run(["bash", "-n", inst], check=True)
+    print(f"[PASS] Verified Colab notebook ({len(code_cells)} code cells parsed cleanly) and install-native.sh syntax")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
     test_cli_dry_run()
+    test_colab_notebook_and_installer()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

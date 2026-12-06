@@ -29,8 +29,14 @@ def _make_solid_png_b64(width: int, height: int, rgb: tuple[int, int, int]) -> s
     return base64.b64encode(png).decode("ascii")
 
 
+_ACTIVE_API_KEY: str | None = None
+
+
 def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 300.0, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any], float]:
     hdrs = {"Content-Type": "application/json"}
+    if _ACTIVE_API_KEY:
+        hdrs["Authorization"] = f"Bearer {_ACTIVE_API_KEY}"
+        hdrs["x-api-key"] = _ACTIVE_API_KEY
     if headers:
         hdrs.update(headers)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -430,8 +436,11 @@ def run_bench_suite(
     candidate_path: str | None = None,
     max_regression_pct: float = 5.0,
     min_gain_pct: float = 0.0,
+    api_key: str | None = None,
     dry_run: bool = False,
 ) -> int:
+    global _ACTIVE_API_KEY
+    _ACTIVE_API_KEY = api_key or None
     if candidate_path is not None:
         if not compare_path:
             raise SystemExit("ERROR: --candidate requires --compare <baseline.json>")

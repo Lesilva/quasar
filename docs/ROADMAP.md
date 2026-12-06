@@ -36,10 +36,15 @@ Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (
 - **SM12x Multi-Arch Build & TP Portability**: `QUASAR_CUDA_ARCHS` (`12.0a` / `12.0a;12.1a` fatbin), SM12x/TP guards in `quasar/runtime/moe.py` & `hc_mix2_triton.py`, unified `scripts/serve.sh` (`--tp`, `--gpus`, `--gpu-tier`).
 - **Model ID Standardization**: Renamed default Qwen3.8 served model ID from legacy `qwen38-exl3-ple8` to **`qwen38-flash-next`** (live-verified on `:30000`, `1,714,240` KV tokens, `quasar bench --suite long` ALL GATES PASSED, `1,981 MiB` free VRAM post-386K, `0` errors).
 
-## `v0.15.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & Next-Gen Qwen4 Day-0 Support
+## `v0.15.0` — 1-Click Google Colab G4 (`RTX PRO 6000`), Zero-Docker Native Installer & Prebuilt SM120 Binary *(Released)*
+- **1-Click Google Colab G4 Deployment (`notebooks/Quasar_Colab_G4.ipynb`, `docs/COLAB.md`)**: Interactive notebook targeting Colab G4 (`RTX PRO 6000 96 GB`, ~177 GB RAM, CUDA 13.0) with model/DFlash2/HiCache dropdowns, Google Drive autotune cache persistence, and authenticated Cloudflare/ngrok OpenAI & Anthropic API tunneling.
+- **Zero-Docker Native Installer (`scripts/install-native.sh`) + Prebuilt SM120 Release Asset**: Isolated `uv` Python 3.12 install for Colab/RunPod/Vast.ai/bare-metal with SHA256-verified prebuilt `qfuse_ext.so` (~0.5 s download, zero `nvcc` compile wait).
+- **Native Runtime Parity & Auth (`cli.py`, `bench.py`)**: Auto-populated SM12x runtime env defaults, `nvcc >= 12.8` JIT auto-guard, bundled `cu13` library path resolution, and `--api-key` / `--served-model-name` / `--token-map` CLI support.
+
+## `v0.16.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & Next-Gen Qwen4 Day-0 Support
 - **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55481`/`#55489`/`#55533` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
 - **Qwen4-35B Vision Chat Template & SM120 B12x MoE (`#55522`)**: Wire native `<|image_pad|>` vision chat template for `Qwen4-35B-A3B` checkpoints and evaluate FlashInfer B12x NVFP4 W4A4 prefill MoE once accuracy parity matures.
 - **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single- & multi-GPU Blackwell NVFP4 + PLE-offload + HiCache profile for upcoming larger Qwen4 MoE releases.
 
-## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.15.0` rebase stabilizes)
+## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.16.0` rebase stabilizes)
 - Prebuilt `ghcr.io/lesilva/quasar` SM120 images, built-in `quasar doctor` / `quasar switch` CLI commands, and comprehensive SM120 tuning & benchmark documentation.

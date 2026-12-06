@@ -13,13 +13,19 @@
   Built directly on upstream <a href="https://github.com/sgl-project/sglang">SGLang</a> + <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer 0.7.6+</a> — zero third-party downstream fork lock-in.
 </p>
 
+<p align="center">
+  <a href="https://colab.research.google.com/github/Lesilva/quasar/blob/main/notebooks/Quasar_Colab_G4.ipynb">
+    <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab (G4 RTX PRO 6000 96 GB)" />
+  </a>
+</p>
+
 ---
 
 ## Why Quasar?
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
 
-### Proven Production Performance (`Quasar v0.14.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.15.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -47,7 +53,7 @@
 
 ## Architecture & Repository Layout
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md), [docs/ROADMAP.md](docs/ROADMAP.md), and [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md), [docs/COLAB.md](docs/COLAB.md), [docs/ROADMAP.md](docs/ROADMAP.md), and [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md).
 
 ```text
 quasar/
@@ -56,12 +62,27 @@ quasar/
 ├── quasar/runtime/       # Native SGLang hooks, hardware.py auto-sizing, bench.py A/B gate, `quasar` CLI (`info|doctor|build-kernels|serve|bench`)
 ├── patches/sglang/       # 17 git-apply-verified sequential patches (0001–0017) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar
-├── scripts/              # build-image.sh, serve.sh, serve-pro6000.sh, serve-qwen4-35b.sh, build-frspec-map.py, verify-quasar.py
-├── docs/                 # ARCHITECTURE.md, HARDWARE.md, ROADMAP.md, PORTING_MATRIX.md
-└── tests/                # Static, multi-GPU tier/doctor dry-run, bench --compare, and 17-patch apply CI tests
+├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
+├── scripts/              # install-native.sh (zero-Docker Colab/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
+├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, ROADMAP.md, PORTING_MATRIX.md
+└── tests/                # Static, Colab notebook AST, multi-GPU tier/doctor dry-run, bench --compare, and 17-patch apply CI tests
 ```
 
 ## Quick Start
+
+### Option A: 1-Click Cloud Deploy on Google Colab G4 (`RTX PRO 6000 96 GB`) — No Local GPU or Docker Needed
+
+Have **Google AI Pro** or **Google AI Ultra** Colab compute units? Click the badge above (or see [docs/COLAB.md](docs/COLAB.md)) to launch **Quasar** on a **96 GB RTX PRO 6000 (~177 GB RAM)** in ~3 minutes with a secured OpenAI/Anthropic API endpoint!
+
+### Option B: Zero-Docker Native Install (Colab / RunPod / Vast.ai / Bare-Metal Ubuntu)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+quasar doctor
+quasar serve --profile qwen4-35b-1m --model-path /path/to/qwen4-35b-a3b-nvfp4 --served-model-name qwen4-35b-a3b
+```
+
+### Option C: Standalone Docker (Recommended for Production Servers)
 
 ```bash
 # 1. Build one unified standalone SM120 image (supports both Qwen3.8 & Qwen4-35B-A3B)
@@ -94,7 +115,11 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.14.0 (Current — Multi-GPU Auto-Sizing (`RTX PRO 6000D` / `PRO 5000` / `RTX 5090` / `--tp N`), `quasar doctor` & `qwen38-flash-next`)**:
+- **v0.15.0 (Current — 1-Click Google Colab G4 `RTX PRO 6000` Deploy, Zero-Docker Native Installer & Prebuilt SM120 Kernel Binary)**:
+  - **1-Click Google Colab G4 Notebook ([notebooks/Quasar_Colab_G4.ipynb](notebooks/Quasar_Colab_G4.ipynb), [docs/COLAB.md](docs/COLAB.md))**: Brings Quasar to Google AI Pro / AI Ultra users on **Colab G4 (`RTX PRO 6000 96 GB`, ~177 GB RAM, ~235 GB SSD, CUDA 13.0)** with interactive dropdowns for `Qwen4-35B` (`DFlash2` / `NEXTN` / `8M KV`) & `Qwen3.8-524K`, optional `32–64 GB` Host-RAM NVFP4 HiCache, optional Google Drive autotune cache persistence, and an authenticated Cloudflare Quick Tunnel / ngrok endpoint (auto-generated `sk-quasar-...` Bearer key).
+  - **Zero-Docker Native Installer ([scripts/install-native.sh](scripts/install-native.sh)) + Prebuilt SM120 Release Asset**: Installs isolated Python 3.12 + `PyTorch 2.14.1+cu130` + `FlashInfer 0.7.6.post1` + patched SGLang + Quasar on Colab, RunPod, Vast.ai, or bare-metal Ubuntu in ~2–3 min, downloading SHA256-verified prebuilt `qfuse_ext-v0.15.0-sm120a-cp312-torch2141-cu130-linux_x86_64.so` in 0.5 s (zero `nvcc` wait, automatic CUTLASS fallback on non-SM120 GPUs).
+  - **Native Runtime Auto-Env & `--api-key` Support (`quasar/runtime/cli.py`, `bench.py`)**: `quasar serve` now auto-populates all SM12x production feature flags, `nvidia/cu13/lib` `LD_LIBRARY_PATH`, and `nvcc >= 12.8` JIT guards for bare-metal/Colab parity with Docker, plus first-class `--served-model-name`, `--api-key`, `--token-map` on `quasar serve` and `--api-key` on `quasar bench`.
+- **v0.14.0 (Multi-GPU Auto-Sizing (`RTX PRO 6000D` / `PRO 5000` / `RTX 5090` / `--tp N`), `quasar doctor` & `qwen38-flash-next`)**:
   - **Hardware Auto-Discovery & Tier Sizing (`quasar/runtime/hardware.py`, `quasar doctor`, [docs/HARDWARE.md](docs/HARDWARE.md))**: Auto-detects live NVIDIA GPU SKU, VRAM, SM count, compute capability, UMA status, and `--tp N`, auto-tuning PLE/token-embed offload, Mamba slots, concurrency, and `mem_fraction_static` across **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB, 156 SMs)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **GB10 (128 GB UMA)**, and multi-GPU TP=2/4/8.
   - **SM12x Multi-Arch Build & TP Portability**: `quasar/csrc/build.py` supports `QUASAR_CUDA_ARCHS` (e.g. `12.0a` or `12.0a;12.1a` fatbin) while preserving the mandatory `sm_120a`/`sm_121a` suffix for FP4 block-scaled MMA; `quasar/runtime/moe.py` and `hc_mix2_triton.py` cleanly gate on SM12x and `tp_size == 1` with automatic fallback on TP>1 or SM90/SM100.
   - **Unified `scripts/serve.sh` + Model ID Rename (`qwen38-exl3-ple8` → `qwen38-flash-next`)**: Standardized exposed Qwen3.8 served model ID to `qwen38-flash-next` (live-verified on `:30000`: `1,714,240` NVFP4 KV tokens, `quasar bench --suite long` **ALL GATES PASSED** with `vl_red_blue_png: R=Red B=Blue`, 128K/386K 2/2 HIT, `T=0.7` C16 `1,438.4 tok/s`, `1,981 MiB` free VRAM, `0` errors).
