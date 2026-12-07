@@ -1,0 +1,23 @@
+# Quasar 0026: Fix HiCache fast_file direct-IO probe fallback for Mamba/PLE hybrid pools
+# - MambaPoolHost.get_page_buffer_meta() raises NotImplementedError when PLE side states
+#   are attached ("use a whole-page storage backend").
+# - fast_file_store.py already implements whole-page staged read/write fallback when
+#   _pool_direct_io[pool_name] is False, so catching NotImplementedError in
+#   _supports_direct_io() keeps zero-copy vectored readv/writev for FP4/MHA KV pages
+#   while seamlessly falling back to whole-page NVMe I/O for Mamba+PLE side-state pages.
+diff --git a/python/sglang/srt/mem_cache/storage/fast_file/fast_file_store.py b/python/sglang/srt/mem_cache/storage/fast_file/fast_file_store.py
+index 4b9d1c2e..7d4a8e31 100644
+--- a/python/sglang/srt/mem_cache/storage/fast_file/fast_file_store.py
++++ b/python/sglang/srt/mem_cache/storage/fast_file/fast_file_store.py
+@@ -291,7 +291,10 @@ class HiCacheFastFile(HiCacheStorage):
+         ):
+             return False
+         probe = torch.arange(host_pool.page_size, dtype=torch.int64)
+-        return host_pool.get_page_buffer_meta(probe) is not None
++        try:
++            return host_pool.get_page_buffer_meta(probe) is not None
++        except NotImplementedError:
++            return False
+ 
+     # ----- buffers and vectored I/O ------------------------------------------
+ 

@@ -1,0 +1,23 @@
+# Quasar 0027: Fix DFlash trtllm_mha sliding-window check when target json_model_override_args injects stub text_config
+# - When serving models with --json-model-override-args '{"text_config":{"rope_parameters":...}}'
+#   (e.g. Qwen3.8 512K YaRN), SGLang's draft config loader can attach a partial dict/stub `text_config`
+#   without `num_hidden_layers` onto the draft Qwen3Config.
+# - `getattr(hf_config, "text_config", None) or hf_config` then returns the stub, making
+#   `num_layers = None` and wrongly disabling `trtllm_mha` + `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1`.
+# - Fix: only unwrap `text_config` if it actually defines `num_hidden_layers`.
+diff --git a/python/sglang/srt/arg_groups/speculative_hook.py b/python/sglang/srt/arg_groups/speculative_hook.py
+index 8e12a9c4..1f42c7b1 100644
+--- a/python/sglang/srt/arg_groups/speculative_hook.py
++++ b/python/sglang/srt/arg_groups/speculative_hook.py
+@@ -1183,7 +1183,10 @@ def _resolve_dflash_attention_backend(server_args: ServerArgs) -> None:
+         from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+ 
+         hf_config = draft_hf_config()
+-        draft_text_config = getattr(hf_config, "text_config", None) or hf_config
++        _tc = getattr(hf_config, "text_config", None)
++        draft_text_config = (
++            _tc if getattr(_tc, "num_hidden_layers", None) is not None else hf_config
++        )
+         layer_types = get_dflash_layer_types(hf_config)
+         num_layers = getattr(draft_text_config, "num_hidden_layers", None)
+         all_sliding = (

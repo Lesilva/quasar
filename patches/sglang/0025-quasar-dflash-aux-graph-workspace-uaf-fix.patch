@@ -1,0 +1,107 @@
+# Quasar 0025: Fix DFlash aux CUDA graph use-after-free in FusedKVMaterializeHelper
+# - DFlashAuxGraphRunner captures CUDA graphs against FusedKVMaterializeHelper's
+#   workspace pointers (_proj_workspace, _k_workspace, _v_workspace) sized for
+#   max_bs * block_size (e.g. 128).
+# - Any subsequent prefill chunk > 128 tokens triggers _ensure_workspace() to
+#   reallocate and drop the old tensors. Under expandable_segments:True, PyTorch's
+#   VMM allocator can unmap the freed segment, causing CUDA_ERROR_ILLEGAL_ADDRESS
+#   on cuGraphLaunch during DFlash decode.
+# - Fix: pre-size the workspace to >= chunked_prefill_size before aux graph
+#   capture and freeze the captured pointers so oversized eager calls use
+#   transient buffers instead of freeing captured graph addresses.
+diff --git a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+index 7f82b0c1..2c9f14a2 100644
+--- a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
++++ b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+@@ -293,6 +293,7 @@ class FusedKVMaterializeHelper:
+         self._mm_out_supported = True
+         self._workspace_capacity = 0
+         self._workspace_dtype: Optional[torch.dtype] = None
++        self._workspace_frozen = False
+         self._proj_workspace: Optional[torch.Tensor] = None
+         self._k_workspace: Optional[torch.Tensor] = None
+         self._v_workspace: Optional[torch.Tensor] = None
+@@ -395,6 +396,10 @@ class FusedKVMaterializeHelper:
+         self._workspace_capacity = new_capacity
+         self._workspace_dtype = dtype
+ 
++    def freeze_workspace(self) -> None:
++        """Pin captured workspace pointers so later eager calls never free them."""
++        self._workspace_frozen = True
++
+     def materialize(
+         self,
+         ctx_hidden: torch.Tensor,
+@@ -432,12 +437,34 @@ class FusedKVMaterializeHelper:
+         )
+         cos_sin_cache = self._ensure_rope_cache(max_position)
+ 
+-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+-        assert self._proj_workspace is not None
+-        assert self._k_workspace is not None
+-        assert self._v_workspace is not None
++        if self._workspace_frozen and (
++            self._workspace_capacity < total_ctx
++            or self._workspace_dtype != ctx_hidden.dtype
++            or self._proj_workspace is None
++            or self._k_workspace is None
++            or self._v_workspace is None
++        ):
++            proj_ws = torch.empty(
++                (total_ctx, self.n_layers * self.layer_out_dim),
++                dtype=ctx_hidden.dtype,
++                device=self.device,
++            )
++            k_ws = torch.empty(
++                (self.n_layers, total_ctx, self.num_kv_heads, self.head_dim),
++                dtype=ctx_hidden.dtype,
++                device=self.device,
++            )
++            v_ws = torch.empty_like(k_ws)
++        else:
++            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
++            assert self._proj_workspace is not None
++            assert self._k_workspace is not None
++            assert self._v_workspace is not None
++            proj_ws = self._proj_workspace
++            k_ws = self._k_workspace
++            v_ws = self._v_workspace
+ 
+-        proj_out_2d = self._proj_workspace[:total_ctx]
++        proj_out_2d = proj_ws[:total_ctx]
+         if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
+         elif self._mm_out_supported:
+@@ -450,8 +477,8 @@ class FusedKVMaterializeHelper:
+             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+ 
+         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+-        tmp_k = self._k_workspace[:, :total_ctx]
+-        tmp_v = self._v_workspace[:, :total_ctx]
++        tmp_k = k_ws[:, :total_ctx]
++        tmp_v = v_ws[:, :total_ctx]
+         cache_k, cache_v = _fused_norm_rope_stacked(
+             proj_out,
+             self.k_norm_weights,
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 9c1b5d21..5a7d84e9 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -2837,7 +2837,17 @@ class DFlashWorkerV2(SpecWorkerBase):
+             device=self.device,
+             batched_small_copy=self._batched_small_copy,
+         )
++        if self._fused_kv_helper is not None:
++            pre_cap = max(
++                int(getattr(self.server_args, "chunked_prefill_size", 0) or 0),
++                runner.max_bs * runner.block_size,
++            )
++            self._fused_kv_helper._ensure_workspace(
++                pre_cap, self._fused_kv_helper.flat_kv_weight.dtype
++            )
+         runner.capture()
++        if self._fused_kv_helper is not None:
++            self._fused_kv_helper.freeze_workspace()
+         self._aux_graph_runner = runner
+         logger.info(
+             "DFLASH aux CUDA graphs captured: bs %s, block %d",

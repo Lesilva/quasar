@@ -92,6 +92,23 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
 }
 
 
+def _is_sliding_window_dflash_draft(draft_model_path: str | None) -> bool:
+    """Return True if draft_model_path/config.json describes an all-sliding-window DFlash2 draft."""
+    if not draft_model_path:
+        return False
+    cfg_path = os.path.join(draft_model_path, "config.json")
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    layer_types = cfg.get("layer_types")
+    num_layers = cfg.get("num_hidden_layers")
+    if isinstance(layer_types, list) and layer_types and len(layer_types) == num_layers:
+        return set(layer_types) == {"sliding_attention"}
+    return bool(cfg.get("use_sliding_window") and cfg.get("sliding_window"))
+
+
 def detect_profile(model_path: str) -> str:
     """Auto-detect Quasar model profile from <model_path>/config.json."""
     cfg_path = os.path.join(model_path, "config.json")
@@ -207,6 +224,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
         "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
         "SGLANG_HICACHE_JIT_PREWARM": "1",
+        "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if hw.is_sm12x else "0",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
@@ -273,10 +291,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if profile == "qwen38-512k" and context_length > 262144 and "--json-model-override-args" not in extra:
         extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
+    use_dflash_ring = False
     if spec_algo == "dflash":
         if not args.draft_model_path:
             raise SystemExit("ERROR: --spec-algo dflash requires --draft-model-path")
         draft_kv_dtype = args.draft_kv_cache_dtype or "bf16"
+        ring_req = getattr(args, "dflash_draft_kv_ring", None)
+        if ring_req is True:
+            use_dflash_ring = True
+        elif (
+            ring_req is None
+            and hw.is_sm12x
+            and not (hicache_size and hicache_size > 0)
+            and "--speculative-draft-attention-backend" not in extra
+            and os.environ.get("SGLANG_ENABLE_DFLASH_DRAFT_KV_RING") != "0"
+            and _is_sliding_window_dflash_draft(args.draft_model_path)
+        ):
+            use_dflash_ring = True
         spec_flags = [
             "--speculative-algorithm",
             "DFLASH",
@@ -290,6 +321,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "unquant",
             "--speculative-draft-kv-cache-dtype",
             draft_kv_dtype,
+            *(
+                ["--speculative-draft-attention-backend", "trtllm_mha"]
+                if use_dflash_ring and "--speculative-draft-attention-backend" not in extra
+                else []
+            ),
             "--speculative-use-block-verification",
         ]
     elif spec_algo == "none":
@@ -419,6 +455,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
     if getattr(args, "b12x_moe_min_tokens", None) is not None:
         runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
+    if use_dflash_ring:
+        runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "1"
+    elif getattr(args, "dflash_draft_kv_ring", None) is False:
+        runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "0"
     print("[quasar] Launching:", " ".join(cmd))
     if args.dry_run:
         return 0
@@ -732,7 +772,13 @@ def main(argv: list[str] | None = None) -> int:
         "--b12x-moe-min-tokens",
         type=int,
         default=None,
-        help="Optional SM120 FlashInfer B12x NVFP4 W4A4 prefill MoE threshold (e.g. 256; sets SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS).",
+        help="SM12x FlashInfer B12x NVFP4 W4A4 prefill MoE threshold (default: 256 on SM12x; pass 0 to disable).",
+    )
+    p_serve.add_argument(
+        "--dflash-draft-kv-ring",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable fixed-size DFlash2 Draft KV ring with trtllm_mha (~0.18-0.38 GB vs 12-38 GB; auto-enabled on SM12x sliding-window DFlash2 without HiCache).",
     )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)

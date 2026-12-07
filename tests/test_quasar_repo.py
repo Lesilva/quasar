@@ -399,7 +399,30 @@ def test_v016_ux_tools():
         svg_path = os.path.join(REPO, "assets", svg_name)
         assert os.path.isfile(svg_path), f"Missing {svg_path}"
         ET.fromstring(open(svg_path, encoding="utf-8").read())
-    print("[PASS] Verified v0.16.0–v0.19.0 UX, switch, doctor --share, B12x, DMTP, Adaptive DFlash2, SVG cards & GHCR workflow")
+    # 9. v0.19.1: auto DFlash2 Draft KV Ring (trtllm_mha) for sliding-window drafts & --no-dflash-draft-kv-ring override
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "config.json"), "w", encoding="utf-8") as fh:
+            _json.dump({"num_hidden_layers": 5, "layer_types": ["sliding_attention"] * 5, "sliding_window": 2048}, fh)
+        out_ring = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b-8m", "--model-path", "/models/q4",
+                "--spec-algo", "dflash", "--draft-model-path", td, "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert "--speculative-draft-attention-backend trtllm_mha" in out_ring, out_ring
+        out_no_ring = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b-8m", "--model-path", "/models/q4",
+                "--spec-algo", "dflash", "--draft-model-path", td,
+                "--no-dflash-draft-kv-ring", "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert "--speculative-draft-attention-backend trtllm_mha" not in out_no_ring, out_no_ring
+    print("[PASS] Verified v0.16.0–v0.19.1 UX, switch, doctor --share, B12x, DFlash2 Ring, DMTP, SVG cards & GHCR workflow")
 
 
 if __name__ == "__main__":

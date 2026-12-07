@@ -71,7 +71,16 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
   - **Zero-Build GHCR Templates ([docs/CLOUD_DEPLOY.md](CLOUD_DEPLOY.md)) + Embedded README SVG Scorecards (`assets/bench-card-*.svg`)**: Upgraded RunPod & Vast.ai templates to pull `ghcr.io/lesilva/quasar:latest` directly (~20 s boot) and added verified dark-mode SVG scorecards right at the top of `README.md` & `README.zh-CN.md`.
   - **Registry Build Cache (`.github/workflows/release.yml`)**: Switched Buildx cache from GHA cache to `ghcr.io/lesilva/quasar:buildcache` for rapid automated releases.
 
-### `v0.20.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & L3 Speculative HiCache *(Planned)*
+### `v0.19.1` — DFlash2 Draft KV Ring (`940 tok/s` & 8M KV / Qwen3.8 `2.15M KV` & `411 tok/s`), B12x Default for Qwen3.8+SM121, DFlash UAF Fix & Sub-Second L3 NVMe `fast_file` HiCache *(Released)*
+- **Track A — Engine Deepening & Hardening (27 Verified Sequential Patches)**:
+  - **DFlash2 Fixed Draft KV Ring + `trtllm_mha` (`0027` + auto-wiring in `cli.py`)**: Compresses DFlash2 draft KV from `12–38 GB` down to **`0.18 GB` (Qwen4) / `0.38 GB` (Qwen3.8)** (`~200×` VRAM reduction!), unlocking:
+    - **Qwen4-35B `8,000,000` (`8M`) NVFP4 KV + Adaptive DFlash2 (`4,6,8`) + B12x** on 1× 96 GB PRO 6000 with **`19.6 GiB` free VRAM**, new all-time **`940.0 tok/s`** C1 math thinking (`+25%`), **`2,621.9 tok/s`** `T=0` C16, `146K` **`29,015 tok/s`**, `435K` **`27,349 tok/s`** (0 errors).
+    - **Qwen3.8-Flash-Next (85B-A10B) `2,147,200` (`2.15M`) NVFP4 KV + Adaptive DFlash2 + B12x** (`mamba=32`, `2.79 GiB` free), lifting C1 coding to **`411.4 tok/s` (`+20%`)**, C1 math to **`341.9 tok/s` (`+19%`)**, `146K` **`14,014 tok/s`** (0 errors).
+  - **Generalized B12x NVFP4 Prefill MoE Default ON (`0023`, `min_tokens=256`)**: Extended with zero-copy MMA scale views to Qwen3.8 (`E=512, top_k=10, H=2560, I=640`) and SM121 (`GB10`). Also verified `chunk=2048` vs `4096` vs `8192` up to `579K` tokens (`100%` HIT, `0` errors) and **Qwen3.8 NextN `2,079,744` (`2.08M`) KV** (`mamba=32, mem=0.972`).
+  - **Critical Upstream Bugfix — DFlash Aux CUDA Graph Use-After-Free (`0025`)**: Pre-sizes and freezes `FusedKVMaterializeHelper` workspace pointers before `DFlashAuxGraphRunner.capture()`, eliminating `CUDA_ERROR_ILLEGAL_ADDRESS` on `cuGraphLaunch` during long-context DFlash2 decode under `expandable_segments:True`.
+  - **L3 PCIe Gen5 NVMe `fast_file` HiCache for Hybrid Mamba+PLE Models (`0026` + `libssl-dev` in `Dockerfile`)**: Keeps zero-copy `direct_io=True` for NVFP4 KV/indexer/draft while falling back gracefully for Mamba+PLE side states; verified **`146K` L2 DRAM `0.431 s` (`339K tok/s`)** and **pure L3 NVMe cold restore after full container restart in `0.898 s` (`162.6K tok/s`, `99.97%` cache hit, `0` errors)**.
+
+### `v0.20.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & SM120 In-Place Tile-Union QSA Prefill (`#55960`) *(Planned)*
 - **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55372–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the 24-patch stack down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7` (currently `v0.7.7rc2`), integrate `#55561` (unified L3 NVMe HiCache for speculative draft KV), and add Day-0 profiles for upcoming larger Qwen4 MoE releases.
 - **Track B**: `quasar ui` zero-config local web playground & expanded community hardware leaderboard (`PRO 6000D` / `5090D` / `Colab G4` / `GB10`).
 

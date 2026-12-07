@@ -1,6 +1,6 @@
-# Quasar 0023: Opt-in FlashInfer B12x NVFP4 W4A4 MoE for SM120 Prefill (Upstream PR #55522)
-# - Enabled via SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS (0=disabled, 256=prefill batches on Qwen4-35B).
-# - Fuses expand + gate/up + SwiGLU + down + combine on SM120 (TP1/TP2, 256 experts, top-8, H=2048).
+# Quasar 0023: Opt-in FlashInfer B12x NVFP4 W4A4 MoE for SM120/SM121 Prefill (Upstream PR #55522 + Qwen3.8/SM121)
+# - Enabled via SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS (0=disabled, 256=prefill batches on Qwen4-35B / Qwen3.8).
+# - Fuses expand + gate/up + SwiGLU + down + combine on SM120/SM121 (zero-copy MMA scale views, any aligned E/H/I).
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
 index 4e965022..5e9be89a 100644
 --- a/python/sglang/srt/environ.py
@@ -20,8 +20,8 @@ new file mode 100644
 index 00000000..14855e44
 --- /dev/null
 +++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_b12x.py
-@@ -0,0 +1,150 @@
-+"""Optional SM120 W4A4 fast path for ModelOpt's FlashInfer CUTLASS layout."""
+@@ -0,0 +1,183 @@
++"""Optional SM120/SM121 W4A4 fast path for ModelOpt's FlashInfer CUTLASS layout."""
 +
 +from __future__ import annotations
 +
@@ -52,27 +52,40 @@ index 00000000..14855e44
 +
 +
 +def _supported(layer) -> bool:
-+    """Restrict the opt-in to validated gated TP1/TP2 shapes and scale sharing."""
++    """Restrict the opt-in to validated SM12x gated NVFP4 shapes and scale sharing."""
 +    cfg = layer.moe_runner_config
 +    w1, w2 = layer.w13_weight, layer.w2_weight
++    if (
++        layer.is_draft
++        or layer.moe_ep_size != 1
++        or cfg.activation != "silu"
++        or not cfg.is_gated
++        or cfg.no_combine
++        or cfg.apply_router_weight_on_input
++        or cfg.gemm1_clamp_limit is not None
++        or cfg.swiglu_limit is not None
++        or w1.dtype != torch.uint8
++        or w2.dtype != torch.uint8
++        or not w1.is_cuda
++        or w1.ndim != 3
++        or w2.ndim != 3
++        or torch.cuda.get_device_capability(w1.device) not in ((12, 0), (12, 1))
++        or not torch.equal(layer.g1_alphas, layer.g1_alphas_up)
++    ):
++        return False
++    num_experts = int(w1.shape[0])
++    inter = int(cfg.intermediate_size_per_partition)
++    hidden = int(w2.shape[1])
 +    return (
-+        not layer.is_draft
-+        and layer.moe_ep_size == 1
-+        and (layer.moe_tp_size, cfg.intermediate_size_per_partition)
-+        in ((1, 512), (2, 256))
-+        and cfg.top_k == 8
-+        and cfg.activation == "silu"
-+        and cfg.is_gated
-+        and not cfg.no_combine
-+        and not cfg.apply_router_weight_on_input
-+        and cfg.gemm1_clamp_limit is None
-+        and cfg.swiglu_limit is None
-+        and w1.dtype == w2.dtype == torch.uint8
-+        and w1.shape == (256, 2 * cfg.intermediate_size_per_partition, 1024)
-+        and w2.shape == (256, 2048, cfg.intermediate_size_per_partition // 2)
-+        and w1.is_cuda
-+        and torch.cuda.get_device_capability(w1.device) == (12, 0)
-+        and torch.equal(layer.g1_alphas, layer.g1_alphas_up)
++        num_experts > 0
++        and int(cfg.top_k) > 0
++        and hidden > 0
++        and hidden % 128 == 0
++        and inter > 0
++        and inter % 64 == 0
++        and (2 * inter) % 128 == 0
++        and w1.shape == (num_experts, 2 * inter, hidden // 2)
++        and w2.shape == (num_experts, hidden, inter // 2)
 +    )
 +
 +
@@ -87,15 +100,24 @@ index 00000000..14855e44
 +
 +    def __init__(self, layer, min_tokens: int):
 +        self.min_tokens = min_tokens
-+        self.intermediate_size = layer.moe_runner_config.intermediate_size_per_partition
++        self.num_experts = int(layer.w13_weight.shape[0])
++        self.top_k = int(layer.moe_runner_config.top_k)
++        self.hidden_size = int(layer.w2_weight.shape[1])
++        self.intermediate_size = int(
++            layer.moe_runner_config.intermediate_size_per_partition
++        )
 +        self.wrappers = {}
 +        # CUTLASS takes reciprocal input scales. B12x folds the original FC1
 +        # scale into the weight alpha itself, but expects FC2 already folded.
 +        # Preserve CUTLASS's max across experts for both activation scales.
 +        with torch.inference_mode(False):
-+            self.a1 = layer.w13_input_scale.float().max().repeat(256)
-+            self.a2 = layer.w2_input_scale.float().max().repeat(256)
-+            self.g1 = layer.w13_weight_scale_2.reshape(256, -1)[:, 0].float().clone()
++            self.a1 = layer.w13_input_scale.float().max().repeat(self.num_experts)
++            self.a2 = layer.w2_input_scale.float().max().repeat(self.num_experts)
++            self.g1 = (
++                layer.w13_weight_scale_2.reshape(self.num_experts, -1)[:, 0]
++                .float()
++                .clone()
++            )
 +            self.g2 = layer.g2_alphas.float().clone()
 +            self.sf1 = _mma_scale(layer.w13_blockscale_swizzled)
 +            self.sf2 = _mma_scale(layer.w2_blockscale_swizzled)
@@ -103,7 +125,14 @@ index 00000000..14855e44
 +    def _make_wrapper(self, device, stream):
 +        from flashinfer.fused_moe import B12xMoEWrapper
 +
-+        key = (device, stream, self.intermediate_size)
++        key = (
++            device,
++            stream,
++            self.num_experts,
++            self.top_k,
++            self.hidden_size,
++            self.intermediate_size,
++        )
 +        owner = _workspace_owners.get(key)
 +        shared = {}
 +        if owner is not None:
@@ -114,9 +143,9 @@ index 00000000..14855e44
 +            )
 +        with torch.inference_mode(False):
 +            wrapper = B12xMoEWrapper(
-+                256,
-+                8,
-+                2048,
++                self.num_experts,
++                self.top_k,
++                self.hidden_size,
 +                self.intermediate_size,
 +                activation="silu",
 +                quant_mode="nvfp4",
@@ -128,8 +157,12 @@ index 00000000..14855e44
 +        if owner is None:
 +            _workspace_owners[key] = wrapper
 +            logger.info(
-+                "Using FlashInfer B12x NVFP4 MoE on %s for %d to %d tokens",
++                "Using FlashInfer B12x NVFP4 MoE on %s (E=%d, top_k=%d, H=%d, I=%d) for %d to %d tokens",
 +                device,
++                self.num_experts,
++                self.top_k,
++                self.hidden_size,
++                self.intermediate_size,
 +                self.min_tokens,
 +                _MAX_TOKENS,
 +            )

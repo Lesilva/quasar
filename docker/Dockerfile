@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.19.0 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
+# Quasar v0.19.1 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3
@@ -36,7 +36,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN --mount=type=cache,target=/var/cache/apt \
     apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential ninja-build pkg-config \
-      libnuma-dev libibverbs-dev && \
+      libnuma-dev libibverbs-dev libssl-dev && \
     rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -131,6 +131,7 @@ ENV QUASAR_MOE=1 \
     SGLANG_OPT_SPEC_VERIFY_FUSION=1 \
     SGLANG_OPT_DFLASH_AUX_GRAPH=1 \
     SGLANG_HICACHE_JIT_PREWARM=1 \
+    SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS=256 \
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
