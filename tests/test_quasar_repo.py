@@ -212,7 +212,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 18, f"Expected >= 18 upstream patches, got {patches}"
+    assert len(patches) >= 20, f"Expected >= 20 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
@@ -346,7 +346,30 @@ def test_v016_ux_tools():
     # 5. docker-compose.yml & README.zh-CN.md presence
     assert os.path.isfile(os.path.join(REPO, "docker-compose.yml")), "Missing docker-compose.yml"
     assert os.path.isfile(os.path.join(REPO, "README.zh-CN.md")), "Missing README.zh-CN.md"
-    print("[PASS] Verified v0.16.0 UX suite (`quasar run`, `connect`, `card`, `top`, `docker-compose.yml`, `README.zh-CN.md`)")
+    # 6. v0.17.0: DMTP preset, adaptive verify widths, auto-wired tokenizer-compat chat_template, cloud & leaderboard docs
+    out_dmtp = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "run", "qwen4-35b-dmtp", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "qwen4-35b-a3b-dmtp" in out_dmtp and "--speculative-algorithm DFLASH" in out_dmtp, out_dmtp
+    with tempfile.TemporaryDirectory() as td:
+        compat_dir = os.path.join(td, "tokenizer-compat")
+        os.makedirs(compat_dir, exist_ok=True)
+        jinja_p = os.path.join(compat_dir, "chat_template.jinja")
+        open(jinja_p, "w").write("{{ messages }}")
+        out_adapt = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b", "--model-path", td,
+                "--spec-algo", "dflash", "--draft-model-path", "/models/draft",
+                "--adaptive-verify-widths", "4,6,8", "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert f"--chat-template {jinja_p}" in out_adapt, out_adapt
+    assert os.path.isfile(os.path.join(REPO, "docs", "CLOUD_DEPLOY.md")), "Missing docs/CLOUD_DEPLOY.md"
+    assert os.path.isfile(os.path.join(REPO, "docs", "BENCHMARKS.md")), "Missing docs/BENCHMARKS.md"
+    print("[PASS] Verified v0.16.0/v0.17.0 UX, DMTP, Adaptive DFlash2, auto-VL template, cloud & leaderboard suite")
 
 
 if __name__ == "__main__":

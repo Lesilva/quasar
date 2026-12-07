@@ -1,0 +1,54 @@
+# Quasar Community Hardware Benchmark Leaderboard
+
+Real, reproducible, gate-verified throughput and long-context needle benchmarks across NVIDIA Blackwell SM12x and multi-GPU hardware.
+
+Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5` functional/VL/Anthropic gates + needle HITs).
+
+---
+
+## Verified Reference Results (`1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+### `Qwen4-35B-A3B-NVFP4` (Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
+
+| Hardware | Quasar | Speculative Mode | KV Pool (NVFP4) | C1 (`T=0`) | C4 (`T=0`) | C16 (`T=0`) | C16 (`T=0.7`) | Longest Needle HIT | VL 5/5 |
+|---|---|---|---|---:|---:|---:|---:|---|---|
+| 1× RTX PRO 6000 (96 GB, 350 W) | `v0.17.0` | **Adaptive DFlash2** (`K ∈ {4,6,8}`) | **4.0M GPU** (`21.8 GiB` free) | **637.8** code / **751.2** math (`373.0` short) | 976.8 (`1,025.3` `T=0.7`) | **2,546.5 tok/s** (`+14.9%`) | 1,833.1 tok/s | **128K HIT** (`24,405 tok/s`, `5.25 s`) | **5/5 PASS** (`R=red B=blue`) |
+| 1× RTX PRO 6000 (96 GB, 350 W) | `v0.17.0` | **DMTP** (`Piggy12/Qwen4-35B-A3B-dmtp`) | **3.26M GPU** (`5.1 GiB` free) | **556.3** code / **583.9** math (`404.3` short) | 781.0 (`883.0` `T=0.7`) | 1,676.8 tok/s | **1,955.8 tok/s** | **128K HIT** (`18,790 tok/s`, `6.82 s`) | **5/5 PASS** (`R=red B=blue`) |
+| 1× RTX PRO 6000 (96 GB, 350 W) | `v0.12.0+` | **DFlash2** (`bs=8`, static) | 4.0M | **532.8 tok/s** | **1,297.8 tok/s** | 2,215.4 tok/s | 2,226.0 tok/s | **580K HIT** (`21,882 tok/s`) | **5/5 PASS** |
+| 1× RTX PRO 6000 (96 GB, 350 W) | `v0.13.0+` | **NEXTN** (3-step) + 32 GB HiCache | **4.0M GPU + 4.30M RAM** | 439.3 tok/s | 1,245.5 tok/s | **2,646.2 tok/s** | **2,498.9 tok/s** | **1.01M HIT** (`18,405 tok/s`) | PASS |
+| 1× RTX PRO 6000 (96 GB, 350 W) | `v0.10.0+` | **NEXTN** (`--profile qwen4-35b-8m`) | **8.0M GPU** | 421.0 tok/s | 1,229.0 tok/s | 2,492.2 tok/s | 2,194.3 tok/s | **845K HIT** (`19,944 tok/s`) | PASS |
+
+### `Qwen3.8 Flash-Next 524K NVFP4` (`qwen38-flash-next`, YaRN ×2, Host PLE + Embed Offload)
+
+| Hardware | Quasar | Speculative Mode | KV Pool (NVFP4) | C1 (`T=0`) | C4 (`T=0`) | C16 (`T=0`) | C16 (`T=0.7`) | Longest Needle HIT | VL 5/5 |
+|---|---|---|---|---:|---:|---:|---:|---|---|
+| 1× RTX PRO 6000 (96 GB, 350 W) | `v0.14.0+` | **NEXTN** (3-step, NVFP4 draft KV) | **1,714,240** (`3.27× 524K`) | **292.7–323.2 tok/s** | **810.0 tok/s** | **1,770.0 tok/s** | **1,589.3 tok/s** | **480K HIT** (`11,898 tok/s`) | **5/5 PASS** |
+
+---
+
+## Community Hardware Submissions (PRs Welcome!)
+
+We are actively collecting verified scorecards for:
+- **1× NVIDIA RTX PRO 6000D Blackwell (84 GB, 156 SMs)**
+- **Google Colab G4 (`1× RTX PRO 6000 96 GB`)**
+- **1× / 2× NVIDIA RTX PRO 5000 Blackwell (72 GB / 48 GB)**
+- **1× / 2× NVIDIA GeForce RTX 5090 / 5090D (32 GB)**
+- **NVIDIA DGX Spark / GB10 (128 GB UMA, `sm_121a`)**
+
+### How to Submit Your Hardware Scorecard in 2 Minutes
+
+```bash
+# 1. Run the built-in zero-dependency benchmark + generate SVG & Markdown cards
+quasar bench \
+  --url http://127.0.0.1:30000 \
+  --suite long \
+  --out my_bench.json \
+  --card my_bench.svg \
+  --card-md my_bench.md \
+  --gpu-label "1× RTX PRO 6000D (84 GB)" \
+  --power-w 350 \
+  --kv-pool "1.0M NVFP4" \
+  --spec-label "DFlash2 bs=8"
+
+# 2. Share my_bench.svg on X / r/LocalLLaMA or open a PR adding your row from my_bench.md here!
+```

@@ -29,15 +29,16 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
 
-### Proven Production Performance (`Quasar v0.16.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.17.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **532.8 tok/s** (DFlash2 `bs=8`) / **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC boundary fusion + DFlash2 pre-captured aux graphs + 96K FR-Spec |
-| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,246 / 1,719 / 2,207 / 2,646 tok/s** (NEXTN, `wall 1.67 s`) · DFlash2 C4 **1,298** / C6 **1,647** / C8 **1,771** | SM120 FP4 TC `qf_moe_tc<2048,512,8>` + GDN verify `BV=8` + in-place NVFP4 QSA decode + `hc_mix_wide` boundary fusion |
-| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **907 / 1,131 / 1,667 / 2,499 tok/s** (NEXTN) · DFlash2 **1,056 / 1,202 / 1,820 / 2,226 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer `0.7.6.post1` + `qwen4-mixed-96k.pt` + QSA/MTP draft-extend opts |
+| **Single-stream Decode (`T=0`, C1)** | **637.8 tok/s** coding / **751.2 tok/s** math (Adaptive DFlash2 `4,6,8`, `AL=5.08`) · **556.3–583.9 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC boundary fusion + Adaptive DFlash2 (`#55442`) & DMTP (`#55468`) + 96K FR-Spec |
+| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,246 / 1,719 / 2,207 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 `4,6,8` C8 `1,717` / C16 `2,547 tok/s` (`+14.9%`, `1.61 s`)** | SM120 FP4 TC `qf_moe_tc` + GDN verify `BV=8` + in-place NVFP4 QSA decode + Adaptive Verify Widths (`D-cut`, TVD=0) |
+| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **907 / 1,131 / 1,667 / 2,499 tok/s** (NEXTN) · DFlash2 **1,056 / 1,202 / 1,820 / 2,226 tok/s** · DMTP C16 **1,956 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer `0.7.6.post1` + `qwen4-mixed-96k.pt` + QSA/MTP draft-extend opts |
+| **Multimodal VL & Anthropic Thinking** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.262 s` / Turn-2 `500`) | Auto-wired `tokenizer-compat/chat_template.jinja` + native Anthropic `/v1/messages` |
 | **115K–128K Cold Prefill & Decode** | **24,685–25,152 tok/s** (**`480.7 tok/s`** DFlash2 / **`467.8 tok/s`** NEXTN decode) | Breakable Prefill CUDA Graph `[2048]` + SM120 CUDA sparse GQA prefill (`#55377`) + FP8 QSA Indexer + FP8-TC `hc_mix` |
 | **562K / 845K / 1.01M Cold Needle Retrieval** | **20,594** / **19,944** (`8M` profile) / **18,405 tok/s** (`55.1 s`, **1,014,076 tok HIT**) | Native 1,048,576 ctx + SM120 `--qsa-indexer-dtype fp8_e4m3` + in-place NVFP4 QSA decode |
 | **C4 Warm 90K+4K Shared Prefix** | **0.570 s** TTFT (**`230.8 tok/s`** DFlash2 decode) | `--hybrid-cache-checkpoints-level 3` + Breakable Prefill Graph `[2048]` |
@@ -57,20 +58,20 @@
 
 ## Architecture & Repository Layout
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md), [docs/COLAB.md](docs/COLAB.md), [docs/ROADMAP.md](docs/ROADMAP.md), and [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWARE.md), [docs/COLAB.md](docs/COLAB.md), [docs/CLOUD_DEPLOY.md](docs/CLOUD_DEPLOY.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/ROADMAP.md](docs/ROADMAP.md), and [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md).
 
 ```text
 quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_gemv.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
 ├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, `quasar` CLI (`info|doctor|run|serve|connect|top|bench|card|build-kernels`)
-├── patches/sglang/       # 18 git-apply-verified sequential patches (0001–0018) on upstream sgl-project/sglang@3f85a4d3
+├── patches/sglang/       # 20 git-apply-verified sequential patches (0001–0020) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar
 ├── docker-compose.yml    # 1-command Quasar + Open WebUI production stack
 ├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
 ├── scripts/              # install-native.sh (zero-Docker Colab/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
-├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, ROADMAP.md, PORTING_MATRIX.md
-└── tests/                # Static, Colab notebook AST, CLI/card/top/connect/run, multi-GPU tier/doctor, bench --compare, and 18-patch apply CI tests
+├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, CLOUD_DEPLOY.md, BENCHMARKS.md, ROADMAP.md, PORTING_MATRIX.md
+└── tests/                # Static, Colab notebook AST, CLI/card/top/connect/run, multi-GPU tier/doctor, bench --compare, and 20-patch apply CI tests
 ```
 
 ## Quick Start
@@ -134,7 +135,12 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.16.0 (Current — Ollama-Style `quasar run`, `quasar connect claude-code`, Shareable SVG Scorecards, `quasar top`, Fast Cold-Disk Startup & Bilingual Docs)**:
+- **v0.17.0 (Current — Speculative Decoding 2.0: Adaptive DFlash2 `751 tok/s` & DMTP, Auto-Wired Qwen4-35B 5/5 VL, Multi-Cloud Templates & Leaderboard)**:
+  - **Adaptive DFlash2 Verify Widths (`0019`, Upstream PR `#55442`, `--adaptive-verify-widths 4,6,8`)**: Opt-in, training-free, distribution-lossless (`TVD=0`) uniform adaptive verify widths with pre-captured multi-width CUDA graphs (`K ∈ {4,6,8}`). Live-verified on 1× RTX PRO 6000 (350 W, 0 errors): lifts DFlash2 `T=0` C16 to **`2,546.5 tok/s` (`+14.9%` vs static `B=8`, `wall 1.608 s`)**, hits **`637.8 tok/s`** C1 coding and **`751.2 tok/s`** C1 math thinking (`accept_len=5.08`), `128K` needle HIT at **`24,405 tok/s` (`5.25 s`)**, `4.0M` NVFP4 KV, `21.8 GiB` free VRAM.
+  - **DMTP (`0020`, Upstream PR `#55468`, `Native MTP T1 + Dual-Anchor DFlash2`)**: First-class `DMTPWorkerV2` support (`quasar run qwen4-35b-dmtp`) for `Piggy12/Qwen4-35B-A3B-dmtp` with `3f85a4d3` `draft_model_scope()` / `ModelRole` linear-attention scoping and slot-0 selector staging. Live-verified (0 errors): **`556.3 tok/s`** C1 coding / **`583.9 tok/s`** C1 math thinking, `T=0.7` C16 **`1,955.8 tok/s`**, `3.26M` NVFP4 KV (`5.1 GiB` free VRAM), `128K` needle HIT (`18,790 tok/s`).
+  - **Auto-Wired Qwen4-35B Multimodal Vision Chat Template**: `quasar serve` automatically resolves `<model_path>/tokenizer-compat/chat_template.jinja` when root `chat_template.jinja` is absent — unlocking **5/5 PASS** including dual-color `vl_red_blue_png: R=red B=blue` (`0.262 s`) on official `RadixArk/Qwen4-35B-A3B-NVFP4`.
+  - **Multi-Cloud Deployment Matrix & Community Leaderboard**: Added [docs/CLOUD_DEPLOY.md](docs/CLOUD_DEPLOY.md) (Colab G4, RunPod, Vast.ai templates), [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (community hardware scorecard leaderboard), and updated [notebooks/Quasar_Colab_G4.ipynb](notebooks/Quasar_Colab_G4.ipynb) with Adaptive DFlash2 (`4,6,8`) and DMTP presets.
+- **v0.16.0 (Ollama-Style `quasar run`, `quasar connect claude-code`, Shareable SVG Scorecards, `quasar top`, Fast Cold-Disk Startup & Bilingual Docs)**:
   - **Fast Cold-Disk Startup (`0018` patch, Upstream PR `#55317`)**: Adds 8-thread background local safetensors page-cache warmup (`checkpoint_warmup.py`), selective MTP draft shard filtering (`checkpoint_weight_filter`), O(1) dictionary expert-name matching in `qwen4_exp.py`, and 4 MiB chunked Marlin FP4 scale permutation (`marlin_utils_fp4.py`), slashing cold-disk weight-load time by **2–3×** on Colab G4 and local NVMe workstations.
   - **1-Command UX (`quasar run <preset>` & `quasar connect <client>`)**: `quasar run qwen4-35b-dflash | qwen4-35b-8m | qwen38 | org/repo` automatically downloads weights/drafts, auto-sizes VRAM via `hardware.py`, enables Prometheus metrics, and launches serving; `quasar connect claude-code|cursor|cline|open-webui|openai|anthropic` prints or launches (`--exec`) ready-to-use configs for both local servers and authenticated Colab tunnels.
   - **Shareable Benchmark Scorecards (`quasar bench --card bench.svg` & `quasar card`) + Live `quasar top` Dashboard**: Zero-dependency dark-mode SVG/Markdown scorecards for sharing GPU throughput & long-context needle results on X / `r/LocalLLaMA` / GitHub, plus a live ANSI terminal monitor (`quasar top`) showing decode tok/s sparkline, spec accept length, NVFP4 KV utilization, and GPU power/temp/VRAM.

@@ -52,6 +52,18 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
         "spec_algo": "dflash",
         "draft_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
         "dflash_block_size": 8,
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": 0.88,
+    },
+    "qwen4-35b-dmtp": {
+        "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "profile": "qwen4-35b-1m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "dflash",
+        "draft_repo": "Piggy12/Qwen4-35B-A3B-dmtp",
+        "dflash_block_size": 8,
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": 0.85,
     },
     "qwen4-35b-8m": {
         "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
@@ -251,6 +263,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         extra.extend(["--api-key", args.api_key])
     if args.token_map and "--speculative-token-map" not in extra:
         extra.extend(["--speculative-token-map", args.token_map])
+    # Auto-wire Qwen4 multimodal Jinja chat template shipped under tokenizer-compat/ when root chat_template.jinja is absent.
+    if "--chat-template" not in extra:
+        root_jinja = os.path.join(args.model_path, "chat_template.jinja")
+        compat_jinja = os.path.join(args.model_path, "tokenizer-compat", "chat_template.jinja")
+        if not os.path.isfile(root_jinja) and os.path.isfile(compat_jinja):
+            extra.extend(["--chat-template", compat_jinja])
     if profile == "qwen38-512k" and context_length > 262144 and "--json-model-override-args" not in extra:
         extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
@@ -396,6 +414,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         *extra,
     ]
     runtime_env = _build_native_runtime_env(hw)
+    if getattr(args, "adaptive_verify_widths", None):
+        runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
     print("[quasar] Launching:", " ".join(cmd))
     if args.dry_run:
         return 0
@@ -448,6 +468,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             draft_local = str(draft_repo).split("/")[-1].lower()
             draft_path = _download_hf_repo(str(draft_repo), os.path.join(models_root, draft_local), dry_run=args.dry_run)
         dflash_block_size = args.dflash_block_size or entry["dflash_block_size"]
+        adaptive_verify_widths = args.adaptive_verify_widths or entry.get("adaptive_verify_widths")
+        mem_fraction_static = entry.get("mem_fraction_static")
     elif os.path.isdir(target):
         model_path = os.path.abspath(target)
         profile = args.profile
@@ -455,6 +477,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         spec_algo = args.spec_algo or "nextn"
         draft_path = args.draft_model_path
         dflash_block_size = args.dflash_block_size
+        adaptive_verify_widths = args.adaptive_verify_widths
+        mem_fraction_static = None
     elif "/" in target and not target.startswith(("/", ".")):
         local_name = target.split("/")[-1].lower()
         model_path = _download_hf_repo(target, os.path.join(models_root, local_name), dry_run=args.dry_run)
@@ -463,6 +487,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         spec_algo = args.spec_algo or "nextn"
         draft_path = args.draft_model_path
         dflash_block_size = args.dflash_block_size
+        adaptive_verify_widths = args.adaptive_verify_widths
+        mem_fraction_static = None
     else:
         known = ", ".join(sorted(_RUN_CATALOG.keys()))
         raise SystemExit(
@@ -484,7 +510,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         kv_cache_dtype="nvfp4",
         qsa_indexer_dtype="fp8_e4m3",
         max_total_tokens=None,
-        mem_fraction_static=None,
+        mem_fraction_static=mem_fraction_static,
         max_mamba_cache_size=None,
         context_length=None,
         ple_resident=None,
@@ -495,6 +521,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         spec_algo=spec_algo,
         draft_model_path=draft_path,
         dflash_block_size=dflash_block_size,
+        adaptive_verify_widths=adaptive_verify_widths,
         max_running_requests=None,
         chunked_prefill_size=2048,
         prefill_cuda_graph_bs=[2048],
@@ -661,6 +688,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_serve.add_argument("--draft-model-path", default=None, help="Draft checkpoint path when --spec-algo dflash")
     p_serve.add_argument("--dflash-block-size", type=int, default=None, help="DFlash2 block size (default: 8 for qwen4-35b, 4 for qwen38)")
+    p_serve.add_argument(
+        "--adaptive-verify-widths",
+        default=None,
+        help="Optional opt-in DFlash2 uniform adaptive verify widths (D-cut), e.g. '4,6,8' (sets SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS).",
+    )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
     p_serve.add_argument(
@@ -694,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--spec-algo", choices=("nextn", "dflash", "none"), default=None)
     p_run.add_argument("--draft-model-path", default=None)
     p_run.add_argument("--dflash-block-size", type=int, default=None)
+    p_run.add_argument("--adaptive-verify-widths", default=None, help="Optional DFlash2 adaptive verify widths (e.g. '4,6,8')")
     p_run.add_argument("--hicache-size", type=int, default=None)
     p_run.add_argument("--served-model-name", default=None)
     p_run.add_argument("--api-key", default=None)

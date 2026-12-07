@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Unified Quasar v0.16.0 deployment script for NVIDIA Blackwell SM12x GPUs
+# Unified Quasar v0.17.0 deployment script for NVIDIA Blackwell SM12x GPUs
 # (RTX PRO 6000 96 GB, RTX PRO 6000D 84 GB, RTX PRO 5000 72/48 GB, RTX 5090 32 GB, multi-GPU --tp N).
 # Supports switching between Qwen3.8 Flash-Next (524K YaRN, 1.71M KV on 96G / ~850K on 84G PRO 6000D)
 # and Qwen4-35B-A3B (Native 1M/8M) via --model / --profile, plus NEXTN / DFlash2 & Host-RAM NVFP4 HiCache.
 set -euo pipefail
 
-IMAGE="${IMAGE:-quasar:0.16.0-sm120}"
+IMAGE="${IMAGE:-quasar:0.17.0-sm120}"
 PROFILE="${PROFILE:-auto}"
 GPU_TIER="${GPU_TIER:-auto}"
 TP_SIZE="${TP_SIZE:-1}"
@@ -42,7 +42,7 @@ Select model via --model / --profile (or PROFILE env var):
   --gpus SPEC          Docker --gpus argument (default: device=0 for tp=1, all for tp>1)
   --model-dir DIR      Local model checkpoint directory (or MODEL_DIR env var)
   --cache-dir DIR      Persistent FlashInfer/TileLang cache dir (default: /var/cache/quasar)
-  --image IMG          Docker image tag (default: quasar:0.16.0-sm120)
+  --image IMG          Docker image tag (default: quasar:0.17.0-sm120)
   --name NAME          Container name (default: quasar-qwen38 / quasar-qwen4-35b / quasar-pro6000)
   --port PORT          HTTP port (default: 30000)
   --served-model-name  Exposed OpenAI/Anthropic model ID (default: qwen38-flash-next / qwen4-35b-a3b)

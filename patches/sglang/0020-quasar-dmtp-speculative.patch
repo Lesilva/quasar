@@ -1,0 +1,1035 @@
+# Quasar 0020: DMTP (Native MTP T1 + Dual-Anchor DFlash2) for Qwen4 (Upstream PR #55468)
+# - Supports Piggy12/Qwen4-35B-A3B-dmtp (accept_length ~4.55-4.76).
+# - Auto-selects DMTPWorkerV2 when draft config sets mtp_t1_residual=true.
+diff --git a/python/sglang/srt/arg_groups/speculative_hook.py b/python/sglang/srt/arg_groups/speculative_hook.py
+index 0c61dcfc..023a5bea 100644
+--- a/python/sglang/srt/arg_groups/speculative_hook.py
++++ b/python/sglang/srt/arg_groups/speculative_hook.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import json
+ import logging
+ import os
++from functools import cache
+ from typing import TYPE_CHECKING, Optional
+ 
+ from sglang.srt.arg_groups.choices import (
+@@ -1097,10 +1098,17 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
+     Consumed by ModelRunner's `is_draft_worker` override (one backend for all
+     draft modes).
+     """
+-    from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
++    from sglang.srt.speculative.dflash_utils import (
++        is_dmtp_draft_config,
++        parse_dflash_draft_config,
++    )
+ 
+     cfg = resolving_view(server_args)
+ 
++    @cache
++    def draft_hf_config():
++        return _load_draft_hf_config(cfg)
++
+     supported_draft_backends = DRAFT_ATTENTION_BACKEND_CHOICES
+ 
+     def is_supported_backend(backend: str) -> bool:
+@@ -1147,6 +1155,16 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
+         )
+ 
+     draft_backend = cfg.speculative_draft_attention_backend
++    if (
++        draft_backend is None
++        and not current_platform.is_out_of_tree()
++        and get_platform().is_sm100
++        and cfg.page_size in (16, 32, 64)
++        and not cfg.enable_page_major_kv_layout
++        and is_dmtp_draft_config(draft_hf_config())
++        and not parse_dflash_draft_config(draft_hf_config=draft_hf_config()).is_mla
++    ):
++        draft_backend = "trtllm_mha"
+     if draft_backend is None:
+         draft_backend, _ = attention_backends_of(resolved_view(server_args))
+     if draft_backend is None:
+@@ -1164,11 +1182,9 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
+     elif draft_backend == "trtllm_mha":
+         from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+ 
+-        draft_hf_config = _load_draft_hf_config(cfg)
+-        draft_text_config = (
+-            getattr(draft_hf_config, "text_config", None) or draft_hf_config
+-        )
+-        layer_types = get_dflash_layer_types(draft_hf_config)
++        hf_config = draft_hf_config()
++        draft_text_config = getattr(hf_config, "text_config", None) or hf_config
++        layer_types = get_dflash_layer_types(hf_config)
+         num_layers = getattr(draft_text_config, "num_hidden_layers", None)
+         all_sliding = (
+             layer_types
+@@ -1178,9 +1194,11 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
+         all_causal = getattr(draft_text_config, "is_causal", False) is True
+         draft_backend = _keep_mla_draft_off_trtllm_mha(
+             draft_backend,
+-            is_mla=parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla,
++            is_mla=parse_dflash_draft_config(draft_hf_config=hf_config).is_mla,
+         )
+-        if draft_backend == "trtllm_mha" and not (all_sliding or all_causal):
++        if draft_backend == "trtllm_mha" and not (
++            all_sliding or all_causal or is_dmtp_draft_config(hf_config)
++        ):
+             fallback_backend = get_fallback_backend()
+             # Preserve the CUDA FA4 path without overriding out-of-tree defaults.
+             if not current_platform.is_out_of_tree() and get_platform().is_sm100:
+diff --git a/python/sglang/srt/model_executor/pool_configurator.py b/python/sglang/srt/model_executor/pool_configurator.py
+index cbfeb90e..83af8395 100644
+--- a/python/sglang/srt/model_executor/pool_configurator.py
++++ b/python/sglang/srt/model_executor/pool_configurator.py
+@@ -444,10 +444,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
+         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
+         if _charges_dflash_draft_kv_per_token(kvc):
+             from sglang.srt.speculative.dflash_utils import (
++                is_dmtp_draft_config,
+                 scale_kv_cell_size_per_token_for_dflash,
+             )
+ 
+             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
++            target_layer_cell_size = self._cell_size // max(int(num_layers), 1)
+             fused_full_entry = kvc.fused_entry_bytes("full")
+             if fused_full_entry is not None:
+                 self._cell_size = int(fused_full_entry)
+@@ -463,6 +465,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
+                     * kvc.dflash_draft_loc_space_scale,
+                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
+                 )
++            draft_model_config = kvc.spec_aux_config.draft_model_config
++            if (
++                kvc.spec_algorithm.is_dflash()
++                and draft_model_config is not None
++                and is_dmtp_draft_config(draft_model_config.hf_config)
++            ):
++                self._cell_size += target_layer_cell_size
+ 
+     def _compute_cell_size(
+         self,
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 708b9968..0bf95375 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -4,6 +4,7 @@
+ 
+ from __future__ import annotations
+ 
++import copy
+ import logging
+ from functools import cache, partial
+ from typing import Iterable, Optional, Tuple
+@@ -27,6 +28,7 @@ from sglang.srt.hf_transformers import get_rope_config
+ from sglang.srt.layers.activation import SiluAndMul
+ from sglang.srt.layers.communication import k3_ar_fusion
+ from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
++from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+ from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+ from sglang.srt.layers.linear import (
+     ColumnParallelLinear,
+@@ -1177,6 +1179,144 @@ class DFlashDecoderLayer(nn.Module):
+         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
+ 
+ 
++def _hc_draft_config(config):
++    centered = config.dflash_config.get("zero_centered_gamma") or {}
++    if centered.get("block_norms", False) != centered.get("hidden_norm", False):
++        raise ValueError(
++            "DFLASH HC drafts need the same zero-centered gamma for block and "
++            f"context norms, got {centered}."
++        )
++    if not config.dflash_config.get("use_final_hc_mixer", False):
++        raise ValueError("DFLASH HC drafts need use_final_hc_mixer.")
++    config = copy.copy(config)
++    config.use_gemma_norm = bool(centered.get("block_norms", False))
++    return config
++
++
++def _dflash_hc_config(config) -> HyperConnectionConfig:
++    dflash_config = config.dflash_config
++    return HyperConnectionConfig(
++        hc_count=int(dflash_config["hc_count"]),
++        hidden_size=int(config.hidden_size),
++        params_dtype=torch.get_default_dtype(),
++        hc_lowrank=int(dflash_config["hc_lowrank"]),
++        rms_norm_eps=float(getattr(config, "rms_norm_eps", 1e-6)),
++        hc_per_branch_norm=bool(dflash_config.get("hc_per_branch_norm", True)),
++    )
++
++
++class DFlashHCAttention(DFlashAttention):
++    def __init__(
++        self, config, layer_id: int, quant_config=None, prefix: str = ""
++    ) -> None:
++        super().__init__(config, layer_id, quant_config=quant_config, prefix=prefix)
++        self.output_gate_proj = (
++            ColumnParallelLinear(
++                self.hidden_size,
++                self.total_num_heads * self.head_dim,
++                bias=False,
++                quant_config=quant_config,
++                prefix=f"{prefix}.output_gate_proj" if prefix else "output_gate_proj",
++            )
++            if config.dflash_config.get("use_attn_output_gate", False)
++            else None
++        )
++
++    def apply_attention_output(
++        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
++    ) -> torch.Tensor:
++        if self.output_gate_proj is None:
++            return attn_output
++        gate, _ = self.output_gate_proj(hidden_states)
++        return attn_output * torch.sigmoid(gate)
++
++
++class DFlashHCDecoderLayer(nn.Module):
++    attention_cls = DFlashHCAttention
++
++    def __init__(
++        self,
++        config,
++        layer_id: int,
++        attention_cls: type[nn.Module],
++        attention_conv: Optional[DFlashGroupedConv] = None,
++        mlp_conv: Optional[DFlashGroupedConv] = None,
++        quant_config=None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        hc_config = _dflash_hc_config(config)
++        self.attn_hc = GatedResidual(hc_config)
++        self.mlp_hc = GatedResidual(hc_config)
++        self.self_attn = attention_cls(
++            config=config,
++            layer_id=layer_id,
++            quant_config=quant_config,
++            prefix=f"{prefix}.self_attn" if prefix else "",
++        )
++        self.mlp = DFlashMLP(
++            config=config,
++            quant_config=quant_config,
++            prefix=f"{prefix}.mlp" if prefix else "",
++        )
++        self.attention_conv = attention_conv
++        self.mlp_conv = mlp_conv
++        self.clip_attn_output = config.dflash_config.get("clip_attn_output")
++        self.clip_mlp_output = config.dflash_config.get("clip_mlp_output")
++
++    @staticmethod
++    def _run_sublayer(hc, streams, conv, block, clip):
++        mixed, residuals = hc.mix(streams)
++        kernel = None
++        if conv is not None:
++            mixed, kernel = conv.prepare(mixed)
++        output = block(mixed)
++        if kernel is not None:
++            output = conv.finish(output, kernel)
++        if clip:
++            output = output.clamp(-clip, clip)
++        return hc.combine(output, residuals)
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++        residual: Optional[torch.Tensor],
++        input_conv=None,
++        **attn_kwargs,
++    ):
++        if hidden_states.numel() == 0:
++            return hidden_states, None, None
++        hidden_states = self._run_sublayer(
++            self.attn_hc,
++            hidden_states,
++            self.attention_conv,
++            lambda x: self.self_attn(
++                positions=positions,
++                hidden_states=x,
++                forward_batch=forward_batch,
++                **attn_kwargs,
++            ),
++            self.clip_attn_output,
++        )
++        hidden_states = self._run_sublayer(
++            self.mlp_hc, hidden_states, self.mlp_conv, self.mlp, self.clip_mlp_output
++        )
++        return hidden_states, None, None
++
++
++class DMTPT1Residual(nn.Module):
++    def __init__(self, hidden_size: int, rank: int, eps: float) -> None:
++        super().__init__()
++        self.norm = RMSNorm(hidden_size, eps=eps)
++        self.down_proj = nn.Linear(hidden_size, rank, bias=False)
++        self.proj = nn.Linear(rank, hidden_size, bias=False)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.proj(self.down_proj(self.norm(hidden_states)))
++
++
+ class DFlashDraftModel(nn.Module):
+     """SGLang DFlash draft model with an optional Nemotron embedding.
+ 
+@@ -1198,9 +1338,14 @@ class DFlashDraftModel(nn.Module):
+     own_quant_config = staticmethod(keeps_no_quant_config)
+     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
+     supports_fc_tp_split = True
++    _checkpoint_loaded = False
+ 
+     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+         super().__init__()
++        dflash_config = getattr(config, "dflash_config", None) or {}
++        self.use_hc = bool(dflash_config.get("use_hc", False))
++        if self.use_hc:
++            config = _hc_draft_config(config)
+         self.config = config
+ 
+         hidden_size = int(config.hidden_size)
+@@ -1215,7 +1360,10 @@ class DFlashDraftModel(nn.Module):
+         draft_config = self.draft_config = parse_dflash_draft_config(
+             draft_hf_config=config
+         )
+-        attention_cls = self.decoder_layer_cls.attention_cls
++        if self.use_hc and self.decoder_layer_cls is not DFlashDecoderLayer:
++            raise ValueError(f"{type(self).__name__} does not support HC drafts.")
++        layer_cls = DFlashHCDecoderLayer if self.use_hc else self.decoder_layer_cls
++        attention_cls = layer_cls.attention_cls
+         if draft_config.is_mla:
+             if attention_cls is DFlashAttention:
+                 attention_cls = DFlashMLAAttention
+@@ -1257,7 +1405,7 @@ class DFlashDraftModel(nn.Module):
+ 
+         self.layers = nn.ModuleList(
+             [
+-                self.decoder_layer_cls(
++                layer_cls(
+                     config=config,
+                     layer_id=i,
+                     attention_cls=attention_cls,
+@@ -1273,7 +1421,14 @@ class DFlashDraftModel(nn.Module):
+                 for i in range(num_layers)
+             ]
+         )
+-        self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
++        if self.use_hc:
++            self.hc_count = int(dflash_config["hc_count"])
++            self.hc_mixer = GatedResidual(_dflash_hc_config(config), use_combine=False)
++            self.norm = None
++            self.supports_fused_context_kv = False
++        else:
++            self.hc_mixer = None
++            self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+ 
+         # Project per-token target context features:
+         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
+@@ -1478,6 +1633,8 @@ class DFlashDraftModel(nn.Module):
+                     "embedding)."
+                 )
+         hidden_states = input_embeds
++        if self.hc_mixer is not None:
++            hidden_states = hidden_states.repeat(1, self.hc_count)
+         residual: Optional[torch.Tensor] = None
+         attn_kwargs = {}
+         if self.draft_config.is_mla:
+@@ -1500,7 +1657,9 @@ class DFlashDraftModel(nn.Module):
+             )
+ 
+         if hidden_states.numel() != 0:
+-            if residual is None:
++            if self.hc_mixer is not None:
++                hidden_states, _ = self.hc_mixer.mix(hidden_states)
++            elif residual is None:
+                 hidden_states = self.norm(hidden_states)
+             elif output_conv is not None:
+                 conv, coefficients = output_conv
+@@ -1629,6 +1788,14 @@ class DFlashDraftModel(nn.Module):
+                 weight_loader(param, loaded_weight)
+                 loaded_params.add(resolved_name)
+ 
++        if not self._checkpoint_loaded and (
++            self.use_hc or getattr(self, "mtp_prefix_conditioner", None) is not None
++        ):
++            missing = {
++                name for name in params_dict if not name.startswith("lm_head.")
++            } - loaded_params
++            if missing:
++                raise ValueError(f"DFLASH checkpoint is missing weights: {sorted(missing)}.")
+         if self.projector_type == "domino":
+             required = {name for name in params_dict if name.startswith(domino_weights)}
+             missing = required - loaded_params
+@@ -1641,6 +1808,7 @@ class DFlashDraftModel(nn.Module):
+ 
+     def post_load_weights(self) -> None:
+         """Loaders that bypass load_weights call this directly."""
++        self._checkpoint_loaded = True
+         for layer in self.layers:
+             if isinstance(layer.self_attn, DFlashMLAAttention):
+                 layer.self_attn.absorb_kv_b_proj()
+@@ -1978,6 +2146,22 @@ class DFlash2DraftModel(DFlashDraftModel):
+             state_rank=draft_config.selector_rank,
+             top_k=draft_config.selector_top_k,
+         )
++        self.mtp_prefix_conditioner = None
++        dflash_config = getattr(config, "dflash_config", None) or {}
++        if dflash_config.get("mtp_t1_residual", False):
++            residual_type = dflash_config.get("mtp_t1_residual_type")
++            if residual_type != "frozen_t1_lowrank_rmsnorm" or dflash_config.get(
++                "mtp_t1_residual_norm_zero_centered_gamma", False
++            ):
++                raise ValueError(
++                    f"Unsupported DMTP T1 residual {residual_type!r}; expected "
++                    "frozen_t1_lowrank_rmsnorm with a plain RMSNorm."
++                )
++            self.mtp_prefix_conditioner = DMTPT1Residual(
++                int(config.hidden_size),
++                int(dflash_config["mtp_t1_residual_rank"]),
++                float(dflash_config.get("mtp_t1_residual_eps", 1e-6)),
++            )
+         # The draft has no head of its own; the worker points this at the target's
+         # before capture.
+         self.lm_head: Optional[nn.Module] = None
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index e3bc025c..a04d1e7d 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2392,6 +2392,15 @@ ALL_DECODER_LAYER_TYPES = {
+ 
+ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+     decoder_layer_types = ALL_DECODER_LAYER_TYPES
++    capture_final_mix = False
++
++    def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
++        num_layers = self.config.num_hidden_layers
++        self.capture_final_mix = num_layers in layers_to_capture
++        super().set_dflash_layers_to_capture(
++            [layer_id for layer_id in layers_to_capture if layer_id != num_layers]
++        )
++        self.layers_to_capture = layers_to_capture
+ 
+     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
+         if not self.pp_group.is_first_rank:
+@@ -2700,6 +2709,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             forward_batch,
+             _MixStreams(self.hyper_connection_mixer, prepared_norm),
+         )
++        if self.capture_final_mix:
++            aux_hidden_states.capture(hidden_states)
+         if shards_rows:
+             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
+             # Only hidden-state capture reads the streams; gather them for it.
+@@ -2814,6 +2825,7 @@ def _expert_mapping_matcher(expert_params_mapping):
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
++    capture_hc_with_aux = False
+ 
+     def should_apply_lora(self, module_name: str) -> bool:
+         return module_name.startswith("model.layers.")
+@@ -2895,12 +2907,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             pp_proxy_tensors=pp_proxy_tensors,
+         )
+         hc_hidden_states = self.model.last_hc_hidden_states
+-        if (
+-            hc_hidden_states is not None
+-            and not getattr(self, "capture_aux_hidden_states", False)
+-            and isinstance(output, LogitsProcessorOutput)
+-        ):
+-            output.hidden_states = hc_hidden_states
++        if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
++            if not getattr(self, "capture_aux_hidden_states", False):
++                output.hidden_states = hc_hidden_states
++            elif self.capture_hc_with_aux and output.hidden_states is not None:
++                output.hidden_states = torch.cat(
++                    (output.hidden_states, hc_hidden_states), dim=-1
++                )
+         return output
+ 
+     def _load_qwen4_exp_ple_buffer(
+diff --git a/python/sglang/srt/speculative/dflash_draft_l2_prefetch.py b/python/sglang/srt/speculative/dflash_draft_l2_prefetch.py
+index 9383a16f..00a46a9f 100644
+--- a/python/sglang/srt/speculative/dflash_draft_l2_prefetch.py
++++ b/python/sglang/srt/speculative/dflash_draft_l2_prefetch.py
+@@ -37,7 +37,7 @@ def draft_l2_prefetch_tensors(draft_model) -> List[torch.Tensor]:
+                 continue
+             for t in _own_tensors(module):
+                 add(t)
+-    for module in draft_model.norm.modules():
++    for module in (draft_model.norm or draft_model.hc_mixer).modules():
+         for t in _own_tensors(module):
+             add(t)
+     return tensors
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index a0c40164..676266a5 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -1353,3 +1353,7 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
+         )
+ 
+     return None
++
++
++def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
++    return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 076a3c82..6f6e7b27 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -558,6 +558,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+     _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+     _verify_planner: Optional[DSparkVerifyPlanner] = None
+     _aux_pending: bool = False
++    _selector_sampler_cls = _SelectorDraftSampler
+ 
+     @property
+     def has_bound_runtime(self) -> bool:
+@@ -1516,7 +1517,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     "(sampling_enabled=%s).",
+                     self._selector_sampling_enabled,
+                 )
+-            return _SelectorDraftSampler(
++            return self._selector_sampler_cls(
+                 draft_model=self.draft_model,
+                 block_size=self.block_size,
+                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+@@ -3525,8 +3526,11 @@ class DFlashWorkerV2(BaseSpecWorker):
+             else:
+                 # The draft KV goes to the slots the target prefill just wrote.
+                 draft_cache_loc = self._draft_write_ids(iteration_ids)
++            target_hidden, extra_hidden = self._split_target_hidden(
++                logits_output.hidden_states
++            )
+             self._append_target_hidden_to_draft_kv_by_loc(
+-                target_hidden=logits_output.hidden_states,
++                target_hidden=target_hidden,
+                 cache_loc=draft_cache_loc,
+                 swa_cache_loc=(
+                     None
+@@ -3551,6 +3555,13 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+             logits_output.hidden_states = None
++            self._after_target_prefill(
++                batch,
++                extra_hidden,
++                next_token_ids,
++                logits_output.mm_input_embeds,
++                iteration_ids,
++            )
+ 
+             batch_output.next_draft_input = self._make_next_draft_input_prefill(
+                 bonus_tokens=next_token_ids,
+@@ -3717,6 +3728,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 device=device,
+             )
+             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
++        self._fill_draft_block(batch, block_ids)
+ 
+         if self._full_embed_gpu is not None:
+             # A borrowed embedding may use target-wide collectives, while
+@@ -3728,7 +3740,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+             noise_embedding = embed_module(block_ids)
+         if self._noise_embed_scale != 1.0:
+             noise_embedding = noise_embedding * self._noise_embed_scale
+-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
++        input_embeds = self._condition_draft_embeds(
++            noise_embedding.view(-1, noise_embedding.shape[-1])
++        )
+ 
+         positions = positions_2d.reshape(-1)
+         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
+@@ -4272,7 +4286,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             )
+ 
+         # --- 3) Materialize committed verify-input tokens into draft KV cache.
+-        hidden = logits_output.hidden_states
++        hidden, extra_hidden = self._split_target_hidden(logits_output.hidden_states)
+         if hidden is None:
+             raise RuntimeError(
+                 "DFLASH verify requires target hidden states, but got None."
+@@ -4312,6 +4326,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+         logits_output.hidden_states = None
++        self._after_target_verify(
++            batch, extra_hidden, accept.tokens, accept.accept_lens, accept.new_seq_lens, iteration_ids
++        )
+ 
+         next_draft_input = self._make_next_draft_input_decode(
+             bonus_tokens=accept.bonus_tokens,
+@@ -4342,6 +4359,25 @@ class DFlashWorkerV2(BaseSpecWorker):
+             kv_weight_version_record=kv_weight_version_record,
+         )
+ 
++    def _split_target_hidden(self, hidden):
++        return hidden, None
++
++    def _fill_draft_block(self, batch: ScheduleBatch, block_ids: torch.Tensor) -> None:
++        pass
++
++    def _condition_draft_embeds(self, input_embeds: torch.Tensor) -> torch.Tensor:
++        return input_embeds
++
++    def _after_target_prefill(
++        self, batch, extra_hidden, next_token_ids, mm_input_embeds, iteration_ids
++    ) -> None:
++        pass
++
++    def _after_target_verify(
++        self, batch, extra_hidden, out_tokens, commit_lens, new_seq_lens, iteration_ids
++    ) -> None:
++        pass
++
+     def _note_non_decode_step(self) -> None:
+         self._info_dumper.note_non_decode_step()
+         if self._verify_planner is not None:
+diff --git a/python/sglang/srt/speculative/dmtp_worker.py b/python/sglang/srt/speculative/dmtp_worker.py
+new file mode 100644
+index 00000000..c773e488
+--- /dev/null
++++ b/python/sglang/srt/speculative/dmtp_worker.py
+@@ -0,0 +1,417 @@
++import logging
++from contextlib import contextmanager
++from types import MappingProxyType, SimpleNamespace
++
++import msgspec
++import torch
++import torch.nn.functional as F
++
++from sglang.srt.configs.model_execution import ModelRole, draft_model_scope
++from sglang.srt.lora.layers import unwrap_lora_layer
++from sglang.srt.models.dflash import candidate_topk
++from sglang.srt.runtime_context import (
++    get_disagg,
++    get_memory,
++    get_model,
++    get_parallel,
++    get_spec,
++)
++from sglang.srt.speculative.dflash_worker_v2 import (
++    DFlashWorkerV2,
++    _SelectorDraftSampler,
++    resolve_greedy_rows_by_slot,
++)
++from sglang.srt.speculative.spec_utils import draft_tp_context
++
++logger = logging.getLogger(__name__)
++
++
++def _is_all_greedy(sampling_info) -> bool:
++    return bool(getattr(getattr(sampling_info, "facts", None), "all_greedy", True))
++
++
++def _tail_lattice(draft_model, hidden_states, t1):
++    pred_hidden = hidden_states[:, 1:-1]
++    bs, num_pred = pred_hidden.shape[:2]
++    candidate_ids, unary_logits = draft_model.compute_candidates(
++        pred_hidden.reshape(bs * num_pred, -1)
++    )
++    candidate_ids = candidate_ids.view(bs, num_pred, -1)
++    return candidate_ids, draft_model.candidate_selector.build_lattice(
++        candidate_ids=candidate_ids,
++        unary_logits=unary_logits.view(bs, num_pred, -1),
++        hidden_states=pred_hidden,
++        anchor_token_ids=t1,
++    )
++
++
++class _DMTPSelectorDraftSampler(_SelectorDraftSampler):
++    def __init__(self, **kwargs):
++        super().__init__(**kwargs)
++        self.tail_uniforms = torch.empty(
++            (self.max_bs, self.block_size - 2),
++            dtype=torch.float32,
++            device=self.uniforms.device,
++        )
++
++    def __call__(self, hidden_states, input_ids, req_pool_indices):
++        bs = hidden_states.shape[0] // self.block_size
++        if self.sampling_enabled:
++            resolve_greedy_rows_by_slot(
++                self.sampling_params_table,
++                req_pool_indices[:bs],
++                force_greedy=self._force_greedy.flag,
++                temperatures=self.temperatures[:bs],
++                greedy_mask=self.greedy_mask[:bs],
++            )
++        block_ids = input_ids.view(bs, self.block_size)
++        candidate_ids, scores = _tail_lattice(
++            self.draft_model,
++            hidden_states.view(bs, self.block_size, -1),
++            block_ids[:, 1],
++        )
++        tokens, q_rows = self.selector.sample_path(
++            candidate_ids=candidate_ids,
++            scores=scores,
++            uniforms=self.tail_uniforms[:bs].uniform_(),
++            temperatures=self.temperatures[:bs],
++            greedy_mask=self.greedy_mask[:bs],
++        )
++        out = self.out[: bs * (self.block_size - 1)].view(bs, -1)
++        out[:, 0].copy_(block_ids[:, 1])
++        out[:, 1:].copy_(tokens)
++        self.candidate_out[:bs, 1:].copy_(candidate_ids)
++        self.q_out[:bs, 1:].copy_(q_rows)
++
++
++class DMTPWorkerV2(DFlashWorkerV2):
++    _selector_sampler_cls = _DMTPSelectorDraftSampler
++
++    def __init__(self, server_args, gpu_id, nccl_port, target_worker):
++        parallel = get_parallel()
++        if (
++            parallel.pp_size != 1
++            or parallel.attn_dp_enabled
++            or parallel.attn_cp_size != 1
++            or parallel.attn_dcp_size != 1
++            or get_disagg().disaggregation_mode != "null"
++            or get_memory().enable_hierarchical_cache
++        ):
++            raise ValueError(
++                "DMTP supports TP only, without PD disaggregation or HiCache."
++            )
++        super().__init__(server_args, gpu_id, nccl_port, target_worker)
++        self._validate_draft()
++
++        target_model = target_worker.model_runner.model
++        if not hasattr(target_model, "capture_hc_with_aux"):
++            raise ValueError(
++                f"DMTP needs a target with native HC MTP, got {type(target_model).__name__}."
++            )
++        target_model.capture_hc_with_aux = True
++        self._aux_width = self.draft_model.num_context_features * int(
++            self.draft_model.config.hidden_size
++        )
++        self._lm_head = unwrap_lora_layer(target_model.lm_head)
++        self._t1_top_k = self.selector.top_k
++        self._mtp_spec = dict(
++            speculative_algorithm="EAGLE",
++            speculative_draft_model_path=get_model().model_path,
++            speculative_draft_model_revision=get_model().revision,
++            speculative_num_steps=1,
++            speculative_eagle_topk=1,
++            speculative_num_draft_tokens=self.block_size,
++            speculative_draft_attention_backend=None,
++        )
++        from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
++
++        with get_spec().override(
++            **{**self._mtp_spec, "speculative_num_draft_tokens": 2}
++        ):
++            self._mtp = EagleDraftWorker(
++                server_args=server_args,
++                gpu_id=gpu_id,
++                nccl_port=nccl_port,
++                target_worker=target_worker,
++            )
++        self._mtp.speculative_num_draft_tokens = self.block_size
++        self._t1_state = None
++        if get_parallel().tp_rank == 0:
++            logger.info(
++                "DMTP: native MTP proposes slot 1, the DFlash2 draft slots 2..%d.",
++                self.block_size - 1,
++            )
++
++    def _validate_draft(self) -> None:
++        dflash_config = self.draft_model.config.dflash_config
++        expected = {
++            "mtp_t1_input_slot": 1,
++            "known_prefix_tokens": 2,
++            "mtp_proposal_token_count": 1,
++            "dflash_proposal_token_count": self.block_size - 2,
++            "total_proposal_token_count": self.block_size,
++            "scored_query_slots": list(range(1, self.block_size - 1)),
++        }
++        mismatched = {
++            key: dflash_config.get(key)
++            for key, value in expected.items()
++            if dflash_config.get(key) != value
++        }
++        if mismatched or dflash_config.get("mtp_drop_anchor", False):
++            raise ValueError(
++                f"DMTP needs the dual-anchor [A, T1, MASK x {self.block_size - 2}] "
++                f"layout with --speculative-num-draft-tokens {self.block_size}; the "
++                f"draft config has {mismatched}."
++            )
++        if (
++            self.selector is None
++            or self.draft_model.mtp_prefix_conditioner is None
++            or self.lilicorr is not None
++            or self._is_domino
++            or self.use_compact_draft_cache
++            or get_spec().speculative_dflash_draft_kv_ring
++            or self._runtime is not None
++            or self._verify_planner is not None
++            or getattr(self, "_adaptive_verify_controller", None) is not None
++        ):
++            raise ValueError(
++                "DMTP needs a DFlash2 selector draft with a T1 residual, on the "
++                "shared draft KV and the stock verify."
++            )
++
++    @contextmanager
++    def _mtp_exec_config(self):
++        exec_cfgs = get_model().execution_configs
++        target_cfg = exec_cfgs.get(ModelRole.TARGET)
++        draft_cfg = exec_cfgs.get(ModelRole.DRAFT)
++        if (
++            target_cfg is not None
++            and draft_cfg is not None
++            and draft_cfg.linear_attn_backends is None
++            and target_cfg.linear_attn_backends is not None
++        ):
++            patched_draft = msgspec.structs.replace(
++                draft_cfg,
++                linear_attn_backends=target_cfg.linear_attn_backends,
++                linear_attn_facts=target_cfg.linear_attn_facts,
++            )
++            patched_map = MappingProxyType(
++                {**exec_cfgs, ModelRole.DRAFT: patched_draft}
++            )
++            with get_model().override(execution_configs=patched_map):
++                yield
++            return
++        yield
++
++    @contextmanager
++    def _mtp_scope(self):
++        with (
++            self._mtp_exec_config(),
++            get_spec().override(**self._mtp_spec),
++            draft_tp_context(self._mtp.parallel_layout),
++            draft_model_scope(),
++        ):
++            yield
++
++    @property
++    def preloaded_weights_bytes(self) -> int:
++        return (
++            super().preloaded_weights_bytes
++            + self._mtp.draft_runner.preloaded_weights_bytes
++        )
++
++    @property
++    def last_shared_read_runner(self):
++        return self._mtp.draft_runner
++
++    @property
++    def spec_v2_attn_backends(self) -> tuple:
++        return (*super().spec_v2_attn_backends, self._mtp.draft_runner.attn_backend)
++
++    def weight_update_runners(self):
++        return [*super().weight_update_runners(), ("mtp", self._mtp.draft_runner)]
++
++    def alloc_memory_pool(
++        self,
++        memory_pool_config=None,
++        req_to_token_pool=None,
++        token_to_kv_pool_allocator=None,
++        sampling_params_pool=None,
++    ):
++        super().alloc_memory_pool(
++            memory_pool_config,
++            req_to_token_pool,
++            token_to_kv_pool_allocator,
++            sampling_params_pool=sampling_params_pool,
++        )
++        with get_spec().override(**self._mtp_spec):
++            self._mtp.alloc_memory_pool(
++                memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator
++            )
++        rows = req_to_token_pool.req_to_token.shape[0]
++        k = self._t1_top_k
++        self._t1_state = SimpleNamespace(
++            tokens=torch.zeros((rows,), dtype=torch.int64, device=self.device),
++            candidate_ids=torch.zeros((rows, k), dtype=torch.int64, device=self.device),
++            q=torch.zeros((rows, k), dtype=torch.float32, device=self.device),
++            residual=torch.zeros(
++                (rows, int(self.draft_model.config.hidden_size)),
++                dtype=self.draft_model.mtp_prefix_conditioner.proj.weight.dtype,
++                device=self.device,
++            ),
++        )
++
++    def init_attention_backends(self):
++        super().init_attention_backends()
++        with self._mtp_exec_config(), get_spec().override(**self._mtp_spec):
++            self._mtp.init_attention_backends()
++
++    def init_cuda_graphs(self):
++        super().init_cuda_graphs()
++        with self._mtp_exec_config(), get_spec().override(**self._mtp_spec):
++            self._mtp.init_cuda_graphs()
++
++    def _split_target_hidden(self, hidden):
++        if hidden is None:
++            return None, None
++        return (
++            hidden[:, : self._aux_width].contiguous(),
++            hidden[:, self._aux_width :].contiguous(),
++        )
++
++    def _fill_draft_block(self, batch, block_ids):
++        state = self._t1_state
++        rows = batch.req_pool_indices
++        self._t1 = state.tokens.index_select(0, rows)
++        self._t1_candidate_ids = state.candidate_ids.index_select(0, rows)
++        self._t1_q = state.q.index_select(0, rows)
++        self._t1_residual = state.residual.index_select(0, rows)
++        block_ids[:, 1].copy_(self._t1)
++        sampler = self._draft_sampler
++        bs = int(rows.shape[0])
++        if sampler is not None and bs <= sampler.max_bs:
++            sampler.candidate_out[:bs, 0].copy_(self._t1_candidate_ids)
++            sampler.q_out[:bs, 0].copy_(self._t1_q)
++
++    def _condition_draft_embeds(self, input_embeds):
++        bs = self._t1.shape[0]
++        input_embeds.view(bs, self.block_size, -1)[:, 1].add_(self._t1_residual)
++        return input_embeds
++
++    def _stage_draft_sampler(self, *, bs, sampling_info):
++        super()._stage_draft_sampler(bs=bs, sampling_info=sampling_info)
++        sampler = self._draft_sampler
++        if sampler is not None and bs <= sampler.max_bs:
++            sampler.candidate_out[:bs, 0].copy_(self._t1_candidate_ids)
++            sampler.q_out[:bs, 0].copy_(self._t1_q)
++
++    def _propose_selector_block(
++        self, *, draft_logits_output, bs, lm_head, anchor_token_ids, sampling_info
++    ):
++        if self.draft_model.lm_head is None:
++            self.draft_model.lm_head = lm_head
++        hidden = draft_logits_output.hidden_states.view(bs, self.block_size, -1)
++        candidate_ids, scores = _tail_lattice(self.draft_model, hidden, self._t1)
++        temperatures, greedy_mask = self._sampling_params(bs, sampling_info)
++        tokens, q_rows = self.selector.sample_path(
++            candidate_ids=candidate_ids,
++            scores=scores,
++            uniforms=torch.rand(
++                bs, self.block_size - 2, dtype=torch.float32, device=self.device
++            ),
++            temperatures=temperatures,
++            greedy_mask=greedy_mask,
++        )
++        if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
++            self._selector_sample = (
++                torch.cat((self._t1_candidate_ids[:, None], candidate_ids), dim=1),
++                torch.cat((self._t1_q[:, None], q_rows), dim=1),
++            )
++        return torch.cat((self._t1[:, None], tokens), dim=1)
++
++    def _sampling_params(self, bs, sampling_info):
++        if _is_all_greedy(sampling_info) or not self._selector_sampling_enabled:
++            return (
++                torch.ones(bs, dtype=torch.float32, device=self.device),
++                torch.ones(bs, dtype=torch.bool, device=self.device),
++            )
++        return (
++            sampling_info.temperatures.view(-1).float().clamp_min(1e-5),
++            (sampling_info.top_ks <= 1).view(-1),
++        )
++
++    @contextmanager
++    def _keep_batch(self, batch):
++        fields = (
++            "input_ids",
++            "spec_info",
++            "forward_mode",
++            "prefix_lens",
++            "extend_lens",
++            "extend_num_tokens",
++        )
++        saved = {name: getattr(batch, name) for name in fields}
++        try:
++            yield
++        finally:
++            for name, value in saved.items():
++                setattr(batch, name, value)
++
++    def _after_target_prefill(
++        self, batch, extra_hidden, next_token_ids, mm_input_embeds, iteration_ids
++    ):
++        with self._keep_batch(batch), self._mtp_scope():
++            draft_input = self._mtp._draft_extend_for_prefill(
++                batch,
++                extra_hidden,
++                next_token_ids,
++                mm_input_embeds,
++                iteration_ids=iteration_ids,
++            )
++        self._propose_t1(batch, draft_input.hidden_states)
++
++    def _after_target_verify(
++        self, batch, extra_hidden, out_tokens, commit_lens, new_seq_lens, iteration_ids
++    ):
++        result = SimpleNamespace(
++            prepared_draft_extend_inputs=None,
++            accept_lens=commit_lens,
++            next_token_ids=out_tokens.reshape(-1),
++            logits_output=SimpleNamespace(hidden_states=extra_hidden),
++            new_seq_lens=new_seq_lens,
++            next_draft_input=SimpleNamespace(),
++        )
++        with self._keep_batch(batch), self._mtp_scope():
++            self._mtp._draft_extend_for_decode(
++                batch, result, iteration_ids=iteration_ids
++            )
++        self._propose_t1(batch, result.next_draft_input.hidden_states)
++
++    def _propose_t1(self, batch, mtp_hidden):
++        mixer = self._mtp.draft_runner.model.model.hyper_connection_mixer
++        head_hidden, _ = mixer.mix(mtp_hidden)
++        candidate_ids, logits, _ = candidate_topk(
++            head_hidden, self._lm_head, self._t1_top_k
++        )
++        bs = candidate_ids.shape[0]
++        temperatures, greedy_mask = self._sampling_params(bs, batch.sampling_info)
++        argmax = logits.argmax(dim=-1, keepdim=True)
++        q = torch.where(
++            greedy_mask[:, None],
++            F.one_hot(argmax[:, 0], self._t1_top_k).float(),
++            torch.softmax(logits.float() / temperatures[:, None], dim=-1),
++        )
++        choice = (
++            argmax
++            if _is_all_greedy(batch.sampling_info)
++            else torch.multinomial(q, 1)
++        )
++        tokens = candidate_ids.gather(1, choice)[:, 0]
++        state = self._t1_state
++        rows = batch.req_pool_indices
++        state.tokens.index_copy_(0, rows, tokens)
++        state.candidate_ids.index_copy_(0, rows, candidate_ids)
++        state.q.index_copy_(0, rows, q)
++        state.residual.index_copy_(
++            0, rows, self.draft_model.mtp_prefix_conditioner(head_hidden)
++        )
+diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
+index 7b66e017..80381b38 100644
+--- a/python/sglang/srt/speculative/spec_info.py
++++ b/python/sglang/srt/speculative/spec_info.py
+@@ -369,8 +369,19 @@ class SpeculativeAlgorithm(Enum):
+         if self.is_dflash():
+             # V2 worker drives both overlap and non-overlap (scheduler runs it
+             # synchronously when overlap is disabled), same as EAGLE.
++            from sglang.srt.hf_transformers import get_config
++            from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
+             from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+ 
++            draft_hf_config = get_config(
++                cfg.speculative_draft_model_path,
++                trust_remote_code=cfg.trust_remote_code,
++                revision=cfg.speculative_draft_model_revision,
++            )
++            if is_dmtp_draft_config(draft_hf_config):
++                from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
++
++                return DMTPWorkerV2
+             return DFlashWorkerV2
+ 
+         if self.is_dfly():

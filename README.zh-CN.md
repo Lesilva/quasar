@@ -53,8 +53,9 @@ curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install
 quasar doctor
 
 # 3. Ollama 式一条命令自动下载权重、匹配显存参数并启动服务
-quasar run qwen4-35b-dflash     # 532.8 tok/s 单路 + 4M NVFP4 KV + 1M 原生上下文
+quasar run qwen4-35b-dflash     # 自适应 DFlash2 (4,6,8)：638-751 tok/s 单路 + 2,547 tok/s C16 + 4M KV
 # 或：
+quasar run qwen4-35b-dmtp       # DMTP (原生 MTP T1 + 双锚点 DFlash2, 556-584 tok/s 单路)
 quasar run qwen4-35b-8m         # 单卡 96GB 解锁 8,000,000 NVFP4 KV 池！
 quasar run qwen38               # Qwen3.8-524K (qwen38-flash-next, 单卡 1.71M KV)
 ```
@@ -96,8 +97,9 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 | 指标 | 实测成绩 | 核心引擎技术 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **532.8 tok/s** (DFlash2 `bs=8`) / **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC 层边界融合 + DFlash2 预捕获 Aux 图 |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **1,246 / 1,719 / 2,646 tok/s** (NEXTN) · DFlash2 C4 **1,298** / C8 **1,771** | SM120 FP4 Tensor Core `qf_moe_tc` + GDN Verify `BV=8` + 原地 NVFP4 QSA 解码 |
+| **单路解码 (`T=0`, C1)** | **637.8 tok/s** 代码 / **751.2 tok/s** 数学思考 (Adaptive DFlash2 `4,6,8`) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe` + Rowwise-FP8 HC 融合 + Adaptive DFlash2 (`#55442`) / DMTP (`#55468`) + 96K FR-Spec |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **1,246 / 1,719 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 C8 `1,717` / C16 `2,547 tok/s` (`+14.9%`)** | SM120 FP4 TC `qf_moe_tc` + GDN `BV=8` + 原地 NVFP4 QSA 解码 + 自适应验证宽度 (`D-cut`) |
+| **多模态视觉 & Anthropic 思考** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.262 s`） | 自动挂载 `tokenizer-compat/chat_template.jinja` + 原生 Anthropic `/v1/messages` |
 | **采样并发 (`T=0.7`, C3 / C8 / C16)** | **907 / 1,667 / 2,499 tok/s** (NEXTN) · DFlash2 **1,056 / 1,820 / 2,226 tok/s** | 上游 `3f85a4d3` + FlashInfer `0.7.6.post1` + 96K FR-Spec |
 | **115K–128K 冷 Prefill & 解码** | **24,685–25,152 tok/s**（解码 **`480.7 tok/s`** DFlash2 / **`467.8 tok/s`** NEXTN） | 可中断 Prefill CUDA 图 `[2048]` + SM120 CUDA 稀疏 Prefill (`#55377`) |
 | **562K / 845K / 1.01M 大海捞针** | **20,594 / 19,944 / 18,405 tok/s**（**1,014,076 tok 精确命中**, `55.1 s`） | 原生 1M 上下文 + SM120 FP8 QSA 索引器 + 原地 NVFP4 QSA 解码 |
@@ -119,6 +121,8 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 - [英文主文档 (README.md)](README.md)
 - [Google Colab G4 一键部署指南 (docs/COLAB.md)](docs/COLAB.md)
+- [多云一键部署模板：Colab / RunPod / Vast.ai (docs/CLOUD_DEPLOY.md)](docs/CLOUD_DEPLOY.md)
+- [社区硬件跑分天梯榜 (docs/BENCHMARKS.md)](docs/BENCHMARKS.md)
 - [多显卡硬件支持矩阵 (docs/HARDWARE.md)](docs/HARDWARE.md) — PRO 6000 / 6000D / PRO 5000 / 5090 / GB10 / `--tp N`
 - [架构与内核设计 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
 - [版本路线图 (docs/ROADMAP.md)](docs/ROADMAP.md)

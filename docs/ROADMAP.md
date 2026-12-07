@@ -38,7 +38,7 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
 
 ## Upcoming & Active Releases (`v0.16.0` → `v1.0.0`)
 
-### `v0.16.0` — Viral UX, 1-Command Agent Ecosystem & Fast Cold-Disk Startup *(In Progress)*
+### `v0.16.0` — Viral UX, 1-Command Agent Ecosystem & Fast Cold-Disk Startup *(Released)*
 - **Track A — Fast Startup (`0018`, Upstream PR `#55317`)**:
   - Background 8-thread local safetensors page-cache warmup (`checkpoint_warmup.py`), selective MTP draft shard filtering (`checkpoint_weight_filter`), O(1) Qwen4 expert-name matching, and 4 MiB chunked Marlin FP4 scale permutation — cutting cold-disk launch time by **2–3×** on Colab G4 and local workstations.
 - **Track B — 1-Command Onboarding & Shareable Telemetry**:
@@ -48,14 +48,14 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
   - **`quasar top`**: Zero-dependency live ANSI terminal dashboard (tok/s sparkline, spec accept length, NVFP4 KV utilization bar, GPU power/temp/VRAM).
   - **`docker-compose.yml`** (1-command Quasar + Open WebUI) and bilingual **`README.zh-CN.md`** for the Chinese PRO 6000D / 5090D / Colab AI Ultra community.
 
-### `v0.17.0` — Speculative Decoding 2.0 (DMTP + Adaptive DFlash2), Qwen4-35B Vision Fix & Cloud Templates *(Next)*
+### `v0.17.0` — Speculative Decoding 2.0 (Adaptive DFlash2 + DMTP), Qwen4-35B Vision Fix & Cloud Templates *(Released)*
 - **Track A — Speculative Decoding 2.0 & True 5/5 VL on Qwen4-35B**:
-  - **DMTP (`Native MTP T1 + Dual-Anchor DFlash2`, Upstream PR `#55468`)**: Supports `Piggy12/Qwen4-35B-A3B-dmtp` (`accept_length ~4.55–4.76`), targeting **600+ tok/s** single-stream decode on 1× RTX PRO 6000.
-  - **Adaptive DFlash2 Verify Widths (`D-cut`, Upstream PR `#55442`)**: Opt-in, training-free, strictly distribution-lossless dynamic verify width (`SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS`) eliminating DFlash2's `C8–C16` compute knee while staying 100% CUDA-graph compatible.
-  - **Qwen4-35B Vision Chat Template Fix**: Ship native `<|image_pad|>` multimodal chat template override for official `RadixArk/Qwen4-35B-A3B-NVFP4` so dual-color `vl_red_blue_png` passes 5/5 out of the box.
+  - **Adaptive DFlash2 Verify Widths (`0019`, Upstream PR `#55442`, `--adaptive-verify-widths 4,6,8`)**: Live-verified on 1× RTX PRO 6000 (350 W, 0 errors): lifts DFlash2 `T=0` C16 to **`2,546.5 tok/s` (`+14.9%` vs static `B=8`)**, **`637.8 tok/s`** C1 coding / **`751.2 tok/s`** C1 math thinking (`accept_len=5.08`), `128K` needle HIT at **`24,405 tok/s` (`5.25 s`)**, `4.0M` NVFP4 KV, `21.8 GiB` free VRAM.
+  - **DMTP (`0020`, Upstream PR `#55468`, `Native MTP T1 + Dual-Anchor DFlash2`)**: Live-verified on `Piggy12/Qwen4-35B-A3B-dmtp` (`quasar run qwen4-35b-dmtp`, 0 errors): **`556.3 tok/s`** C1 coding / **`583.9 tok/s`** C1 math thinking, `T=0.7` C16 **`1,955.8 tok/s`**, `3.26M` NVFP4 KV (`5.1 GiB` free VRAM), `128K` needle HIT (`18,790 tok/s`).
+  - **Auto-Wired Qwen4-35B Multimodal Vision Chat Template (`cli.py`)**: Automatically resolves `<model_path>/tokenizer-compat/chat_template.jinja` so official `RadixArk/Qwen4-35B-A3B-NVFP4` passes **`5/5` functional + dual-color `vl_red_blue_png` (`R=red B=blue`, `0.262 s`)** out of the box.
 - **Track B — Multi-Cloud 1-Click Templates & Community Hardware Leaderboard**:
-  - 1-click **RunPod** & **Vast.ai** templates alongside Google Colab G4 (`docs/CLOUD_DEPLOY.md`), plus updated Colab notebook supporting DMTP and 1-command `quasar connect claude-code`.
-  - Community Hardware Leaderboard (`docs/BENCHMARKS.md`) accepting PRs with `quasar bench --card` scorecards across PRO 6000, PRO 6000D, PRO 5000, RTX 5090, Colab G4, and GB10.
+  - Unified [docs/CLOUD_DEPLOY.md](CLOUD_DEPLOY.md) (Google Colab G4, RunPod, Vast.ai templates) + updated Colab notebook with Adaptive DFlash2 (`4,6,8`) & DMTP presets.
+  - [docs/BENCHMARKS.md](BENCHMARKS.md) Community Hardware Leaderboard accepting PRs from `quasar bench --card` scorecards.
 
 ### `v0.18.0` — Automated GHCR Distribution, SM121 (`DGX Spark / GB10`) Prebuilt Binaries & HiCache Prewarm
 - **Track A**: Upstream `#55212` (HiCache JIT prewarm during weight load), `#55679` (SM121 KDA varlen fallback + SM120 FP8 indexer), and `quasar switch` live model switching CLI.
