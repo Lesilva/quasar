@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.15.0 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, Multi-GPU TP)
+# Quasar v0.18.0 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3
@@ -8,16 +8,22 @@ ARG SGLANG_REF=3f85a4d36a7c8ba06847b25a3ed042e4479e9699
 ARG FLASHINFER_VERSION=0.7.6.post1
 ARG TORCH_VERSION=2.14.1
 ARG TILELANG_VERSION=0.1.12
+ARG QUASAR_CUDA_ARCHS="12.0a;12.1a"
 
 FROM ghcr.io/astral-sh/uv:latest AS uv
 
 FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
+
+LABEL org.opencontainers.image.source="https://github.com/Lesilva/quasar" \
+      org.opencontainers.image.description="Quasar Blackwell SM12x LLM Inference Stack (NVFP4 KV, FP4 TC MoE, Adaptive DFlash2, DMTP, HiCache)" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
 ARG PYTHON_VERSION
 ARG SGLANG_REF
 ARG FLASHINFER_VERSION
 ARG TORCH_VERSION
 ARG TILELANG_VERSION
+ARG QUASAR_CUDA_ARCHS
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
@@ -94,8 +100,8 @@ RUN for p in /opt/quasar/patches/sglang/*.patch; do \
     done && \
     uv pip install --no-deps -e /opt/quasar
 
-# 4. AOT-compile Quasar SM120 native CUDA kernels (qf_moe + qf_moe_tc).
-RUN MAX_JOBS=4 quasar build-kernels
+# 4. AOT-compile Quasar SM12x native CUDA kernels (qf_moe + qf_moe_tc fatbin: sm_120a + sm_121a).
+RUN QUASAR_CUDA_ARCHS="${QUASAR_CUDA_ARCHS}" MAX_JOBS=4 quasar build-kernels
 
 # Default Quasar SM120 production feature flags (all individually overridable).
 ENV QUASAR_MOE=1 \
@@ -128,6 +134,7 @@ ENV QUASAR_MOE=1 \
     SGLANG_OPT_GDN_VERIFY_CONV_CUDA=1 \
     SGLANG_OPT_SPEC_VERIFY_FUSION=1 \
     SGLANG_OPT_DFLASH_AUX_GRAPH=1 \
+    SGLANG_HICACHE_JIT_PREWARM=1 \
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 

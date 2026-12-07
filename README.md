@@ -29,7 +29,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
 
-### Proven Production Performance (`Quasar v0.17.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.18.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -64,14 +64,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWA
 quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_gemv.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
-├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, `quasar` CLI (`info|doctor|run|serve|connect|top|bench|card|build-kernels`)
-├── patches/sglang/       # 20 git-apply-verified sequential patches (0001–0020) on upstream sgl-project/sglang@3f85a4d3
-├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar
-├── docker-compose.yml    # 1-command Quasar + Open WebUI production stack
+├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, switch.py, `quasar` CLI (`info|doctor|run|serve|switch|connect|top|bench|card|build-kernels`)
+├── patches/sglang/       # 22 git-apply-verified sequential patches (0001–0022) on upstream sgl-project/sglang@3f85a4d3
+├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
+├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
+├── .github/workflows/    # ci.yml (static + 22-patch verification) & release.yml (automated GHCR + prebuilt SM12x .so publishing)
 ├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
-├── scripts/              # install-native.sh (zero-Docker Colab/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
+├── scripts/              # install-native.sh (zero-Docker Colab/GB10/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
 ├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, CLOUD_DEPLOY.md, BENCHMARKS.md, ROADMAP.md, PORTING_MATRIX.md
-└── tests/                # Static, Colab notebook AST, CLI/card/top/connect/run, multi-GPU tier/doctor, bench --compare, and 20-patch apply CI tests
+└── tests/                # Static, Colab notebook AST, CLI/switch/card/top/connect/run, multi-GPU tier/doctor, bench --compare, and 22-patch apply CI tests
 ```
 
 ## Quick Start
@@ -97,20 +98,24 @@ quasar top
 quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-pool "1.71M NVFP4"
 ```
 
-### Option C: 1-Command Docker Compose (`Quasar + Open WebUI`) or Standalone Docker
+### Option C: Zero-Build Prebuilt GHCR Docker (`ghcr.io/lesilva/quasar:latest`) & `quasar switch`
 
 ```bash
-# Quickest full UI stack (Quasar :30000 + Open WebUI :8080)
+# Quickest full UI stack — pulls prebuilt GHCR image (zero local build!) + Open WebUI :8080
 QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
+
+# Or hot-switch your active Docker container between Qwen3.8, Adaptive DFlash2, DMTP, and 8M KV in 1 command:
+quasar switch qwen4-35b-dflash --model-dir /models/qwen4-35b-a3b-nvfp4 --draft-dir /models/qwen4-35b-a3b-dflash2
+quasar switch qwen38           --model-dir /models/qwen38-nvfp4
 ```
 
 ```bash
-# 1. Build one unified standalone SM120 image (supports both Qwen3.8 & Qwen4-35B-A3B)
+# Or build locally if customizing kernels/patches:
 ./scripts/build-image.sh
 
-# 2. Check detected GPU(s) & recommended settings (supports PRO 6000 / PRO 6000D / PRO 5000 / RTX 5090 / --tp N)
-docker run --rm --gpus all quasar:0.16.0-sm120 doctor
-docker run --rm quasar:0.16.0-sm120 doctor --gpu-tier 84g          # simulate RTX PRO 6000D 84 GB
+# Check detected GPU(s) & recommended settings (supports PRO 6000 / PRO 6000D / PRO 5000 / RTX 5090 / GB10 / --tp N)
+docker run --rm --gpus all ghcr.io/lesilva/quasar:latest doctor
+docker run --rm ghcr.io/lesilva/quasar:latest doctor --gpu-tier 84g          # simulate RTX PRO 6000D 84 GB
 
 # 3. Switch models & hardware tiers at deploy time via ./scripts/serve.sh (or serve-pro6000.sh)
 ./scripts/serve.sh --model qwen38       --model-dir /path/to/qwen38-nvfp4                   # served as qwen38-flash-next (1.71M KV on 96G / ~850K on 84G PRO 6000D)
@@ -135,7 +140,12 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.17.0 (Current — Speculative Decoding 2.0: Adaptive DFlash2 `751 tok/s` & DMTP, Auto-Wired Qwen4-35B 5/5 VL, Multi-Cloud Templates & Leaderboard)**:
+- **v0.18.0 (Current — Automated GHCR Prebuilt Images, Dual-Arch `sm_120a+sm_121a` Fatbin, HiCache JIT Prewarm, SM121 KDA Fallback & `quasar switch`)**:
+  - **Automated GHCR & Prebuilt Binary Release Pipeline (`.github/workflows/release.yml`)**: Automatically builds and publishes **`ghcr.io/lesilva/quasar:latest`** (and versioned tags) with dual-arch **`sm_120a+sm_121a`** AOT `qfuse_ext.so` fatbin, extracts and uploads SHA256-verified `.so` assets to GitHub Releases, and updates `docker-compose.yml` to pull directly from GHCR with zero local Docker build!
+  - **HiCache Background JIT Prewarm (`0021`, Upstream PR `#55212`)**: Compiles the HiCache TMA transfer kernel in a background thread during weight load (`SGLANG_HICACHE_JIT_PREWARM=1` default ON), removing ~8–9 s cold HiCache JIT latency from the critical startup path.
+  - **SM121 (`DGX Spark / GB10`) QSA KDA Varlen Fallback (`0022`, Upstream PR `#55679`) + Multi-Arch Native Installer**: Safely falls back from `qwen38_qsa_sm121_varlen` when shapes aren't KDA-supported (unblocking `Qwen4-35B-A3B` 8:1 GQA on GB10/SM121), while `scripts/install-native.sh` now supports `sm12x` fatbin downloads on `x86_64` and auto-builds `QUASAR_CUDA_ARCHS=12.1a` on `aarch64` (DGX Spark).
+  - **1-Command Live Container Switcher (`quasar switch`)**: Hot-swaps `quasar-active` between `qwen38`, `qwen4-35b`, `qwen4-35b-dflash`, `qwen4-35b-dmtp`, and `qwen4-35b-8m`, waits for `/health`, and prints the exact `quasar connect claude-code` command.
+- **v0.17.0 (Speculative Decoding 2.0: Adaptive DFlash2 `751 tok/s` & DMTP, Auto-Wired Qwen4-35B 5/5 VL, Multi-Cloud Templates & Leaderboard)**:
   - **Adaptive DFlash2 Verify Widths (`0019`, Upstream PR `#55442`, `--adaptive-verify-widths 4,6,8`)**: Opt-in, training-free, distribution-lossless (`TVD=0`) uniform adaptive verify widths with pre-captured multi-width CUDA graphs (`K ∈ {4,6,8}`). Live-verified on 1× RTX PRO 6000 (350 W, 0 errors): lifts DFlash2 `T=0` C16 to **`2,546.5 tok/s` (`+14.9%` vs static `B=8`, `wall 1.608 s`)**, hits **`637.8 tok/s`** C1 coding and **`751.2 tok/s`** C1 math thinking (`accept_len=5.08`), `128K` needle HIT at **`24,405 tok/s` (`5.25 s`)**, `4.0M` NVFP4 KV, `21.8 GiB` free VRAM.
   - **DMTP (`0020`, Upstream PR `#55468`, `Native MTP T1 + Dual-Anchor DFlash2`)**: First-class `DMTPWorkerV2` support (`quasar run qwen4-35b-dmtp`) for `Piggy12/Qwen4-35B-A3B-dmtp` with `3f85a4d3` `draft_model_scope()` / `ModelRole` linear-attention scoping and slot-0 selector staging. Live-verified (0 errors): **`556.3 tok/s`** C1 coding / **`583.9 tok/s`** C1 math thinking, `T=0.7` C16 **`1,955.8 tok/s`**, `3.26M` NVFP4 KV (`5.1 GiB` free VRAM), `128K` needle HIT (`18,790 tok/s`).
   - **Auto-Wired Qwen4-35B Multimodal Vision Chat Template**: `quasar serve` automatically resolves `<model_path>/tokenizer-compat/chat_template.jinja` when root `chat_template.jinja` is absent — unlocking **5/5 PASS** including dual-color `vl_red_blue_png: R=red B=blue` (`0.262 s`) on official `RadixArk/Qwen4-35B-A3B-NVFP4`.

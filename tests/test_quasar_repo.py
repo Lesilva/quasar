@@ -212,7 +212,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 20, f"Expected >= 20 upstream patches, got {patches}"
+    assert len(patches) >= 22, f"Expected >= 22 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
@@ -369,7 +369,18 @@ def test_v016_ux_tools():
         assert f"--chat-template {jinja_p}" in out_adapt, out_adapt
     assert os.path.isfile(os.path.join(REPO, "docs", "CLOUD_DEPLOY.md")), "Missing docs/CLOUD_DEPLOY.md"
     assert os.path.isfile(os.path.join(REPO, "docs", "BENCHMARKS.md")), "Missing docs/BENCHMARKS.md"
-    print("[PASS] Verified v0.16.0/v0.17.0 UX, DMTP, Adaptive DFlash2, auto-VL template, cloud & leaderboard suite")
+    # 7. v0.18.0: `quasar switch --dry-run` & GHCR release workflow presence
+    out_sw = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen4-35b-dflash",
+            "--model-dir", "/models/q4", "--draft-dir", "/models/dflash2",
+            "--hicache-size", "32", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "ghcr.io/lesilva/quasar:latest" in out_sw and "--adaptive-verify-widths 4,6,8" in out_sw and "--hicache-size 32" in out_sw, out_sw
+    assert os.path.isfile(os.path.join(REPO, ".github", "workflows", "release.yml")), "Missing release.yml"
+    print("[PASS] Verified v0.16.0–v0.18.0 UX, switch, DMTP, Adaptive DFlash2, auto-VL template, cloud, leaderboard & GHCR workflow")
 
 
 if __name__ == "__main__":

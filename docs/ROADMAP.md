@@ -57,9 +57,9 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
   - Unified [docs/CLOUD_DEPLOY.md](CLOUD_DEPLOY.md) (Google Colab G4, RunPod, Vast.ai templates) + updated Colab notebook with Adaptive DFlash2 (`4,6,8`) & DMTP presets.
   - [docs/BENCHMARKS.md](BENCHMARKS.md) Community Hardware Leaderboard accepting PRs from `quasar bench --card` scorecards.
 
-### `v0.18.0` — Automated GHCR Distribution, SM121 (`DGX Spark / GB10`) Prebuilt Binaries & HiCache Prewarm
-- **Track A**: Upstream `#55212` (HiCache JIT prewarm during weight load), `#55679` (SM121 KDA varlen fallback + SM120 FP8 indexer), and `quasar switch` live model switching CLI.
-- **Track B**: Automated GitHub Actions release pipeline publishing **`ghcr.io/lesilva/quasar:latest`** Docker images and dual-arch **`sm_120a` + `sm_121a`** prebuilt kernel Release assets (eliminating local Docker/CUDA builds completely).
+### `v0.18.0` — Automated GHCR Distribution, Dual-Arch `sm_120a+sm_121a` Fatbin, HiCache Prewarm & `quasar switch` *(Released)*
+- **Track A**: Upstream `#55212` (`0021` HiCache TMA JIT background prewarm during weight load, `SGLANG_HICACHE_JIT_PREWARM=1`), `#55679` (`0022` SM121 / DGX Spark QSA KDA varlen fallback for Qwen4 8:1 GQA), and **`quasar switch`** (`quasar/runtime/switch.py`) 1-command live Docker container switcher.
+- **Track B**: Automated GitHub Actions release pipeline (`.github/workflows/release.yml`) publishing **`ghcr.io/lesilva/quasar:latest`** + versioned tags and dual-arch **`sm_120a+sm_121a`** fatbin `qfuse_ext` Release assets (`docker compose up -d` now runs with zero local Docker build!).
 
 ### `v0.19.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & Next-Gen Qwen4 Day-0
 - **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55371–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the patch series down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7`, benchmark `#55522` B12x NVFP4 W4A4 prefill MoE, and add Day-0 profiles for upcoming larger Qwen4 MoE releases.

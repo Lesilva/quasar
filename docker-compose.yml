@@ -4,7 +4,7 @@
 #   # Open WebUI: http://localhost:8080  |  Quasar API: http://localhost:30000/v1
 #
 # Optional overrides (.env or inline):
-#   QUASAR_IMAGE=quasar:0.17.0-sm120
+#   QUASAR_IMAGE=ghcr.io/lesilva/quasar:latest
 #   QUASAR_PROFILE=auto            # auto | qwen4-35b-1m | qwen4-35b-8m | qwen38-512k
 #   QUASAR_SERVED_NAME=qwen4-35b-a3b
 #   QUASAR_GPU_TIER=auto           # auto | 96g | 84g | 72g | 48g | 32g | uma128g
@@ -12,7 +12,7 @@
 
 services:
   quasar:
-    image: ${QUASAR_IMAGE:-quasar:0.17.0-sm120}
+    image: ${QUASAR_IMAGE:-ghcr.io/lesilva/quasar:latest}
     container_name: quasar-server
     restart: unless-stopped
     ipc: host

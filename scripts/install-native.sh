@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Zero-Docker native installer for Quasar v0.17.0 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, bare-metal Ubuntu).
+# Zero-Docker native installer for Quasar v0.18.0 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, DGX Spark/GB10, bare-metal Ubuntu).
 # Creates an isolated Python 3.12 virtualenv under QUASAR_HOME (/opt/quasar/.venv) so Colab's system Python is untouched.
 set -euo pipefail
 
 QUASAR_HOME="${QUASAR_HOME:-/opt/quasar}"
 QUASAR_REPO_URL="${QUASAR_REPO_URL:-https://github.com/Lesilva/quasar.git}"
 QUASAR_REF="${QUASAR_REF:-main}"
-QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.17.0}"
+QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.18.0}"
 SGLANG_REF="${SGLANG_REF:-3f85a4d36a7c8ba06847b25a3ed042e4479e9699}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 TORCH_VERSION="${TORCH_VERSION:-2.14.1}"
@@ -14,8 +14,12 @@ FLASHINFER_VERSION="${FLASHINFER_VERSION:-0.7.6.post1}"
 TILELANG_VERSION="${TILELANG_VERSION:-0.1.12}"
 QUASAR_BUILD_FROM_SOURCE="${QUASAR_BUILD_FROM_SOURCE:-0}"
 CACHE_DIR="${CACHE_DIR:-/tmp/quasar-cache}"
+HOST_ARCH="$(uname -m)"
 
-PREBUILT_SO_NAME="qfuse_ext-${QUASAR_RELEASE_TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so"
+PREBUILT_SO_CANDIDATES=(
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm12x-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm120a-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
+)
 PREBUILT_BASE_URL="https://github.com/Lesilva/quasar/releases/download/${QUASAR_RELEASE_TAG}"
 
 log() { echo "[quasar-install] $*"; }
@@ -132,36 +136,43 @@ uv pip install --no-deps \
 
 uv pip install --no-deps -e "${QUASAR_REPO}"
 
-# 7. Provision SM120 AOT qfuse_ext.so (instant prebuilt download w/ SHA256 check, or source build fallback).
+# 7. Provision SM12x AOT qfuse_ext.so (instant prebuilt sm120a+sm121a fatbin download w/ SHA256 check, or source build fallback).
 BUILD_DIR="${QUASAR_REPO}/quasar/build"
 mkdir -p "${BUILD_DIR}"
 SO_DST="${BUILD_DIR}/qfuse_ext.so"
 
 install_prebuilt_so() {
-  local tmp_so="${BUILD_DIR}/${PREBUILT_SO_NAME}"
-  local tmp_sha="${tmp_so}.sha256"
-  log "Downloading prebuilt SM120 kernel ${PREBUILT_SO_NAME}..."
-  if curl -fsSL "${PREBUILT_BASE_URL}/${PREBUILT_SO_NAME}" -o "${tmp_so}" \
-     && curl -fsSL "${PREBUILT_BASE_URL}/${PREBUILT_SO_NAME}.sha256" -o "${tmp_sha}"; then
-    if (cd "${BUILD_DIR}" && sha256sum -c "$(basename "${tmp_sha}")"); then
-      mv -f "${tmp_so}" "${SO_DST}"
-      rm -f "${tmp_sha}"
-      log "Verified prebuilt SM120 qfuse_ext.so -> ${SO_DST}"
-      return 0
+  local cand
+  for cand in "${PREBUILT_SO_CANDIDATES[@]}"; do
+    local tmp_so="${BUILD_DIR}/${cand}"
+    local tmp_sha="${tmp_so}.sha256"
+    log "Trying prebuilt SM12x kernel ${cand}..."
+    if curl -fsSL "${PREBUILT_BASE_URL}/${cand}" -o "${tmp_so}" \
+       && curl -fsSL "${PREBUILT_BASE_URL}/${cand}.sha256" -o "${tmp_sha}"; then
+      if (cd "${BUILD_DIR}" && sha256sum -c "$(basename "${tmp_sha}")"); then
+        mv -f "${tmp_so}" "${SO_DST}"
+        rm -f "${tmp_sha}"
+        log "Verified prebuilt SM12x qfuse_ext.so -> ${SO_DST}"
+        return 0
+      fi
+      log "WARNING: SHA256 mismatch on ${cand}; discarding."
     fi
-    log "WARNING: SHA256 mismatch on prebuilt binary; discarding."
-  fi
-  rm -f "${tmp_so}" "${tmp_sha}"
+    rm -f "${tmp_so}" "${tmp_sha}"
+  done
   return 1
 }
 
 if [[ "${QUASAR_BUILD_FROM_SOURCE}" != "1" ]] && install_prebuilt_so; then
   true
 elif command -v nvcc >/dev/null 2>&1; then
-  log "Building SM120 qfuse_ext.so from source via quasar build-kernels..."
-  MAX_JOBS=4 quasar build-kernels || log "WARNING: Source build failed (nvcc may be < 12.8); Quasar will safely fall back to FlashInfer CUTLASS."
+  BUILD_ARCHS="${QUASAR_CUDA_ARCHS:-12.0a}"
+  if [[ "${HOST_ARCH}" == "aarch64" ]]; then
+    BUILD_ARCHS="${QUASAR_CUDA_ARCHS:-12.1a}"
+  fi
+  log "Building SM12x qfuse_ext.so from source (QUASAR_CUDA_ARCHS=${BUILD_ARCHS})..."
+  QUASAR_CUDA_ARCHS="${BUILD_ARCHS}" MAX_JOBS=4 quasar build-kernels || log "WARNING: Source build failed (nvcc may be < 12.8); Quasar will safely fall back to FlashInfer CUTLASS."
 else
-  log "NOTE: Prebuilt binary unavailable and nvcc not found; Quasar will safely run with FlashInfer CUTLASS fallback."
+  log "NOTE: Prebuilt binary unavailable for ${HOST_ARCH} and nvcc not found; Quasar will safely run with FlashInfer CUTLASS fallback."
 fi
 
 # 8. Expose `quasar` CLI globally if /usr/local/bin is writable.

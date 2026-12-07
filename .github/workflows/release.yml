@@ -1,0 +1,94 @@
+name: Quasar Release (GHCR Image + Prebuilt SM12x Binaries)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.18.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-publish:
+    name: Build GHCR SM12x Image & Prebuilt qfuse_ext.so
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Quasar
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag: ${TAG}"
+
+      - name: Free disk space on runner for CUDA 13 + PyTorch Docker build
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push GHCR image (SM120a + SM121a fatbin) and load locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          load: false
+          tags: |
+            ghcr.io/lesilva/quasar:${{ steps.meta.outputs.tag }}
+            ghcr.io/lesilva/quasar:latest
+          build-args: |
+            QUASAR_CUDA_ARCHS=12.0a;12.1a
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract prebuilt SM12x fatbin qfuse_ext.so from published image
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          IMAGE="ghcr.io/lesilva/quasar:${TAG}"
+          docker pull "${IMAGE}"
+          CID="$(docker create "${IMAGE}")"
+          mkdir -p dist
+          docker cp "${CID}:/opt/quasar/quasar/build/qfuse_ext.so" "dist/qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so"
+          docker rm -f "${CID}"
+          # Also provide sm120a-named copy for backward compatibility with earlier install-native.sh revisions.
+          cp "dist/qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so" \
+             "dist/qfuse_ext-${TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so"
+          (cd dist && \
+            sha256sum "qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so" > "qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so.sha256" && \
+            sha256sum "qfuse_ext-${TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so" > "qfuse_ext-${TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so.sha256")
+          ls -lh dist/
+          cat dist/*.sha256
+
+      - name: Upload prebuilt SM12x binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "Quasar ${TAG}" \
+              --generate-notes
+          fi

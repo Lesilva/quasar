@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | doctor | run | serve | connect | top | bench | card | build-kernels`)."""
+"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | card | build-kernels`)."""
 from __future__ import annotations
 
 import argparse
@@ -206,6 +206,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS": "1",
         "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
         "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
+        "SGLANG_HICACHE_JIT_PREWARM": "1",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
@@ -534,6 +535,33 @@ def cmd_run(args: argparse.Namespace) -> int:
     return cmd_serve(serve_ns)
 
 
+def cmd_switch(args: argparse.Namespace) -> int:
+    from quasar.runtime.switch import run_switch
+
+    return run_switch(
+        preset=args.preset,
+        model_dir=args.model_dir,
+        image=args.image,
+        container=args.container,
+        port=args.port,
+        cache_dir=args.cache_dir,
+        draft_dir=args.draft_dir,
+        token_map=args.token_map,
+        gpu_tier=args.gpu_tier,
+        tp=args.tp,
+        gpus=args.gpus,
+        hicache_size=args.hicache_size,
+        served_model_name=args.served_model_name,
+        api_key=args.api_key,
+        adaptive_verify_widths=args.adaptive_verify_widths,
+        mem_fraction_static=args.mem_fraction_static,
+        wait_timeout=args.wait_timeout,
+        no_wait=args.no_wait,
+        dry_run=args.dry_run,
+        extra=args.extra,
+    )
+
+
 def cmd_connect(args: argparse.Namespace) -> int:
     from quasar.runtime.connect import run_connect
 
@@ -734,6 +762,34 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("extra", nargs="*", help="Extra SGLang args (pass after `--`)")
     p_run.set_defaults(func=cmd_run)
+
+    p_switch = sub.add_parser(
+        "switch",
+        help="Hot-switch the active Quasar Docker container between presets (qwen38, qwen4-35b-dflash, qwen4-35b-dmtp, qwen4-35b-8m)",
+    )
+    from quasar.runtime.switch import SWITCH_PRESETS
+
+    p_switch.add_argument("preset", choices=tuple(SWITCH_PRESETS.keys()), help="Target model/speculative preset")
+    p_switch.add_argument("--model-dir", required=True, help="Host path to target NVFP4 checkpoint directory")
+    p_switch.add_argument("--draft-dir", default=None, help="Host path to DFlash2 / DMTP draft checkpoint directory")
+    p_switch.add_argument("--token-map", default=None, help="Optional host path to 96K FR-Spec .pt token map")
+    p_switch.add_argument("--image", default="ghcr.io/lesilva/quasar:latest", help="Docker image tag (default: ghcr.io/lesilva/quasar:latest)")
+    p_switch.add_argument("--container", default="quasar-active", help="Docker container name to replace (default: quasar-active)")
+    p_switch.add_argument("--port", type=int, default=30000, help="Host/container HTTP port (default: 30000)")
+    p_switch.add_argument("--cache-dir", default="/var/cache/quasar", help="Host cache dir for FlashInfer/Triton/DeepGEMM")
+    p_switch.add_argument("--gpu-tier", choices=GPU_TIER_CHOICES, default="auto")
+    p_switch.add_argument("--tp", type=int, default=1)
+    p_switch.add_argument("--gpus", default=None, help="Docker --gpus value (default: device=0 for tp=1, all for tp>1)")
+    p_switch.add_argument("--hicache-size", type=int, default=None, help="Optional L2 Host-RAM HiCache size in GB")
+    p_switch.add_argument("--served-model-name", default=None)
+    p_switch.add_argument("--api-key", default=None)
+    p_switch.add_argument("--adaptive-verify-widths", default=None)
+    p_switch.add_argument("--mem-fraction-static", type=float, default=None)
+    p_switch.add_argument("--wait-timeout", type=int, default=300, help="Seconds to wait for /health (default: 300)")
+    p_switch.add_argument("--no-wait", action="store_true", help="Return immediately after starting container")
+    p_switch.add_argument("--dry-run", action="store_true")
+    p_switch.add_argument("extra", nargs="*", help="Extra SGLang args (pass after `--`)")
+    p_switch.set_defaults(func=cmd_switch)
 
     p_conn = sub.add_parser(
         "connect",

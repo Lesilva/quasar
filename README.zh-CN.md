@@ -72,11 +72,16 @@ quasar connect cursor
 quasar connect open-webui
 ```
 
-### 方式四：Docker Compose 一键拉起 Quasar + Open WebUI
+### 方式四：零编译直接拉取 GHCR 镜像 (`Docker Compose` + `quasar switch`)
 
 ```bash
+# 直接拉取官方预构建 ghcr.io/lesilva/quasar:latest（无需本地构建！）+ Open WebUI
 QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
 # Open WebUI: http://localhost:8080  |  Quasar API: http://localhost:30000/v1
+
+# 一条命令热切换生产容器模型（自动等 /health 就绪并输出接入命令）
+quasar switch qwen4-35b-dflash --model-dir /models/qwen4-35b-a3b-nvfp4 --draft-dir /models/qwen4-35b-a3b-dflash2
+quasar switch qwen38           --model-dir /models/qwen38-nvfp4
 ```
 
 ### 方式五：实时终端监控 + 一键生成暗黑风跑分晒卡 SVG
