@@ -285,7 +285,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="4M–8M NVFP4 KV (GPU-resident FP8 PLE)",
+                estimated_kv_note="4M–8M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
             )
         if eff_vram >= 78.0:
@@ -302,7 +302,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="~4M–6M NVFP4 KV (GPU-resident FP8 PLE)",
+                estimated_kv_note="~4M–6M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
             )
         if eff_vram >= 62.0:
@@ -319,7 +319,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="~2.5M–3.5M NVFP4 KV (GPU-resident FP8 PLE)",
+                estimated_kv_note="~2.5M–3.5M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
             )
         if eff_vram >= 44.0:
@@ -336,7 +336,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="~2.0M–3.0M NVFP4 KV (host-offloaded PLE)",
+                estimated_kv_note="~2.0M–3.0M NVFP4 KV (host-offloaded PLE + 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
             )
         if eff_vram >= 28.0:
@@ -350,10 +350,10 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 max_running_requests=8,
                 ple_offload=True,
                 ple_offload_token_embedding=not hw.is_uma,
-                dflash_block_size=4,
+                dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="~500K–1.0M NVFP4 KV (host PLE + token-embed offload, mamba=32)",
+                estimated_kv_note="~500K–1.0M NVFP4 KV (host PLE + embed offload + 0.18 GB DFlash2 Ring, mamba=32)",
                 warnings=tuple(warnings),
             )
         warnings.append(
@@ -408,7 +408,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             tp_size=tp,
             fits=True,
             estimated_kv_note=(
-                "1.71M NVFP4 KV (verified on 1x 96 GB, 3.27x 524K)"
+                "1.71M–2.15M NVFP4 KV (verified on 1x 96 GB, NEXTN or 0.38 GB DFlash2 Ring)"
                 if not hw.is_uma
                 else "1.5M+ NVFP4 KV (128 GB UMA)"
             ),

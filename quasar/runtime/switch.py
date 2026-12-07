@@ -28,6 +28,14 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "adaptive_verify_widths": None,
         "mem_fraction_static": None,
     },
+    "qwen38-dflash": {
+        "profile": "qwen38-512k",
+        "served_name": "qwen38-flash-next",
+        "spec_algo": "dflash",
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": 0.945,
+        "max_mamba_cache_size": 32,
+    },
     "qwen4-35b": {
         "profile": "qwen4-35b-1m",
         "served_name": "qwen4-35b-a3b",
@@ -40,7 +48,14 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "served_name": "qwen4-35b-a3b",
         "spec_algo": "dflash",
         "adaptive_verify_widths": "4,6,8",
-        "mem_fraction_static": 0.88,
+        "mem_fraction_static": None,
+    },
+    "qwen4-35b-8m-dflash": {
+        "profile": "qwen4-35b-8m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "dflash",
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": None,
     },
     "qwen4-35b-dmtp": {
         "profile": "qwen4-35b-1m",
@@ -73,6 +88,7 @@ def build_switch_docker_cmd(
     tp: int = 1,
     gpus: str | None = None,
     hicache_size: int | None = None,
+    hicache_nvme: str | None = None,
     served_model_name: str | None = None,
     api_key: str | None = None,
     adaptive_verify_widths: str | None = None,
@@ -109,6 +125,8 @@ def build_switch_docker_cmd(
         docker_cmd += ["-v", f"{os.path.abspath(draft_dir)}:/models/draft:ro"]
     if token_map:
         docker_cmd += ["-v", f"{os.path.abspath(token_map)}:/experiment-maps/token-map.pt:ro"]
+    if hicache_nvme:
+        docker_cmd += ["-v", f"{os.path.abspath(hicache_nvme)}:/hicache-nvme"]
 
     docker_cmd += [
         image,
@@ -127,6 +145,10 @@ def build_switch_docker_cmd(
         docker_cmd += ["--token-map", "/experiment-maps/token-map.pt"]
     if hicache_size and hicache_size > 0:
         docker_cmd += ["--hicache-size", str(hicache_size)]
+    if hicache_nvme:
+        docker_cmd += ["--hicache-nvme", "/hicache-nvme"]
+    if cfg.get("max_mamba_cache_size"):
+        docker_cmd += ["--max-mamba-cache-size", str(cfg["max_mamba_cache_size"])]
     if api_key:
         docker_cmd += ["--api-key", api_key]
     if eff_widths:
@@ -154,6 +176,7 @@ def run_switch(
     tp: int = 1,
     gpus: str | None = None,
     hicache_size: int | None = None,
+    hicache_nvme: str | None = None,
     served_model_name: str | None = None,
     api_key: str | None = None,
     adaptive_verify_widths: str | None = None,
@@ -177,6 +200,7 @@ def run_switch(
             tp=tp,
             gpus=gpus,
             hicache_size=hicache_size,
+            hicache_nvme=hicache_nvme,
             served_model_name=served_model_name,
             api_key=api_key,
             adaptive_verify_widths=adaptive_verify_widths,

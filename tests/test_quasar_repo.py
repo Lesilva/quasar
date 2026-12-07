@@ -422,7 +422,64 @@ def test_v016_ux_tools():
             env=env, text=True,
         )
         assert "--speculative-draft-attention-backend trtllm_mha" not in out_no_ring, out_no_ring
-    print("[PASS] Verified v0.16.0–v0.19.2 UX, switch, doctor --share, B12x, DFlash2 Ring/Fusion, FP4 QSA Prefill, DMTP, SVG cards & GHCR workflow")
+        # 10. v0.19.3: --hicache-nvme in serve/switch, 32g DFlash2 Ring sizing, and live zero-dep `quasar ui` server
+        out_nvme = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b-1m", "--model-path", "/models/q4",
+                "--spec-algo", "dflash", "--draft-model-path", td,
+                "--hicache-nvme", "/mnt/nvme/quasar-hc", "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert "--enable-hierarchical-cache" in out_nvme, out_nvme
+        assert "--hicache-size 20" in out_nvme, out_nvme
+        assert "--hicache-storage-backend fast_file" in out_nvme, out_nvme
+        assert "/mnt/nvme/quasar-hc" in out_nvme, out_nvme
+        assert "--speculative-draft-attention-backend trtllm_mha" not in out_nvme, out_nvme
+    out_sw_nvme = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen4-35b-8m-dflash",
+            "--model-dir", "/tmp/m4", "--draft-dir", "/tmp/d4",
+            "--hicache-nvme", "/tmp/nvme_hc", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert ":/hicache-nvme" in out_sw_nvme and "--hicache-nvme /hicache-nvme" in out_sw_nvme, out_sw_nvme
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.hardware import detect_hardware, recommend_profile_plan
+        from quasar.runtime.ui import create_ui_server, parse_prometheus_telemetry
+        import threading
+        import urllib.request
+
+        plan_32g = recommend_profile_plan("qwen4-35b-1m", detect_hardware("32g"))
+        assert plan_32g.dflash_block_size == 8 and "0.18 GB DFlash2 Ring" in plan_32g.estimated_kv_note, plan_32g
+
+        parsed_m = parse_prometheus_telemetry(
+            "sglang:gen_throughput 1028.3\nsglang:spec_accept_length 5.12\nsglang:token_usage 0.14\nsglang:cache_hit_rate 0.999\nsglang:num_running_reqs 2\n"
+        )
+        assert parsed_m["gen_throughput"] == 1028.3 and parsed_m["spec_accept_length"] == 5.12, parsed_m
+
+        srv = create_ui_server(backend_url="http://127.0.0.1:1", host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                html = r.read().decode("utf-8")
+            assert "Quasar Local Playground" in html and "/api/chat" in html and "/api/metrics" in html
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=5) as r:
+                m_json = _json.loads(r.read().decode("utf-8"))
+            assert "healthy" in m_json and "gen_throughput" in m_json, m_json
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+    print("[PASS] Verified v0.16.0–v0.19.3 UX, switch, doctor --share, B12x, DFlash2 Ring/Fusion, FP4 QSA Prefill, --hicache-nvme, quasar ui, DMTP, SVG cards & GHCR workflow")
 
 
 if __name__ == "__main__":

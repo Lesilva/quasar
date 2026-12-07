@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.19.2 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
+# Quasar v0.19.3 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3

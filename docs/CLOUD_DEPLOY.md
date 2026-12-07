@@ -17,7 +17,7 @@ Every path exposes both **OpenAI (`/v1/chat/completions`)** and **Anthropic (`/v
 
 Click **Open in Colab** in the [README](../README.md) or follow [docs/COLAB.md](COLAB.md).
 
-- Supports **`Qwen4-35B-A3B` (`Adaptive DFlash2 4,6,8` / `DMTP` / `NEXTN` / `8M KV`)** and **`Qwen3.8-524K` (`qwen38-flash-next`, 1.71M KV)**.
+- Supports **`Qwen4-35B-A3B` (`8.0M KV + Adaptive DFlash2 Ring 1,028 tok/s` / `DMTP` / `NEXTN`)** and **`Qwen3.8-524K` (`qwen38-flash-next`, `2.15M KV` DFlash2 Ring / `1.71M KV` NEXTN)**.
 - Automatically downloads the SHA256-verified prebuilt SM12x `qfuse_ext.so` fatbin in 0.5 s, generates a random `sk-quasar-...` Bearer key, and prints a ready-to-run `quasar connect claude-code` command.
 
 ---
@@ -50,7 +50,9 @@ quasar connect claude-code \
   --exec
 ```
 
-> **RTX 5090 (32 GB) tip**: `quasar run qwen4-35b` automatically detects 32 GB VRAM via `quasar doctor` and enables host PLE + token-embedding offload (`mamba=32`, `~500K–1.0M` NVFP4 KV) with zero manual flag tuning.
+> **RTX 5090 (32 GB) & PRO 5000 (48 GB) tip**: `quasar run qwen4-35b-dflash` automatically enables the **`0.18 GB` DFlash2 Draft KV Ring** (`trtllm_mha`, down from `19–38 GB`!), host PLE + embed offload (`mamba=32`), and full `block_size=8` Adaptive DFlash2 with `~500K–1.0M` NVFP4 KV on a single 32 GB RTX 5090 — zero manual flag tuning.
+> **Persistent NVMe prefix cache**: Add `--hicache-nvme /workspace/quasar-nvme` to persist KV + Mamba states across pod restarts (`0.898 s` cold restore for 146K tokens!).
+> **Built-in Web Playground**: Run `quasar ui --url https://<YOUR_POD_ID>-30000.proxy.runpod.net --api-key sk-quasar-change-me` on your laptop for instant local streaming chat + thinking fold + VL drag-drop + live telemetry.
 
 ---
 

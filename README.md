@@ -75,7 +75,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWA
 quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_gemv.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
-├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, switch.py, `quasar` CLI (`info|doctor|run|serve|switch|connect|top|bench|card|build-kernels`)
+├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, ui.py (zero-dep playground), switch.py, `quasar` CLI (`info|doctor|run|serve|switch|connect|top|ui|bench|card|build-kernels`)
 ├── patches/sglang/       # 29 git-apply-verified sequential patches (0001–0029) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
@@ -97,16 +97,17 @@ Have **Google AI Pro** or **Google AI Ultra** Colab compute units? Click the bad
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
 quasar doctor
-quasar run qwen4-35b-dflash     # downloads weights + DFlash2 draft, auto-sizes GPU, serves on :30000
-# Or: quasar run qwen4-35b-8m  |  quasar run qwen38
+quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.18 GB DFlash2 Ring (1,028 tok/s C1 on PRO 6000!)
+# Or with 1-flag L3 NVMe prefix persistence (0.898 s 146K cold restore across restarts):
+quasar run qwen4-35b-dflash --hicache-nvme /mnt/nvme/quasar-hicache
 
-# Connect Claude Code, Cursor, Cline, or Open WebUI in 1 command (local or Colab tunnel!)
+# Connect Claude Code, Cursor, Cline, or launch the built-in zero-dependency web playground!
 quasar connect claude-code --url http://127.0.0.1:30000
-quasar connect claude-code --url https://xxxx.trycloudflare.com --api-key sk-quasar-... --exec
+quasar ui --url http://127.0.0.1:30000 --port 7860
 
 # Live terminal telemetry dashboard & shareable SVG hardware benchmark card
 quasar top
-quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-pool "1.71M NVFP4"
+quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-pool "8.0M NVFP4"
 ```
 
 ### Option C: Zero-Build Prebuilt GHCR Docker (`ghcr.io/lesilva/quasar:latest`) & `quasar switch`
@@ -151,7 +152,11 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.19.2 (Current — First `1,028 tok/s` Single-Stream Decode & SM120 In-Place FP4 Tile-Union QSA Prefill `+36%`)**:
+- **v0.19.3 (Current — 1-Flag `--hicache-nvme`, Mid-VRAM DFlash2 Ring Unlock & Zero-Dependency `quasar ui` Playground)**:
+  - **1-Flag L3 NVMe Persistence (`--hicache-nvme <dir>`)**: First-class CLI option across `quasar serve`, `quasar run`, and `quasar switch` (auto-mounts `/hicache-nvme` in Docker, wires `fast_file` + `write_through` + `20 GB` default L2 DRAM, and cleanly disables Draft KV Ring when HiCache owns draft KV).
+  - **Mid-VRAM DFlash2 Ring Unlock (`RTX 5090 32 GB`, `PRO 5000 48/72 GB`, `PRO 6000D 84 GB`, `Colab G4`)**: Unlocks full `block_size=8` `0.18 GB` DFlash2 Draft KV Ring across all Qwen4 tiers in `hardware.py`, adds `qwen4-35b-8m-dflash` & `qwen38-dflash` presets, and updates [notebooks/Quasar_Colab_G4.ipynb](notebooks/Quasar_Colab_G4.ipynb) to default to `8.0M` KV + Adaptive DFlash2 Ring.
+  - **Zero-Dependency Built-in Web Playground (`quasar ui`)**: Pure Python stdlib single-file dark-mode chat playground (`quasar ui --port 7860`) with SSE streaming, collapsible `<think>` / `reasoning_content` blocks, drag-and-drop / paste multimodal image VL, live `/metrics` telemetry header (tok/s, accept_len, NVFP4 KV %, cache hit %), Copy `curl`, and browser-side Session SVG Card download.
+- **v0.19.2 (First `1,028 tok/s` Single-Stream Decode & SM120 In-Place FP4 Tile-Union QSA Prefill `+36%`)**:
   - **DFlash2 CUDA Fused Grouped-Conv + Add-RMSNorm & Lazy Candidate Selector (`0028`, Upstream PR `#55399`)**: Breaks the **`1,000 tok/s` single-stream barrier** on 1× RTX PRO 6000 (350 W, 0 errors): **Qwen4-35B `8.0M` NVFP4 KV + Adaptive DFlash2 Ring** hits **`1,028.3 tok/s`** C1 math (`+9.4%` vs `v0.19.1`) and **`649.3 tok/s`** C1 coding; **Qwen3.8-Flash-Next (85B-A10B)** lifts C1 math to **`399.2 tok/s` (`+16.8%`)**, C1 coding to **`419.0 tok/s`**, and `T=0.7` C8 to **`704.8 tok/s` (`+15.3%`)**.
   - **SM120/SM121 In-Place FP4-Pool Tile-Union QSA Sparse Prefill (`0029`, Upstream PR `#55960`)**: Reads Quasar's packed NVFP4 KV pool directly via native SM120 block-scaled FP4 Tensor Cores with cached per-layer global scales (zero per-layer GPU-CPU sync). Apples-to-apples A/B on Qwen4-35B (`8.0M` NVFP4 KV): **36K `23,092 → 31,071 tok/s` (`+34.5%`, `31,456` FP8-PV `+36.2%`)**, **146K `25,987 → 27,809 tok/s` (`+7.0%`, `28,201` FP8-PV `+8.5%`)**, **246K `26,239 → 27,980 tok/s` (`+6.6%`, `28,358` FP8-PV `+8.1%`)**, 100% needle HITs (36K/146K/246K/435K), `Exact-V` lossless default (`SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV=1` opt-in).
 - **v0.19.1 (DFlash2 Draft KV Ring `940 tok/s` & `8M` KV, Qwen3.8 `2.15M` KV & `411 tok/s`, B12x Default for Qwen3.8+SM121, DFlash Aux Graph UAF Fix & Sub-Second L3 NVMe `fast_file` HiCache)**:

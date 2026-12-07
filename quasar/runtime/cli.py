@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | card | build-kernels`)."""
+"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | ui | bench | card | build-kernels`)."""
 from __future__ import annotations
 
 import argparse
@@ -53,7 +53,17 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
         "draft_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
         "dflash_block_size": 8,
         "adaptive_verify_widths": "4,6,8",
-        "mem_fraction_static": 0.88,
+        "mem_fraction_static": None,
+    },
+    "qwen4-35b-8m-dflash": {
+        "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "profile": "qwen4-35b-8m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "dflash",
+        "draft_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "dflash_block_size": 8,
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": None,
     },
     "qwen4-35b-dmtp": {
         "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
@@ -271,7 +281,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if args.ple_offload_token_embedding is None
         else args.ple_offload_token_embedding
     )
+    hicache_nvme = getattr(args, "hicache_nvme", None)
+    hicache_nvme_workers = getattr(args, "hicache_nvme_workers", 8) or 8
     hicache_size = args.hicache_size
+    if hicache_nvme and not (hicache_size and hicache_size > 0):
+        hicache_size = 20
     trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m"))
     spec_algo = args.spec_algo
     dflash_block_size = args.dflash_block_size if args.dflash_block_size is not None else plan.dflash_block_size
@@ -363,6 +377,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "--hicache-write-policy",
             "write_through",
         ]
+    if hicache_nvme and "--hicache-storage-backend" not in extra:
+        nvme_cfg = json.dumps(
+            {
+                "file_storage_path": hicache_nvme,
+                "read_workers": int(hicache_nvme_workers),
+                "enable_metadata_cache": True,
+            },
+            separators=(",", ":"),
+        )
+        hicache_flags.extend(
+            [
+                "--hicache-storage-backend",
+                "fast_file",
+                "--hicache-storage-backend-extra-config",
+                nvme_cfg,
+            ]
+        )
 
     print(
         f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
@@ -371,7 +402,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"ctx={context_length}, max_tokens={max_total_tokens}, "
         f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, max_req={max_running_requests}, "
         f"ple_offload={ple_offload}, token_embed_offload={ple_offload_token_embedding}, "
-        f"hicache_gb={hicache_size or 0})"
+        f"hicache_gb={hicache_size or 0}{f', hicache_nvme={hicache_nvme}' if hicache_nvme else ''})"
     )
     decode_bs = [str(b) for b in (1, 2, 3, 4, 5, 6, 8, 12, 16) if b <= max_running_requests]
     if str(max_running_requests) not in decode_bs:
@@ -559,6 +590,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         ple_resident=None,
         ple_offload_token_embedding=None,
         hicache_size=args.hicache_size,
+        hicache_nvme=args.hicache_nvme,
+        hicache_nvme_workers=args.hicache_nvme_workers,
         draft_kv_cache_dtype=None,
         trust_remote_code=False,
         spec_algo=spec_algo,
@@ -593,6 +626,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         tp=args.tp,
         gpus=args.gpus,
         hicache_size=args.hicache_size,
+        hicache_nvme=args.hicache_nvme,
         served_model_name=args.served_model_name,
         api_key=args.api_key,
         adaptive_verify_widths=args.adaptive_verify_widths,
@@ -625,6 +659,18 @@ def cmd_top(args: argparse.Namespace) -> int:
         interval=args.interval,
         once=args.once,
         no_gpu=args.no_gpu,
+    )
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    from quasar.runtime.ui import run_ui
+
+    return run_ui(
+        url=args.url,
+        host=args.host,
+        port=args.port,
+        api_key=args.api_key,
+        open_browser=args.open,
     )
 
 
@@ -750,6 +796,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional L2 Host-RAM HiCache size in GB for NVFP4 KV cache offload (e.g. 16 or 48).",
     )
     p_serve.add_argument(
+        "--hicache-nvme",
+        default=None,
+        help="Optional L3 NVMe fast_file HiCache persistence directory (auto-enables L2 DRAM + zero-copy fast_file NVMe).",
+    )
+    p_serve.add_argument(
+        "--hicache-nvme-workers",
+        type=int,
+        default=8,
+        help="Concurrent NVMe read workers for --hicache-nvme fast_file storage (default: 8).",
+    )
+    p_serve.add_argument(
         "--draft-kv-cache-dtype",
         default=None,
         help="Optional override for speculative draft KV cache dtype (default: fp8_e4m3 for nextn, bf16 for dflash).",
@@ -802,7 +859,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument(
         "target",
-        help="Preset (qwen4-35b, qwen4-35b-dflash, qwen4-35b-8m, qwen38), HuggingFace org/repo, or local directory.",
+        help="Preset (qwen4-35b, qwen4-35b-dflash, qwen4-35b-8m-dflash, qwen4-35b-8m, qwen38), HuggingFace org/repo, or local directory.",
     )
     p_run.add_argument("--models-dir", default="~/.cache/quasar/models", help="Local cache directory for downloaded checkpoints")
     p_run.add_argument("--profile", choices=tuple(_PROFILE_ALIASES.keys()), default="auto")
@@ -815,6 +872,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--dflash-block-size", type=int, default=None)
     p_run.add_argument("--adaptive-verify-widths", default=None, help="Optional DFlash2 adaptive verify widths (e.g. '4,6,8')")
     p_run.add_argument("--hicache-size", type=int, default=None)
+    p_run.add_argument("--hicache-nvme", default=None, help="Optional L3 NVMe fast_file HiCache directory")
+    p_run.add_argument("--hicache-nvme-workers", type=int, default=8)
     p_run.add_argument("--served-model-name", default=None)
     p_run.add_argument("--api-key", default=None)
     p_run.add_argument("--token-map", default=None)
@@ -840,6 +899,7 @@ def main(argv: list[str] | None = None) -> int:
     p_switch.add_argument("--tp", type=int, default=1)
     p_switch.add_argument("--gpus", default=None, help="Docker --gpus value (default: device=0 for tp=1, all for tp>1)")
     p_switch.add_argument("--hicache-size", type=int, default=None, help="Optional L2 Host-RAM HiCache size in GB")
+    p_switch.add_argument("--hicache-nvme", default=None, help="Optional host L3 NVMe fast_file HiCache directory (mounted at /hicache-nvme)")
     p_switch.add_argument("--served-model-name", default=None)
     p_switch.add_argument("--api-key", default=None)
     p_switch.add_argument("--adaptive-verify-widths", default=None)
@@ -868,6 +928,14 @@ def main(argv: list[str] | None = None) -> int:
     p_top.add_argument("--once", action="store_true", help="Render a single non-interactive snapshot and exit")
     p_top.add_argument("--no-gpu", action="store_true", help="Skip local nvidia-smi polling (useful for remote Colab tunnels)")
     p_top.set_defaults(func=cmd_top)
+
+    p_ui = sub.add_parser("ui", help="Zero-dependency local web playground (streaming chat, thinking fold, VL drag-drop, live telemetry)")
+    p_ui.add_argument("--url", default="http://127.0.0.1:30000", help="Backend Quasar server or Colab tunnel URL (default: http://127.0.0.1:30000)")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host for the local web UI (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=7860, help="Bind port for the local web UI (default: 7860)")
+    p_ui.add_argument("--api-key", default=None, help="Optional Bearer API key forwarded server-side to the Quasar backend")
+    p_ui.add_argument("--open", action="store_true", help="Open the web playground in the default browser on launch")
+    p_ui.set_defaults(func=cmd_ui)
 
     p_card = sub.add_parser("card", help="Render a shareable dark-mode SVG/Markdown scorecard from a `quasar bench` JSON report")
     p_card.add_argument("report", help="Path to `quasar bench --out report.json`")
