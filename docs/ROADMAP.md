@@ -1,50 +1,69 @@
 # Quasar Roadmap (`v0.8.0` → `v1.0.0`)
 
-Quasar is an independent Apache-2.0 SM120 Blackwell single-GPU inference stack (`1× RTX PRO 6000 96 GB`, 350 W) built directly on upstream `sgl-project/sglang` + `FlashInfer`. Every milestone is gated on bit-exact/KL verification, `min_free_vram >= 1,024 MiB`, zero runtime errors, and honest A/B pruning (`quasar bench --compare`).
+Quasar is an independent Apache-2.0 Blackwell SM12x LLM inference stack (`RTX PRO 6000 / 6000D / PRO 5000 / RTX 5090 / GB10` + multi-GPU `--tp N`) built directly on upstream `sgl-project/sglang` + `FlashInfer`. Every milestone is gated on bit-exact/KL verification, `min_free_vram >= 1,024 MiB`, zero runtime errors, and honest A/B pruning (`quasar bench --compare`).
 
-## `v0.8.0` — DFlash2 Block-Diffusion Speculative Decoding *(Released)*
-- **Parallel Block Drafting (`DFLASH`)**: First-class `--spec-algo dflash` + `--draft-model-path` support for `RadixArk/Qwen4-35B-A3B-Dflash2` (`block_size=8`, 395M BF16, 1-pass parallel draft) and `incoai/Qwen3.8-Flash-Next-DFlash2` (`block_size=4`).
-- **DFlash2 × 96K FR-Spec (`0007` + `0008`)**: Restricts DFlash2 candidate scoring directly to Quasar's 96K rowwise-FP8 `lm_head` (**192 MB** vs 970 MB BF16) + dynamic QSA pending index-key ring for `block_size=8`.
+Starting with `v0.16.0`, Quasar advances along two parallel tracks:
+- **Track A (Engine & Models)**: SM12x kernel speedups, next-gen speculative decoding (DMTP, Adaptive DFlash2), faster startup, and Day-0 flagship Qwen4 support.
+- **Track B (Zero-Friction UX & Open-Source Adoption)**: Ollama-style 1-command UX, 30-second Claude Code / Cursor / Open WebUI onboarding, shareable benchmark scorecards, 1-click cloud GPU templates (Colab / RunPod / Vast.ai), and prebuilt GHCR images.
 
-## `v0.9.0` — SM120 Deep Kernel Wave *(Released)*
-- **SM120 In-Place NVFP4 QSA Sparse Decode (`quasar/kernels/qsa_fp4_sparse_decode.py`, `0009`)**: Reads packed NVFP4 KV + scales directly in registers with algebraic `k_g`/`v_g` folding, PDL overlap, CUDA-graph workspace reuse, and empty-split skipping — saving `+240–910 MiB` VRAM, lifting Qwen3.8 110K decode by `+29.7%` (`395.7 tok/s`), and boosting Qwen4 DFlash2 C16 by `+19.7%` (`2,215.4 tok/s`).
-- **Upstream `#54948` + `#55079` (`0010`)**: PLE abort prefetch cleanup (on) + split-plane GDN prefill fusion (opt-in default `0` after honest SM120 A/B).
-- **Wide-Verify `M ≤ 128`**: Lifted online-FP8 linear `wide_gemm` cap in `qwen4_exp.py` from `64 → 128`.
+---
 
-## `v0.10.0` — 8M NVFP4 KV Profile, Automated A/B Bench & Upstream Audit *(Released)*
-- **Upstream SGLang & FlashInfer Audit**: Audited `sgl-project/sglang` `main` and `FlashInfer` releases (`v0.7.6.post1` remains latest stable; `v0.7.7rc1` pre-release) — retained pinned zero-conflict `3f85a4d3` + `0.7.6.post1` base with all 10 sequential patches verified in CI.
-- **`--profile qwen4-35b-8m`**: Unlocked **8,000,000 NVFP4 KV tokens** on 1× 96 GB for `Qwen4-35B-A3B` (`9,679 MiB` free VRAM even after 845K needle HIT at `19,944 tok/s`, 0 errors).
-- **`quasar bench --compare baseline.json`**: Automated live & offline A/B diff engine enforcing functional/needle gates, `-5%` max single-metric regression, and geometric-mean adoption thresholds in Markdown and JSON.
+## Released Milestones (`v0.8.0` – `v0.15.0`)
 
-## `v0.11.0` — GDN Linear-Attention Verify Wave & DFlash2 Pre-Captured Aux Graphs *(Released)*
-- **SM120 GDN Verify `BV=8` Tiling + CUDA Verify Conv + Tiled ReplaySSM (`0011`, `#55370` + `#55489`)**: Lifted `Qwen3.8-524K` `T=0` C16 to **`1,770.0 tok/s`** (+24.7% vs v0.9.0) & C8 to `1,243.5` (+9.6%), and `Qwen4-35B` NEXTN to **`2,523.9 tok/s`** (`T=0.7` C16 **`2,498.9 tok/s`**).
-- **DFlash2 Startup Pre-Captured Aux Draft-KV Graphs + Grammar Stream Flush (`0012`, `#55462` + `#55540`)**: Pre-captures all 9 decode-bucket aux graphs at startup (`SGLANG_OPT_DFLASH_AUX_GRAPH=1`, 0 errors), pushing `Qwen4-35B` DFlash2 to `T=0` C2 `853.2` / C8 `1,770.9` and `T=0.7` C4 `1,173.5` (+19.8%) / C16 `2,226.0` (+9.3%).
-- **Uncensored `Qwen4-35B-A3B-Heretic-NVFP4` Audit**: Verified drop-in text/tool/Anthropic/DFlash2 compatibility (`accept_len 2.60–3.83`, 0 errors), while `quasar bench` caught broken vision alignment (`RGB -> Blue`) in the community Heretic checkpoint.
+### `v0.8.0` — DFlash2 Block-Diffusion Speculative Decoding *(Released)*
+- Parallel block drafting (`DFLASH`) for `Qwen4-35B-A3B-Dflash2` (`block_size=8`) and `Qwen3.8-Flash-Next-DFlash2` (`block_size=4`), wired into Quasar's 96K rowwise-FP8 `lm_head` (`0007` + `0008`).
 
-## `v0.12.0` — SM120 Rowwise-FP8 HC Boundary Fusion & Sparse Prefill CUDA *(Released)*
-- **Quasar Rowwise-FP8 HC Layer-Boundary Fusion (`0013`, `hc_mix2_triton.py` + `hc_mix_wide.py`)**: Fuses deferred `hc_combine` + RMSNorm + 4-way `inject` dots directly in K0 registers for both `Qwen3.8` (`H=2560`) & `Qwen4-35B` (`H=2048`) across `M=1..64` (`cos=1.000000`, `1.17×–1.21×` faster), pushing `Qwen4-35B` DFlash2 C1 to **`532.8 tok/s`** / C4 `1,297.8` / `T=0.7` C8 `1,819.9`, NEXTN C16 to **`2,646.2 tok/s`**, and `Qwen3.8` `T=0.7` C16 to **`1,589.3 tok/s`**.
-- **SM120 Native CUDA Sparse GQA Prefill & `tiny_gemm` Router (`0014`, `#55377` + `#55496` subset)**: Bit-identical (`max_diff=0.000000`) `1.51×–1.53×` faster SM120 sparse GQA prefill + PDL small-M BF16 router GEMM (`1 ≤ M ≤ 16`).
-- **Dual-Color VL Gate (`vl_red_blue_png`) & `InterpreticAI` Uncensored Audit**: Hardened `quasar bench` to test both Red and Blue PNGs after RGB diagnostics revealed broken constant-color vision towers in both `Heretic-NVFP4` (`-> Blue`) and `InterpreticAI-Uncensored-v2-NVFP4` (`-> Red`).
+### `v0.9.0` — SM120 Deep Kernel Wave *(Released)*
+- SM120 in-place NVFP4 QSA sparse decode (`qsa_fp4_sparse_decode.py`, `0009`), `+240–910 MiB` VRAM saved, `+29.7%` Qwen3.8 110K decode, `+19.7%` Qwen4 DFlash2 C16, plus `#54948` + `#55079` (`0010`) and wide-verify `M ≤ 128`.
 
-## `v0.13.0` — Qwen3.8 1.71M GPU NVFP4 KV Pool, QSA/MTP Draft-Extend Opts & Host-RAM NVFP4 HiCache *(Released)*
-- **Qwen3.8 GPU NVFP4 KV Pool → `1,714,240` Tokens (`+22.2%`, `0015` `#48252` + `#48258` + NVFP4 draft KV `inherit`)**: Offloads Qwen3.8 BF16 `embed_tokens` (`1.184 GiB`) to pinned host RAM, releases unused FlashInfer workspace (`384 MiB`), and inherits `nvfp4` for NEXTN draft KV (`-0.71 GB` draft CUDA graph memory via Quasar in-place NVFP4 decode) — delivering **1.71M GPU NVFP4 KV tokens** with **`1,897 MiB` free VRAM after 128K + 386K + 480K 3/3 needle HITs** and `0` errors.
-- **QSA/MTP Selected-Row Draft-Extend & Split Prefill KV-Only (`0016` `#55533` + SM120 NVFP4 fix)**: Runs `DRAFT_EXTEND_V2` QSA/MLP only on `select_index` rows, fixes 3D reshape in `forward_kv_only()` for NVFP4 draft KV, and adds `rows` slicing to `qsa_fp4_sparse_decode`.
-- **Host-RAM L2 NVFP4 KV HiCache (`0017` `#55481` `MHATokenToKVPoolFP4Host`, `--hicache-size <GB>`)**: Verified live on `Qwen4-35B-A3B` (`--hicache-size 32` → **`4,303,488` extra L2 Host-RAM NVFP4 KV tokens** + 93 Mamba states, `40,845 MiB` free VRAM, `T=0` C1 `439.3` / C3 **`1,017.6 tok/s`**, `128.6K` decode `467.8`, `0` errors).
+### `v0.10.0` — 8M NVFP4 KV Profile & Automated A/B Bench *(Released)*
+- `--profile qwen4-35b-8m` (8,000,000 NVFP4 KV tokens on 1× 96 GB, `9,679 MiB` free post-845K needle HIT) and `quasar bench --compare` automated A/B regression gate.
 
-## `v0.14.0` — Multi-GPU Hardware Auto-Sizing (`PRO 6000D` / `PRO 5000` / `5090` / `--tp N`), `quasar doctor` & `qwen38-flash-next` *(Released)*
-- **Hardware Auto-Discovery & `quasar doctor` (`quasar/runtime/hardware.py`, `docs/HARDWARE.md`)**: Auto-detects GPU SKU/VRAM/SMs/UMA and auto-sizes PLE offload, token-embed offload, Mamba slots, concurrency, and `mem_fraction_static` across **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB, 156 SMs)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090/5090D (32 GB)**, **GB10 (128 GB UMA)**, and multi-GPU `--tp N`.
-- **SM12x Multi-Arch Build & TP Portability**: `QUASAR_CUDA_ARCHS` (`12.0a` / `12.0a;12.1a` fatbin), SM12x/TP guards in `quasar/runtime/moe.py` & `hc_mix2_triton.py`, unified `scripts/serve.sh` (`--tp`, `--gpus`, `--gpu-tier`).
-- **Model ID Standardization**: Renamed default Qwen3.8 served model ID from legacy `qwen38-exl3-ple8` to **`qwen38-flash-next`** (live-verified on `:30000`, `1,714,240` KV tokens, `quasar bench --suite long` ALL GATES PASSED, `1,981 MiB` free VRAM post-386K, `0` errors).
+### `v0.11.0` — GDN Linear-Attention Verify Wave & DFlash2 Aux Graphs *(Released)*
+- SM120 GDN verify `BV=8` + CUDA verify conv + tiled ReplaySSM (`0011`, `#55370` + `#55489`), DFlash2 pre-captured aux graphs + grammar stream flush (`0012`, `#55462` + `#55540`).
 
-## `v0.15.0` — 1-Click Google Colab G4 (`RTX PRO 6000`), Zero-Docker Native Installer & Prebuilt SM120 Binary *(Released)*
-- **1-Click Google Colab G4 Deployment (`notebooks/Quasar_Colab_G4.ipynb`, `docs/COLAB.md`)**: Interactive notebook targeting Colab G4 (`RTX PRO 6000 96 GB`, ~177 GB RAM, CUDA 13.0) with model/DFlash2/HiCache dropdowns, Google Drive autotune cache persistence, and authenticated Cloudflare/ngrok OpenAI & Anthropic API tunneling.
-- **Zero-Docker Native Installer (`scripts/install-native.sh`) + Prebuilt SM120 Release Asset**: Isolated `uv` Python 3.12 install for Colab/RunPod/Vast.ai/bare-metal with SHA256-verified prebuilt `qfuse_ext.so` (~0.5 s download, zero `nvcc` compile wait).
-- **Native Runtime Parity & Auth (`cli.py`, `bench.py`)**: Auto-populated SM12x runtime env defaults, `nvcc >= 12.8` JIT auto-guard, bundled `cu13` library path resolution, and `--api-key` / `--served-model-name` / `--token-map` CLI support.
+### `v0.12.0` — SM120 Rowwise-FP8 HC Boundary Fusion & Sparse Prefill CUDA *(Released)*
+- Rowwise-FP8 HC layer-boundary fusion (`0013`) pushing Qwen4 DFlash2 C1 to **`532.8 tok/s`** and NEXTN C16 to **`2,646.2 tok/s`**; SM120 CUDA sparse GQA prefill + `tiny_gemm` router (`0014`, `#55377` + `#55496`); hardened dual-color `vl_red_blue_png` gate.
 
-## `v0.16.0` — Upstream SGLang Rebase, FlashInfer `0.7.7` & Next-Gen Qwen4 Day-0 Support
-- **Upstream Rebase & Patch Slimming**: Rebase onto upstream `sgl-project/sglang` `main` once `#55182`/`#55370–#55378`/`#55481`/`#55489`/`#55533` merge, retiring upstreamed patches down to Quasar's minimal core set, and upgrade to stable `FlashInfer 0.7.7` (SM12x gathered-row NVFP4 GEMV `#9780` & widened CUTLASS NVFP4 MoE `#10373`).
-- **Qwen4-35B Vision Chat Template & SM120 B12x MoE (`#55522`)**: Wire native `<|image_pad|>` vision chat template for `Qwen4-35B-A3B` checkpoints and evaluate FlashInfer B12x NVFP4 W4A4 prefill MoE once accuracy parity matures.
-- **Next-Gen Qwen4 Flagship MoE Day-0 Profile**: Single- & multi-GPU Blackwell NVFP4 + PLE-offload + HiCache profile for upcoming larger Qwen4 MoE releases.
+### `v0.13.0` — Qwen3.8 1.71M GPU NVFP4 KV Pool & Host-RAM NVFP4 HiCache *(Released)*
+- Expanded `Qwen3.8-524K` GPU NVFP4 KV pool to **`1,714,240` tokens** (`+22.2%`, 3.27× 524K, 3/3 128K/386K/480K needles HIT) via `0015` (`#48252` + `#48258` + full NVFP4 draft KV), `0016` (`#55533` QSA/MTP draft-extend opts), and `0017` (`#55481` `MHATokenToKVPoolFP4Host` `+4.30M` L2 Host-RAM NVFP4 KV).
 
-## `v1.0.0` — Distribution & Community Polish (Deferred until `v0.16.0` rebase stabilizes)
-- Prebuilt `ghcr.io/lesilva/quasar` SM120 images, built-in `quasar doctor` / `quasar switch` CLI commands, and comprehensive SM120 tuning & benchmark documentation.
+### `v0.14.0` — Multi-GPU Auto-Sizing (`PRO 6000D` / `PRO 5000` / `5090` / `--tp N`) & `qwen38-flash-next` *(Released)*
+- Hardware auto-discovery & `quasar doctor` (`hardware.py`, `docs/HARDWARE.md`), `QUASAR_CUDA_ARCHS` multi-arch build, SM12x/TP guards, unified `scripts/serve.sh`, and `qwen38-flash-next` model ID standardization.
+
+### `v0.15.0` — 1-Click Google Colab G4 (`RTX PRO 6000`), Zero-Docker Installer & Prebuilt SM120 Binary *(Released)*
+- 1-click `notebooks/Quasar_Colab_G4.ipynb` (`docs/COLAB.md`), `scripts/install-native.sh` with 0.5 s SHA256-verified prebuilt SM120 `qfuse_ext.so` download, native runtime auto-env parity, and `--api-key` auth.
+
+---
+
+## Upcoming & Active Releases (`v0.16.0` → `v1.0.0`)
+
+### `v0.16.0` — Viral UX, 1-Command Agent Ecosystem & Fast Cold-Disk Startup *(In Progress)*
+- **Track A — Fast Startup (`0018`, Upstream PR `#55317`)**:
+  - Background 8-thread local safetensors page-cache warmup (`checkpoint_warmup.py`), selective MTP draft shard filtering (`checkpoint_weight_filter`), O(1) Qwen4 expert-name matching, and 4 MiB chunked Marlin FP4 scale permutation — cutting cold-disk launch time by **2–3×** on Colab G4 and local workstations.
+- **Track B — 1-Command Onboarding & Shareable Telemetry**:
+  - **`quasar run <preset>`**: Ollama-style single-command launcher (`qwen4-35b`, `qwen4-35b-dflash`, `qwen4-35b-8m`, `qwen38`, or any HF `org/repo`) combining hardware auto-sizing, model/draft download, and serving.
+  - **`quasar connect <client>`**: Ready-to-run config generator & launcher for `claude-code` (with `--exec`), `cursor`, `cline`, `open-webui`, `openai`, and `anthropic` — connects Google Colab G4 tunnels to Claude Code in 30 seconds.
+  - **`quasar bench --card bench.svg` & `quasar card`**: Zero-dependency dark-mode SVG & Markdown hardware benchmark scorecards built for sharing on X, `r/LocalLLaMA`, and GitHub.
+  - **`quasar top`**: Zero-dependency live ANSI terminal dashboard (tok/s sparkline, spec accept length, NVFP4 KV utilization bar, GPU power/temp/VRAM).
+  - **`docker-compose.yml`** (1-command Quasar + Open WebUI) and bilingual **`README.zh-CN.md`** for the Chinese PRO 6000D / 5090D / Colab AI Ultra community.
+
+### `v0.17.0` — Speculative Decoding 2.0 (DMTP + Adaptive DFlash2), Qwen4-35B Vision Fix & Cloud Templates *(Next)*
+- **Track A — Speculative Decoding 2.0 & True 5/5 VL on Qwen4-35B**:
+  - **DMTP (`Native MTP T1 + Dual-Anchor DFlash2`, Upstream PR `#55468`)**: Supports `Piggy12/Qwen4-35B-A3B-dmtp` (`accept_length ~4.55–4.76`), targeting **600+ tok/s** single-stream decode on 1× RTX PRO 6000.
+  - **Adaptive DFlash2 Verify Widths (`D-cut`, Upstream PR `#55442`)**: Opt-in, training-free, strictly distribution-lossless dynamic verify width (`SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS`) eliminating DFlash2's `C8–C16` compute knee while staying 100% CUDA-graph compatible.
+  - **Qwen4-35B Vision Chat Template Fix**: Ship native `<|image_pad|>` multimodal chat template override for official `RadixArk/Qwen4-35B-A3B-NVFP4` so dual-color `vl_red_blue_png` passes 5/5 out of the box.
+- **Track B — Multi-Cloud 1-Click Templates & Community Hardware Leaderboard**:
+  - 1-click **RunPod** & **Vast.ai** templates alongside Google Colab G4 (`docs/CLOUD_DEPLOY.md`), plus updated Colab notebook supporting DMTP and 1-command `quasar connect claude-code`.
+  - Community Hardware Leaderboard (`docs/BENCHMARKS.md`) accepting PRs with `quasar bench --card` scorecards across PRO 6000, PRO 6000D, PRO 5000, RTX 5090, Colab G4, and GB10.
+
+### `v0.18.0` — Automated GHCR Distribution, SM121 (`DGX Spark / GB10`) Prebuilt Binaries & HiCache Prewarm
+- **Track A**: Upstream `#55212` (HiCache JIT prewarm during weight load), `#55679` (SM121 KDA varlen fallback + SM120 FP8 indexer), and `quasar switch` live model switching CLI.
+- **Track B**: Automated GitHub Actions release pipeline publishing **`ghcr.io/lesilva/quasar:latest`** Docker images and dual-arch **`sm_120a` + `sm_121a`** prebuilt kernel Release assets (eliminating local Docker/CUDA builds completely).
+
+### `v0.19.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & Next-Gen Qwen4 Day-0
+- **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55371–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the patch series down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7`, benchmark `#55522` B12x NVFP4 W4A4 prefill MoE, and add Day-0 profiles for upcoming larger Qwen4 MoE releases.
+- **Track B**: `quasar doctor --share` anonymized diagnostic bundle for 1-click bug reports.
+
+### `v1.0.0` — Stable Public Milestone & Community Launch Kit
+- Frozen CLI/preset/env stability contract, full verified multi-GPU hardware leaderboard, and public launch kit (benchmark cards, live `quasar top` demo recordings, and architecture write-up).

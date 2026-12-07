@@ -1,0 +1,529 @@
+# Quasar 0018: Fast Cold-Disk Startup & Qwen4 Weight-Load Optimizations (Upstream PR #55317)
+# - Background 8-thread local safetensors page-cache warmup (`checkpoint_warmup.py`)
+# - Selective MTP draft shard & tensor filter (`checkpoint_weight_filter`)
+# - O(1) dictionary expert-name matching in `qwen4_exp.py`
+# - 4 MiB chunked Marlin FP4 scale permutation (`marlin_utils_fp4.py`)
+# (Note: Marlin FP4-only JIT specialization is already superseded by b_q_type_id in pinned 3f85a4d3.)
+diff --git a/python/sglang/launch_server.py b/python/sglang/launch_server.py
+index 80db6a21cce5..29b4662a55d5 100644
+--- a/python/sglang/launch_server.py
++++ b/python/sglang/launch_server.py
+@@ -9,6 +9,7 @@
+ from sglang.srt.plugins import load_plugins
+ from sglang.srt.server_args import prepare_server_args
+ from sglang.srt.utils import kill_process_tree
++from sglang.srt.utils.checkpoint_warmup import maybe_start_checkpoint_warmup
+ from sglang.srt.utils.log_utils import suppress_noisy_warnings
+ 
+ suppress_noisy_warnings()
+@@ -19,6 +20,7 @@ def run_server(server_args):
+     # `prepare_server_args` returns raw input. Resolve it before any server
+     # starts, so that its checks, among them that `--grpc-mode` requires
+     # `--encoder-only`, run first.
++    maybe_start_checkpoint_warmup(server_args)
+     server_args.resolve_once()
+     cfg = resolving_view(server_args)
+ 
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index e3fed80c813a..6f4e61c78091 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1746,6 +1746,9 @@ class Envs:
+     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
+ 
+     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
++    # The launcher reads a local checkpoint into the page cache in the background
++    # while the server imports and resolves arguments.
++    SGLANG_DISABLE_CHECKPOINT_WARMUP = EnvBool(False)
+     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
+     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
+     # auto-select by priority. "torch" flips all fused ops to their pure-torch
+diff --git a/python/sglang/srt/layers/quantization/marlin_utils_fp4.py b/python/sglang/srt/layers/quantization/marlin_utils_fp4.py
+index b74fa4f2c39a..ec86b69d10cc 100644
+--- a/python/sglang/srt/layers/quantization/marlin_utils_fp4.py
++++ b/python/sglang/srt/layers/quantization/marlin_utils_fp4.py
+@@ -394,6 +394,11 @@ def _repack_moe_fp4_weight_for_marlin(
+     return torch.stack(tensor_list)
+ 
+ 
++# Input scale bytes per chunk of experts. Measured on 256 experts of
++# [1024, 128] BF16 scales: peak extra memory below the per-expert loop's.
++_SCALE_CHUNK_BYTES = 4 * 1024 * 1024
++
++
+ def _permute_moe_fp4_scales_for_marlin(
+     scales: torch.Tensor,
+     *,
+@@ -403,17 +408,27 @@ def _permute_moe_fp4_scales_for_marlin(
+     group_size: int,
+     process_scales: Callable[[torch.Tensor], torch.Tensor],
+ ) -> torch.Tensor:
+-    tensor_list = []
+-    for i in range(num_experts):
+-        scale = scales[i].T.contiguous()
++    # The permutation and every process_scales work on whole rows of one expert,
++    # so a chunk of experts goes through at once: a few host syncs per chunk, not
++    # per expert. Chunks bound the temporaries to about _SCALE_CHUNK_BYTES each.
++    expert_bytes = scales[0].numel() * scales.element_size()
++    chunk = max(1, _SCALE_CHUNK_BYTES // expert_bytes)
++    out = None
++    for start in range(0, num_experts, chunk):
++        end = min(start + chunk, num_experts)
++        scale = scales[start:end].transpose(1, 2).contiguous()
+         marlin_scales = marlin_permute_scales(
+             s=scale,
+             size_k=size_k,
+             size_n=size_n,
+             group_size=group_size,
+         )
+-        tensor_list.append(process_scales(marlin_scales))
+-    return torch.stack(tensor_list)
++        processed = process_scales(marlin_scales)
++        processed = processed.reshape(end - start, -1, processed.shape[-1])
++        if out is None:
++            out = processed.new_empty((num_experts, *processed.shape[1:]))
++        out[start:end] = processed
++    return out
+ 
+ 
+ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index 12c665198780..2405ec4cf083 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -27,6 +27,7 @@
+ from typing import (
+     TYPE_CHECKING,
+     Any,
++    Callable,
+     Dict,
+     Generator,
+     Iterable,
+@@ -119,6 +120,7 @@
+     download_weights_from_hf,
+     fastsafetensors_weights_iterator,
+     filter_duplicate_safetensors_files,
++    filter_files_by_weight_names,
+     filter_files_not_needed_for_inference,
+     get_gguf_extra_tensor_names,
+     get_quant_config,
+@@ -465,6 +467,10 @@ class Source:
+ 
+         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
+ 
++        weight_name_filter: Optional[Callable[[str], bool]] = None
++        """If defined, only checkpoint weights it keeps are read (and only the
++        shards that hold them, when the safetensors index lists them)."""
++
+         @classmethod
+         def init_new(cls, model_config: ModelConfig, model):
+             return cls(
+@@ -479,6 +485,7 @@ def init_new(cls, model_config: ModelConfig, model):
+                 safetensors_index_file=getattr(
+                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
+                 ),
++                weight_name_filter=getattr(model, "checkpoint_weight_filter", None),
+             )
+ 
+     @dataclasses.dataclass(frozen=True)
+@@ -675,6 +682,13 @@ def _get_weights_iterator(
+                     "model.safetensors.index.json",
+                     source.model_config.hf_config,
+                 )
++            if use_safetensors and source.weight_name_filter is not None:
++                hf_weights_files = filter_files_by_weight_names(
++                    hf_weights_files,
++                    hf_folder,
++                    source.safetensors_index_file,
++                    source.weight_name_filter,
++                )
+         else:
+             hf_folder = resolved_source.hf_folder
+             hf_weights_files = list(resolved_source.weight_files)
+@@ -759,6 +773,7 @@ def _get_weights_iterator(
+                     prefetch_num_threads=prefetch_num_threads,
+                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
++                    name_filter=source.weight_name_filter,
+                 )
+             else:
+                 if "max_inflight_bytes" in extra_config:
+@@ -772,6 +787,7 @@ def _get_weights_iterator(
+                     prefetch=start_iterator_prefetch,
+                     prefetch_num_threads=prefetch_num_threads,
+                     drop_cache_after_load=weight_loader_drop_cache_after_load,
++                    name_filter=source.weight_name_filter,
+                 )
+ 
+         else:
+@@ -863,6 +879,13 @@ def resolve_model_weights(
+                     "model.safetensors.index.json",
+                     source.model_config.hf_config,
+                 )
++            if use_safetensors and source.weight_name_filter is not None:
++                weight_files = filter_files_by_weight_names(
++                    weight_files,
++                    hf_folder,
++                    source.safetensors_index_file,
++                    source.weight_name_filter,
++                )
+             resolved_sources.append(
+                 DefaultModelLoader.ResolvedSource(
+                     source=source,
+diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
+index bf6f5668402d..b82d5a60578a 100644
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -1056,6 +1056,26 @@ def filter_files_not_needed_for_inference(hf_weights_files: List[str]) -> List[s
+     return hf_weights_files
+ 
+ 
++def filter_files_by_weight_names(
++    hf_weights_files: List[str],
++    hf_folder: str,
++    index_file: Optional[str],
++    name_filter: Callable[[str], bool],
++) -> List[str]:
++    """Keep the shards whose index entries include a weight ``name_filter`` keeps."""
++    index_path = os.path.join(hf_folder, index_file) if index_file else None
++    if index_path is None or not os.path.isfile(index_path):
++        return hf_weights_files
++    with open(index_path) as f:
++        weight_map = json.load(f)["weight_map"]
++    needed = {
++        os.path.join(hf_folder, file)
++        for name, file in weight_map.items()
++        if name_filter(name)
++    }
++    return [file for file in hf_weights_files if file in needed]
++
++
+ def np_cache_weights_iterator(
+     model_name_or_path: str,
+     cache_dir: Optional[str],
+@@ -1325,6 +1345,7 @@ def safetensors_weights_iterator(
+     prefetch: bool = False,
+     prefetch_num_threads: int = 4,
+     drop_cache_after_load: bool = False,
++    name_filter: Optional[Callable[[str], bool]] = None,
+ ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+     """Iterate over the weights in the model safetensor files."""
+     enable_tqdm = (
+@@ -1348,11 +1369,13 @@ def safetensors_weights_iterator(
+             with open(st_file, "rb") as f:
+                 result = safetensors.torch.load(f.read())
+                 for name in sorted(result.keys()):
+-                    yield name, result[name]
++                    if name_filter is None or name_filter(name):
++                        yield name, result[name]
+         else:
+             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+                 for name in f.keys():
+-                    yield name, f.get_tensor(name)
++                    if name_filter is None or name_filter(name):
++                        yield name, f.get_tensor(name)
+         if drop_cache_after_load:
+             _drop_file_cache_after_load(st_file)
+     if prefetch_handle is not None:
+@@ -1556,6 +1579,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
+     prefetch_num_threads: int = 4,
+     drop_cache_after_load: bool = False,
+     max_inflight_bytes: Optional[int] = None,
++    name_filter: Optional[Callable[[str], bool]] = None,
+ ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+     """Multi-threaded safetensor loader with bounded memory via a sliding window.
+ 
+@@ -1581,9 +1605,15 @@ def _load_file(st_file: str):
+         if disable_mmap:
+             with open(st_file, "rb") as f:
+                 result = safetensors.torch.load(f.read())
++            if name_filter is not None:
++                result = {k: v for k, v in result.items() if name_filter(k)}
+         else:
+             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+-                result = {k: f.get_tensor(k) for k in f.keys()}
++                result = {
++                    k: f.get_tensor(k)
++                    for k in f.keys()
++                    if name_filter is None or name_filter(k)
++                }
+         return result
+ 
+     # Sliding window: max_workers loading + 1 prefetched.
+diff --git a/python/sglang/srt/models/qwen3_5_mtp.py b/python/sglang/srt/models/qwen3_5_mtp.py
+index ecfe1b50d4ad..ce3ad99ae7b3 100644
+--- a/python/sglang/srt/models/qwen3_5_mtp.py
++++ b/python/sglang/srt/models/qwen3_5_mtp.py
+@@ -114,6 +114,11 @@ def _mtp_quant_config(quant_config):
+     return quant_config
+ 
+ 
++_MTP_EMBED_WEIGHT_NAMES = frozenset(
++    ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
++)
++
++
+ class Qwen3_5ForCausalLMMTP(nn.Module):
+     # The loader reads this off the model class and hands it to the quant
+     # config, which needs it to expand fused module names (qkv_proj ->
+@@ -121,6 +126,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
+     # excluded attention projection is not recognised as excluded.
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+ 
++    @staticmethod
++    def checkpoint_weight_filter(name: str) -> bool:
++        # The only checkpoint weights load_weights consumes; the loader skips the rest.
++        return "mtp" in name or name in _MTP_EMBED_WEIGHT_NAMES
++
+     @staticmethod
+     def own_quant_config(hf_config, quant_config):
+         return _mtp_quant_config(quant_config)
+@@ -378,10 +388,7 @@ def load_fused_expert_weights(
+             # The last-stage MTP draft cannot share the target embedding on PP0.
+             # Load the checkpoint embedding into its retained local copy instead
+             # of leaving the torch.empty() allocation uninitialized.
+-            if name in (
+-                "model.embed_tokens.weight",
+-                "model.language_model.embed_tokens.weight",
+-            ):
++            if name in _MTP_EMBED_WEIGHT_NAMES:
+                 param_name = "model.embed_tokens.weight"
+                 if param_name in params_dict:
+                     param = params_dict[param_name]
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 120b9b5e8af5..5b378a622f7b 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2,6 +2,7 @@
+ 
+ import math
+ import os
++import re
+ from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+ from functools import partial
+@@ -2566,6 +2567,32 @@ def forward(
+         return model_output
+ 
+ 
++def _expert_mapping_matcher(expert_params_mapping):
++    """The entries of ``expert_params_mapping`` whose weight name occurs in a
++    checkpoint name, in mapping order: what a scan of the whole mapping visits,
++    without testing every expert of every projection for each name."""
++    by_weight_name = {}
++    for index, mapping in enumerate(expert_params_mapping):
++        by_weight_name.setdefault(mapping[1], (index, mapping))
++    projections = sorted({name.split(".")[2] for name in by_weight_name})
++    if not projections:
++        return lambda name: ()
++    # Lookahead so overlapping occurrences are found, as substring tests would.
++    pattern = re.compile(
++        r"(?=(experts\.\d+\.(?:" + "|".join(map(re.escape, projections)) + r")\.))"
++    )
++
++    def match(name: str):
++        hits = {
++            by_weight_name[found]
++            for found in pattern.findall(name)
++            if found in by_weight_name
++        }
++        return [mapping for _, mapping in sorted(hits)]
++
++    return match
++
++
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
+@@ -2699,6 +2726,7 @@ def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+             ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
+             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
+         ]
++        match_expert_params = _expert_mapping_matcher(expert_params_mapping)
+         ignore_suffixes = (
+             ".bias",
+             "_bias",
+@@ -2934,7 +2962,7 @@ def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+                 current_expert_params_mapping = (
+                     fused_expert_params_mapping
+                     if is_fused_expert
+-                    else expert_params_mapping
++                    else match_expert_params(name)
+                 )
+                 for mapping in current_expert_params_mapping:
+                     param_name, weight_name, expert_id, shard_id = mapping
+diff --git a/python/sglang/srt/utils/checkpoint_warmup.py b/python/sglang/srt/utils/checkpoint_warmup.py
+new file mode 100644
+index 000000000000..7a9cd99571a6
+--- /dev/null
++++ b/python/sglang/srt/utils/checkpoint_warmup.py
+@@ -0,0 +1,169 @@
++"""Read a local checkpoint into the OS page cache while the server starts up.
++
++The launcher and the scheduler spend tens of seconds importing and resolving
++arguments before the loader opens the first shard. Reading the shards in the
++background during that time turns the loader's disk reads into page-cache hits.
++Reads release the GIL, so the imports are not slowed. Best effort: any failure
++skips the warmup and leaves loading as it was.
++"""
++
++from __future__ import annotations
++
++import atexit
++import glob
++import json
++import logging
++import os
++import queue
++import stat
++import threading
++
++logger = logging.getLogger(__name__)
++
++_BLOCK_BYTES = 16 * 1024 * 1024
++_NUM_READERS = 8
++# Leave the page cache room for everything else the start needs; arbitrary.
++_MAX_FRACTION_OF_AVAILABLE_MEMORY = 0.5
++# Shared storage is left to --weight-loader-prefetch-checkpoints, which splits
++# the reads across ranks; a whole-checkpoint read per node is unmeasured there.
++_SHARED_FILESYSTEMS = frozenset(
++    (
++        "nfs",
++        "nfs4",
++        "lustre",
++        "cifs",
++        "smb3",
++        "ceph",
++        "glusterfs",
++        "beegfs",
++        "gpfs",
++        "wekafs",
++        "9p",
++        "virtiofs",
++    )
++)
++
++
++def maybe_start_checkpoint_warmup(server_args) -> bool:
++    """Warm the page cache for a plain safetensors checkpoint on a local disk."""
++    from sglang.srt.environ import envs
++
++    if envs.SGLANG_DISABLE_CHECKPOINT_WARMUP.get():
++        return False
++    if server_args.load_format not in ("auto", "safetensors"):
++        return False
++    # These modes own the reads: the rank-aware prefetch, the overlapped
++    # startup load with its own prefetch, and weights served by the cache daemon.
++    if (
++        server_args.weight_loader_prefetch_checkpoints
++        or server_args.startup_weight_load_mode == "overlap"
++        or server_args.weight_cache_mode != "off"
++    ):
++        return False
++    try:
++        return _start_checkpoint_warmup(server_args.model_path)
++    except (OSError, ValueError, KeyError, RuntimeError) as error:
++        logger.debug("Checkpoint warmup skipped: %s", error)
++        return False
++
++
++def _mount_table() -> list[tuple[str, str]]:
++    """(mount point, filesystem type), longest mount point first."""
++    mounts = []
++    with open("/proc/self/mounts") as f:
++        for line in f:
++            fields = line.split()
++            if len(fields) >= 3:
++                mounts.append((fields[1].replace("\\040", " "), fields[2]))
++    return sorted(mounts, key=lambda mount: len(mount[0]), reverse=True)
++
++
++def _filesystem_type(path: str, mounts: list[tuple[str, str]]) -> str | None:
++    path = os.path.realpath(path)
++    for mount, fs_type in mounts:
++        if path == mount or path.startswith(mount.rstrip("/") + "/"):
++            return fs_type
++    return None
++
++
++def _is_shared_filesystem(fs_type: str | None) -> bool:
++    return fs_type is not None and (
++        fs_type in _SHARED_FILESYSTEMS or fs_type.startswith("fuse")
++    )
++
++
++def _checkpoint_shards(model_dir: str) -> list[str]:
++    """The regular ``*.safetensors`` files the loader would open.
++
++    Index entries count only when they name such a file in ``model_dir``.
++    """
++    on_disk = set(glob.glob(os.path.join(model_dir, "*.safetensors")))
++    index_path = os.path.join(model_dir, "model.safetensors.index.json")
++    if os.path.isfile(index_path):
++        with open(index_path) as f:
++            listed = set(json.load(f)["weight_map"].values())
++        on_disk &= {os.path.join(model_dir, name) for name in listed}
++    return sorted(path for path in on_disk if stat.S_ISREG(os.stat(path).st_mode))
++
++
++def _read_through(path: str, cancel: threading.Event) -> None:
++    # O_NONBLOCK keeps a shard swapped for a FIFO after the listing from
++    # blocking the open; the fstat check then refuses anything but a regular file.
++    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
++    with os.fdopen(fd, "rb", buffering=0) as f:
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            return
++        buffer = bytearray(_BLOCK_BYTES)
++        while not cancel.is_set() and f.readinto(buffer):
++            pass
++
++
++def _reader(shards: queue.SimpleQueue, cancel: threading.Event) -> None:
++    while not cancel.is_set():
++        try:
++            path = shards.get_nowait()
++        except queue.Empty:
++            return
++        try:
++            _read_through(path, cancel)
++        except OSError as error:
++            logger.debug("Checkpoint warmup read of %s failed: %s", path, error)
++
++
++def _start_checkpoint_warmup(model_path: str) -> bool:
++    """Start reading ``model_path``'s safetensors shards in daemon threads.
++
++    Skipped for a non-local path or any shard on shared storage (symlinked
++    shards are checked where they resolve), or when the shards exceed half of
++    the memory the container may still use, so the warmup cannot evict itself
++    before the loader runs.
++    """
++    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
++
++    if not os.path.isdir(model_path):
++        return False
++    shards = _checkpoint_shards(model_path)
++    if not shards:
++        return False
++    mounts = _mount_table()
++    if any(_is_shared_filesystem(_filesystem_type(p, mounts)) for p in shards):
++        return False
++    total = sum(os.path.getsize(path) for path in shards)
++    if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
++        return False
++
++    pending: queue.SimpleQueue = queue.SimpleQueue()
++    for path in shards:
++        pending.put(path)
++    # Daemon threads and a cancel flag set at exit: a launcher that fails while
++    # the disk is still being read exits without waiting for the remaining shards.
++    cancel = threading.Event()
++    atexit.register(cancel.set)
++    for i in range(min(_NUM_READERS, len(shards))):
++        threading.Thread(
++            target=_reader,
++            args=(pending, cancel),
++            name=f"checkpoint-warmup-{i}",
++            daemon=True,
++        ).start()
++    return True

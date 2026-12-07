@@ -5,6 +5,10 @@
 <h1 align="center">Quasar</h1>
 
 <p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
   <strong>Independent Blackwell SM12x LLM Inference Stack (Single- & Multi-GPU)</strong><br/>
   NVFP4 KV Cache (1.71M–8M) · Native FP4 Tensor-Core MoE · DFlash2 & NEXTN · QSA 524K–1M · Host-RAM NVFP4 HiCache
 </p>
@@ -25,7 +29,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
 
-### Proven Production Performance (`Quasar v0.15.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.16.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -59,13 +63,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/HARDWARE.md](docs/HARDWA
 quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_gemv.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
-├── quasar/runtime/       # Native SGLang hooks, hardware.py auto-sizing, bench.py A/B gate, `quasar` CLI (`info|doctor|build-kernels|serve|bench`)
-├── patches/sglang/       # 17 git-apply-verified sequential patches (0001–0017) on upstream sgl-project/sglang@3f85a4d3
+├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, `quasar` CLI (`info|doctor|run|serve|connect|top|bench|card|build-kernels`)
+├── patches/sglang/       # 18 git-apply-verified sequential patches (0001–0018) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar
+├── docker-compose.yml    # 1-command Quasar + Open WebUI production stack
 ├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
 ├── scripts/              # install-native.sh (zero-Docker Colab/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
 ├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, ROADMAP.md, PORTING_MATRIX.md
-└── tests/                # Static, Colab notebook AST, multi-GPU tier/doctor dry-run, bench --compare, and 17-patch apply CI tests
+└── tests/                # Static, Colab notebook AST, CLI/card/top/connect/run, multi-GPU tier/doctor, bench --compare, and 18-patch apply CI tests
 ```
 
 ## Quick Start
@@ -74,23 +79,37 @@ quasar/
 
 Have **Google AI Pro** or **Google AI Ultra** Colab compute units? Click the badge above (or see [docs/COLAB.md](docs/COLAB.md)) to launch **Quasar** on a **96 GB RTX PRO 6000 (~177 GB RAM)** in ~3 minutes with a secured OpenAI/Anthropic API endpoint!
 
-### Option B: Zero-Docker Native Install (Colab / RunPod / Vast.ai / Bare-Metal Ubuntu)
+### Option B: Zero-Docker Native Install + 1-Command `quasar run` (Colab / RunPod / Vast.ai / Bare-Metal Ubuntu)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
 quasar doctor
-quasar serve --profile qwen4-35b-1m --model-path /path/to/qwen4-35b-a3b-nvfp4 --served-model-name qwen4-35b-a3b
+quasar run qwen4-35b-dflash     # downloads weights + DFlash2 draft, auto-sizes GPU, serves on :30000
+# Or: quasar run qwen4-35b-8m  |  quasar run qwen38
+
+# Connect Claude Code, Cursor, Cline, or Open WebUI in 1 command (local or Colab tunnel!)
+quasar connect claude-code --url http://127.0.0.1:30000
+quasar connect claude-code --url https://xxxx.trycloudflare.com --api-key sk-quasar-... --exec
+
+# Live terminal telemetry dashboard & shareable SVG hardware benchmark card
+quasar top
+quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-pool "1.71M NVFP4"
 ```
 
-### Option C: Standalone Docker (Recommended for Production Servers)
+### Option C: 1-Command Docker Compose (`Quasar + Open WebUI`) or Standalone Docker
+
+```bash
+# Quickest full UI stack (Quasar :30000 + Open WebUI :8080)
+QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
+```
 
 ```bash
 # 1. Build one unified standalone SM120 image (supports both Qwen3.8 & Qwen4-35B-A3B)
 ./scripts/build-image.sh
 
 # 2. Check detected GPU(s) & recommended settings (supports PRO 6000 / PRO 6000D / PRO 5000 / RTX 5090 / --tp N)
-docker run --rm --gpus all quasar:0.14.0-sm120 doctor
-docker run --rm quasar:0.14.0-sm120 doctor --gpu-tier 84g          # simulate RTX PRO 6000D 84 GB
+docker run --rm --gpus all quasar:0.16.0-sm120 doctor
+docker run --rm quasar:0.16.0-sm120 doctor --gpu-tier 84g          # simulate RTX PRO 6000D 84 GB
 
 # 3. Switch models & hardware tiers at deploy time via ./scripts/serve.sh (or serve-pro6000.sh)
 ./scripts/serve.sh --model qwen38       --model-dir /path/to/qwen38-nvfp4                   # served as qwen38-flash-next (1.71M KV on 96G / ~850K on 84G PRO 6000D)
@@ -100,11 +119,11 @@ docker run --rm quasar:0.14.0-sm120 doctor --gpu-tier 84g          # simulate RT
 ./scripts/serve.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
 # Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m` (plus optional `--hicache-size 32` for Host-RAM L2 NVFP4 KV)
-docker run --gpus device=0 ... quasar:0.14.0-sm120 serve --profile qwen38 --model-path /models/nvfp4
-docker run --gpus device=0 ... quasar:0.14.0-sm120 serve --profile qwen4-35b --hicache-size 32 --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.16.0-sm120 serve --profile qwen38 --model-path /models/nvfp4
+docker run --gpus device=0 ... quasar:0.16.0-sm120 serve --profile qwen4-35b --hicache-size 32 --model-path /models/nvfp4
 
-# 4. Run the built-in zero-dependency benchmark & automated A/B gate against any live Quasar server
-quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --compare baseline.json
+# 4. Run the built-in zero-dependency benchmark, A/B gate, and SVG scorecard generator against any live Quasar server
+quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --card bench.svg --compare baseline.json
 
 # 5. Build a model-aligned 96K FR-Spec hot-vocab token map (.pt)
 python3 scripts/build-frspec-map.py --base-map mixed-96k.pt --tokenizer-config /models/qwen4/tokenizer_config.json --out qwen4-mixed-96k.pt
@@ -115,7 +134,12 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.15.0 (Current — 1-Click Google Colab G4 `RTX PRO 6000` Deploy, Zero-Docker Native Installer & Prebuilt SM120 Kernel Binary)**:
+- **v0.16.0 (Current — Ollama-Style `quasar run`, `quasar connect claude-code`, Shareable SVG Scorecards, `quasar top`, Fast Cold-Disk Startup & Bilingual Docs)**:
+  - **Fast Cold-Disk Startup (`0018` patch, Upstream PR `#55317`)**: Adds 8-thread background local safetensors page-cache warmup (`checkpoint_warmup.py`), selective MTP draft shard filtering (`checkpoint_weight_filter`), O(1) dictionary expert-name matching in `qwen4_exp.py`, and 4 MiB chunked Marlin FP4 scale permutation (`marlin_utils_fp4.py`), slashing cold-disk weight-load time by **2–3×** on Colab G4 and local NVMe workstations.
+  - **1-Command UX (`quasar run <preset>` & `quasar connect <client>`)**: `quasar run qwen4-35b-dflash | qwen4-35b-8m | qwen38 | org/repo` automatically downloads weights/drafts, auto-sizes VRAM via `hardware.py`, enables Prometheus metrics, and launches serving; `quasar connect claude-code|cursor|cline|open-webui|openai|anthropic` prints or launches (`--exec`) ready-to-use configs for both local servers and authenticated Colab tunnels.
+  - **Shareable Benchmark Scorecards (`quasar bench --card bench.svg` & `quasar card`) + Live `quasar top` Dashboard**: Zero-dependency dark-mode SVG/Markdown scorecards for sharing GPU throughput & long-context needle results on X / `r/LocalLLaMA` / GitHub, plus a live ANSI terminal monitor (`quasar top`) showing decode tok/s sparkline, spec accept length, NVFP4 KV utilization, and GPU power/temp/VRAM.
+  - **1-Command `docker-compose.yml` (`Quasar + Open WebUI`) & Bilingual [README.zh-CN.md](README.zh-CN.md)**: Turnkey local chat UI stack and full Chinese documentation for the RTX PRO 6000D / 5090D / Colab AI Ultra community.
+- **v0.15.0 (1-Click Google Colab G4 `RTX PRO 6000` Deploy, Zero-Docker Native Installer & Prebuilt SM120 Kernel Binary)**:
   - **1-Click Google Colab G4 Notebook ([notebooks/Quasar_Colab_G4.ipynb](notebooks/Quasar_Colab_G4.ipynb), [docs/COLAB.md](docs/COLAB.md))**: Brings Quasar to Google AI Pro / AI Ultra users on **Colab G4 (`RTX PRO 6000 96 GB`, ~177 GB RAM, ~235 GB SSD, CUDA 13.0)** with interactive dropdowns for `Qwen4-35B` (`DFlash2` / `NEXTN` / `8M KV`) & `Qwen3.8-524K`, optional `32–64 GB` Host-RAM NVFP4 HiCache, optional Google Drive autotune cache persistence, and an authenticated Cloudflare Quick Tunnel / ngrok endpoint (auto-generated `sk-quasar-...` Bearer key).
   - **Zero-Docker Native Installer ([scripts/install-native.sh](scripts/install-native.sh)) + Prebuilt SM120 Release Asset**: Installs isolated Python 3.12 + `PyTorch 2.14.1+cu130` + `FlashInfer 0.7.6.post1` + patched SGLang + Quasar on Colab, RunPod, Vast.ai, or bare-metal Ubuntu in ~2–3 min, downloading SHA256-verified prebuilt `qfuse_ext-v0.15.0-sm120a-cp312-torch2141-cu130-linux_x86_64.so` in 0.5 s (zero `nvcc` wait, automatic CUTLASS fallback on non-SM120 GPUs).
   - **Native Runtime Auto-Env & `--api-key` Support (`quasar/runtime/cli.py`, `bench.py`)**: `quasar serve` now auto-populates all SM12x production feature flags, `nvidia/cu13/lib` `LD_LIBRARY_PATH`, and `nvcc >= 12.8` JIT guards for bare-metal/Colab parity with Docker, plus first-class `--served-model-name`, `--api-key`, `--token-map` on `quasar serve` and `--api-key` on `quasar bench`.

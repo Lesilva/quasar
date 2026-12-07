@@ -437,17 +437,41 @@ def run_bench_suite(
     max_regression_pct: float = 5.0,
     min_gain_pct: float = 0.0,
     api_key: str | None = None,
+    card_svg: str | None = None,
+    card_md: str | None = None,
+    gpu_label: str | None = None,
+    power_w: int | None = None,
+    kv_pool: str | None = None,
+    spec_label: str | None = None,
     dry_run: bool = False,
 ) -> int:
     global _ACTIVE_API_KEY
     _ACTIVE_API_KEY = api_key or None
     if candidate_path is not None:
-        if not compare_path:
-            raise SystemExit("ERROR: --candidate requires --compare <baseline.json>")
-        with open(compare_path, encoding="utf-8") as fh:
-            base_rep = json.load(fh)
+        if not compare_path and not card_svg and not card_md:
+            raise SystemExit("ERROR: --candidate requires --compare <baseline.json> or --card <out.svg>")
         with open(candidate_path, encoding="utf-8") as fh:
             cand_rep = json.load(fh)
+        if card_svg or card_md:
+            from quasar.runtime.card import generate_benchmark_card
+
+            generate_benchmark_card(
+                cand_rep,
+                svg_out=card_svg,
+                md_out=card_md,
+                gpu_label=gpu_label,
+                power_w=power_w,
+                kv_pool=kv_pool,
+                spec_label=spec_label,
+            )
+            if card_svg:
+                print(f"[quasar bench] Wrote SVG scorecard -> {card_svg}")
+            if card_md:
+                print(f"[quasar bench] Wrote Markdown scorecard -> {card_md}")
+        if not compare_path:
+            return 0
+        with open(compare_path, encoding="utf-8") as fh:
+            base_rep = json.load(fh)
         comp = compare_reports(
             base_rep,
             cand_rep,
@@ -545,6 +569,23 @@ def run_bench_suite(
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=2, ensure_ascii=False)
         print(f"\n[quasar bench] Wrote JSON report -> {out_path}")
+
+    if card_svg or card_md:
+        from quasar.runtime.card import generate_benchmark_card
+
+        generate_benchmark_card(
+            report,
+            svg_out=card_svg,
+            md_out=card_md,
+            gpu_label=gpu_label,
+            power_w=power_w,
+            kv_pool=kv_pool,
+            spec_label=spec_label,
+        )
+        if card_svg:
+            print(f"[quasar bench] Wrote SVG scorecard -> {card_svg}")
+        if card_md:
+            print(f"[quasar bench] Wrote Markdown scorecard -> {card_md}")
 
     print(f"\n[quasar bench] Verdict: {'ALL GATES PASSED' if all_ok else 'FAILED'}")
     return 0 if all_ok else 1

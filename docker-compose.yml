@@ -1,0 +1,72 @@
+# Quasar + Open WebUI 1-Command Production Stack
+# Usage:
+#   QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
+#   # Open WebUI: http://localhost:8080  |  Quasar API: http://localhost:30000/v1
+#
+# Optional overrides (.env or inline):
+#   QUASAR_IMAGE=quasar:0.16.0-sm120
+#   QUASAR_PROFILE=auto            # auto | qwen4-35b-1m | qwen4-35b-8m | qwen38-512k
+#   QUASAR_SERVED_NAME=qwen4-35b-a3b
+#   QUASAR_GPU_TIER=auto           # auto | 96g | 84g | 72g | 48g | 32g | uma128g
+#   QUASAR_API_KEY=sk-quasar-local
+
+services:
+  quasar:
+    image: ${QUASAR_IMAGE:-quasar:0.16.0-sm120}
+    container_name: quasar-server
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "${QUASAR_PORT:-30000}:30000"
+    volumes:
+      - "${QUASAR_MODEL_DIR:-./models/nvfp4}:/models/nvfp4:ro"
+      - quasar_cache:/root/.cache
+    environment:
+      - QUASAR_PROFILE=${QUASAR_PROFILE:-auto}
+    command:
+      - serve
+      - --profile
+      - "${QUASAR_PROFILE:-auto}"
+      - --gpu-tier
+      - "${QUASAR_GPU_TIER:-auto}"
+      - --model-path
+      - /models/nvfp4
+      - --served-model-name
+      - "${QUASAR_SERVED_NAME:-qwen4-35b-a3b}"
+      - --port
+      - "30000"
+      - --host
+      - "0.0.0.0"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${QUASAR_GPU_COUNT:-1}
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:30000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: quasar-open-webui
+    restart: unless-stopped
+    depends_on:
+      quasar:
+        condition: service_healthy
+    ports:
+      - "${OPEN_WEBUI_PORT:-8080}:8080"
+    environment:
+      - OPENAI_API_BASE_URL=http://quasar:30000/v1
+      - OPENAI_API_KEY=${QUASAR_API_KEY:-sk-quasar-local}
+      - WEBUI_AUTH=${OPEN_WEBUI_AUTH:-false}
+    volumes:
+      - open_webui_data:/app/backend/data
+
+volumes:
+  quasar_cache:
+  open_webui_data:

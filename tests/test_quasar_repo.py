@@ -212,7 +212,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 17, f"Expected >= 17 upstream patches, got {patches}"
+    assert len(patches) >= 18, f"Expected >= 18 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
@@ -259,10 +259,101 @@ def test_colab_notebook_and_installer():
     print(f"[PASS] Verified Colab notebook ({len(code_cells)} code cells parsed cleanly) and install-native.sh syntax")
 
 
+def test_v016_ux_tools():
+    import json as _json
+    import xml.etree.ElementTree as ET
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+
+    # 1. `quasar run --dry-run` preset checks
+    out_run = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "run", "qwen4-35b-dflash", "--gpu-tier", "84g", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--speculative-algorithm DFLASH" in out_run and "--served-model-name qwen4-35b-a3b" in out_run, out_run
+    assert "--enable-metrics" in out_run and "quasar connect claude-code" in out_run, out_run
+
+    # 2. `quasar connect` client checks
+    out_cc = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "connect", "claude-code",
+            "--url", "https://demo.trycloudflare.com", "--model", "qwen4-35b-a3b", "--api-key", "sk-quasar-demo",
+        ],
+        env=env, text=True,
+    )
+    assert "ANTHROPIC_BASE_URL=https://demo.trycloudflare.com" in out_cc and "sk-quasar-demo" in out_cc, out_cc
+    out_all = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "connect", "all", "--model", "qwen38-flash-next"],
+        env=env, text=True,
+    )
+    assert "=== claude-code ===" in out_all and "=== cursor ===" in out_all and "=== open-webui ===" in out_all, out_all
+
+    # 3. `quasar card` & `quasar bench --candidate --card` SVG + Markdown generation
+    with tempfile.TemporaryDirectory() as td:
+        rep_p = os.path.join(td, "sample.json")
+        svg_p = os.path.join(td, "bench.svg")
+        md_p = os.path.join(td, "bench.md")
+        with open(rep_p, "w", encoding="utf-8") as fh:
+            _json.dump({
+                "model": "qwen38-flash-next",
+                "suite": "long",
+                "passed": True,
+                "functional": [{"name": f"g{i}", "ok": True} for i in range(5)],
+                "sweeps": [
+                    {"temperature": 0.0, "concurrency": 1, "agg_tok_s": 292.7, "per_req_tok_s": 292.7, "wall_s": 0.98, "ok": True},
+                    {"temperature": 0.0, "concurrency": 16, "agg_tok_s": 1770.0, "per_req_tok_s": 110.6, "wall_s": 2.31, "ok": True},
+                ],
+                "needles": [{"target_tokens": 480000, "prompt_tokens": 480065, "prefill_tok_s": 11898.0, "wall_s": 40.35, "hit": True}],
+            }, fh)
+        subprocess.check_call(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "card", rep_p,
+                "-o", svg_p, "--md", md_p, "--gpu-label", "1x RTX PRO 6000 (96 GB)",
+                "--power-w", "350", "--kv-pool", "1.71M NVFP4", "--spec-label", "NEXTN",
+            ],
+            env=env, stdout=subprocess.DEVNULL,
+        )
+        svg_txt = open(svg_p, encoding="utf-8").read()
+        ET.fromstring(svg_txt)  # Must be strictly valid XML/SVG!
+        assert "292.7 tok/s" in svg_txt and "1,770.0 tok/s" in svg_txt and "480K HIT" in svg_txt and "5/5 PASS" in svg_txt
+        md_txt = open(md_p, encoding="utf-8").read()
+        assert "qwen38-flash-next" in md_txt and "1,770.0" in md_txt and "HIT" in md_txt
+
+        # Also test `quasar bench --candidate ... --card ...` offline path
+        svg_p2 = os.path.join(td, "bench2.svg")
+        subprocess.check_call(
+            [sys.executable, "-m", "quasar.runtime.cli", "bench", "--candidate", rep_p, "--card", svg_p2],
+            env=env, stdout=subprocess.DEVNULL,
+        )
+        ET.fromstring(open(svg_p2, encoding="utf-8").read())
+
+    # 4. `quasar top --once --no-gpu` + Prometheus metric parser unit test
+    sys.path.insert(0, REPO)
+    from quasar.runtime.top import parse_prometheus_metrics
+    parsed = parse_prometheus_metrics(
+        "# HELP sglang:gen_throughput tok/s\n"
+        'sglang:gen_throughput{model_name="qwen4"} 532.8\n'
+        'sglang:spec_accept_length{model_name="qwen4"} 3.42\n'
+        'sglang:token_usage{model_name="qwen4"} 0.25\n'
+    )
+    assert abs(parsed["sglang:gen_throughput"] - 532.8) < 1e-6 and abs(parsed["sglang:spec_accept_length"] - 3.42) < 1e-6
+    out_top = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "top", "--url", "http://127.0.0.1:1", "--once", "--no-gpu"],
+        env=env, text=True,
+    )
+    assert "QUASAR TOP" in out_top and "OFFLINE" in out_top, out_top
+
+    # 5. docker-compose.yml & README.zh-CN.md presence
+    assert os.path.isfile(os.path.join(REPO, "docker-compose.yml")), "Missing docker-compose.yml"
+    assert os.path.isfile(os.path.join(REPO, "README.zh-CN.md")), "Missing README.zh-CN.md"
+    print("[PASS] Verified v0.16.0 UX suite (`quasar run`, `connect`, `card`, `top`, `docker-compose.yml`, `README.zh-CN.md`)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
     test_cli_dry_run()
     test_colab_notebook_and_installer()
+    test_v016_ux_tools()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

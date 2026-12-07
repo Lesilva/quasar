@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Zero-Docker native installer for Quasar v0.15.0 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, bare-metal Ubuntu).
+# Zero-Docker native installer for Quasar v0.16.0 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, bare-metal Ubuntu).
 # Creates an isolated Python 3.12 virtualenv under QUASAR_HOME (/opt/quasar/.venv) so Colab's system Python is untouched.
 set -euo pipefail
 
 QUASAR_HOME="${QUASAR_HOME:-/opt/quasar}"
 QUASAR_REPO_URL="${QUASAR_REPO_URL:-https://github.com/Lesilva/quasar.git}"
 QUASAR_REF="${QUASAR_REF:-main}"
-QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.15.0}"
+QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.16.0}"
 SGLANG_REF="${SGLANG_REF:-3f85a4d36a7c8ba06847b25a3ed042e4479e9699}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 TORCH_VERSION="${TORCH_VERSION:-2.14.1}"

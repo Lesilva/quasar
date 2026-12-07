@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | doctor | build-kernels | serve | bench`)."""
+"""Quasar CLI (`quasar info | doctor | run | serve | connect | top | bench | card | build-kernels`)."""
 from __future__ import annotations
 
 import argparse
@@ -6,10 +6,12 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
 from quasar import TARGET_ARCH, UPSTREAM_SGLANG_REF, __version__
+from quasar.runtime.connect import CLIENT_CHOICES
 from quasar.runtime.hardware import (
     GPU_TIER_CHOICES,
     detect_hardware,
@@ -32,6 +34,49 @@ _PROFILE_ALIASES = {
     "qwen4-35b-1m": "qwen4-35b-1m",
     "qwen4-8m": "qwen4-35b-8m",
     "qwen4-35b-8m": "qwen4-35b-8m",
+}
+
+_RUN_CATALOG: dict[str, dict[str, object]] = {
+    "qwen4-35b": {
+        "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "profile": "qwen4-35b-1m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "qwen4-35b-dflash": {
+        "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "profile": "qwen4-35b-1m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "dflash",
+        "draft_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "dflash_block_size": 8,
+    },
+    "qwen4-35b-8m": {
+        "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "profile": "qwen4-35b-8m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "qwen38": {
+        "repo": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "profile": "qwen38-512k",
+        "served_name": "qwen38-flash-next",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "qwen38-flash-next": {
+        "repo": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "profile": "qwen38-512k",
+        "served_name": "qwen38-flash-next",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
 }
 
 
@@ -347,6 +392,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "qwen3",
         "--tool-call-parser",
         "qwen3_coder",
+        *(["--enable-metrics"] if "--enable-metrics" not in extra and "--disable-metrics" not in extra else []),
         *extra,
     ]
     runtime_env = _build_native_runtime_env(hw)
@@ -354,6 +400,160 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.dry_run:
         return 0
     return subprocess.call(cmd, env=runtime_env)
+
+
+def _download_hf_repo(repo_id: str, local_dir: str, dry_run: bool = False) -> str:
+    cfg = os.path.join(local_dir, "config.json")
+    if os.path.isfile(cfg):
+        print(f"[quasar run] Using cached checkpoint: {local_dir}")
+        return local_dir
+    if dry_run:
+        print(f"[quasar run] [dry-run] Would download {repo_id} -> {local_dir}")
+        return local_dir
+    os.makedirs(local_dir, exist_ok=True)
+    hf_cli = shutil.which("hf") or shutil.which("huggingface-cli")
+    if hf_cli:
+        print(f"[quasar run] Downloading {repo_id} -> {local_dir} via {os.path.basename(hf_cli)} ...")
+        cmd = [hf_cli, "download", repo_id, "--local-dir", local_dir]
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            raise SystemExit(f"ERROR: Failed to download {repo_id} (exit {rc})")
+        return local_dir
+    try:
+        from huggingface_hub import snapshot_download
+
+        print(f"[quasar run] Downloading {repo_id} -> {local_dir} via huggingface_hub ...")
+        snapshot_download(repo_id=repo_id, local_dir=local_dir)
+        return local_dir
+    except Exception as exc:
+        raise SystemExit(
+            f"ERROR: Could not download {repo_id} ({exc}). Install `huggingface_hub` or pass a local model directory."
+        ) from exc
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    target = args.target
+    models_root = os.path.expanduser(args.models_dir)
+    if target in _RUN_CATALOG:
+        entry = _RUN_CATALOG[target]
+        repo_id = str(entry["repo"])
+        local_name = repo_id.split("/")[-1].lower()
+        model_path = _download_hf_repo(repo_id, os.path.join(models_root, local_name), dry_run=args.dry_run)
+        profile = args.profile if args.profile != "auto" else str(entry["profile"])
+        served_name = args.served_model_name or str(entry["served_name"])
+        spec_algo = args.spec_algo or str(entry["spec_algo"])
+        draft_repo = entry["draft_repo"]
+        draft_path = args.draft_model_path
+        if spec_algo == "dflash" and not draft_path and draft_repo:
+            draft_local = str(draft_repo).split("/")[-1].lower()
+            draft_path = _download_hf_repo(str(draft_repo), os.path.join(models_root, draft_local), dry_run=args.dry_run)
+        dflash_block_size = args.dflash_block_size or entry["dflash_block_size"]
+    elif os.path.isdir(target):
+        model_path = os.path.abspath(target)
+        profile = args.profile
+        served_name = args.served_model_name or os.path.basename(model_path.rstrip("/"))
+        spec_algo = args.spec_algo or "nextn"
+        draft_path = args.draft_model_path
+        dflash_block_size = args.dflash_block_size
+    elif "/" in target and not target.startswith(("/", ".")):
+        local_name = target.split("/")[-1].lower()
+        model_path = _download_hf_repo(target, os.path.join(models_root, local_name), dry_run=args.dry_run)
+        profile = args.profile
+        served_name = args.served_model_name or local_name
+        spec_algo = args.spec_algo or "nextn"
+        draft_path = args.draft_model_path
+        dflash_block_size = args.dflash_block_size
+    else:
+        known = ", ".join(sorted(_RUN_CATALOG.keys()))
+        raise SystemExit(
+            f"ERROR: Unknown preset or missing local path {target!r}.\n"
+            f"Built-in presets: {known}\n"
+            f"Or pass a HuggingFace repo ID (org/repo) or local checkpoint directory."
+        )
+
+    url_hint = f"http://127.0.0.1:{args.port}"
+    print(f"[quasar run] Ready to serve `{served_name}` on {url_hint}")
+    print(f"[quasar run] Tip: connect Claude Code -> `quasar connect claude-code --url {url_hint} --model {served_name}`")
+    serve_ns = argparse.Namespace(
+        profile=profile,
+        gpu_tier=args.gpu_tier,
+        tp=args.tp,
+        model_path=model_path,
+        host=args.host,
+        port=args.port,
+        kv_cache_dtype="nvfp4",
+        qsa_indexer_dtype="fp8_e4m3",
+        max_total_tokens=None,
+        mem_fraction_static=None,
+        max_mamba_cache_size=None,
+        context_length=None,
+        ple_resident=None,
+        ple_offload_token_embedding=None,
+        hicache_size=args.hicache_size,
+        draft_kv_cache_dtype=None,
+        trust_remote_code=False,
+        spec_algo=spec_algo,
+        draft_model_path=draft_path,
+        dflash_block_size=dflash_block_size,
+        max_running_requests=None,
+        chunked_prefill_size=2048,
+        prefill_cuda_graph_bs=[2048],
+        served_model_name=served_name,
+        api_key=args.api_key,
+        token_map=args.token_map,
+        dry_run=args.dry_run,
+        extra=args.extra,
+    )
+    return cmd_serve(serve_ns)
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    from quasar.runtime.connect import run_connect
+
+    return run_connect(
+        client=args.client,
+        url=args.url,
+        model=args.model,
+        api_key=args.api_key,
+        exec_client=args.exec_client,
+    )
+
+
+def cmd_top(args: argparse.Namespace) -> int:
+    from quasar.runtime.top import run_top
+
+    return run_top(
+        url=args.url,
+        api_key=args.api_key,
+        interval=args.interval,
+        once=args.once,
+        no_gpu=args.no_gpu,
+    )
+
+
+def cmd_card(args: argparse.Namespace) -> int:
+    from quasar.runtime.card import generate_benchmark_card
+
+    svg_out = args.svg
+    md_out = args.md
+    if not svg_out and not md_out:
+        base, _ = os.path.splitext(args.report)
+        svg_out = f"{base}.svg"
+    generate_benchmark_card(
+        args.report,
+        svg_out=svg_out,
+        md_out=md_out,
+        gpu_label=args.gpu_label,
+        power_w=args.power_w,
+        kv_pool=args.kv_pool,
+        spec_label=args.spec_label,
+        title=args.title,
+    )
+    if svg_out:
+        print(f"[quasar card] Wrote SVG scorecard -> {svg_out}")
+    if md_out:
+        print(f"[quasar card] Wrote Markdown scorecard -> {md_out}")
+    return 0
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -371,6 +571,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
         max_regression_pct=args.max_regression_pct,
         min_gain_pct=args.min_gain_pct,
         api_key=args.api_key,
+        card_svg=args.card,
+        card_md=args.card_md,
+        gpu_label=args.gpu_label,
+        power_w=args.power_w,
+        kv_pool=args.kv_pool,
+        spec_label=args.spec_label,
         dry_run=args.dry_run,
     )
 
@@ -471,6 +677,61 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
     p_serve.set_defaults(func=cmd_serve)
 
+    p_run = sub.add_parser(
+        "run",
+        help="Ollama-style 1-command launcher: download preset/HF model + auto-size GPU + serve",
+    )
+    p_run.add_argument(
+        "target",
+        help="Preset (qwen4-35b, qwen4-35b-dflash, qwen4-35b-8m, qwen38), HuggingFace org/repo, or local directory.",
+    )
+    p_run.add_argument("--models-dir", default="~/.cache/quasar/models", help="Local cache directory for downloaded checkpoints")
+    p_run.add_argument("--profile", choices=tuple(_PROFILE_ALIASES.keys()), default="auto")
+    p_run.add_argument("--gpu-tier", choices=GPU_TIER_CHOICES, default="auto")
+    p_run.add_argument("--tp", type=int, default=1)
+    p_run.add_argument("--host", default="0.0.0.0")
+    p_run.add_argument("--port", type=int, default=30000)
+    p_run.add_argument("--spec-algo", choices=("nextn", "dflash", "none"), default=None)
+    p_run.add_argument("--draft-model-path", default=None)
+    p_run.add_argument("--dflash-block-size", type=int, default=None)
+    p_run.add_argument("--hicache-size", type=int, default=None)
+    p_run.add_argument("--served-model-name", default=None)
+    p_run.add_argument("--api-key", default=None)
+    p_run.add_argument("--token-map", default=None)
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("extra", nargs="*", help="Extra SGLang args (pass after `--`)")
+    p_run.set_defaults(func=cmd_run)
+
+    p_conn = sub.add_parser(
+        "connect",
+        help="Print or launch ready-to-use client configs (claude-code, cursor, cline, open-webui, openai, anthropic)",
+    )
+    p_conn.add_argument("client", choices=CLIENT_CHOICES, help="Target coding agent, UI, or SDK")
+    p_conn.add_argument("--url", default="http://127.0.0.1:30000", help="Quasar server or Colab tunnel URL")
+    p_conn.add_argument("--model", default="auto", help="Model ID or 'auto' to query /v1/models")
+    p_conn.add_argument("--api-key", default=None, help="Optional Bearer / x-api-key token")
+    p_conn.add_argument("--exec", dest="exec_client", action="store_true", help="Launch client directly (claude-code)")
+    p_conn.set_defaults(func=cmd_connect)
+
+    p_top = sub.add_parser("top", help="Live terminal telemetry dashboard (tok/s, KV pool, spec accept, GPU W/VRAM)")
+    p_top.add_argument("--url", default="http://127.0.0.1:30000", help="Server base URL")
+    p_top.add_argument("--api-key", default=None, help="Optional Bearer / x-api-key token")
+    p_top.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
+    p_top.add_argument("--once", action="store_true", help="Render a single non-interactive snapshot and exit")
+    p_top.add_argument("--no-gpu", action="store_true", help="Skip local nvidia-smi polling (useful for remote Colab tunnels)")
+    p_top.set_defaults(func=cmd_top)
+
+    p_card = sub.add_parser("card", help="Render a shareable dark-mode SVG/Markdown scorecard from a `quasar bench` JSON report")
+    p_card.add_argument("report", help="Path to `quasar bench --out report.json`")
+    p_card.add_argument("-o", "--svg", default=None, help="Output SVG file path (default: <report>.svg)")
+    p_card.add_argument("--md", default=None, help="Optional output Markdown scorecard path")
+    p_card.add_argument("--gpu-label", default=None, help="Custom GPU label (e.g. '1x RTX PRO 6000D 84GB')")
+    p_card.add_argument("--power-w", type=int, default=None, help="Optional GPU power cap in Watts (e.g. 350)")
+    p_card.add_argument("--kv-pool", default=None, help="Optional KV pool note (e.g. '1.71M NVFP4' or '8.0M NVFP4')")
+    p_card.add_argument("--spec-label", default=None, help="Optional spec decoding note (e.g. 'DFlash2 bs=8' or 'NEXTN')")
+    p_card.add_argument("--title", default=None, help="Optional custom card title")
+    p_card.set_defaults(func=cmd_card)
+
     p_bench = sub.add_parser("bench", help="Run built-in Quasar functional + throughput + needle benchmark suite")
     p_bench.add_argument("--url", default="http://127.0.0.1:30000", help="Server base URL")
     p_bench.add_argument("--model", default="auto", help="Model ID or 'auto' to query /v1/models")
@@ -478,8 +739,14 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for concurrency sweeps")
     p_bench.add_argument("--needle-tokens", type=int, default=None, help="Optional extra long-context needle length (e.g. 845000)")
     p_bench.add_argument("--out", default=None, help="Optional output JSON report path")
+    p_bench.add_argument("--card", default=None, help="Optional output shareable SVG scorecard path (e.g. bench.svg)")
+    p_bench.add_argument("--card-md", default=None, help="Optional output Markdown scorecard path (e.g. bench.md)")
+    p_bench.add_argument("--gpu-label", default=None, help="Custom GPU label on generated scorecard")
+    p_bench.add_argument("--power-w", type=int, default=None, help="GPU power cap in Watts on generated scorecard")
+    p_bench.add_argument("--kv-pool", default=None, help="KV pool label on generated scorecard")
+    p_bench.add_argument("--spec-label", default=None, help="Speculative decoding label on generated scorecard")
     p_bench.add_argument("--compare", default=None, help="Baseline JSON report path for automated A/B diff & regression gating")
-    p_bench.add_argument("--candidate", default=None, help="Optional existing candidate JSON report path (offline diff with --compare)")
+    p_bench.add_argument("--candidate", default=None, help="Optional existing candidate JSON report path (offline diff with --compare or --card)")
     p_bench.add_argument("--max-regression-pct", type=float, default=5.0, help="Fail A/B gate if any single throughput metric regresses more than this percent (default: 5.0)")
     p_bench.add_argument("--min-gain-pct", type=float, default=0.0, help="Fail A/B gate if geometric-mean gain is below this percent (default: 0.0; use 3.0 for feature adoption bar)")
     p_bench.add_argument("--api-key", default=None, help="Optional Bearer / x-api-key token for authenticated servers")

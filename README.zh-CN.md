@@ -1,0 +1,129 @@
+<p align="center">
+  <img src="assets/quasar-logo-set/quasar-github-banner-16x9.png" alt="Quasar — Blackwell SM12x 高性能开源推理引擎" width="840" />
+</p>
+
+<h1 align="center">Quasar</h1>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
+
+<p align="center">
+  <strong>专为 NVIDIA Blackwell SM12x 打造的独立开源大模型推理发行版（单卡 & 多卡）</strong><br/>
+  NVFP4 KV 池 (1.71M–8M) · 原生 SM120 FP4 Tensor Core MoE · DFlash2 & NEXTN · QSA 524K–1M · 内存 L2 NVFP4 HiCache
+</p>
+
+<p align="center">
+  直接构建于上游 <a href="https://github.com/sgl-project/sglang">SGLang</a> + <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer 0.7.6+</a> 之上，无第三方下游分支绑定。
+</p>
+
+<p align="center">
+  <a href="https://colab.research.google.com/github/Lesilva/quasar/blob/main/notebooks/Quasar_Colab_G4.ipynb">
+    <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="一键在 Google Colab G4 (RTX PRO 6000 96 GB) 部署 Quasar" />
+  </a>
+</p>
+
+---
+
+## 为什么选择 Quasar？
+
+**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**Qwen3.8 Flash-Next 524K** 与 **Qwen4-35B-A3B Native 1M**）在 **Blackwell SM12x 显卡**上的极限吞吐与长上下文显存效率打造。
+
+内置 `quasar doctor` 硬件自动探测与显存自适应规划，开箱支持：
+- **RTX PRO 6000 Blackwell (96 GB)** & **Google Colab G4 (AI Pro / AI Ultra)**
+- **RTX PRO 6000D (84 GB, 156 SM)**（单卡直接跑 524K Qwen3.8 + 4M–6M KV Qwen4-35B）
+- **RTX PRO 5000 (72 GB / 48 GB)**、**RTX 5090 / 5090D (32 GB)**、**DGX Spark / GB10 (128 GB UMA)**
+- **多卡 `--tp 2 / 4 / 8`**，并在 SM90 (H100/H200) / SM100 (B200/B300) 上优雅回退。
+
+---
+
+## 30 秒极速上手
+
+### 方式一：Google Colab G4 一键白嫖/消费计算点（RTX PRO 6000 96 GB，零本地显卡）
+
+开通了 **Google AI Pro** 或 **Google AI Ultra**（每月赠送 1000–2000 Colab 计算点）？点击顶部 **Open in Colab** 徽章（详见 [docs/COLAB.md](docs/COLAB.md)），约 3 分钟即可在 **96 GB RTX PRO 6000 + ~177 GB 内存** 上拉起 Quasar，自动生成带 `sk-quasar-...` 密钥的公网 OpenAI & Anthropic API，**直接接入 Claude Code / Cursor / Open WebUI**！
+
+### 方式二：零 Docker 一键原生安装 + Ollama 式一条命令起服
+
+```bash
+# 1. 自动安装独立 Python 3.12 环境 + 0.5 秒下载预编译 SM120 内核（无需 nvcc 漫长编译）
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+
+# 2. 硬件自检（自动识别 6000 / 6000D / 5090 / GB10 并给出最佳显存配置）
+quasar doctor
+
+# 3. Ollama 式一条命令自动下载权重、匹配显存参数并启动服务
+quasar run qwen4-35b-dflash     # 532.8 tok/s 单路 + 4M NVFP4 KV + 1M 原生上下文
+# 或：
+quasar run qwen4-35b-8m         # 单卡 96GB 解锁 8,000,000 NVFP4 KV 池！
+quasar run qwen38               # Qwen3.8-524K (qwen38-flash-next, 单卡 1.71M KV)
+```
+
+### 方式三：一条命令接入 Claude Code / Cursor / Open WebUI
+
+```bash
+# 自动生成（或 --exec 直接拉起）Claude Code 接入 Quasar（支持本地与 Colab 隧道！）
+quasar connect claude-code --url http://127.0.0.1:30000
+quasar connect claude-code --url https://xxxx.trycloudflare.com --api-key sk-quasar-... --exec
+
+# 一键获取 Cursor / Cline / Open WebUI / Python SDK 配置
+quasar connect cursor
+quasar connect open-webui
+```
+
+### 方式四：Docker Compose 一键拉起 Quasar + Open WebUI
+
+```bash
+QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
+# Open WebUI: http://localhost:8080  |  Quasar API: http://localhost:30000/v1
+```
+
+### 方式五：实时终端监控 + 一键生成暗黑风跑分晒卡 SVG
+
+```bash
+# 实时终端监控面板（tok/s 波形、Spec Accept Length、NVFP4 KV 占用、GPU 功耗/温度/显存）
+quasar top
+
+# 运行内置 5 项功能门禁 + 并发扫描 + 长文本大海捞针测试，并导出可分享 SVG 跑分卡片！
+quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-pool "1.71M NVFP4"
+```
+
+---
+
+## 实测生产性能（1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+
+### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
+
+| 指标 | 实测成绩 | 核心引擎技术 |
+|---|---:|---|
+| **单路解码 (`T=0`, C1)** | **532.8 tok/s** (DFlash2 `bs=8`) / **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC 层边界融合 + DFlash2 预捕获 Aux 图 |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **1,246 / 1,719 / 2,646 tok/s** (NEXTN) · DFlash2 C4 **1,298** / C8 **1,771** | SM120 FP4 Tensor Core `qf_moe_tc` + GDN Verify `BV=8` + 原地 NVFP4 QSA 解码 |
+| **采样并发 (`T=0.7`, C3 / C8 / C16)** | **907 / 1,667 / 2,499 tok/s** (NEXTN) · DFlash2 **1,056 / 1,820 / 2,226 tok/s** | 上游 `3f85a4d3` + FlashInfer `0.7.6.post1` + 96K FR-Spec |
+| **115K–128K 冷 Prefill & 解码** | **24,685–25,152 tok/s**（解码 **`480.7 tok/s`** DFlash2 / **`467.8 tok/s`** NEXTN） | 可中断 Prefill CUDA 图 `[2048]` + SM120 CUDA 稀疏 Prefill (`#55377`) |
+| **562K / 845K / 1.01M 大海捞针** | **20,594 / 19,944 / 18,405 tok/s**（**1,014,076 tok 精确命中**, `55.1 s`） | 原生 1M 上下文 + SM120 FP8 QSA 索引器 + 原地 NVFP4 QSA 解码 |
+| **KV 池 & 内存 HiCache (单卡 96 GB)** | **4M–8M GPU NVFP4 KV**（8M 跑完 845K 仍余 `9.7 GiB`）+ **`+4.30M` 内存 L2 NVFP4 KV** | Storage-only NVFP4 KV + 全 NVFP4 Draft KV + `MHATokenToKVPoolFP4Host` (`#55481`) |
+
+### B. `Qwen3.8 Flash-Next 524K NVFP4`（模型 ID `qwen38-flash-next`，YaRN ×2，PLE 内存卸载）
+
+| 指标 | 实测成绩 | 核心引擎技术 |
+|---|---:|---|
+| **单路解码 (`T=0`, C1)** | **292.7–323.2 tok/s** | `qf_moe<2560,640,10>` + SM120 Rowwise-FP8 HC 融合 + W8A16 GEMV + NEXTN |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **810 / 1,244 / 1,770 tok/s** (`T=0.7` C16 **1,589 tok/s**) | SM120 FP4 TC MoE + GDN `BV=8` + CUDA Verify Conv + 64 行宽验证 |
+| **128K / 386K / 480K 大海捞针** | **11,764 / 14,797 / 11,898 tok/s**（**480,065 tok 3/3 精确命中**） | SM120 FP8 QSA 索引器 + 原地 NVFP4 QSA 解码 (`+29.7%`) |
+| **多模态视觉 & Anthropic 思考链** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue` + Anthropic 2 轮思考） | 严格双色 VL 门禁 + 原生 Anthropic Messages API |
+| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,714,240 tokens**（`3.27×` 524K，480K 跑完仍余 `1,897–1,981 MiB` 显存） | `--ple-offload-token-embedding` (`#48252`) + NVFP4 Draft KV (`-0.71 GB`) + `#48258` |
+
+---
+
+## 更多文档
+
+- [英文主文档 (README.md)](README.md)
+- [Google Colab G4 一键部署指南 (docs/COLAB.md)](docs/COLAB.md)
+- [多显卡硬件支持矩阵 (docs/HARDWARE.md)](docs/HARDWARE.md) — PRO 6000 / 6000D / PRO 5000 / 5090 / GB10 / `--tp N`
+- [架构与内核设计 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
+- [版本路线图 (docs/ROADMAP.md)](docs/ROADMAP.md)
+- [上游 SGLang 补丁对照表 (docs/PORTING_MATRIX.md)](docs/PORTING_MATRIX.md)
+
+## 开源协议
+
+Apache-2.0 — 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
