@@ -47,7 +47,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & push GHCR image (SM120a + SM121a fatbin) and load locally
+      - name: Build & push GHCR image (SM120a + SM121a fatbin)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -59,8 +59,8 @@ jobs:
             ghcr.io/lesilva/quasar:latest
           build-args: |
             QUASAR_CUDA_ARCHS=12.0a;12.1a
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=ghcr.io/lesilva/quasar:buildcache
+          cache-to: type=registry,ref=ghcr.io/lesilva/quasar:buildcache,mode=max
 
       - name: Extract prebuilt SM12x fatbin qfuse_ext.so from published image
         run: |

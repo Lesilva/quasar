@@ -149,7 +149,7 @@ def cmd_info(_args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    return run_doctor(gpu_tier=args.gpu_tier, tp_size=args.tp)
+    return run_doctor(gpu_tier=args.gpu_tier, tp_size=args.tp, share=args.share)
 
 
 def cmd_build_kernels(_args: argparse.Namespace) -> int:
@@ -417,6 +417,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     runtime_env = _build_native_runtime_env(hw)
     if getattr(args, "adaptive_verify_widths", None):
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
+    if getattr(args, "b12x_moe_min_tokens", None) is not None:
+        runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
     print("[quasar] Launching:", " ".join(cmd))
     if args.dry_run:
         return 0
@@ -651,6 +653,11 @@ def main(argv: list[str] | None = None) -> int:
         help="GPU tier to inspect or simulate (default: auto live probe).",
     )
     p_doc.add_argument("--tp", type=int, default=1, help="Tensor-parallel GPU count to plan for (default: 1)")
+    p_doc.add_argument(
+        "--share",
+        action="store_true",
+        help="Print an anonymized Markdown diagnostic bundle safe to paste into GitHub Issues.",
+    )
     p_doc.set_defaults(func=cmd_doctor)
 
     p_build = sub.add_parser("build-kernels", help="AOT-compile SM12x CUDA kernels (qf_moe + qf_moe_tc)")
@@ -720,6 +727,12 @@ def main(argv: list[str] | None = None) -> int:
         "--adaptive-verify-widths",
         default=None,
         help="Optional opt-in DFlash2 uniform adaptive verify widths (D-cut), e.g. '4,6,8' (sets SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS).",
+    )
+    p_serve.add_argument(
+        "--b12x-moe-min-tokens",
+        type=int,
+        default=None,
+        help="Optional SM120 FlashInfer B12x NVFP4 W4A4 prefill MoE threshold (e.g. 256; sets SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS).",
     )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)

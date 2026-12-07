@@ -212,7 +212,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 22, f"Expected >= 22 upstream patches, got {patches}"
+    assert len(patches) >= 24, f"Expected >= 24 upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
@@ -380,7 +380,26 @@ def test_v016_ux_tools():
     )
     assert "ghcr.io/lesilva/quasar:latest" in out_sw and "--adaptive-verify-widths 4,6,8" in out_sw and "--hicache-size 32" in out_sw, out_sw
     assert os.path.isfile(os.path.join(REPO, ".github", "workflows", "release.yml")), "Missing release.yml"
-    print("[PASS] Verified v0.16.0–v0.18.0 UX, switch, DMTP, Adaptive DFlash2, auto-VL template, cloud, leaderboard & GHCR workflow")
+    # 8. v0.19.0: `quasar doctor --share`, `--b12x-moe-min-tokens`, and embedded README SVG scorecards
+    out_share = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "doctor", "--gpu-tier", "84g", "--share"],
+        env=env, text=True,
+    )
+    assert "### Quasar Anonymized Diagnostic Report" in out_share and "RTX PRO 6000D" in out_share, out_share
+    out_b12x = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b", "--model-path", "/models/q4",
+            "--b12x-moe-min-tokens", "256", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "Resolved profile: qwen4-35b-1m" in out_b12x, out_b12x
+    for svg_name in ("bench-card-qwen4-pro6000.svg", "bench-card-qwen38-pro6000.svg"):
+        svg_path = os.path.join(REPO, "assets", svg_name)
+        assert os.path.isfile(svg_path), f"Missing {svg_path}"
+        ET.fromstring(open(svg_path, encoding="utf-8").read())
+    print("[PASS] Verified v0.16.0–v0.19.0 UX, switch, doctor --share, B12x, DMTP, Adaptive DFlash2, SVG cards & GHCR workflow")
 
 
 if __name__ == "__main__":

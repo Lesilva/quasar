@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.18.0 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
+# Quasar v0.19.0 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3
@@ -13,10 +13,6 @@ ARG QUASAR_CUDA_ARCHS="12.0a;12.1a"
 FROM ghcr.io/astral-sh/uv:latest AS uv
 
 FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
-
-LABEL org.opencontainers.image.source="https://github.com/Lesilva/quasar" \
-      org.opencontainers.image.description="Quasar Blackwell SM12x LLM Inference Stack (NVFP4 KV, FP4 TC MoE, Adaptive DFlash2, DMTP, HiCache)" \
-      org.opencontainers.image.licenses="Apache-2.0"
 
 ARG PYTHON_VERSION
 ARG SGLANG_REF
@@ -137,6 +133,10 @@ ENV QUASAR_MOE=1 \
     SGLANG_HICACHE_JIT_PREWARM=1 \
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+LABEL org.opencontainers.image.source="https://github.com/Lesilva/quasar" \
+      org.opencontainers.image.description="Quasar Blackwell SM12x LLM Inference Stack (NVFP4 KV, FP4 TC MoE, Adaptive DFlash2, DMTP, HiCache)" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
 EXPOSE 30000
 ENTRYPOINT ["quasar"]

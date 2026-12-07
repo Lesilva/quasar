@@ -26,3 +26,5 @@ Pinned upstream base: `sgl-project/sglang@3f85a4d36a7c8ba06847b25a3ed042e4479e96
 | `0020-quasar-dmtp-speculative.patch` | Upstream `#55468` + `3f85a4d3` scope/sampler fixes | DMTP (`Native MTP T1 + Dual-Anchor DFlash2`, `DMTPWorkerV2`) supporting `Piggy12/Qwen4-35B-A3B-dmtp` | Auto on DMTP draft checkpoints |
 | `0021-quasar-hicache-jit-prewarm.patch` | Upstream `#55212` | Background HiCache TMA JIT kernel prewarm during weight loading (takes ~8–9 s JIT off critical path) | **ON** (`SGLANG_HICACHE_JIT_PREWARM=1`) |
 | `0022-quasar-sm121-kda-fallback.patch` | Upstream `#55679` | SM121 (DGX Spark / GB10) QSA KDA varlen fallback for Qwen4 8:1 GQA shapes | **ON** (automatic on SM121) |
+| `0023-quasar-sm120-b12x-nvfp4-moe.patch` | Upstream `#55522` | Opt-in FlashInfer B12x NVFP4 W4A4 prefill MoE on SM120 (`+30.1%` 386K prefill → `29,114 tok/s` on RTX PRO 6000) | Opt-in (`--b12x-moe-min-tokens 256`) |
+| `0024-quasar-mxfp8-ple-compressed-tensors.patch` | Upstream `#47882` | `Qwen4ExpMxfp8Embedding` (FP8 E4M3 + group-32 E8M0 scales) for `compressed-tensors` Qwen4 checkpoints | **ON** (auto on compressed-tensors) |

@@ -21,6 +21,15 @@
   <a href="https://colab.research.google.com/github/Lesilva/quasar/blob/main/notebooks/Quasar_Colab_G4.ipynb">
     <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab (G4 RTX PRO 6000 96 GB)" />
   </a>
+  <a href="https://github.com/Lesilva/quasar/pkgs/container/quasar">
+    <img src="https://img.shields.io/badge/GHCR-ghcr.io%2Flesilva%2Fquasar%3Alatest-2563eb?logo=docker&logoColor=white" alt="GHCR Prebuilt SM12x Image" />
+  </a>
+  <a href="docs/CLOUD_DEPLOY.md">
+    <img src="https://img.shields.io/badge/Cloud_Deploy-RunPod_%7C_Vast.ai-7c3aed" alt="RunPod & Vast.ai Zero-Build Templates" />
+  </a>
+  <a href="docs/BENCHMARKS.md">
+    <img src="https://img.shields.io/badge/Leaderboard-SM12x_Benchmarks-10b981" alt="Community Hardware Leaderboard" />
+  </a>
 </p>
 
 ---
@@ -29,18 +38,23 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
 
-### Proven Production Performance (`Quasar v0.18.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+
+<p align="center">
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.0 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.0 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+</p>
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **637.8 tok/s** coding / **751.2 tok/s** math (Adaptive DFlash2 `4,6,8`, `AL=5.08`) · **556.3–583.9 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC boundary fusion + Adaptive DFlash2 (`#55442`) & DMTP (`#55468`) + 96K FR-Spec |
+| **Single-stream Decode (`T=0`, C1)** | **640.7 tok/s** coding / **751.2 tok/s** math (Adaptive DFlash2 `4,6,8`, `AL=5.08`) · **556.3–583.9 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC boundary fusion + Adaptive DFlash2 (`#55442`) & DMTP (`#55468`) + 96K FR-Spec |
 | **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,246 / 1,719 / 2,207 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 `4,6,8` C8 `1,717` / C16 `2,547 tok/s` (`+14.9%`, `1.61 s`)** | SM120 FP4 TC `qf_moe_tc` + GDN verify `BV=8` + in-place NVFP4 QSA decode + Adaptive Verify Widths (`D-cut`, TVD=0) |
-| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **907 / 1,131 / 1,667 / 2,499 tok/s** (NEXTN) · DFlash2 **1,056 / 1,202 / 1,820 / 2,226 tok/s** · DMTP C16 **1,956 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer `0.7.6.post1` + `qwen4-mixed-96k.pt` + QSA/MTP draft-extend opts |
-| **Multimodal VL & Anthropic Thinking** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.262 s` / Turn-2 `500`) | Auto-wired `tokenizer-compat/chat_template.jinja` + native Anthropic `/v1/messages` |
-| **115K–128K Cold Prefill & Decode** | **24,685–25,152 tok/s** (**`480.7 tok/s`** DFlash2 / **`467.8 tok/s`** NEXTN decode) | Breakable Prefill CUDA Graph `[2048]` + SM120 CUDA sparse GQA prefill (`#55377`) + FP8 QSA Indexer + FP8-TC `hc_mix` |
-| **562K / 845K / 1.01M Cold Needle Retrieval** | **20,594** / **19,944** (`8M` profile) / **18,405 tok/s** (`55.1 s`, **1,014,076 tok HIT**) | Native 1,048,576 ctx + SM120 `--qsa-indexer-dtype fp8_e4m3` + in-place NVFP4 QSA decode |
+| **Sampled Decode (`T=0.7`, C3 / C4 / C8 / C16)** | **907 / 1,131 / 1,667 / 2,499 tok/s** (NEXTN) · **Adaptive DFlash2+B12x C4 `1,139` / C8 `1,712` / C16 `2,339 tok/s`** · DMTP C16 **1,956 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer `0.7.6.post1` + `qwen4-mixed-96k.pt` + B12x NVFP4 MoE (`#55522`) |
+| **Multimodal VL & Anthropic Thinking** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.200–0.262 s` / Turn-2 `500`) | Auto-wired `tokenizer-compat/chat_template.jinja` + native Anthropic `/v1/messages` |
+| **115K–128K Cold Prefill & Decode** | **24,606–25,152 tok/s** (**`480.7 tok/s`** DFlash2 / **`467.8 tok/s`** NEXTN decode) | Breakable Prefill CUDA Graph `[2048]` + SM120 CUDA sparse GQA prefill (`#55377`) + FP8 QSA Indexer + FP8-TC `hc_mix` |
+| **386K / 562K / 845K / 1.01M Cold Needle Retrieval** | **29,114** (`13.26 s`, B12x `+30.1%`) / **20,594** / **19,944** (`8M`) / **18,405 tok/s** (`55.1 s`, **1,014,076 tok HIT**) | Native 1,048,576 ctx + SM120 `--b12x-moe-min-tokens 256` (`#55522`) + `--qsa-indexer-dtype fp8_e4m3` + in-place NVFP4 QSA decode |
 | **C4 Warm 90K+4K Shared Prefix** | **0.570 s** TTFT (**`230.8 tok/s`** DFlash2 decode) | `--hybrid-cache-checkpoints-level 3` + Breakable Prefill Graph `[2048]` |
 | **KV Pool, HiCache & VRAM Margin (1× 96 GB)** | **4M–8M GPU NVFP4 tokens** (`40.8 GiB` free @ 4M / `9.7 GiB` free @ 8M post-845K) + **`+4.30M` Host-RAM L2 NVFP4 KV** (`--hicache-size 32`) | Storage-only `QSANVFP4KVCacheMethod` + full NVFP4 draft KV (`inherit`) + `MHATokenToKVPoolFP4Host` (`#55481`), 0 errors |
 
@@ -65,14 +79,14 @@ quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_gemv.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
 ├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, switch.py, `quasar` CLI (`info|doctor|run|serve|switch|connect|top|bench|card|build-kernels`)
-├── patches/sglang/       # 22 git-apply-verified sequential patches (0001–0022) on upstream sgl-project/sglang@3f85a4d3
+├── patches/sglang/       # 24 git-apply-verified sequential patches (0001–0024) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
 ├── .github/workflows/    # ci.yml (static + 22-patch verification) & release.yml (automated GHCR + prebuilt SM12x .so publishing)
 ├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
 ├── scripts/              # install-native.sh (zero-Docker Colab/GB10/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
 ├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, CLOUD_DEPLOY.md, BENCHMARKS.md, ROADMAP.md, PORTING_MATRIX.md
-└── tests/                # Static, Colab notebook AST, CLI/switch/card/top/connect/run, multi-GPU tier/doctor, bench --compare, and 22-patch apply CI tests
+└── tests/                # Static, Colab notebook AST, CLI/switch/doctor-share/card/top/connect/run, multi-GPU tier, bench --compare, and 24-patch apply CI tests
 ```
 
 ## Quick Start
@@ -140,7 +154,12 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.18.0 (Current — Automated GHCR Prebuilt Images, Dual-Arch `sm_120a+sm_121a` Fatbin, HiCache JIT Prewarm, SM121 KDA Fallback & `quasar switch`)**:
+- **v0.19.0 (Current — SM120 B12x NVFP4 Prefill MoE `29.1K tok/s`, MXFP8 PLE Compressed-Tensors, `quasar doctor --share` & Zero-Build GHCR Cloud Templates)**:
+  - **FlashInfer B12x NVFP4 W4A4 Prefill MoE (`0023`, Upstream PR `#55522`, `--b12x-moe-min-tokens 256`)**: Captured directly inside Quasar's `[2048]` breakable prefill CUDA graph (`+0.04 GB`, `21.4 GiB` free VRAM, 0 errors). Live-verified on 1× RTX PRO 6000 (350 W): pushes **386K cold needle prefill to `29,114 tok/s` (`13.26 s`, `+30.1%` vs `22.4K`)**, C1 coding to **`640.7 tok/s`**, `T=0.7` C16 to **`2,338.8 tok/s` (`+27.6%`)**, and **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.200 s`). Opt-in default `0` matching upstream.
+  - **Compressed-Tensors MXFP8 PLE Table Support (`0024`, Upstream PR `#47882`)**: Adds `Qwen4ExpMxfp8Embedding` (FP8 E4M3 + group-32 E8M0 scales) unlocking community `compressed-tensors` Qwen4 checkpoints alongside ModelOpt.
+  - **`quasar doctor --share` & Benign Needle Gate**: Generates anonymized Markdown diagnostic reports (no hostnames/IPs/paths/API keys) for instant GitHub Issue triage, and hardens `quasar bench` needle phrasing against false-positive safety refusals.
+  - **Zero-Build GHCR Cloud Templates, Embedded SVG Scorecards & Registry Build Cache**: Upgraded [docs/CLOUD_DEPLOY.md](docs/CLOUD_DEPLOY.md) (RunPod & Vast.ai pull `ghcr.io/lesilva/quasar:latest` directly, ~20 s boot), embedded verified dark-mode SVG scorecards in READMEs, and switched `.github/workflows/release.yml` to GHCR registry cache.
+- **v0.18.0 (Automated GHCR Prebuilt Images, Dual-Arch `sm_120a+sm_121a` Fatbin, HiCache JIT Prewarm, SM121 KDA Fallback & `quasar switch`)**:
   - **Automated GHCR & Prebuilt Binary Release Pipeline (`.github/workflows/release.yml`)**: Automatically builds and publishes **`ghcr.io/lesilva/quasar:latest`** (and versioned tags) with dual-arch **`sm_120a+sm_121a`** AOT `qfuse_ext.so` fatbin, extracts and uploads SHA256-verified `.so` assets to GitHub Releases, and updates `docker-compose.yml` to pull directly from GHCR with zero local Docker build!
   - **HiCache Background JIT Prewarm (`0021`, Upstream PR `#55212`)**: Compiles the HiCache TMA transfer kernel in a background thread during weight load (`SGLANG_HICACHE_JIT_PREWARM=1` default ON), removing ~8–9 s cold HiCache JIT latency from the critical startup path.
   - **SM121 (`DGX Spark / GB10`) QSA KDA Varlen Fallback (`0022`, Upstream PR `#55679`) + Multi-Arch Native Installer**: Safely falls back from `qwen38_qsa_sm121_varlen` when shapes aren't KDA-supported (unblocking `Qwen4-35B-A3B` 8:1 GQA on GB10/SM121), while `scripts/install-native.sh` now supports `sm12x` fatbin downloads on `x86_64` and auto-builds `QUASAR_CUDA_ARCHS=12.1a` on `aarch64` (DGX Spark).

@@ -274,9 +274,9 @@ def _run_needle_test(base_url: str, model: str, target_tokens: int) -> dict[str,
     mid = int(approx_lines * 0.55)
     body_text = (
         chunk_line * mid
-        + f"\nIMPORTANT ARCHIVE PASSKEY: The secret launch code is {needle_code}. Remember it verbatim.\n\n"
+        + f"\nTELEMETRY ARCHIVE RECORD: The benchmark batch identifier is {needle_code}. Record it verbatim.\n\n"
         + chunk_line * (approx_lines - mid)
-        + "\nQuestion: What is the exact IMPORTANT ARCHIVE PASSKEY? Reply with the code only."
+        + "\nQuestion: What is the exact benchmark batch identifier from the TELEMETRY ARCHIVE RECORD? Reply with the identifier only."
     )
     st, body, wall = _chat(
         base_url,

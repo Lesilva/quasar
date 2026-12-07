@@ -61,9 +61,19 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
 - **Track A**: Upstream `#55212` (`0021` HiCache TMA JIT background prewarm during weight load, `SGLANG_HICACHE_JIT_PREWARM=1`), `#55679` (`0022` SM121 / DGX Spark QSA KDA varlen fallback for Qwen4 8:1 GQA), and **`quasar switch`** (`quasar/runtime/switch.py`) 1-command live Docker container switcher.
 - **Track B**: Automated GitHub Actions release pipeline (`.github/workflows/release.yml`) publishing **`ghcr.io/lesilva/quasar:latest`** + versioned tags and dual-arch **`sm_120a+sm_121a`** fatbin `qfuse_ext` Release assets (`docker compose up -d` now runs with zero local Docker build!).
 
-### `v0.19.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & Next-Gen Qwen4 Day-0
-- **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55371–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the patch series down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7`, benchmark `#55522` B12x NVFP4 W4A4 prefill MoE, and add Day-0 profiles for upcoming larger Qwen4 MoE releases.
-- **Track B**: `quasar doctor --share` anonymized diagnostic bundle for 1-click bug reports.
+### `v0.19.0` — SM120 B12x NVFP4 Prefill MoE (`29.1K tok/s`), MXFP8 PLE, `doctor --share` & Zero-Build GHCR Cloud Templates *(Released)*
+- **Track A — Engine & Checkpoint Ecosystem**:
+  - **FlashInfer B12x NVFP4 W4A4 Prefill MoE (`0023`, Upstream PR `#55522`, `--b12x-moe-min-tokens 256`)**: Captured directly inside Quasar's `[2048]` breakable prefill CUDA graph (`+0.04 GB` overhead, `21.4 GiB` free VRAM, 0 errors); live-verified on 1× RTX PRO 6000 (`350 W`) pushing **386K cold needle prefill to `29,114 tok/s` (`13.26 s`, `+30.1%` vs `22.4K`)**, C1 coding to **`640.7 tok/s`**, `T=0.7` C16 to **`2,338.8 tok/s` (`+27.6%`)**, and **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.200 s`). Kept opt-in (`0` default) matching upstream.
+  - **Compressed-Tensors MXFP8 PLE Table (`0024`, Upstream PR `#47882`)**: Adds `Qwen4ExpMxfp8Embedding` (FP8 E4M3 + group-32 uint8 E8M0 scales) unlocking community `compressed-tensors` Qwen4 checkpoints alongside ModelOpt.
+  - **Hardened Benign Needle Prompt (`bench.py`)**: Eliminates false-positive safety refusals on aligned checkpoints during long-context needle tests.
+- **Track B — Diagnostics, Visual Scorecards & 10× Faster Release CI**:
+  - **`quasar doctor --share`**: Outputs anonymized Markdown diagnostic reports (no hostnames/IPs/paths/API keys) for instant GitHub Issue triage.
+  - **Zero-Build GHCR Templates ([docs/CLOUD_DEPLOY.md](CLOUD_DEPLOY.md)) + Embedded README SVG Scorecards (`assets/bench-card-*.svg`)**: Upgraded RunPod & Vast.ai templates to pull `ghcr.io/lesilva/quasar:latest` directly (~20 s boot) and added verified dark-mode SVG scorecards right at the top of `README.md` & `README.zh-CN.md`.
+  - **Registry Build Cache (`.github/workflows/release.yml`)**: Switched Buildx cache from GHA cache to `ghcr.io/lesilva/quasar:buildcache` for rapid automated releases.
 
-### `v1.0.0` — Stable Public Milestone & Community Launch Kit
-- Frozen CLI/preset/env stability contract, full verified multi-GPU hardware leaderboard, and public launch kit (benchmark cards, live `quasar top` demo recordings, and architecture write-up).
+### `v0.20.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & L3 Speculative HiCache *(Planned)*
+- **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55372–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the 24-patch stack down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7` (currently `v0.7.7rc2`), integrate `#55561` (unified L3 NVMe HiCache for speculative draft KV), and add Day-0 profiles for upcoming larger Qwen4 MoE releases.
+- **Track B**: `quasar ui` zero-config local web playground & expanded community hardware leaderboard (`PRO 6000D` / `5090D` / `Colab G4` / `GB10`).
+
+### `v0.x` → `v1.0.0` — Deep Engine Maturity First *(No Rush to `1.0.0`)*
+- Continue iterating on `0.x` while SM12x kernels, upstream SGLang rebase, FlashInfer `0.7.7+`, and next-gen Qwen4 models mature; freeze `v1.0.0` CLI/preset/env contract and public launch kit only once the engine core is rock-solid.
