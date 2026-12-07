@@ -80,9 +80,19 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
   - **Critical Upstream Bugfix — DFlash Aux CUDA Graph Use-After-Free (`0025`)**: Pre-sizes and freezes `FusedKVMaterializeHelper` workspace pointers before `DFlashAuxGraphRunner.capture()`, eliminating `CUDA_ERROR_ILLEGAL_ADDRESS` on `cuGraphLaunch` during long-context DFlash2 decode under `expandable_segments:True`.
   - **L3 PCIe Gen5 NVMe `fast_file` HiCache for Hybrid Mamba+PLE Models (`0026` + `libssl-dev` in `Dockerfile`)**: Keeps zero-copy `direct_io=True` for NVFP4 KV/indexer/draft while falling back gracefully for Mamba+PLE side states; verified **`146K` L2 DRAM `0.431 s` (`339K tok/s`)** and **pure L3 NVMe cold restore after full container restart in `0.898 s` (`162.6K tok/s`, `99.97%` cache hit, `0` errors)**.
 
-### `v0.20.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & SM120 In-Place Tile-Union QSA Prefill (`#55960`) *(Planned)*
-- **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55372–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the 24-patch stack down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7` (currently `v0.7.7rc2`), integrate `#55561` (unified L3 NVMe HiCache for speculative draft KV), and add Day-0 profiles for upcoming larger Qwen4 MoE releases.
-- **Track B**: `quasar ui` zero-config local web playground & expanded community hardware leaderboard (`PRO 6000D` / `5090D` / `Colab G4` / `GB10`).
+### `v0.19.2` — First `1,000+ tok/s` Single-Stream Decode (`1,028.3 tok/s`) & SM120 In-Place FP4 Tile-Union QSA Prefill (`+36%` @ 36K) *(Released)*
+- **Track A — SM12x CUDA Kernel Fusion Wave (29 Verified Sequential Patches)**:
+  - **DFlash2 CUDA Fused Grouped-Conv + Add-RMSNorm & Lazy Candidate Selector (`0028`, Upstream PR `#55399`)**: Eliminates small-kernel launch overhead in DFlash2 draft steps. Live-verified on 1× RTX PRO 6000 (350 W, 0 errors):
+    - **Qwen4-35B `8.0M` NVFP4 KV + Adaptive DFlash2 Ring**: Breaks the **`1,000 tok/s` single-stream barrier** at **`1,028.3 tok/s`** C1 math (`+9.4%` vs `v0.19.1`'s `940.0`) and **`649.3 tok/s`** C1 coding (`+8.3%`), with `19.4 GiB` free VRAM.
+    - **Qwen3.8-Flash-Next (85B-A10B) + Adaptive DFlash2 Ring**: Lifts C1 math to **`399.2 tok/s` (`+16.8%`!)**, C1 coding to **`419.0 tok/s`**, and `T=0.7` C8 to **`704.8 tok/s` (`+15.3%`)**.
+  - **SM120/SM121 In-Place FP4-Pool Tile-Union QSA Sparse Prefill (`0029`, Upstream PR `#55960`)**: Wired directly into Quasar's `0004` NVFP4 KV pool with cached per-layer global scales (zero GPU-CPU sync per layer). Apples-to-apples A/B on Qwen4-35B (`8.0M` NVFP4 KV) vs Quasar's FP8 TileLang QSA prefill: **36K `23,092 → 31,071 tok/s` (`+34.5%`, `31,456` FP8-PV `+36.2%`)**, **146K `25,987 → 27,809 tok/s` (`+7.0%`, `28,201` FP8-PV `+8.5%`)**, **246K `26,239 → 27,980 tok/s` (`+6.6%`, `28,358` FP8-PV `+8.1%`)**, with 100% needle HITs (36K/146K/246K/435K) and safe auto-skip on Qwen3.8 (`HQ=24`).
+
+### `v0.19.3` — 1-Flag `--hicache-nvme`, Mid-VRAM DFlash2 Ring GPUs & Zero-Dependency `quasar ui` *(In Progress)*
+- **Track A**: First-class `--hicache-nvme <dir>` CLI flag across `serve`/`run`/`switch` + upstream `#55896` (`--hicache-mamba-dtype int8`) & `#55971` (Mamba restore barrier) evaluation.
+- **Track B**: Unlock **RTX 5090 (32 GB) / PRO 5000 (48/72 GB) / PRO 6000D (84 GB) / Colab G4** for Qwen4-35B + `0.18 GB` DFlash2 Ring in `hardware.py` & docs, plus zero-dependency built-in local web playground **`quasar ui`**.
+
+### `v0.20.0` — Upstream SGLang `main` Rebase & Stable `FlashInfer 0.7.7` *(Planned)*
+- **Track A**: Rebase onto upstream SGLang `main` once `#55182`/`#55372–#55378`/`#55481`/`#55489`/`#55533` merge (slimming the patch stack down to Quasar's minimal SM12x core), upgrade to stable `FlashInfer 0.7.7` (currently `v0.7.7rc2`), integrate `#55561` (unified L3 NVMe HiCache for speculative draft KV) & `#55563` (Qwen4 thinking kwargs), and add Day-0 profiles for upcoming larger Qwen4 MoE releases.
 
 ### `v0.x` → `v1.0.0` — Deep Engine Maturity First *(No Rush to `1.0.0`)*
 - Continue iterating on `0.x` while SM12x kernels, upstream SGLang rebase, FlashInfer `0.7.7+`, and next-gen Qwen4 models mature; freeze `v1.0.0` CLI/preset/env contract and public launch kit only once the engine core is rock-solid.

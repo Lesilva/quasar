@@ -38,31 +38,31 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
 
-### Proven Production Performance (`Quasar v0.19.1`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.2`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.1 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.1 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.2 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.2 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **640.7 tok/s** coding / **940.0 tok/s** math (Adaptive DFlash2 `4,6,8` + Ring `trtllm_mha`) · **556.3–583.9 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + Rowwise-FP8 HC boundary fusion + Adaptive DFlash2 (`#55442`) + `0.18 GB` Draft KV Ring (`trtllm_mha`) |
-| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,246 / 1,719 / 2,207 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 Ring C16 `2,621.9 tok/s`** (`1.56 s`, 8M KV!) | SM120 FP4 TC `qf_moe_tc` + GDN verify `BV=8` + in-place NVFP4 QSA decode + Adaptive Verify Widths (`D-cut`, TVD=0) |
+| **Single-stream Decode (`T=0`, C1)** | **1,028.3 tok/s** math (**>1K C1!**) / **649.3 tok/s** coding (Adaptive DFlash2 `4,6,8` + CUDA Fusion + Ring) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + FP8 HC fusion + Adaptive DFlash2 + `0028` CUDA conv-norm/lazy selector (`#55399`) + `0.18 GB` Ring |
+| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,246 / 1,719 / 2,207 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 Ring C16 `2,621.9–2,626.2 tok/s`** (`1.56 s`, 8M KV!) | SM120 FP4 TC `qf_moe_tc` + GDN verify `BV=8` + in-place NVFP4 QSA decode + Adaptive Verify Widths (`D-cut`, TVD=0) |
 | **Sampled Decode (`T=0.7`, C4 / C8 / C16 / C32)** | **1,139 / 1,712 / 2,339 tok/s** (DFlash2+B12x) · **C32 `2,054 tok/s`** · NEXTN C16 **2,499 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer `0.7.6.post1` + default SM12x B12x NVFP4 MoE (`0023`) |
-| **Multimodal VL & Anthropic Thinking** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.106–0.200 s` / Turn-2 `500`) | Auto-wired `tokenizer-compat/chat_template.jinja` + native Anthropic `/v1/messages` |
-| **146K / 386K / 579K / 1.01M Cold Needle Retrieval** | **29,015** (`5.03 s`) / **29,114** (`13.26 s`, B12x `+30.1%`) / **24,847** (`chunk=4096`) / **18,405 tok/s** (`1,014,076 tok HIT`) | Native 1,048,576 ctx + default B12x (`min_tokens=256`) + `0025` DFlash Aux Graph UAF fix + in-place NVFP4 QSA decode |
+| **Multimodal VL & Anthropic Thinking** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.103–0.200 s` / Turn-2 `500`) | Auto-wired `tokenizer-compat/chat_template.jinja` + native Anthropic `/v1/messages` |
+| **36K / 146K / 246K / 386K / 1.01M Cold Needle** | **31,071** (`31,456` FP8-PV, **`+36%`**) / **27,809–29,015** / **27,980–28,358** / **29,114** (`13.26 s`) / **18,405 tok/s** (`1.01M HIT`) | SM120 in-place FP4-pool tile-union QSA prefill (`0029`, `#55960`) + default B12x (`0023`) + `0025` UAF fix |
 | **L2 Host-RAM & Pure L3 NVMe `fast_file` Restore (146K)** | **L2 DRAM `0.431 s` (`338.9K tok/s`, `12.1×`)** · **Pure L3 NVMe cold restart `0.898 s` (`162.6K tok/s`, `99.97%` hit, `5.8×`)** | `MHATokenToKVPoolFP4Host` (`0017`) + `HiCacheFastFile` Mamba+PLE fallback (`0026`) + `libssl-dev` native hash |
-| **KV Pool & VRAM Margin (1× 96 GB)** | **8.0M GPU NVFP4 tokens + DFlash2 (`19.6 GiB` free!)** (`0.18 GB` Draft KV Ring vs `38.2 GB` unringed!) | Storage-only `QSANVFP4KVCacheMethod` + auto `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` (`trtllm_mha`), 0 errors |
+| **KV Pool & VRAM Margin (1× 96 GB)** | **8.0M GPU NVFP4 tokens + DFlash2 (`19.4 GiB` free!)** (`0.18 GB` Draft KV Ring vs `38.2 GB` unringed!) | Storage-only `QSANVFP4KVCacheMethod` + auto `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` (`trtllm_mha`), 0 errors |
 
 #### B. `Qwen3.8 Flash-Next 524K NVFP4` (`--profile qwen38-512k`, Served as `qwen38-flash-next`, YaRN ×2, Host-Offloaded PLE)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **411.4 tok/s** coding / **341.9 tok/s** math (**DFlash2 Ring `+20%`**) · **343.1 tok/s** (NEXTN + B12x) | `qf_moe<2560,640,10>` + SM120 Rowwise-FP8 HC fusion + Adaptive DFlash2 (`0.38 GB` Ring `trtllm_mha`, `0027`) / NEXTN |
-| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **810 / 1,244 / 1,390 / 1,770 tok/s** (NEXTN) · **DFlash2 Ring C4 `T=0.7` `479.4 tok/s` (`+15.6%`)** | `qf_moe_tc` SM120 FP4 TC MoE + GDN verify `BV=8` + CUDA verify conv + 64-row wide-verify |
+| **Single-stream Decode (`T=0`, C1)** | **419.0 tok/s** coding / **399.2 tok/s** math (**DFlash2 Ring + `0028` `+17%`**) · **343.1 tok/s** (NEXTN + B12x) | `qf_moe<2560,640,10>` + SM120 FP8 HC fusion + Adaptive DFlash2 + `0028` CUDA fusion (`#55399`) + `0.38 GB` Ring (`0027`) |
+| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **810 / 1,244 / 1,390 / 1,770 tok/s** (NEXTN) · **DFlash2 Ring `T=0.7` C4 `479.4` / C8 `704.8 tok/s`** | `qf_moe_tc` SM120 FP4 TC MoE + GDN verify `BV=8` + CUDA verify conv + 64-row wide-verify |
 | **146K / 435K / 480K Cold Needle Retrieval** | **14,014** (`10.42 s`) / **13,344** (`32.57 s`, B12x) / **11,898 tok/s** (`480,065 tok HIT`) | Generalized SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + `--qsa-indexer-dtype fp8_e4m3` + 524K YaRN ×2 |
 | **Multimodal VL & Anthropic Multi-Turn Thinking** | **5/5 PASS** (`vl_red_blue_png: R=Red B=Blue`, `0.114 s` / Turn-2 `500`) | Hardened dual-color VL gate + native Anthropic thinking (`#52560`) |
 | **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **2,147,200 NVFP4 tokens** (`4.10×` 524K, DFlash2 Ring `mamba=32`, `2.79 GiB` free) · **2,079,744** (NEXTN `mamba=32`) · **1,714,240** (`mamba=64`, `3.01 GiB` free) | `--ple-offload-token-embedding` (`#48252`) + `0.38 GB` DFlash2 Ring (`0027`) / full NVFP4 draft KV, 0 errors |
@@ -76,7 +76,7 @@ quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_gemv.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
 ├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py, card.py (SVG scorecards), connect.py, top.py, switch.py, `quasar` CLI (`info|doctor|run|serve|switch|connect|top|bench|card|build-kernels`)
-├── patches/sglang/       # 27 git-apply-verified sequential patches (0001–0027) on upstream sgl-project/sglang@3f85a4d3
+├── patches/sglang/       # 29 git-apply-verified sequential patches (0001–0029) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
 ├── .github/workflows/    # ci.yml (static + 22-patch verification) & release.yml (automated GHCR + prebuilt SM12x .so publishing)
@@ -151,7 +151,10 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.19.1 (Current — DFlash2 Draft KV Ring `940 tok/s` & `8M` KV, Qwen3.8 `2.15M` KV & `411 tok/s`, B12x Default for Qwen3.8+SM121, DFlash Aux Graph UAF Fix & Sub-Second L3 NVMe `fast_file` HiCache)**:
+- **v0.19.2 (Current — First `1,028 tok/s` Single-Stream Decode & SM120 In-Place FP4 Tile-Union QSA Prefill `+36%`)**:
+  - **DFlash2 CUDA Fused Grouped-Conv + Add-RMSNorm & Lazy Candidate Selector (`0028`, Upstream PR `#55399`)**: Breaks the **`1,000 tok/s` single-stream barrier** on 1× RTX PRO 6000 (350 W, 0 errors): **Qwen4-35B `8.0M` NVFP4 KV + Adaptive DFlash2 Ring** hits **`1,028.3 tok/s`** C1 math (`+9.4%` vs `v0.19.1`) and **`649.3 tok/s`** C1 coding; **Qwen3.8-Flash-Next (85B-A10B)** lifts C1 math to **`399.2 tok/s` (`+16.8%`)**, C1 coding to **`419.0 tok/s`**, and `T=0.7` C8 to **`704.8 tok/s` (`+15.3%`)**.
+  - **SM120/SM121 In-Place FP4-Pool Tile-Union QSA Sparse Prefill (`0029`, Upstream PR `#55960`)**: Reads Quasar's packed NVFP4 KV pool directly via native SM120 block-scaled FP4 Tensor Cores with cached per-layer global scales (zero per-layer GPU-CPU sync). Apples-to-apples A/B on Qwen4-35B (`8.0M` NVFP4 KV): **36K `23,092 → 31,071 tok/s` (`+34.5%`, `31,456` FP8-PV `+36.2%`)**, **146K `25,987 → 27,809 tok/s` (`+7.0%`, `28,201` FP8-PV `+8.5%`)**, **246K `26,239 → 27,980 tok/s` (`+6.6%`, `28,358` FP8-PV `+8.1%`)**, 100% needle HITs (36K/146K/246K/435K), `Exact-V` lossless default (`SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV=1` opt-in).
+- **v0.19.1 (DFlash2 Draft KV Ring `940 tok/s` & `8M` KV, Qwen3.8 `2.15M` KV & `411 tok/s`, B12x Default for Qwen3.8+SM121, DFlash Aux Graph UAF Fix & Sub-Second L3 NVMe `fast_file` HiCache)**:
   - **Auto DFlash2 Draft KV Ring + `trtllm_mha` (`0027` + `cli.py`)**: Shrinks DFlash2 draft KV from `12–38 GB` down to **`0.18 GB` (Qwen4) / `0.38 GB` (Qwen3.8)** (`~200×` reduction!). Live-verified on 1× RTX PRO 6000 (350 W, 0 errors): **Qwen4-35B `8.0M` NVFP4 KV + Adaptive DFlash2** hits **`940.0 tok/s`** C1 math thinking (`+25%`), **`2,621.9 tok/s`** `T=0` C16, `146K` **`29,015 tok/s`**, `435K` **`27,349 tok/s`** with **`19.6 GiB` free VRAM**; **Qwen3.8 (85B-A10B)** hits **`2,147,200` (`2.15M`) NVFP4 KV** (`+25.3%`) + **`411.4 tok/s`** C1 coding (`+20%`) + **`14,014 tok/s`** 146K needle.
   - **Generalized SM12x B12x NVFP4 Prefill MoE Default ON (`0023`, `min_tokens=256`)**: Extended with zero-copy MMA scale views to Qwen3.8 (`E=512, top_k=10, H=2560, I=640`) and SM121 (`GB10`), plus verified Qwen3.8 NextN **`2,079,744` (`2.08M`) KV** (`mamba=32, mem=0.972`) and Qwen4 `579K` needle HIT (`24,847 tok/s` @ `chunk=4096`).
   - **Critical DFlash Aux CUDA Graph UAF Bugfix (`0025`)**: Pre-sizes and freezes `FusedKVMaterializeHelper` workspace pointers before `DFlashAuxGraphRunner.capture()`, eliminating `CUDA_ERROR_ILLEGAL_ADDRESS` on `cuGraphLaunch` during long-context DFlash2 decode.

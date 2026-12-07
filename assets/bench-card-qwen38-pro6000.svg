@@ -30,7 +30,7 @@
     <circle cx="48" cy="46" r="5" fill="#38bdf8"/>
     <ellipse cx="48" cy="46" rx="18" ry="6" fill="none" stroke="#c084fc" stroke-width="1.2" transform="rotate(-24 48 46)"/>
 
-    <text x="76" y="43" fill="#f8fafc" font-size="20" font-weight="800" letter-spacing="0.6">QUASAR v0.19.1</text>
+    <text x="76" y="43" fill="#f8fafc" font-size="20" font-weight="800" letter-spacing="0.6">QUASAR v0.19.2</text>
     <text x="76" y="63" fill="#94a3b8" font-size="12.5" font-weight="500">1x RTX PRO 6000 (96 GB) · 350 W</text>
 
     <!-- Status pill -->
@@ -46,7 +46,7 @@
     <!-- KPI 1: C1 -->
     <rect x="36" y="110" width="204" height="92" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
     <text x="52" y="133" fill="#94a3b8" font-size="11" font-weight="600" letter-spacing="0.6">SINGLE-STREAM (C1)</text>
-    <text x="52" y="167" fill="#38bdf8" font-size="24" font-weight="800">411.4 tok/s</text>
+    <text x="52" y="167" fill="#38bdf8" font-size="24" font-weight="800">419.0 tok/s</text>
     <text x="52" y="188" fill="#64748b" font-size="11">Greedy T=0.0 decode</text>
 
     <!-- KPI 2: Peak Aggregate -->
@@ -70,7 +70,7 @@
 
   <!-- Concurrency Sweep Section -->
   <text x="36" y="232" fill="#94a3b8" font-size="11" font-weight="700" letter-spacing="0.8" font-family="system-ui, -apple-system, Segoe UI, sans-serif">CONCURRENCY THROUGHPUT SWEEP (AGGREGATE TOK/S)</text>
-  <text x="36" y="263" fill="#94a3b8" font-size="12" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">C1  (T=0.0)</text><rect x="128" y="251" width="570" height="15" rx="4" fill="#1e293b"/><rect x="128" y="251" width="132.5" height="15" rx="4" fill="url(#barGradCyan)"/><text x="712" y="263" fill="#f8fafc" font-size="12" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">411.4 tok/s</text><text x="884" y="263" text-anchor="end" fill="#64748b" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">411.4/req</text><text x="36" y="291" fill="#94a3b8" font-size="12" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">C16 (T=0.0)</text><rect x="128" y="279" width="570" height="15" rx="4" fill="#1e293b"/><rect x="128" y="279" width="570.0" height="15" rx="4" fill="url(#barGradPrimary)"/><text x="712" y="291" fill="#f8fafc" font-size="12" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1,770.0 tok/s</text><text x="884" y="291" text-anchor="end" fill="#64748b" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">110.6/req</text>
+  <text x="36" y="263" fill="#94a3b8" font-size="12" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">C1  (T=0.0)</text><rect x="128" y="251" width="570" height="15" rx="4" fill="#1e293b"/><rect x="128" y="251" width="134.9" height="15" rx="4" fill="url(#barGradCyan)"/><text x="712" y="263" fill="#f8fafc" font-size="12" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">419.0 tok/s</text><text x="884" y="263" text-anchor="end" fill="#64748b" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">419.0/req</text><text x="36" y="291" fill="#94a3b8" font-size="12" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">C16 (T=0.0)</text><rect x="128" y="279" width="570" height="15" rx="4" fill="#1e293b"/><rect x="128" y="279" width="570.0" height="15" rx="4" fill="url(#barGradPrimary)"/><text x="712" y="291" fill="#f8fafc" font-size="12" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1,770.0 tok/s</text><text x="884" y="291" text-anchor="end" fill="#64748b" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">110.6/req</text>
 
   <!-- Footer -->
   <line x1="36" y1="316" x2="884" y2="316" stroke="#1e293b" stroke-width="1"/>

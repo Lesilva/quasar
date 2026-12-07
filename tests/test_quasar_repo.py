@@ -422,7 +422,7 @@ def test_v016_ux_tools():
             env=env, text=True,
         )
         assert "--speculative-draft-attention-backend trtllm_mha" not in out_no_ring, out_no_ring
-    print("[PASS] Verified v0.16.0–v0.19.1 UX, switch, doctor --share, B12x, DFlash2 Ring, DMTP, SVG cards & GHCR workflow")
+    print("[PASS] Verified v0.16.0–v0.19.2 UX, switch, doctor --share, B12x, DFlash2 Ring/Fusion, FP4 QSA Prefill, DMTP, SVG cards & GHCR workflow")
 
 
 if __name__ == "__main__":

@@ -105,31 +105,31 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.19.1`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.19.2`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.1 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.1 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.2 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.2 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
 </p>
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 
 | 指标 | 实测成绩 | 核心引擎技术 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **640.7 tok/s** 代码 / **940.0 tok/s** 数学思考 (Adaptive DFlash2 + Ring `trtllm_mha`) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe` + Rowwise-FP8 HC 融合 + Adaptive DFlash2 + `0.18 GB` Draft KV Ring (`trtllm_mha`) |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **1,246 / 1,719 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 Ring C16 `2,621.9 tok/s`**（8M KV!） | SM120 FP4 TC `qf_moe_tc` + GDN `BV=8` + 原地 NVFP4 QSA 解码 + 自适应验证宽度 (`D-cut`) |
-| **多模态视觉 & Anthropic 思考** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.106–0.200 s`） | 自动挂载 `tokenizer-compat/chat_template.jinja` + 原生 Anthropic `/v1/messages` |
+| **单路解码 (`T=0`, C1)** | **1,028.3 tok/s** 数学（**首破千 token/s！**）/ **649.3 tok/s** 代码 (Adaptive DFlash2 + `0028` CUDA 融合 + Ring) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe` + FP8 HC 融合 + Adaptive DFlash2 + `0028` CUDA conv-norm/lazy selector (`#55399`) + `0.18 GB` Ring |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **1,246 / 1,719 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 Ring C16 `2,621.9–2,626.2 tok/s`**（8M KV!） | SM120 FP4 TC `qf_moe_tc` + GDN `BV=8` + 原地 NVFP4 QSA 解码 + 自适应验证宽度 (`D-cut`) |
+| **多模态视觉 & Anthropic 思考** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.103–0.200 s`） | 自动挂载 `tokenizer-compat/chat_template.jinja` + 原生 Anthropic `/v1/messages` |
 | **采样并发 (`T=0.7`, C4 / C8 / C16 / C32)** | **1,139 / 1,712 / 2,339 tok/s** (DFlash2+B12x) · **C32 `2,054 tok/s`** · NEXTN C16 **2,499 tok/s** | 上游 `3f85a4d3` + FlashInfer `0.7.6.post1` + 默认开启 SM12x B12x MoE (`0023`) |
-| **146K / 386K / 579K / 1.01M 大海捞针** | **29,015** (`5.03 s`) / **29,114** (`13.26 s`, B12x `+30.1%`) / **24,847** (`chunk=4096`) / **18,405 tok/s**（**1,014,076 tok 命中**） | 原生 1M 上下文 + 默认 B12x (`min_tokens=256`) + `0025` DFlash Aux Graph UAF 修复 |
+| **36K / 146K / 246K / 386K / 1.01M 大海捞针** | **31,071**（FP8-PV `31,456`，**`+36%`**）/ **27,809–29,015** / **27,980–28,358** / **29,114** / **18,405 tok/s**（**1.01M 命中**） | SM120 原位 FP4-pool Tile-Union QSA Prefill (`0029`, `#55960`) + 默认 B12x (`0023`) + `0025` UAF 修复 |
 | **L2 内存 & 纯 L3 NVMe `fast_file` 跨重启恢复 (146K)** | **L2 DRAM `0.431 s` (`338.9K tok/s`, `12.1×`)** · **容器完全重启后纯 L3 NVMe `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | `MHATokenToKVPoolFP4Host` (`0017`) + `HiCacheFastFile` Mamba 回退 (`0026`) + `libssl-dev` |
-| **KV 池 & 显存余量 (单卡 96 GB)** | **8.0M GPU NVFP4 KV + DFlash2（仍余 `19.6 GiB`！）**（Draft KV 仅 `0.18 GB`，省 `38 GB`！） | Storage-only NVFP4 KV + 自动 `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` (`trtllm_mha`) |
+| **KV 池 & 显存余量 (单卡 96 GB)** | **8.0M GPU NVFP4 KV + DFlash2（仍余 `19.4 GiB`！）**（Draft KV 仅 `0.18 GB`，省 `38 GB`！） | Storage-only NVFP4 KV + 自动 `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` (`trtllm_mha`) |
 
 ### B. `Qwen3.8 Flash-Next 524K NVFP4`（模型 ID `qwen38-flash-next`，YaRN ×2，PLE 内存卸载）
 
 | 指标 | 实测成绩 | 核心引擎技术 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **411.4 tok/s** 代码 / **341.9 tok/s** 数学（**DFlash2 Ring `+20%`**）· **343.1 tok/s** (NEXTN + B12x) | `qf_moe<2560,640,10>` + Rowwise-FP8 HC 融合 + Adaptive DFlash2 (`0.38 GB` Ring `trtllm_mha`, `0027`) / NEXTN |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **810 / 1,244 / 1,770 tok/s** (NEXTN) · **DFlash2 Ring C4 `T=0.7` `479.4 tok/s` (`+15.6%`)** | SM120 FP4 TC MoE + GDN `BV=8` + CUDA Verify Conv + 64 行宽验证 |
+| **单路解码 (`T=0`, C1)** | **419.0 tok/s** 代码 / **399.2 tok/s** 数学（**DFlash2 Ring + `0028` `+17%`**）· **343.1 tok/s** (NEXTN + B12x) | `qf_moe<2560,640,10>` + FP8 HC 融合 + Adaptive DFlash2 + `0028` CUDA 融合 (`#55399`) + `0.38 GB` Ring (`0027`) |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **810 / 1,244 / 1,770 tok/s** (NEXTN) · **DFlash2 Ring `T=0.7` C4 `479.4` / C8 `704.8 tok/s`** | SM120 FP4 TC MoE + GDN `BV=8` + CUDA Verify Conv + 64 行宽验证 |
 | **146K / 435K / 480K 大海捞针** | **14,014** (`10.42 s`) / **13,344** (`32.57 s`, B12x) / **11,898 tok/s**（**480,065 tok 精确命中**） | 泛化 SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + SM120 FP8 QSA 索引器 |
 | **多模态视觉 & Anthropic 思考链** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.114 s`） | 严格双色 VL 门禁 + 原生 Anthropic Messages API |
 | **GPU NVFP4 KV 池 (单卡 96 GB)** | **2,147,200 tokens**（`4.10×` 524K，DFlash2 Ring `mamba=32`，余 `2.79 GiB`）· **2,079,744** (NEXTN `mamba=32`) · **1,714,240** (`mamba=64`) | `--ple-offload-token-embedding` (`#48252`) + `0.38 GB` DFlash2 Ring (`0027`) / 全 NVFP4 Draft KV |
