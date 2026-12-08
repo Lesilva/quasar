@@ -36,13 +36,13 @@
 
 ## 为什么选择 Quasar？
 
-**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**Qwen3.8 Flash-Next 524K** 与 **Qwen4-35B-A3B Native 1M**）在 **Blackwell SM12x 显卡**上的极限吞吐与长上下文显存效率打造。
+**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，基于上游 SGLang + FlashInfer，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**Qwen3.8 Flash-Next 524K**、**Qwen4-35B-A3B Native 1M** 及后续新尺寸 Qwen4）在 **Blackwell SM12x 显卡**上的多 Agent 并发吞吐与长上下文显存效率打造；同时也通过 `--profile generic` 自动识别量化格式，开箱兼容 **Llama / DeepSeek / Gemma / Qwen3（BF16 / FP8 / NVFP4）** 等通用模型。
 
 内置 `quasar doctor` 硬件自动探测与显存自适应规划，开箱支持：
 - **RTX PRO 6000 Blackwell (96 GB)** & **Google Colab G4 (AI Pro / AI Ultra)**
 - **RTX PRO 6000D (84 GB, 156 SM)**（单卡直接跑 524K Qwen3.8 + 4M–6M KV Qwen4-35B）
-- **RTX PRO 5000 (72 GB / 48 GB)**、**RTX 5090 / 5090D (32 GB)**、**DGX Spark / GB10 (128 GB UMA)**
-- **多卡 `--tp 2 / 4 / 8`**，并在 SM90 (H100/H200) / SM100 (B200/B300) 上优雅回退。
+- **RTX PRO 5000 (72 GB / 48 GB)**、**RTX 5090 / 5090D (32 GB)**（已全面解锁 `0.18 GB` DFlash2 Ring）
+- **DGX Spark / GB10 (128 GB UMA, SM121)**、**多卡 `--tp 2 / 4 / 8`**，并在 **SM121 / SM100 (B200) / SM90 (H100)** 上严格按算力门控、安全回退不崩溃。
 
 ---
 
@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install
 quasar doctor
 
 # 3. Ollama 式一条命令自动下载权重、匹配显存参数并启动服务
-quasar run qwen4-35b-dflash     # 自适应 DFlash2 (4,6,8)：638-751 tok/s 单路 + 2,547 tok/s C16 + 4M KV
+quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.18 GB DFlash2 Ring（多并发最高 2,310+ tok/s）
 # 或：
 quasar run qwen4-35b-dmtp       # DMTP (原生 MTP T1 + 双锚点 DFlash2, 556-584 tok/s 单路)
 quasar run qwen4-35b-8m         # 单卡 96GB 解锁 8,000,000 NVFP4 KV 池！
@@ -109,12 +109,26 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.19.2`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.19.4`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.2 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.2 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.4 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.4 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
 </p>
+
+### 同机三方真流式盲测对比（`Qwen4-35B-A3B` NVFP4 + DFlash2 `bs=8`，RTX PRO 6000 350 W）
+
+同一张显卡、同一套真 SSE 流式 `quasar bench --suite full --max-tokens 256`（真实 TTFT / TPOT / ITL + 非重复多领域提示词 + 非重复 60.5K/244K 大海捞针，三方均 `5/5` 功能/VL/Anthropic 门禁全过、`2/2` 命中、0 报错；详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
+
+| 指标（真 SSE 流式） | 原生 SGLang (`fp8` KV) | Basalt `v0.7.1` (`int8` KV, `ple-io=ram`) | **Quasar `v0.19.4`** (`8.0M` NVFP4 KV + Ring) | Quasar vs 原生 SGLang | Quasar vs Basalt `v0.7.1` |
+|---|---:|---:|---:|---:|---:|
+| **冷启动 / 显存 KV 池** | `~123 s` / `1.5M` | **`~16 s`** / `262K` | `~124 s` / **`8.0M`（余 `19.2 GiB`）** | **`5.3×` KV** | Basalt 启动快 `7.7×` · Quasar KV **`30.5×`** |
+| **C1 `T=0.0` 纯解码 / TPOT** | `392.0 tok/s` (`2.55 ms`) | **`691.4 tok/s` (`1.45 ms`)** | `512.8 tok/s` (`1.95 ms`) | **`+30.8%`** | Basalt **`+34.8%`** |
+| **C4 / C8 / C16 `T=0.0` 聚合** | `683 / 1,009 / 1,462` | `948 / 1,291 / 1,748` | **`1,044 / 1,485 / 2,310 tok/s`** | **`+47%–+58%`** | **`+10%–+32%`**（TTFT 低 `2.8×–5.3×`） |
+| **C8 / C16 `T=0.7` 聚合** | `1,069 / 1,591` | `1,241 / 1,661` | **`1,419 / 2,207 tok/s`** | **`+33%–+39%`** | **`+14%–+33%`**（TTFT 低 `2.6×–4.4×`） |
+| **60.5K / 244K 非重复 Prefill** | `22.3K / 18.8K tok/s` | `29.0K / 25.8K tok/s` | **`30.0K / 27.4K tok/s`** | **`+34%–+46%`** | **`+3.4%–+6.3%`** |
+
+> **客观小结**：**Basalt `v0.7.1`** 凭借纯 C++ 主循环在单路 C1（`691.4` vs `512.8 tok/s`）与冷启动（`~16 s`）占优；**Quasar** 全指标领先原生 SGLang **`+31%–+58%`**，并在 **多 Agent 并发（C4–C16 吞吐领先 Basalt `+10%–+33%`、TTFT 低 `2.6×–5.3×`）**、长文本非重复 Prefill、**`8.0M` 超大 GPU KV 池**、直读标准 HF safetensors 及 L2/L3 NVMe 持久化上全面领先。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 

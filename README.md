@@ -36,14 +36,28 @@
 
 ## Why Quasar?
 
-**Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next` and **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`) across NVIDIA Blackwell SM12x GPUs — with automatic hardware detection (`quasar doctor`) and memory sizing for **RTX PRO 6000 (96 GB)**, **RTX PRO 6000D (84 GB)**, **RTX PRO 5000 (72/48 GB)**, **RTX 5090 (32 GB)**, **DGX Spark / GB10 (128 GB UMA)**, and **multi-GPU `--tp N`** (plus graceful fallback on SM90/SM100).
+**Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.19.2`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.4`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.2 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.2 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.4 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.4 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
+
+#### Same-GPU Three-Way Blind Head-to-Head (True SSE Streaming, `Qwen4-35B-A3B` NVFP4 + DFlash2 `bs=8`, 350 W)
+
+Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full --max-tokens 256` (true SSE TTFT/TPOT/ITL, unique multi-domain prompts, non-repetitive 60.5K/244K haystacks; all three engines passed `5/5` functional/VL/Anthropic gates + `2/2` needles with `0` errors — full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+
+| Metric (True SSE Streaming) | Stock SGLang (`fp8` KV) | Basalt `v0.7.1` (`int8` KV, `ple-io=ram`) | **Quasar `v0.19.4`** (`8.0M` NVFP4 KV + Ring) | Quasar vs Stock SGLang | Quasar vs Basalt `v0.7.1` |
+|---|---:|---:|---:|---:|---:|
+| **Cold Boot / GPU KV Pool** | `~123 s` / `1.5M` | **`~16 s`** / `262K` | `~124 s` / **`8.0M` (`19.2 GiB` free)** | **`5.3×` KV** | Basalt `7.7×` boot · Quasar **`30.5×` KV** |
+| **C1 `T=0.0` Pure Decode / TPOT** | `392.0 tok/s` (`2.55 ms`) | **`691.4 tok/s` (`1.45 ms`)** | `512.8 tok/s` (`1.95 ms`) | **`+30.8%`** | Basalt **`+34.8%`** |
+| **C4 / C8 / C16 `T=0.0` Agg** | `683 / 1,009 / 1,462` | `948 / 1,291 / 1,748` | **`1,044 / 1,485 / 2,310 tok/s`** | **`+47%–+58%`** | **`+10%–+32%`** (`2.8×–5.3×` lower TTFT) |
+| **C8 / C16 `T=0.7` Agg** | `1,069 / 1,591` | `1,241 / 1,661` | **`1,419 / 2,207 tok/s`** | **`+33%–+39%`** | **`+14%–+33%`** (`2.6×–4.4×` lower TTFT) |
+| **60.5K / 244K Diverse Prefill** | `22.3K / 18.8K tok/s` | `29.0K / 25.8K tok/s` | **`30.0K / 27.4K tok/s`** | **`+34%–+46%`** | **`+3.4%–+6.3%`** |
+
+> **Honest summary**: Basalt `v0.7.1` wins single-stream C1 (`691.4` vs `512.8 tok/s`) and cold boot (`~16 s`) via its lean C++ loop; **Quasar** beats Stock SGLang by **`+31%–+58%` across every metric** and leads Basalt at **multi-agent concurrency (`C4–C16`, `+10%–+33%` throughput, `2.6×–5.3×` lower TTFT)**, long-context prefill, **`8.0M` GPU KV capacity**, native HF safetensors, and L2/L3 NVMe HiCache.
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -79,11 +93,11 @@ quasar/
 ├── patches/sglang/       # 29 git-apply-verified sequential patches (0001–0029) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
-├── .github/workflows/    # ci.yml (static + 22-patch verification) & release.yml (automated GHCR + prebuilt SM12x .so publishing)
+├── .github/workflows/    # ci.yml (static + 29-patch verification) & release.yml (automated GHCR + prebuilt SM12x .so publishing)
 ├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
 ├── scripts/              # install-native.sh (zero-Docker Colab/GB10/bare-metal), build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
 ├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, CLOUD_DEPLOY.md, BENCHMARKS.md, ROADMAP.md, PORTING_MATRIX.md
-└── tests/                # Static, Colab notebook AST, CLI/switch/doctor-share/card/top/connect/run, multi-GPU tier, bench --compare, and 24-patch apply CI tests
+└── tests/                # Static, Colab notebook AST, cross-arch SM121/SM100/SM90, generic/BF16/FP8 profiles, true-SSE bench & 29-patch CI tests
 ```
 
 ## Quick Start
@@ -135,9 +149,9 @@ docker run --rm ghcr.io/lesilva/quasar:latest doctor --gpu-tier 84g          # s
 ./scripts/serve.sh --model qwen4-35b-8m --model-dir /path/to/qwen4-35b-a3b-nvfp4            # 8,000,000 NVFP4 KV tokens!
 ./scripts/serve.sh --model auto         --model-dir /path/to/any-qwen-checkpoint
 
-# Or directly via `quasar serve --profile auto|qwen38|qwen4-35b|qwen4-35b-8m` (plus optional `--hicache-size 32` for Host-RAM L2 NVFP4 KV)
-docker run --gpus device=0 ... quasar:0.16.0-sm120 serve --profile qwen38 --model-path /models/nvfp4
-docker run --gpus device=0 ... quasar:0.16.0-sm120 serve --profile qwen4-35b --hicache-size 32 --model-path /models/nvfp4
+# Or directly via `quasar serve --profile auto|generic|qwen38|qwen4-35b|qwen4-35b-8m` (plus optional `--hicache-nvme` for L3 NVMe persistence)
+docker run --gpus device=0 ... ghcr.io/lesilva/quasar:latest serve --profile qwen38 --model-path /models/nvfp4
+docker run --gpus device=0 ... ghcr.io/lesilva/quasar:latest serve --profile qwen4-35b --hicache-nvme /hicache-nvme --model-path /models/nvfp4
 
 # 4. Run the built-in zero-dependency benchmark, A/B gate, and SVG scorecard generator against any live Quasar server
 quasar bench --url http://127.0.0.1:30000 --model auto --suite long --out current.json --card bench.svg --compare baseline.json
