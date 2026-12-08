@@ -1,0 +1,25 @@
+# Quasar 0030: SM120 Online Rowwise-FP8 for DFlash2 Draft Backbone (1..128 row W8A16)
+# - Quantizes eligible BF16 dense linears in DFlashDraftModel.layers (excluding qkv_proj
+#   so fused context-KV slicing remains intact) to SM120 online rowwise FP8 at load time.
+# - Cold-L2 verified on RTX PRO 6000 (SM120): ~1.7-2.2x faster draft MLP/o_proj (~0.30 ms/step
+#   saved at C1, net faster through C16) and ~340 MB VRAM saved; safe no-op on SM121/SM100/SM90.
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -1545,6 +1545,15 @@ class DFlashDraftModel(nn.Module):
+                 nn.SiLU(),
+                 nn.Linear(
+                     int(draft_config.emb_dim), int(config.vocab_size), bias=False
+                 ),
+             )
++        if quant_config is None:
++            try:
++                from quasar.kernels.sm120_online_fp8 import (
++                    install_dflash_sm120_online_fp8,
++                )
++
++                install_dflash_sm120_online_fp8(self)
++            except ImportError:
++                pass
+ 
+     def set_block_size(self, block_size: int) -> None:

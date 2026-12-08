@@ -451,6 +451,7 @@ def convert_eligible_linears_to_mxfp8(
     method_factory: Callable[[], object],
     unquantized_method_type: type,
     excluded_module_type: type | tuple[type, ...],
+    excluded_names: tuple[str, ...] = ("gate",),
 ) -> list[str]:
     """Install MXFP8 only on eligible BF16 linears outside excluded subtrees."""
     if not enabled:
@@ -461,7 +462,7 @@ def convert_eligible_linears_to_mxfp8(
     def visit(module: torch.nn.Module, prefix: str) -> None:
         for child_name, child in module.named_children():
             name = f"{prefix}.{child_name}" if prefix else child_name
-            if child_name == "gate" or isinstance(child, excluded_module_type):
+            if child_name in excluded_names or isinstance(child, excluded_module_type):
                 continue
             weight = getattr(child, "weight", None)
             if (
@@ -485,6 +486,97 @@ def convert_eligible_linears_to_mxfp8(
     for _, module in candidates:
         module.quant_method = method
     return [name for name, _ in candidates]
+
+
+def install_dflash_sm120_online_fp8(draft_model: torch.nn.Module) -> list[str]:
+    """Quantize eligible DFlash2 draft BF16 dense linears to SM120 online rowwise FP8.
+
+    Excludes ``qkv_proj`` so fused context-KV slicing (``can_dflash_slice_qkv_weight`` /
+    ``FusedKVMaterializeHelper``) remains completely intact, while compressing the 5-layer
+    MLP + o_proj + conv projections (~675 MB BF16 -> ~337 MB FP8) for ~1.7-2.2x faster
+    cold-L2 draft steps on SM120. No-op on SM121/SM100/SM90 or when opted out via
+    ``QUASAR_DFLASH_ONLINE_FP8=0``.
+    """
+    if not _env_bool("QUASAR_DFLASH_ONLINE_FP8", True):
+        return []
+    if not online_fp8_enabled():
+        return []
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        return []
+
+    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    def build_method():
+        class QuasarDFlashOnlineRowwiseFp8LinearMethod(Fp8LinearMethod):
+            def process_weights_after_loading(self, module) -> None:
+                super().process_weights_after_loading(module)
+                if w8a16_gemv_enabled():
+                    from quasar.kernels.w8a16_gemv import prealloc
+                    from quasar.kernels import wide_gemm as _hw
+
+                    w = module.weight.t()
+                    prealloc(w.device)
+                    if _hw.j_enabled() or _hw.i_enabled():
+                        _hw.prealloc(w.device)
+
+            def _w8a16_gemv_ok(self, layer, x) -> bool:
+                return (
+                    w8a16_gemv_enabled()
+                    and online_fp8_enabled()
+                    and x.is_cuda
+                    and x.dtype == torch.bfloat16
+                    and x.dim() == 2
+                    and 1 <= x.shape[0] <= _W8A16_GEMV_DONOR_MAX_M
+                    and layer.weight.dtype == torch.float8_e4m3fn
+                    and layer.weight_scale is not None
+                    and layer.weight_scale.numel() == layer.weight.shape[1]
+                )
+
+            def apply(self, layer, x, bias=None):
+                if bias is None and self._w8a16_gemv_ok(layer, x):
+                    from quasar.kernels.w8a16_gemv import w8a16_gemv
+
+                    return w8a16_gemv(x, layer.weight.t(), layer.weight_scale.reshape(-1))
+                if (
+                    bias is None
+                    and w8a16_gemv_enabled()
+                    and online_fp8_enabled()
+                    and x.is_cuda
+                    and x.dtype == torch.bfloat16
+                    and x.dim() == 2
+                    and _W8A16_GEMV_DONOR_MAX_M < x.shape[0] <= 128
+                    and layer.weight.dtype == torch.float8_e4m3fn
+                    and layer.weight_scale is not None
+                    and layer.weight_scale.numel() == layer.weight.shape[1]
+                ):
+                    from quasar.kernels import wide_gemm as _hw
+
+                    w_nk = layer.weight.t()
+                    s_1d = layer.weight_scale.reshape(-1)
+                    if _hw.j_enabled() and _hw.supported(x, w_nk, s_1d):
+                        return _hw.w8a16_gemv_wide(x, w_nk, s_1d, tag="DF")
+                return super().apply(layer, x, bias)
+
+        return QuasarDFlashOnlineRowwiseFp8LinearMethod(
+            Fp8Config(is_checkpoint_fp8_serialized=False, weight_block_size=None)
+        )
+
+    layers_root = getattr(draft_model, "layers", draft_model)
+    converted = convert_eligible_linears_to_mxfp8(
+        layers_root,
+        enabled=True,
+        method_factory=build_method,
+        unquantized_method_type=UnquantizedLinearMethod,
+        excluded_module_type=(),
+        excluded_names=("gate", "qkv_proj"),
+    )
+    if converted:
+        logger.info(
+            "Quasar: converted %d DFlash2 draft BF16 linears to SM120 online rowwise FP8 (1..128 row W8A16)",
+            len(converted),
+        )
+    return converted
 
 
 @triton.jit

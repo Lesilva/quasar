@@ -198,6 +198,13 @@ TUNED = {
     (1024, 2048, 64): ("tile", 16, 32, 256, 4, 3),
     (2048, 512, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down
     (2048, 512, 64): ("tile", 16, 32, 128, 4, 3),
+    # DFlash2 5-layer draft backbone (cold-L2 swept on RTX PRO 6000 SM120, 200 MB L2 flush)
+    (2048, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj   16.4 us (1.75x vs BF16)
+    (2048, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   24.6 us (1.08x vs BF16)
+    (2048, 2048, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft o_proj      10.2 us (1.40x vs BF16)
+    (2048, 2048, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   12.3 us (1.17x vs BF16)
+    (2048, 10240, 32): ("splitk", 64, 256, 4, 8, 3, 32),      # draft fc          24.6 us (1.67x vs BF16)
+    (2048, 10240, 64): ("splitk", 32, 256, 4, 4, 3, 64),      #                   34.8 us (1.18x vs BF16)
 }
 
 
@@ -209,7 +216,7 @@ def plan(M: int, N: int, K: int):
         # For M > 64 (e.g. DFlash2 block_size=8 at C12/C16: M=96..128), splitk's
         # static scratch only sizes up to M_PAD=64, so fall back to scratch-free tile.
         if M > 64 and cfg[0] == "splitk":
-            return ("tile", 32, 64, 128, 4, 3)
+            return ("tile", 32, 64, 256 if (K % 256 == 0 and K >= 2048) else 128, 4, 3)
         return cfg
     # untuned shape: the scratch-free tile family with a generic tile
     return ("tile", 32 if M > 64 else 16, 64, 128, 4, 3)

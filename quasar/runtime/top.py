@@ -38,7 +38,13 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
         except ValueError:
             continue
         # Keep first or sum across TP/dp labels for aggregate counters/gauges.
-        if name in out and name.endswith(("num_running_reqs", "num_waiting_reqs", "num_used_tokens")):
+        if name in out and name.endswith((
+            "num_running_reqs",
+            "num_waiting_reqs",
+            "num_used_tokens",
+            "mamba_used_tokens",
+            "mamba_available_tokens",
+        )):
             out[name] += val
         else:
             out.setdefault(name, val)
@@ -151,6 +157,9 @@ def render_top_frame(
     accept_len = _first_metric(metrics, "sglang:spec_accept_length", "sglang_spec_accept_length")
     accept_rate = _first_metric(metrics, "sglang:spec_accept_rate", "sglang_spec_accept_rate")
     used_toks = _first_metric(metrics, "sglang:num_used_tokens", "sglang_num_used_tokens")
+    mamba_used = _first_metric(metrics, "sglang:mamba_used_tokens", "sglang_mamba_used_tokens")
+    mamba_avail = _first_metric(metrics, "sglang:mamba_available_tokens", "sglang_mamba_available_tokens")
+    mamba_usage = _first_metric(metrics, "sglang:mamba_usage", "sglang_mamba_usage")
 
     lines = [
         f"{c_bold}{c_cyan}╭──────────────────────────────────────────────────────────────────────────────╮{c_reset}",
@@ -177,6 +186,25 @@ def render_top_frame(
         kv_pct = (kv_usage * 100.0) if kv_usage is not None else 0.0
         tok_note = f" ({int(used_toks):,} tok)" if used_toks is not None else ""
         lines.append(f"  NVFP4 KV Pool     : {_bar(kv_pct)}{tok_note}")
+        if mamba_usage is not None or mamba_used is not None:
+            m_used = int(round(mamba_used)) if mamba_used is not None else None
+            m_total = (
+                int(round((mamba_used or 0.0) + mamba_avail))
+                if (mamba_used is not None and mamba_avail is not None)
+                else (int(round(mamba_used / mamba_usage)) if (mamba_used is not None and mamba_usage and mamba_usage > 0) else None)
+            )
+            m_pct = (
+                (mamba_usage * 100.0)
+                if mamba_usage is not None
+                else ((100.0 * m_used / max(m_total or 1, 1)) if m_used is not None else 0.0)
+            )
+            if m_used is not None and m_total is not None and m_total > 0:
+                m_note = f" ({m_used} / {m_total} slots)"
+            elif m_used is not None:
+                m_note = f" ({m_used} slots)"
+            else:
+                m_note = ""
+            lines.append(f"  Mamba Slots       : {_bar(m_pct)}{m_note}")
         if cache_hit is not None:
             lines.append(f"  Prefix Cache Hit  : {_bar(cache_hit * 100.0)}")
     else:

@@ -185,6 +185,7 @@ def run_switch(
     api_key: str | None = None,
     adaptive_verify_widths: str | None = None,
     mem_fraction_static: float | None = None,
+    restart_policy: str = "unless-stopped",
     wait_timeout: int = 300,
     no_wait: bool = False,
     dry_run: bool = False,
@@ -209,6 +210,7 @@ def run_switch(
             api_key=api_key,
             adaptive_verify_widths=adaptive_verify_widths,
             mem_fraction_static=mem_fraction_static,
+            restart_policy=restart_policy,
             extra=extra,
         )
     except ValueError as exc:

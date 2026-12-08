@@ -723,6 +723,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         api_key=args.api_key,
         adaptive_verify_widths=args.adaptive_verify_widths,
         mem_fraction_static=args.mem_fraction_static,
+        restart_policy=args.restart,
         wait_timeout=args.wait_timeout,
         no_wait=args.no_wait,
         dry_run=args.dry_run,
@@ -922,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
         "--dflash-draft-kv-ring",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable fixed-size DFlash2 Draft KV ring with trtllm_mha (~0.18-0.38 GB vs 12-38 GB; auto-enabled on SM12x sliding-window DFlash2 without HiCache).",
+        help="Enable/disable fixed-size DFlash2 Draft KV ring with trtllm_mha (~0.18-0.38 GB vs 12-38 GB; auto-enabled on SM12x sliding-window DFlash2, including alongside --hicache-nvme).",
     )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
@@ -991,6 +992,12 @@ def main(argv: list[str] | None = None) -> int:
     p_switch.add_argument("--api-key", default=None)
     p_switch.add_argument("--adaptive-verify-widths", default=None)
     p_switch.add_argument("--mem-fraction-static", type=float, default=None)
+    p_switch.add_argument(
+        "--restart",
+        choices=("unless-stopped", "always", "on-failure", "no"),
+        default="unless-stopped",
+        help="Docker --restart policy for the switched container (default: unless-stopped)",
+    )
     p_switch.add_argument("--wait-timeout", type=int, default=300, help="Seconds to wait for /health (default: 300)")
     p_switch.add_argument("--no-wait", action="store_true", help="Return immediately after starting container")
     p_switch.add_argument("--dry-run", action="store_true")

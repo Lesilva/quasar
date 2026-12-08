@@ -109,26 +109,26 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.19.6`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.19.7`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.6 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.6 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.7 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.7 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
 </p>
 
-### 同机三方真流式盲测对比（`Qwen4-35B-A3B` NVFP4 + DFlash2 `bs=8`，RTX PRO 6000 350 W）
+### 同机四方最新满配真流式对比（`2026-12-08`，`Qwen4-35B-A3B` NVFP4，RTX PRO 6000 350 W）
 
-同一张显卡、同一套真 SSE 流式 `quasar bench --suite full --max-tokens 256`（真实 TTFT / TPOT / ITL + 非重复多领域提示词 + 非重复 60.5K/244K 大海捞针，三方均 `5/5` 功能/VL/Anthropic 门禁全过、`2/2` 命中、0 报错；详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
+同一张显卡、同一套真 SSE 流式 `quasar bench --suite full --max-tokens 256 --needle-tokens 435000` + 确定性 3-prompt C1（各引擎均使用 `2026-12-08` 最新版本及 96 GB 最佳 1M 上下文 `max_running=16` 配置；完整拆解见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
 
-| 指标（真 SSE 流式） | 原生 SGLang (`fp8` KV) | Basalt `v0.7.1` (`int8` KV, `ple-io=ram`) | **Quasar `v0.19.4–v0.19.6`** (`8.0M` NVFP4 KV + Ring) | Quasar vs 原生 SGLang | Quasar vs Basalt `v0.7.1` |
-|---|---:|---:|---:|---:|---:|
-| **热启动 / 显存 KV 池** | `~123 s` / `1.5M` | **`~16 s`** / `262K` | **`24.2 s`** 引擎（容器 `~34–44 s`，`v0.19.6`） / **`8.0M`（余 `19.6 GiB`）** | **`~3–5×` 启动 · `5.3×` KV** | Basalt 启动快 `~1.5–2×` · Quasar KV **`30.5×`** |
-| **C1 `T=0.0` 纯解码 / TPOT** | `392.0 tok/s` (`2.55 ms`) | **`691.4 tok/s` (`1.45 ms`)** | `512.8 tok/s` (`1.95 ms`) | **`+30.8%`** | Basalt **`+34.8%`** |
-| **C4 / C8 / C16 `T=0.0` 聚合** | `683 / 1,009 / 1,462` | `948 / 1,291 / 1,748` | **`1,044 / 1,485 / 2,310 tok/s`** | **`+47%–+58%`** | **`+10%–+32%`**（TTFT 低 `2.8×–5.3×`） |
-| **C8 / C16 `T=0.7` 聚合** | `1,069 / 1,591` | `1,241 / 1,661` | **`1,419 / 2,207 tok/s`** | **`+33%–+39%`** | **`+14%–+33%`**（TTFT 低 `2.6×–4.4×`） |
-| **60.5K / 244K / 438K 非重复 Prefill** | `22.3K / 18.8K / —` | `29.0K / 25.8K / 超限` | **`30.0K / 27.4K / 25.3K tok/s`**（`0029` 1M FP4 QSA） | **`+34%–+46%`** | **`+3.4%–+6.3%`**（原生 1M 上下文） |
+| 指标（真 SSE 流式） | 原生 SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`int8` / `nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.7`** (`8.0M` NVFP4 KV + Ring + `0030` Draft FP8) | Quasar vs 原生 SGLang | Quasar vs Basalt `main` |
+|---|---:|---:|---:|---:|---|
+| **热启动 / GPU KV 池** | `140 s` / `2.34M`（`4/5` 门禁） | **`13–15 s`** / `7.89M`–**`13.22M`**（内存 PLE） | `24.2 s` 引擎（`36 s` 容器）/ `8.0M`（GPU PLE，余 `19.8 GB`） | **启动快 `3.9×` · KV `3.4×`** | Basalt 启动快 `2.4–2.8×` 且内存 PLE 弹性 KV 更大 |
+| **确定性 C1 均速 / 基准 C1** | `262.4` / `234.4` | **`821.4`** (`int8`) / `526.9` | `596–616` / **`631.7 tok/s`**（`5.86 ms` ITL95） | **`2.3×–2.7×`** | Basalt `int8` 单路 C1 领先 **`+33%`** |
+| **C4 / C8 / C16 `T=0.0` 聚合** | `582 / 1,105 / 1,422` | `958 / 1,303 / 1,737` (`int8`) | **`1,086 / 1,503 / 2,394 tok/s`** | **`+36%–+86%`** | **`+13%–+38%`**（TTFT 低 `2.2×–4.0×`） |
+| **C4 / C8 / C16 `T=0.7` 聚合** | `659 / 1,074 / 1,433` | `889 / 1,276 / 1,706` (`int8`) | **`893 / 1,455 / 2,189 tok/s`** | **`+35%–+53%`** | C8–C16 **`+14%–+28%`**（TTFT 低 `3.2×–4.3×`） |
+| **128K / 438K 非重复 Prefill** | `7.9K / 17.6K tok/s` | `29.5K / 24.5K` (`int8`) · **`31.7K / 26.4K`** (`nvfp4`) | `29.0K / 25.2K`（FP8-PV `29.5K / 25.7K`） | 438K **`+43%–+46%`** | Basalt `nvfp4` 快 `+4.7%–+9.2%`；438K 胜 `int8` |
 
-> **客观小结**：**Basalt `v0.7.1`** 凭借纯 C++ 主循环在单路 C1（`691.4` vs `512.8 tok/s`）与冷启动（`~16 s`）占优；**Quasar** 全指标领先原生 SGLang **`+31%–+58%`**，在 `v0.19.5–v0.19.6` 将热重启压到 **`24.2 s` 引擎 / `44 s` 全容器重启**、泛化 SM120 FP4 TC MoE 并解锁多卡 **`TP > 1`**（8 组尺寸 100% 比特精确、`1.31×–4.47×` 加速）、打通 **`0.18 GB` Draft KV Ring + L3 NVMe HiCache 共存**与 **1M 原位 FP4 QSA Prefill**，在 **多 Agent 并发（C4–C16 吞吐领先 Basalt `+10%–+33%`、TTFT 低 `2.6×–5.3×`）**、超长文本 Prefill 与 **`8.0M` 超大 GPU KV 池**上全面领先。
+> **客观小结**：**Basalt `main`（`b22da87`）** 在单路 C1（`821` vs `600 tok/s`）、冷启动（`13–15 s`）、内存 PLE 弹性 KV 上限（`13.2M` `nvfp4`）及 `--kv nvfp4` 长文本 Prefill 占优；**Quasar `v0.19.7`** 全面碾压最新原生 SGLang `main`（单路 `2.3×`、C16 `+53%–+68%`、KV `3.4×`、启动 `3.9×` 且修复 SM120 4 项崩溃），并在 **多 Agent 并发（C4–C16 吞吐领先 Basalt `main` `+13%–+38%`、TTFT 低 `2.2×–4.3×`、C16 TPOT 更低）**、原生 HF safetensors、多卡 `TP > 1` 泛化 MoE 及 **`0.18 GB` Ring + L2/L3 NVMe 持久化**上建立绝对护城河。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 

@@ -327,16 +327,31 @@ def test_v016_ux_tools():
         )
         ET.fromstring(open(svg_p2, encoding="utf-8").read())
 
-    # 4. `quasar top --once --no-gpu` + Prometheus metric parser unit test
+    # 4. `quasar top --once --no-gpu` + Prometheus metric parser unit test (incl. Mamba slots)
     sys.path.insert(0, REPO)
-    from quasar.runtime.top import parse_prometheus_metrics
+    from collections import deque as _deque
+    from quasar.runtime.top import parse_prometheus_metrics, render_top_frame
     parsed = parse_prometheus_metrics(
         "# HELP sglang:gen_throughput tok/s\n"
         'sglang:gen_throughput{model_name="qwen4"} 532.8\n'
         'sglang:spec_accept_length{model_name="qwen4"} 3.42\n'
         'sglang:token_usage{model_name="qwen4"} 0.25\n'
+        'sglang:mamba_used_tokens{model_name="qwen4"} 7.0\n'
+        'sglang:mamba_available_tokens{model_name="qwen4"} 57.0\n'
+        'sglang:mamba_usage{model_name="qwen4"} 0.109375\n'
     )
     assert abs(parsed["sglang:gen_throughput"] - 532.8) < 1e-6 and abs(parsed["sglang:spec_accept_length"] - 3.42) < 1e-6
+    assert abs(parsed["sglang:mamba_used_tokens"] - 7.0) < 1e-6 and abs(parsed["sglang:mamba_available_tokens"] - 57.0) < 1e-6
+    frame_txt = render_top_frame(
+        url="http://127.0.0.1:30000",
+        model_id="qwen4-35b-a3b",
+        healthy=True,
+        metrics=parsed,
+        gpus=[],
+        tps_history=_deque([532.8]),
+        ansi=False,
+    )
+    assert "Mamba Slots" in frame_txt and "(7 / 64 slots)" in frame_txt and "10.9%" in frame_txt, frame_txt
     out_top = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "top", "--url", "http://127.0.0.1:1", "--once", "--no-gpu"],
         env=env, text=True,
@@ -369,16 +384,21 @@ def test_v016_ux_tools():
         assert f"--chat-template {jinja_p}" in out_adapt, out_adapt
     assert os.path.isfile(os.path.join(REPO, "docs", "CLOUD_DEPLOY.md")), "Missing docs/CLOUD_DEPLOY.md"
     assert os.path.isfile(os.path.join(REPO, "docs", "BENCHMARKS.md")), "Missing docs/BENCHMARKS.md"
-    # 7. v0.18.0: `quasar switch --dry-run` & GHCR release workflow presence
+    # 7. v0.18.0 + v0.19.7: `quasar switch --dry-run` (incl. `--restart` override) & GHCR release workflow presence
     out_sw = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen4-35b-dflash",
             "--model-dir", "/models/q4", "--draft-dir", "/models/dflash2",
-            "--hicache-size", "32", "--dry-run",
+            "--hicache-size", "32", "--restart", "no", "--dry-run",
         ],
         env=env, text=True,
     )
-    assert "ghcr.io/lesilva/quasar:latest" in out_sw and "--adaptive-verify-widths 4,6,8" in out_sw and "--hicache-size 32" in out_sw, out_sw
+    assert (
+        "ghcr.io/lesilva/quasar:latest" in out_sw
+        and "--adaptive-verify-widths 4,6,8" in out_sw
+        and "--hicache-size 32" in out_sw
+        and "--restart no" in out_sw
+    ), out_sw
     assert os.path.isfile(os.path.join(REPO, ".github", "workflows", "release.yml")), "Missing release.yml"
     # 8. v0.19.0: `quasar doctor --share`, `--b12x-moe-min-tokens`, and embedded README SVG scorecards
     out_share = subprocess.check_output(
