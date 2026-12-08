@@ -76,10 +76,12 @@ def _load_ext():
 def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, int, int]:
     """Resolve (dp4a_max_t, tc_min_t, tc_max_t).
 
-    Live RTX PRO 6000 (SM120) cold-L2 microbenchmarks (200 MB L2 flush) show:
+    Live RTX PRO 6000 (SM120) cold-L2 microbenchmarks & skewed-routing A/B show:
       - Qwen4-35B TP=1 (2048, 512, 8): DP4A wins at T=1..8; fused G1+SwiGLU+Quant2 TC
-        wins from T>=9 (-0.25 to -0.61 ms across 40L at T=12..64!).
-      - Qwen3.8-85B (2560, 640, 10) & all other/TP>1 shapes: fused TC wins at every T=1..64.
+        wins from T=9..64 (opt-in up to T=128 via QUASAR_MOE_TC_MAX_T=128).
+      - Qwen3.8-85B (2560, 640, 10) & all other/TP>1 shapes: fused TC wins at T=1..64;
+        at T>64 under skewed Zipfian routing, CUTLASS large-M tiles save ~7.4 ms C16 ITL95
+        vs kMaxRows=8 (opt-in QUASAR_MOE_TC_MAX_T=128 remains available for balanced routing).
     Explicit env vars QUASAR_MOE_MAX_T / QUASAR_MOE_TC_MIN_T / QUASAR_MOE_TC_MAX_T always override.
     """
     dp4a_shape = (tp_size == 1) and ((H, I, topk) in ((2048, 512, 8), (2560, 640, 10)))
@@ -158,7 +160,7 @@ def try_quasar_gated_fp4_moe(
     tp_size = int(moe_tp_size if moe_tp_size is not None else getattr(quant_info, "moe_tp_size", 1))
     max_t, tc_min_t, tc_max_t = _resolve_thresholds(H, I, topk, tp_size)
     # 12-bit row_start_global in tile_desc caps T * topk <= 4095.
-    tc_max_t = min(tc_max_t, 64, 4095 // topk)
+    tc_max_t = min(tc_max_t, 128, 4095 // topk)
     eff_max = max(max_t, tc_max_t)
     if T <= 0 or T > eff_max:
         return None

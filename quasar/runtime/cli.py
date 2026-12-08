@@ -782,6 +782,41 @@ def cmd_card(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tune_gemm(args: argparse.Namespace) -> int:
+    from quasar.runtime.tune_gemm import (
+        DEFAULT_M_BUCKETS,
+        extract_model_shapes,
+        run_cold_l2_sweep,
+    )
+
+    shapes = extract_model_shapes(
+        args.model_path,
+        args.draft_model_path,
+        hot_vocab_rows=args.hot_vocab_rows,
+    )
+    m_buckets = tuple(int(x.strip()) for x in args.m_buckets.split(",") if x.strip()) or DEFAULT_M_BUCKETS
+    print(
+        f"[quasar tune-gemm] Extracted {len(shapes)} unique (N, K) shapes "
+        f"for M buckets {list(m_buckets)} (L2 flush {args.l2_flush_mb} MB):"
+    )
+    for label, n, k in shapes:
+        print(f"  - {label:20s}: N={n:<6d} K={k:<5d}")
+    if args.dry_run:
+        return 0
+    results = run_cold_l2_sweep(
+        shapes,
+        m_buckets=m_buckets,
+        l2_flush_mb=args.l2_flush_mb,
+        iters=args.iters,
+    )
+    if args.out:
+        serializable = {f"{n},{k},{m}": v for (n, k, m), v in results.items()}
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(serializable, fh, indent=2)
+        print(f"[quasar tune-gemm] Wrote sweep JSON -> {args.out}")
+    return 0
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     from quasar.runtime.bench import run_bench_suite
 
@@ -1058,6 +1093,20 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--needle-depth", type=float, default=0.50, help="Relative depth (0.05..0.95) for needle insertion in diverse haystack (default: 0.50)")
     p_bench.add_argument("--dry-run", action="store_true", help="Print planned suite without sending HTTP requests")
     p_bench.set_defaults(func=cmd_bench)
+
+    p_tune = sub.add_parser(
+        "tune-gemm",
+        help="Day-0 SM120 cold-L2 wide_gemm autotuner from any model/draft config.json",
+    )
+    p_tune.add_argument("--model-path", required=True, help="Target model directory or config.json")
+    p_tune.add_argument("--draft-model-path", default=None, help="Optional DFlash2 draft model directory or config.json")
+    p_tune.add_argument("--m-buckets", default="32,48,64,96,128", help="Comma-separated M buckets (default: 32,48,64,96,128)")
+    p_tune.add_argument("--hot-vocab-rows", type=int, default=99328, help="Dynamic FR-Spec hot vocab rows (default: 99328; 0 to skip)")
+    p_tune.add_argument("--l2-flush-mb", type=int, default=200, help="Cold-L2 flush buffer size in MB (default: 200)")
+    p_tune.add_argument("--iters", type=int, default=10, help="Timed iterations per candidate (default: 10)")
+    p_tune.add_argument("--out", default=None, help="Optional JSON output path")
+    p_tune.add_argument("--dry-run", action="store_true", help="Extract and print shapes without running CUDA kernels")
+    p_tune.set_defaults(func=cmd_tune_gemm)
 
     args = parser.parse_args(argv)
     return args.func(args)

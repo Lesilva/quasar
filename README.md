@@ -38,11 +38,11 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.19.8`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.9`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.8 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.8 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.9 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.9 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
 #### Same-GPU Four-Way Optimal-Config Head-to-Head (`2026-12-08`, True SSE Streaming, `Qwen4-35B-A3B` NVFP4, 350 W)
@@ -75,9 +75,9 @@ Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **534.9 tok/s** coding (**`+27.7%`**) / **632.9 tok/s** JSON (**`1.58 ms` TPOT** on 85B!) · **343.1 tok/s** (NEXTN) | Fused `G1+SwiGLU+Quant2` `qf_moe_tc` (48L, `T=1..64`) + `0030`/`0031` 25L+`fc` Draft FP8 + Dynamic FR-Spec (`99,328`) + `0028` CUDA fusion |
-| **Multi-agent Decode (`T=0` & `T=0.7`, C8 / C16)** | **DFlash2 Ring C16 (`mamba=64`): C8 `814.5` · C16 `1,142.9` (`T=0`) / `1,132.7 tok/s` (`T=0.7`, `TTFT 276 ms`!)** · NEXTN C16 **1,770 tok/s** (long) | `0030`/`0031` frees `~550 MB` unlocking full `mamba=64` + `max_running=16` on 1× 96 GB (`quasar switch qwen38-dflash`) |
-| **128K / 438K / 480K Cold Needle Retrieval** | **128K `11,979`** (`2.67 ms` TPOT) / **438K `11,380`** (**`2.70 ms` TPOT = `370 tok/s` @ 438K!**) / **480K `11,898 tok/s`** (NEXTN) | Generalized SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + `--qsa-indexer-dtype fp8_e4m3` + 524K YaRN ×2 |
+| **Single-stream Decode (`T=0`, C1)** | **534.9 tok/s** coding (**`+27.7%`**) / **671.6 tok/s** JSON (**`1.49 ms` TPOT** on 85B!) · **343.1 tok/s** (NEXTN) | Fused `G1+SwiGLU+Quant2` `qf_moe_tc` (48L) + `0030`/`0031` 25L+`fc` Draft FP8 + Dynamic FR-Spec (`99,328`) + cold-L2 `H=2560` `wide_gemm` |
+| **Multi-agent Decode (`T=0` & `T=0.7`, C4 / C8 / C16)** | **DFlash2 Ring C16 (`v0.19.9`): C4 `546.4` (`+15%`) · C8 `778.9` (`766.9` `T=0.7`) · C16 `1,177.4` (`ITL95 31.5 ms`!) / `1,096.5 tok/s` (`T=0.7`)** · NEXTN C16 **1,770 tok/s** (long) | Full `mamba=64` + `max_running=16` on 1× 96 GB (`quasar switch qwen38-dflash`) + `M=96/128` `wide_gemm` buckets + `quasar tune-gemm` |
+| **128K / 438K / 480K Cold Needle Retrieval** | **128K `11,937–12,247`** (**`2.64 ms` TPOT**) / **438K `11,373`** (**`2.66 ms` TPOT = `376 tok/s` @ 438K!**) / **480K `11,898 tok/s`** (NEXTN) | Generalized SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + `--qsa-indexer-dtype fp8_e4m3` + 524K YaRN ×2 |
 | **Multimodal VL & Anthropic Multi-Turn Thinking** | **5/5 PASS** (`vl_red_blue_png: R=Red B=Blue`, `0.114–0.197 s` / Turn-2 `500`) | Hardened dual-color VL gate + native Anthropic thinking (`#52560`) |
 | **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,700,000 NVFP4 tokens** (`C16` DFlash2 Ring, `mamba=64`, **`3.09 GiB` free**) · **2,000,000–2,147,200** (`C8` Ring, `mamba=32`, **`4.19 GB` avail**) | `--ple-offload-token-embedding` (`#48252`) + `0.38–0.71 GB` DFlash2 Ring (`0027`) + `0030`/`0031` Draft FP8, 0 errors |
 

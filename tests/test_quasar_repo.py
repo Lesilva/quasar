@@ -564,7 +564,7 @@ def test_v016_ux_tools():
             except ImportError:
                 _resolve_thresholds = None
             if _resolve_thresholds is not None:
-                assert _resolve_thresholds(2048, 512, 8, 1) == (5, 6, 64)
+                assert _resolve_thresholds(2048, 512, 8, 1) == (8, 9, 64)
                 assert _resolve_thresholds(2560, 640, 10, 1) == (0, 1, 64)
                 assert _resolve_thresholds(2048, 256, 8, 2) == (0, 1, 64)
                 assert _resolve_thresholds(2560, 320, 10, 2) == (0, 1, 64)
@@ -651,6 +651,41 @@ def test_v016_ux_tools():
             and "--max-running-requests 16" in out_sw_q38
             and "--dflash-block-size 8" in out_sw_q38
         ), out_sw_q38
+
+        # 13. v0.19.9: `quasar tune-gemm --dry-run` Day-0 shape extraction for future Qwen4 Flash-Next
+        with tempfile.TemporaryDirectory() as td_tune:
+            m_cfg = os.path.join(td_tune, "model.json")
+            d_cfg = os.path.join(td_tune, "draft.json")
+            with open(m_cfg, "w", encoding="utf-8") as fh:
+                _json.dump({
+                    "model_type": "qwen4_exp",
+                    "hidden_size": 3072,
+                    "vocab_size": 248320,
+                    "num_attention_heads": 24,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "shared_expert_intermediate_size": 768,
+                    "linear_value_head_dim": 128,
+                    "linear_num_value_heads": 48,
+                    "linear_key_head_dim": 128,
+                    "linear_num_key_heads": 16,
+                }, fh)
+            with open(d_cfg, "w", encoding="utf-8") as fh:
+                _json.dump({
+                    "hidden_size": 3072,
+                    "intermediate_size": 9216,
+                    "num_attention_heads": 32,
+                    "head_dim": 128,
+                    "dflash_config": {"target_layer_ids": [5, 15, 25, 35, 45]},
+                }, fh)
+            out_tune = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "tune-gemm",
+                    "--model-path", m_cfg, "--draft-model-path", d_cfg, "--dry-run",
+                ],
+                env=env, text=True,
+            )
+            assert "dflash_fc" in out_tune and "K=15360" in out_tune and "frspec_dyn_head" in out_tune, out_tune
 
         try:
             import torch

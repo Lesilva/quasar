@@ -150,38 +150,84 @@ def _launch_splitk(x, w, s, y, cfg):
 # plans
 # ----------------------------------------------------------------------------------------------
 def m_bucket(M: int) -> int:
-    return 32 if M <= 32 else (48 if M <= 48 else 64)
+    if M <= 32:
+        return 32
+    if M <= 48:
+        return 48
+    if M <= 64:
+        return 64
+    if M <= 96:
+        return 96
+    return 128
 
 
-# (N, K, M bucket) -> cfg; filled from j_sweep.py results (RTX PRO 6000, SM120, 188 SMs, cold L2).
+# (N, K, M bucket) -> cfg; filled from 200 MB cold-L2 sweeps on RTX PRO 6000 (SM120, 188 SMs).
 # tile cfg:   ("tile", BLOCK_M, BLOCK_N, BLOCK_K, warps, stages)
 # splitk cfg: ("splitk", BLOCK_N, BLOCK_K, SPLITS, warps, stages, M_PAD)
 TUNED = {
-    # lever I (d_head/lever_i sweep, 98304-row slice, 144 MiB L2 flush): target head and FR-Spec hot head
-    (248320, 2560, 32): ("tile", 16, 64, 256, 4, 3),
-    (248320, 2560, 48): ("tile", 16, 64, 256, 4, 3),
-    (248320, 2560, 64): ("tile", 32, 128, 256, 8, 3),
-    (98304, 2560, 32): ("tile", 16, 64, 256, 4, 3),
-    (98304, 2560, 48): ("tile", 16, 64, 256, 4, 3),
-    (98304, 2560, 64): ("tile", 32, 128, 256, 8, 3),
-    (99328, 2560, 32): ("tile", 16, 64, 256, 4, 3),           # 96K + 1024 dynamic FR-Spec hot head
-    (99328, 2560, 48): ("tile", 16, 64, 256, 4, 3),
-    (99328, 2560, 64): ("tile", 32, 128, 256, 8, 3),
-    # lever J (jlin/sweep-<shape>-<32|64>.json, 2026-11-24; 48-row calls use the 64 entry). Same-config
-    # run-to-run spread on the 2560x6144 shape was up to ~25%, so these are "clearly better than ~40 us", not
-    # fine-tuned optima. A ("off",) entry keeps the current CUTLASS W8A8 path for that shape/bucket.
-    (2560, 6144, 32): ("splitk", 32, 256, 2, 4, 3, 32),            # GDN out_proj / attn o_proj   14.3 us
-    (2560, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       # 14.7-20.1 us (tile 19.5-19.9)
-    (16384, 2560, 32): ("tile", 16, 64, 128, 4, 3),           # GDN in_proj_qkvz             29.4 us
-    (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3),
-    (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3),     # 31.9 us (tile 38.8)
-    (13312, 2560, 32): ("tile", 32, 128, 256, 8, 3),           # attention qkv                24.6 us
-    (13312, 2560, 64): ("tile", 64, 128, 128, 8, 3),          # 33.9 us (splitk 33.3)
-    (1280, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),
-    (1280, 2560, 48): ("splitk", 32, 128, 4, 4, 3, 64),            # shared-expert gate_up         6.1 us
-    (1280, 2560, 64): ("tile", 16, 32, 256, 4, 3),            #                               6.3 us
-    (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down            3.4 us
-    (2560, 640, 64): ("tile", 16, 32, 128, 4, 3),             #                               3.8 us
+    # Qwen3.8 Flash-Next (H=2560) target head, FR-Spec hot head & Dynamic FR-Spec (99,328)
+    (248320, 2560, 32): ("tile", 32, 128, 256, 8, 3),         # 444.4 us (1.98x bf16, 1.17x prev)
+    (248320, 2560, 48): ("tile", 64, 128, 128, 8, 3),         # 534.5 us (1.65x bf16, 1.38x prev)
+    (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3),         # 563.2 us (1.58x bf16, 1.16x prev)
+    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),         # 923.7 us
+    (248320, 2560, 128): ("tile", 64, 128, 128, 8, 3),        # 1024.0 us (1.18x prev)
+    (98304, 2560, 32): ("tile", 32, 64, 128, 4, 3),
+    (98304, 2560, 48): ("tile", 64, 128, 128, 8, 3),
+    (98304, 2560, 64): ("tile", 64, 128, 128, 8, 3),
+    (98304, 2560, 96): ("tile", 32, 128, 128, 8, 3),
+    (98304, 2560, 128): ("tile", 64, 128, 128, 8, 3),
+    (99328, 2560, 32): ("tile", 32, 64, 128, 4, 3),           # 184.3 us (1.99x bf16, 1.08x prev)
+    (99328, 2560, 48): ("tile", 64, 128, 128, 8, 3),          # 212.0 us (1.74x bf16, 1.29x prev)
+    (99328, 2560, 64): ("tile", 64, 128, 128, 8, 3),          # 219.2 us (1.82x bf16, 1.14x prev)
+    (99328, 2560, 96): ("tile", 32, 128, 128, 8, 3),          # 350.2 us (1.18x bf16)
+    (99328, 2560, 128): ("tile", 64, 128, 128, 8, 3),         # 397.3 us (1.19x prev)
+    # Qwen3.8 Flash-Next (H=2560) dense backbone & DFlash2 draft (200 MB cold-L2 swept, v0.19.9)
+    (2560, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # GDN out_proj / attn o_proj  20.4 us (1.70x bf16)
+    (2560, 6144, 48): ("splitk", 64, 256, 4, 8, 3, 64),       #                             22.5 us (1.36x bf16)
+    (2560, 6144, 64): ("splitk", 64, 256, 4, 8, 3, 64),       #                             24.6 us (1.25x bf16)
+    (2560, 6144, 96): ("tile", 16, 32, 256, 4, 3),            #                             32.8 us (1.12x bf16)
+    (2560, 6144, 128): ("tile", 32, 64, 256, 4, 3),           #                             34.8 us
+    (16384, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # GDN in_proj_qkvz            34.8 us (1.88x bf16)
+    (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3),           #                             36.9 us (1.78x bf16)
+    (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             36.9 us (1.78x bf16)
+    (16384, 2560, 96): ("tile", 32, 128, 128, 8, 3),          #                             51.2 us (1.40x bf16)
+    (16384, 2560, 128): ("tile", 32, 128, 256, 8, 3),         #                             53.3 us (1.35x bf16)
+    (13312, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # attention qkv               30.7 us (2.07x bf16)
+    (13312, 2560, 48): ("tile", 16, 64, 128, 4, 3),           #                             32.8 us (1.62x bf16)
+    (13312, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             32.8 us (1.69x bf16)
+    (13312, 2560, 96): ("tile", 32, 128, 128, 8, 3),          #                             36.9 us (1.78x bf16, 1.72x prev)
+    (13312, 2560, 128): ("tile", 32, 128, 128, 8, 3),         #                             55.4 us (1.18x bf16)
+    (640, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),        # DF/shared narrow            10.2 us (1.60x prev)
+    (640, 2560, 48): ("splitk", 16, 128, 4, 4, 3, 64),        #                             10.2 us (1.60x prev)
+    (640, 2560, 64): ("splitk", 16, 128, 4, 4, 3, 64),        #                             10.2 us (1.60x prev)
+    (640, 2560, 96): ("tile", 16, 32, 256, 4, 3),             #                             12.3 us (1.50x prev)
+    (640, 2560, 128): ("tile", 16, 32, 256, 4, 3),            #                             12.3 us (1.50x prev)
+    (1280, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),       # shared-expert gate_up        6.1 us
+    (1280, 2560, 48): ("splitk", 32, 128, 4, 4, 3, 64),
+    (1280, 2560, 64): ("tile", 16, 32, 256, 4, 3),            #                              6.3 us
+    (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down           3.4 us
+    (2560, 640, 64): ("tile", 16, 32, 128, 4, 3),             #                              3.8 us
+    # Qwen3.8 DFlash2 5-layer draft backbone (H=2560, I=7680, o_proj=4096, fc=12800)
+    (2560, 4096, 32): ("splitk", 32, 256, 4, 4, 3, 32),       # draft o_proj                16.4 us (1.50x bf16, 1.87x prev)
+    (2560, 4096, 48): ("splitk", 32, 256, 2, 4, 3, 64),       #                             20.5 us (1.50x prev)
+    (2560, 4096, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                             20.5 us (1.50x prev)
+    (2560, 4096, 96): ("tile", 16, 32, 256, 4, 3),            #                             24.6 us (1.33x prev)
+    (2560, 4096, 128): ("tile", 32, 64, 256, 4, 3),           #                             24.6 us (1.33x prev)
+    (2560, 7680, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj             22.5 us (1.91x bf16, 2.18x prev)
+    (2560, 7680, 48): ("splitk", 64, 256, 4, 8, 3, 64),       #                             26.6 us (1.46x bf16, 1.92x prev)
+    (2560, 7680, 64): ("splitk", 64, 256, 4, 8, 3, 64),       #                             26.6 us (1.46x bf16, 1.92x prev)
+    (2560, 7680, 96): ("tile", 16, 32, 256, 4, 3),            #                             38.9 us (1.37x prev)
+    (2560, 7680, 128): ("tile", 32, 64, 256, 4, 3),           #                             43.0 us (1.24x prev)
+    (2560, 12800, 32): ("splitk", 64, 256, 4, 8, 3, 32),      # draft fc                    32.7 us (1.88x bf16, 2.07x prev)
+    (2560, 12800, 48): ("splitk", 64, 256, 4, 8, 3, 64),      #                             36.9 us (1.56x bf16, 1.83x prev)
+    (2560, 12800, 64): ("splitk", 64, 256, 4, 8, 3, 64),      #                             38.9 us (1.47x bf16, 1.74x prev)
+    (2560, 12800, 96): ("tile", 32, 64, 256, 4, 3),           #                             61.4 us (1.17x prev)
+    (2560, 12800, 128): ("tile", 32, 64, 256, 4, 3),          #                             63.5 us (1.16x prev)
+    (15360, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # draft gate_up_proj          32.8 us (1.94x bf16)
+    (15360, 2560, 48): ("tile", 16, 64, 128, 4, 3),           #                             34.8 us (1.76x bf16)
+    (15360, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             34.8 us (2.06x bf16, 1.44x prev)
+    (15360, 2560, 96): ("tile", 32, 128, 128, 8, 3),          #                             36.9 us (1.89x bf16, 1.45x prev)
+    (15360, 2560, 128): ("tile", 32, 128, 256, 8, 3),         #                             53.3 us (1.31x bf16)
     # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096)
     (248320, 2048, 32): ("tile", 16, 64, 256, 4, 3),          # target lm_head
     (248320, 2048, 48): ("tile", 16, 64, 256, 4, 3),
@@ -204,7 +250,7 @@ TUNED = {
     (1024, 2048, 64): ("tile", 16, 32, 256, 4, 3),
     (2048, 512, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down
     (2048, 512, 64): ("tile", 16, 32, 128, 4, 3),
-    # DFlash2 5-layer draft backbone (cold-L2 swept on RTX PRO 6000 SM120, 200 MB L2 flush)
+    # Qwen4-35B DFlash2 5-layer draft backbone (cold-L2 swept on RTX PRO 6000 SM120, 200 MB L2 flush)
     (2048, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj   16.4 us (1.75x vs BF16)
     (2048, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   24.6 us (1.08x vs BF16)
     (2048, 2048, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft o_proj      10.2 us (1.40x vs BF16)
@@ -217,7 +263,14 @@ TUNED = {
 @functools.lru_cache(maxsize=256)
 def plan(M: int, N: int, K: int):
     mb = m_bucket(M)
-    cfg = TUNED.get((N, K, mb)) or (TUNED.get((N, K, 64)) if mb == 48 else None)
+    cfg = TUNED.get((N, K, mb))
+    if cfg is None:
+        if mb == 48:
+            cfg = TUNED.get((N, K, 64))
+        elif mb == 96:
+            cfg = TUNED.get((N, K, 128)) or TUNED.get((N, K, 64))
+        elif mb == 128:
+            cfg = TUNED.get((N, K, 96)) or TUNED.get((N, K, 64))
     if cfg is not None:
         # For M > 64 (e.g. DFlash2 block_size=8 at C12/C16: M=96..128), splitk's
         # static scratch only sizes up to M_PAD=64, so fall back to scratch-free tile.

@@ -1,5 +1,5 @@
 // qfuse Track M1/M2: SM120 Native Block-Scaled FP4 Tensor-Core Low-M MoE.
-// Generalized for arbitrary (H % 128 == 0, I % 64 == 0, 1 <= top_k <= 32, 1 <= E <= 1024, T = 1..64),
+// Generalized for arbitrary (H % 128 == 0, I % 64 == 0, 1 <= top_k <= 32, 1 <= E <= 1024, T = 1..128),
 // including TP > 1 sharded intermediate sizes (e.g., I_shard = 320, 256, 128, 64).
 // Adapted from NVIDIA SGLang PR #53370 (inkling2/moe_lowm_sm120.cuh, Apache-2.0) for standard ModelOpt NVFP4:
 //   - Hardware mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 (100.0% bit-exact to FlashInfer CUTLASS)
@@ -18,7 +18,7 @@ namespace {
 
 constexpr int32_t MAX_TOPK = 32;
 constexpr int32_t MAX_EXPERTS = 1024;
-constexpr int32_t MAX_T = 64;
+constexpr int32_t MAX_T = 128;
 constexpr int32_t MAX_ROWS_HARD = 4095;  // 12-bit row_start_global in tile_desc
 
 __device__ __forceinline__ void pdl_wait() {
