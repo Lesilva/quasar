@@ -117,8 +117,12 @@ def build_switch_docker_cmd(
         "-p", f"{port}:{port}",
         "-v", f"{os.path.abspath(model_dir)}:/models/nvfp4:ro",
         "-v", f"{os.path.abspath(cache_dir)}:/cache",
+        "-e", "XDG_CACHE_HOME=/cache",
+        "-e", "SGLANG_CACHE_DIR=/cache/sglang",
         "-e", "FLASHINFER_WORKSPACE_BASE=/cache/flashinfer",
         "-e", "TRITON_CACHE_DIR=/cache/triton",
+        "-e", "TILELANG_CACHE_DIR=/cache/tilelang",
+        "-e", "TORCH_EXTENSIONS_DIR=/cache/torch_extensions",
         "-e", "SGLANG_DG_CACHE_DIR=/cache/deepgemm",
     ]
     if draft_dir:

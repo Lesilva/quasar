@@ -308,6 +308,21 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         if not cur or cur.strip().lower() == "auto":
             env[k] = v
 
+    # Auto-wire persistent JIT / autotune cache directories under XDG_CACHE_HOME when set
+    # so warm container restarts reuse Triton, FlashInfer autotune, TileLang, and Torch C++ caches.
+    xdg_cache = env.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        cache_defaults = {
+            "SGLANG_CACHE_DIR": os.path.join(xdg_cache, "sglang"),
+            "TRITON_CACHE_DIR": os.path.join(xdg_cache, "triton"),
+            "TILELANG_CACHE_DIR": os.path.join(xdg_cache, "tilelang"),
+            "FLASHINFER_WORKSPACE_BASE": os.path.join(xdg_cache, "flashinfer"),
+            "TORCH_EXTENSIONS_DIR": os.path.join(xdg_cache, "torch_extensions"),
+        }
+        for ck, cv in cache_defaults.items():
+            if not env.get(ck):
+                env[ck] = cv
+
     # Ensure bundled PyTorch cu13 libcudart.so.13 is discoverable on hosts without /usr/local/cuda 13.
     venv_cu13 = glob.glob(os.path.join(sys.prefix, "lib", "python*", "site-packages", "nvidia", "cu13", "lib"))
     if venv_cu13:
@@ -391,7 +406,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         elif (
             ring_req is None
             and hw.is_sm12x
-            and not (hicache_size and hicache_size > 0)
             and "--speculative-draft-attention-backend" not in extra
             and os.environ.get("SGLANG_ENABLE_DFLASH_DRAFT_KV_RING") != "0"
             and _is_sliding_window_dflash_draft(args.draft_model_path)
@@ -479,7 +493,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"ple_offload={ple_offload}, token_embed_offload={ple_offload_token_embedding}, "
         f"hicache_gb={hicache_size or 0}{f', hicache_nvme={hicache_nvme}' if hicache_nvme else ''})"
     )
-    decode_bs = [str(b) for b in (1, 2, 3, 4, 5, 6, 8, 12, 16) if b <= max_running_requests]
+    decode_bs = [str(b) for b in (1, 2, 4, 6, 8, 12, 16) if b <= max_running_requests]
     if str(max_running_requests) not in decode_bs:
         decode_bs.append(str(max_running_requests))
     cmd = [

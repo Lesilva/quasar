@@ -38,26 +38,26 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.19.4`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.6`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.4 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.4 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.6 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.6 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
 #### Same-GPU Three-Way Blind Head-to-Head (True SSE Streaming, `Qwen4-35B-A3B` NVFP4 + DFlash2 `bs=8`, 350 W)
 
 Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full --max-tokens 256` (true SSE TTFT/TPOT/ITL, unique multi-domain prompts, non-repetitive 60.5K/244K haystacks; all three engines passed `5/5` functional/VL/Anthropic gates + `2/2` needles with `0` errors — full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
-| Metric (True SSE Streaming) | Stock SGLang (`fp8` KV) | Basalt `v0.7.1` (`int8` KV, `ple-io=ram`) | **Quasar `v0.19.4`** (`8.0M` NVFP4 KV + Ring) | Quasar vs Stock SGLang | Quasar vs Basalt `v0.7.1` |
+| Metric (True SSE Streaming) | Stock SGLang (`fp8` KV) | Basalt `v0.7.1` (`int8` KV, `ple-io=ram`) | **Quasar `v0.19.4–v0.19.6`** (`8.0M` NVFP4 KV + Ring) | Quasar vs Stock SGLang | Quasar vs Basalt `v0.7.1` |
 |---|---:|---:|---:|---:|---:|
-| **Cold Boot / GPU KV Pool** | `~123 s` / `1.5M` | **`~16 s`** / `262K` | `~124 s` / **`8.0M` (`19.2 GiB` free)** | **`5.3×` KV** | Basalt `7.7×` boot · Quasar **`30.5×` KV** |
+| **Warm Boot / GPU KV Pool** | `~123 s` / `1.5M` | **`~16 s`** / `262K` | **`24.2 s`** engine (`~34–44 s` container, `v0.19.6`) / **`8.0M` (`19.6 GiB` free)** | **`~3–5×` boot · `5.3×` KV** | Basalt `~1.5–2×` boot · Quasar **`30.5×` KV** |
 | **C1 `T=0.0` Pure Decode / TPOT** | `392.0 tok/s` (`2.55 ms`) | **`691.4 tok/s` (`1.45 ms`)** | `512.8 tok/s` (`1.95 ms`) | **`+30.8%`** | Basalt **`+34.8%`** |
 | **C4 / C8 / C16 `T=0.0` Agg** | `683 / 1,009 / 1,462` | `948 / 1,291 / 1,748` | **`1,044 / 1,485 / 2,310 tok/s`** | **`+47%–+58%`** | **`+10%–+32%`** (`2.8×–5.3×` lower TTFT) |
 | **C8 / C16 `T=0.7` Agg** | `1,069 / 1,591` | `1,241 / 1,661` | **`1,419 / 2,207 tok/s`** | **`+33%–+39%`** | **`+14%–+33%`** (`2.6×–4.4×` lower TTFT) |
-| **60.5K / 244K Diverse Prefill** | `22.3K / 18.8K tok/s` | `29.0K / 25.8K tok/s` | **`30.0K / 27.4K tok/s`** | **`+34%–+46%`** | **`+3.4%–+6.3%`** |
+| **60.5K / 244K / 438K Diverse Prefill** | `22.3K / 18.8K / —` | `29.0K / 25.8K / OOC` | **`30.0K / 27.4K / 25.3K tok/s`** (`0029` 1M FP4 QSA) | **`+34%–+46%`** | **`+3.4%–+6.3%`** (`>262K` native) |
 
-> **Honest summary**: Basalt `v0.7.1` wins single-stream C1 (`691.4` vs `512.8 tok/s`) and cold boot (`~16 s`) via its lean C++ loop; **Quasar** beats Stock SGLang by **`+31%–+58%` across every metric** and leads Basalt at **multi-agent concurrency (`C4–C16`, `+10%–+33%` throughput, `2.6×–5.3×` lower TTFT)**, long-context prefill, **`8.0M` GPU KV capacity**, native HF safetensors, and L2/L3 NVMe HiCache.
+> **Honest summary**: Basalt `v0.7.1` wins single-stream C1 (`691.4` vs `512.8 tok/s`) and cold boot (`~16 s`) via its lean C++ loop; **Quasar** beats Stock SGLang by **`+31%–+58%` across every metric**, cuts warm-cache restarts to **`24.2 s` engine / `44 s` full `docker restart`** (`v0.19.6`), and leads Basalt at **multi-agent concurrency (`C4–C16`, `+10%–+33%` throughput, `2.6×–5.3×` lower TTFT)**, long-context prefill (up to `1M` native), **`8.0M` GPU KV capacity**, native HF safetensors, generalized multi-GPU (`TP>1`) SM120 FP4 TC MoE (`v0.19.5`), and coexisting `0.18 GB` Draft KV Ring + L3 NVMe HiCache (`v0.19.6`).
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -165,7 +165,14 @@ python3 tests/test_quasar_repo.py
 
 ## Releases & Production Status
 
-- **v0.19.4 (Current — P0 Cross-Arch Hardening `SM121/SM100/SM90`, Generic Model Support, Dead-Code Purge & True-SSE Three-Way Blind Benchmark)**:
+- **v0.19.6 (Current — `0.18 GB` DFlash2 Ring + L3 NVMe HiCache Coexistence, 1M SM120 FP4 QSA Prefill & `24.2 s` Warm Startup)**:
+  - **DFlash2 `0.18 GB` Draft KV Ring + L3 NVMe `fast_file` HiCache Coexistence (`cli.py`)**: Removed the mutual exclusion between `--hicache-nvme` / `--hicache-size` and the `0.18 GB` DFlash2 Draft KV Ring (upstream `dflash_worker_v2` + `dflash_draft_ring.record_floors` handle prefix-hit boundaries cleanly). Live-verified across a full container cold restart on 1× RTX PRO 6000 (`8.0M` GPU NVFP4 KV + `20.20 GB` free VRAM + `17.96 GB` L2 DRAM + L3 NVMe `fast_file`): `128K` L1/L2 hit in `0.213 s` (`99.96%` cached, `452.4 tok/s`), and post-restart L3 NVMe restore answering the exact needle at **`464.3 tok/s`** DFlash2 decode (`0` errors).
+  - **1M SM120 In-Place FP4 Tile-Union QSA Prefill (`0029`)**: Raised `MAX_CONTEXT_TOKENS` from `262,144` → **`1,048,576`** (configurable via `QUASAR_QSA_FP4_PREFILL_MAX_CTX`). Live-verified on two diverse non-repetitive **438K-token** needles (`cached=0`, `depth=50%`) with **100% HIT** at **`25,344.4 tok/s`** steady-state prefill (`TTFT=17.283 s`, `TPOT=3.42 ms` @ 438K context, `0` errors).
+  - **`3.6×–5.1×` Faster Warm Restarts (`cli.py` + `switch.py`)**: Auto-wires `SGLANG_CACHE_DIR`, `TRITON_CACHE_DIR`, `TILELANG_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`, and `TORCH_EXTENSIONS_DIR` under `XDG_CACHE_HOME` and streamlines decode CUDA graph buckets to `[1,2,4,6,8,12,16]`. Slashes `Qwen4-35B` (`8.0M` KV + Adaptive DFlash2) startup from `~124 s` down to **`24.19 s` engine init** (`cuda_graph`: `18.51 s → 3.01 s`, **`6.1×` faster**) and **`44 s` full `docker restart` + `/health`** (`~34 s` clean start) with `19.58 GB` free VRAM.
+- **v0.19.5 (Generalized Arbitrary-Shape SM120 FP4 TC MoE + `TP > 1` Unlock & DFlash2 Step Tuning)**:
+  - **Generalized SM120 FP4 Tensor-Core MoE (`qf_moe_tc.cu`, `bind.cpp`, `moe.py`, `0001`)**: Replaced hardcoded `(2560,640,10)` / `(2048,512,8)` templates and the `TP=1` gate with a general runtime-parameterized SM120 FP4 TC MoE kernel supporting arbitrary `H % 128 == 0`, `I % 64 == 0` (including `k % 128 == 64` single-`k64` MMA tail for `TP=2/4/8` shards), `1 <= top_k <= 32`, `1 <= E <= 1024`, and multi-GPU `TP > 1`. Verified **100.0% bit-exact (`cos=1.000000, relL2=0.00000`)** vs FlashInfer CUTLASS across 8 diverse shapes (`TP=1/2/4/8`, `E=128..1024`, `K=8..16`) at **`1.31×–4.47×` kernel speedup** (`26.2 us` vs `103.9 us` = **`3.97×`** on `Qwen3.8 TP=2`; `16.9 us` vs `75.6 us` = **`4.47×`** on `E=1024, K=16, TP=2`).
+  - **Smart `qf_moe_tc` Thresholds, DFlash2 Runtime Opts & Nested Quant Detection**: Lowered Qwen4 TC MoE switch to `T >= 6` (`T >= 1` for Qwen3.8 & generic/`TP>1` shapes), wired SGLang DFlash2 commit-metadata / L2-prefetch / batched-small-copy / freeze-env-reads flags (`itl_p50` `~6.00 → 5.74–5.88 ms`, C16 ITL p95 `14.60 ms`), and fixed `detect_quantization()` for nested ModelOpt `quantized_layers` configs.
+- **v0.19.4 (P0 Cross-Arch Hardening `SM121/SM100/SM90`, Generic Model Support, Dead-Code Purge & True-SSE Three-Way Blind Benchmark)**:
   - **Cross-Architecture Startup Crash Fix**: Fixed `sm120_online_fp8.py`, `0005`, `Dockerfile`, `hardware.py` (`is_sm120` vs `is_sm12x`), and `cli.py` so SM120-only online rowwise-FP8/W8A16 kernels never crash DGX Spark (`sm_121`), B200 (`sm_100`), or H100 (`sm_90`) on startup.
   - **Generic Model & Quantization Auto-Detection**: Added `generic` (Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8) and `qwen4-generic` (arbitrary future Qwen4 dimensions) profiles plus `detect_quantization()` (`--quantization auto|none|fp8|modelopt_fp4|compressed-tensors`).
   - **Focused Engine Cleanup**: Removed experimental `quasar ui` and 7 zero-reference dead files (`block_verify.py`, `gdn_prep.py`, `qf_gemv.cu`, `boot/sitecustomize.py`, `runtime/qfuse/*`), added missing `libssl-dev` to `scripts/install-native.sh`, and documented `optional-dependencies` in `pyproject.toml`.

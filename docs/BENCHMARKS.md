@@ -24,7 +24,30 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 | **60.5K Diverse Needle (True TTFT)** | `22,316 tok/s` (`2.713 s`, HIT) | `29,004 tok/s` (`2.085 s`, HIT) | **`29,998 tok/s` (`2.016 s`, HIT)** | **`+34.4%`** | **`+3.4%`** |
 | **244K Diverse Needle (True TTFT)** | `18,760 tok/s` (`12.998 s`, HIT) | `25,771 tok/s` (`9.454 s`, HIT) | **`27,384 tok/s` (`8.913 s`, HIT)** | **`+46.0%`** | **`+6.3%`** |
 
-> **Honest Takeaway**: **Basalt `v0.7.1`** is noticeably faster at **single-user C1 decode (`691.4` vs `512.8 tok/s`)** and **cold startup (`~16 s` vs `~124 s`)** thanks to its lean native C++ loop. **Quasar** decisively leads **Stock SGLang by `+31%` to `+58%` across every metric**, and leads **Basalt `v0.7.1` by `+10%` to `+33%` at multi-agent concurrency (`C4–C16`)** with **`2.6×–5.3×` lower TTFT**, **`+3.4%–+6.3%` faster long-context prefill**, **`8.0M` GPU NVFP4 KV capacity**, native HuggingFace safetensors (zero `.basalt` conversion), and L2/L3 NVMe HiCache.
+> **Honest Takeaway**: **Basalt `v0.7.1`** is noticeably faster at **single-user C1 decode (`691.4` vs `512.8 tok/s`)** and **cold startup (`~16 s` vs `~124 s` cold / `24.2 s` engine · `44 s` container warm in `v0.19.6`)** thanks to its lean native C++ loop. **Quasar** decisively leads **Stock SGLang by `+31%` to `+58%` across every metric**, and leads **Basalt `v0.7.1` by `+10%` to `+33%` at multi-agent concurrency (`C4–C16`)** with **`2.6×–5.3×` lower TTFT**, **`+3.4%–+6.3%` faster long-context prefill** (extended to **`1M` native SM120 FP4 QSA prefill** in `v0.19.6`, `438K` diverse needle **`25,344 tok/s`** HIT), **`8.0M` GPU NVFP4 KV capacity**, native HuggingFace safetensors (zero `.basalt` conversion), and coexisting `0.18 GB` Draft KV Ring + L2/L3 NVMe HiCache.
+
+---
+
+## `v0.19.5` & `v0.19.6` Engine Microbenchmarks & Live Verification (`1× RTX PRO 6000 Blackwell · 350 W`)
+
+### 1. Generalized SM120 FP4 TC MoE (`qf_moe_tc`, `v0.19.5`) vs FlashInfer CUTLASS (`T=16`, Bit-Exact)
+
+| Shape `(H, I_shard, top_k, E, TP)` | `qf_moe_tc` | FlashInfer CUTLASS | Speedup | Accuracy (`cos` / `relL2` / bit-exact) |
+|---|---:|---:|---:|---|
+| `(2048, 512, 8, E=256, TP=1)` (Qwen4-35B) | **`25.4 µs`** | `86.1 µs` | **`3.39×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(2048, 256, 8, E=256, TP=2)` | **`18.9 µs`** | `68.0 µs` | **`3.60×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(2048, 128, 8, E=256, TP=4)` | **`16.4 µs`** | `59.0 µs` | **`3.59×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(2048, 64, 8, E=256, TP=8)` | **`16.3 µs`** | `57.4 µs` | **`3.51×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(2560, 640, 10, E=512, TP=1)` (Qwen3.8) | **`119.6 µs`** | `181.1 µs` | **`1.51×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(2560, 320, 10, E=512, TP=2)` (`k%128=64` tail) | **`26.2 µs`** | `103.9 µs` | **`3.97×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(4096, 1024, 8, E=128, TP=1)` (Generic large) | **`222.4 µs`** | `290.4 µs` | **`1.31×`** | `1.000000` / `0.00000` / **100.0%** |
+| `(1024, 192, 16, E=1024, TP=2)` (`E=1024+K=16+k64`) | **`16.9 µs`** | `75.6 µs` | **`4.47×`** | `1.000000` / `0.00000` / **100.0%** |
+
+### 2. `v0.19.6` Coexisting Ring+NVMe HiCache, 1M FP4 QSA Prefill & Warm Startup (`Qwen4-35B`, `8.0M` KV)
+
+- **DFlash2 `0.18 GB` Ring + L3 NVMe `fast_file` Cold-Restart Verification**: `8.0M` GPU NVFP4 KV (`20.20 GB` free) + `17.96 GB` L2 DRAM + L3 NVMe; Turn-2 `128K` L1/L2 hit in **`0.213 s`** (`99.96%` cached, `452.4 tok/s`), followed by full container cold restart restoring flushed prefix pages from NVMe and answering the exact needle at **`464.3 tok/s`** DFlash2 decode (`0` errors).
+- **1M SM120 FP4 Tile-Union QSA Prefill (`0029`, `MAX_CONTEXT_TOKENS=1048576`)**: Diverse non-repetitive **438,038-token** needle (`cached=0`, `depth=50%`) **HIT** at **`25,344.4 tok/s`** (`TTFT=17.283 s`, `TPOT=3.42 ms` @ 438K, `0` errors).
+- **Persistent Cache Warm Startup (`XDG_CACHE_HOME` → `SGLANG/TRITON/TILELANG/FLASHINFER` + 7 Decode Buckets)**: Engine startup dropped from `~124 s` wall (`~105 s` engine) → **`24.19 s` engine** (`load_weight=10.10 s`, **`cuda_graph=3.01 s`** vs `18.51 s` = **`6.1×` faster!**) / **`44 s` full `docker restart` + `/health`** (`~34 s` clean container start), `19.58 GB` free VRAM.
 
 ---
 

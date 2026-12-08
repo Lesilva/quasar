@@ -436,7 +436,7 @@ def test_v016_ux_tools():
         assert "--hicache-size 20" in out_nvme, out_nvme
         assert "--hicache-storage-backend fast_file" in out_nvme, out_nvme
         assert "/mnt/nvme/quasar-hc" in out_nvme, out_nvme
-        assert "--speculative-draft-attention-backend trtllm_mha" not in out_nvme, out_nvme
+        assert "--speculative-draft-attention-backend trtllm_mha" in out_nvme, out_nvme
     out_sw_nvme = subprocess.check_output(
         [
             sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen4-35b-8m-dflash",
@@ -556,15 +556,49 @@ def test_v016_ux_tools():
                 else:
                     os.environ[k] = v
 
-        # Verify Track 1 DFlash OPT runtime flags in native env
-        env_120_opt = _build_native_runtime_env(detect_hardware("96g"))
-        for req_k in (
-            "SGLANG_OPT_DFLASH_COMMIT_METADATA",
-            "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
-            "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
-            "SGLANG_OPT_FREEZE_ENV_READS",
-        ):
-            assert env_120_opt.get(req_k) == "1", (req_k, env_120_opt.get(req_k))
+        # Verify Track 1 DFlash OPT runtime flags & Track 4B persistent cache auto-wiring
+        old_xdg = os.environ.get("XDG_CACHE_HOME")
+        try:
+            os.environ["XDG_CACHE_HOME"] = "/tmp/quasar-xdg-test"
+            for ck in ("SGLANG_CACHE_DIR", "TRITON_CACHE_DIR", "TILELANG_CACHE_DIR", "FLASHINFER_WORKSPACE_BASE", "TORCH_EXTENSIONS_DIR"):
+                os.environ.pop(ck, None)
+            env_120_opt = _build_native_runtime_env(detect_hardware("96g"))
+            for req_k in (
+                "SGLANG_OPT_DFLASH_COMMIT_METADATA",
+                "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
+                "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+                "SGLANG_OPT_FREEZE_ENV_READS",
+            ):
+                assert env_120_opt.get(req_k) == "1", (req_k, env_120_opt.get(req_k))
+            assert env_120_opt.get("SGLANG_CACHE_DIR") == "/tmp/quasar-xdg-test/sglang"
+            assert env_120_opt.get("TRITON_CACHE_DIR") == "/tmp/quasar-xdg-test/triton"
+            assert env_120_opt.get("TILELANG_CACHE_DIR") == "/tmp/quasar-xdg-test/tilelang"
+            assert env_120_opt.get("FLASHINFER_WORKSPACE_BASE") == "/tmp/quasar-xdg-test/flashinfer"
+            assert env_120_opt.get("TORCH_EXTENSIONS_DIR") == "/tmp/quasar-xdg-test/torch_extensions"
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = old_xdg
+
+        # Verify Track 3: 0.18 GB DFlash2 Draft KV Ring coexists with --hicache-nvme
+        with tempfile.TemporaryDirectory() as td_t3:
+            draft_dir = os.path.join(td_t3, "draft")
+            os.makedirs(draft_dir)
+            with open(os.path.join(draft_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump({"num_hidden_layers": 5, "layer_types": ["sliding_attention"] * 5, "sliding_window": 2048}, fh)
+            out_ring_hc = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "serve",
+                    "--profile", "qwen4-35b-8m", "--gpu-tier", "96g",
+                    "--model-path", "/models/nvfp4",
+                    "--spec-algo", "dflash", "--draft-model-path", draft_dir,
+                    "--hicache-nvme", "/mnt/nvme/hicache", "--dry-run",
+                ],
+                env=env, text=True,
+            )
+            assert "--speculative-draft-attention-backend trtllm_mha" in out_ring_hc, out_ring_hc
+            assert "--hicache-storage-backend fast_file" in out_ring_hc, out_ring_hc
 
         # Diverse non-repetitive haystack + true SSE streaming bench test
         hay = build_diverse_haystack(4000, "QSR-NIAH-4K-9999", depth=0.5, seed=42)

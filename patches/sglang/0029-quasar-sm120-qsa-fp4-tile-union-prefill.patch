@@ -1725,7 +1725,7 @@ new file mode 100644
 index 00000000..1c2a5141
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,296 @@
 +"""SM120 (RTX 5090 / Blackwell GeForce & Workstation) in-place FP4-pool QSA sparse prefill.
 +
 +Operates directly on SGLang's compressed ``fp4_e4m3_block16`` KV cache pool without
@@ -1745,6 +1745,7 @@ index 00000000..1c2a5141
 +from __future__ import annotations
 +
 +import logging
++import os
 +from typing import TYPE_CHECKING, List, Optional
 +
 +import torch
@@ -1764,7 +1765,7 @@ index 00000000..1c2a5141
 +BLK = 4
 +LOG2E = 1.4426950408889634
 +WIDE_BLOCKS = 1 << 30
-+MAX_CONTEXT_TOKENS = 262144
++MAX_CONTEXT_TOKENS = int(os.environ.get("QUASAR_QSA_FP4_PREFILL_MAX_CTX", "1048576"))
 +MAX_UCAP = 4096  # covers up to 16,384 unique union keys per 8-row tile; wider tiles rescue via row kernel
 +MAX_SPLIT = 32
 +DIRECT_MAX_ROWS = 64
