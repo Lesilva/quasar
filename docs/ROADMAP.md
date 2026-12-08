@@ -132,21 +132,27 @@ Starting with `v0.16.0`, Quasar advances along two parallel tracks:
 - **4. Full `C16` Default `qwen38-dflash` Preset (`switch.py`, `hardware.py`)**: Upgraded `quasar switch qwen38-dflash` to `1.70M NVFP4 KV + mamba=64 + max_running=16 + dflash_block_size=8` (`3.08 GiB` free VRAM, `0` errors).
 - **Verified Live Gains on `Qwen3.8 Flash-Next` (`85B-A10B`, 1× RTX PRO 6000, 350 W, `1.70M` KV, `C16`, `5/5` PASS, `0` errors)**: **`C1 struct_json 671.6 tok/s` (`1.49 ms` TPOT)**, **`C1` bench `+16.4%` (`271.7 tok/s`)**, **`C4 T=0.0 +14.5%` (`546.4 tok/s`)**, **`C4 T=0.7 +15.9%` (`542.2 tok/s`)**, **`C8 T=0.7 +8.2%` (`766.9 tok/s`)**, **`C16 T=0.0 1,177.4 tok/s` (`ITL95 31.53 ms`, `TTFT 273.8 ms`)**, **`128K` / `438K` HIT (`2.64–2.66 ms` TPOT = `376–379 tok/s`!)**.
 
-### `v0.19.10` — `Qwen3.8 Flash-Next` → `Qwen4 Flash-Next` Deep Kernel Wave *(Next Active)*
-- **1. Native 1-Pass `kGRP=12` / Arbitrary-GQA `0029` SM120 FP4 Tile-Union QSA Prefill**: Native single-read CUDA specialization for `HQ=24` (`Qwen3.8`) and arbitrary `Qwen4 Flash-Next` head counts (replacing the pruned 2-pass prototype).
-- **2. Async Host-RAM PLE & Token-Embedding DMA Prefetch + FP8/MXFP8 Host PLE (`2×` Less PCIe Traffic)**: Overlap pinned host-RAM PLE lookup/H2D transfer on an auxiliary CUDA stream with previous-layer MoE/GDN compute, and support FP8/MXFP8 host PLE (`2×` smaller PCIe Gen5 transfers) — cutting 85B+ step latency on 1× 96 GB / 84 GB PRO 6000D and ensuring even 100B–120B+ `Qwen4 Flash-Next` runs smoothly on single-workstation VRAM.
-- **3. Concurrency-Aware Adaptive Verify Ladder (`2,4,6,8` / `3,4,6,8`) for 85B+ DFlash2**: Allow 48-layer Flash-Next models to automatically narrow verify width to `K=2..4` under heavy `C12–C16` `T=0.7` concurrency while preserving `K=8` (`535–672 tok/s`) at `C1–C4`.
-- **4. Larger-M `qf_moe_tc` (`kMaxRows=16/32`) for Skewed Routing at `T=65..128`**: Attack hot-expert weight re-reads so `qf_moe_tc` beats CUTLASS even under skewed Zipfian routing at `C16`.
+### `v0.19.10` / Pre-`v0.20.0` — Empirical SM120 Roofline Audit & Honest Pruning *(Completed Audit)*
+Hardware profiling of `Qwen3.8 Flash-Next` (`85B-A10B`, 48L) on 1× RTX PRO 6000 (350 W, 1.8 TB/s GDDR7, 128 MB L2) confirmed `v0.19.9` is already at **~80–85% of sustained GDDR7 bandwidth** (`11.16 ms` C1 step = `5.76 ms` 48L MoE + `~3.0 ms` 206 online-FP8 dense + DFlash2 + `~2.4 ms` GDN/QSA/`0.53 ms` async Host-PLE):
+- **Kept**: Final 2 untuned `H=2560` `wide_gemm.py` shapes (`(10240, 2560)` **`1.35×`** @ `M=128`, `(2560, 2560)` **`1.22×–1.43×`** @ `M=32..128`).
+- **Honestly Pruned (200 MB Cold-L2 & Live A/B Verified)**:
+  - `qf_moe_tc` adaptive `kMaxRows=16` dual-N-tile (`0.96×–0.99×` vs existing `kMaxRows=8` even under `Zipf-1.25`, as 128 MB L2 already absorbs hot-expert re-reads).
+  - `qf_moe_tc` higher occupancy (`6–8` blocks/SM: `0.70×–0.88×` due to SM120 register spilling; existing `(128,4)+u2` & `(256,2)+u3` is register-exact Pareto optimal).
+  - `0029` `HQ=24` 2-pass wrapper (`0.50×–0.63×` vs TileLang FP8 QSA; all 12 QSA layers are only `8.7%` of a 2048-token `Qwen3.8` prefill chunk).
+  - Host-RAM PLE rewrite (already `0.53 ms` total across 48L on dedicated `_prefetch_stream` via zero-copy pinned FP8 UVA).
+  - `SGLANG_DFLASH_ADAPTIVE_VERIFY_MAX_TOKENS=64` (default roofline `4,6,8` already drops `bs=16` to `K=4`).
+- **Next Major Lever**: Wait cleanly for **`v0.20.0`** (`FlashInfer 0.7.7` stable + upstream SGLang `main` rebase) where SM120 Mamba2 SSD (`#9574`), `nosync MegaMoE` (`#10367`), and `int8 Mamba HiCache` (`#55896`, `+1.5–2 GB` VRAM on 85B+) unlock the next architectural step-function!
 
-### `v0.20.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & Day-0 `Qwen4 Flash-Next` Launch Pack *(Planned)*
+### `v0.20.0` — Upstream SGLang `main` Rebase, Stable `FlashInfer 0.7.7` & Day-0 `Qwen4 Flash-Next` Launch Pack *(Waiting on Upstream Triggers)*
+- **Start Triggers**: (1) **`FlashInfer 0.7.7` stable** release (currently `v0.7.7rc2` pre-release as of `2026-12-08`), and (2) upstream `sgl-project/sglang` merging key open PRs (`#55182`, `#55896`, `#55971`, or Day-0 `Qwen4 Flash-Next` support).
 - **Upstream Rebase & Patch Stack Slimming**: Rebase onto upstream `sgl-project/sglang@main` once `#55182`/`#55374`/`#55481`/`#55489`/`#55533`/`#55960` land (slimming the 31-patch stack back to Quasar's minimal SM12x core), unlocking `#55896` (`--hicache-mamba-dtype int8` `2–4×` smaller Mamba state = `+1–2 GB` extra VRAM on 85B+ Flash-Next!), `#55971` (layer-wise Mamba restore barrier), `#55561` (unified L3 NVMe draft KV), `#55476` (fused TP DFlash2 candidate merge for multi-GPU `TP=2/4` Flash-Next), and `#49044`/`#52794`/`#56371` (SM120 FA4 fence & verify fixes).
 - **Stable `FlashInfer 0.7.7` (CUTLASS `4.9.0`)**: Integrate SM120 `nosync MegaMoE` W4A4/W4A8 (`#10367`), SM120 Mamba2 SSD chunk-scan prefill (`#9574`), DeCo-Attention (`#10437`), Sage FP8 blk64 sparse attention (`#10104`), and SwapAB cold-L2 CUDA-graph autotuning (`#10304`).
 - **Day-0 `Qwen4 Flash-Next` Readiness**: Combine zero-hardcode `qwen4-generic` detection, arbitrary-shape `qf_moe_tc` (`TP=1..8`), generalized `0029` QSA FP4 prefill, `0024` MXFP8 PLE, and `quasar tune-gemm` so `Qwen4 Flash-Next` launches at peak SM12x performance on Day 0 (both 1× 96 GB w/ host PLE and `2×/4×` multi-GPU `--tp 2/4`).
 
-### `v0.21` – `v0.25` — Multi-GPU SM12x Scale-Out, Full Model Matrix & Self-Hosted GPU CI *(Planned)*
-- **Multi-GPU Blackwell SM12x (`2×/4×/8× PRO 6000 / PRO 5000 / RTX 5090`)**: Pair Quasar's generalized `TP>1` `qf_moe_tc` with FlashInfer `0.7.7` SM120 `nosync MegaMoE` (EP/GIN/Ring) and `#55476` fused TP DFlash2 candidate merge to serve 200B–600B+ NVFP4/MXFP4 MoEs over PCIe Gen5 workstations.
-- **Expanded SM12x Model Ecosystem**: First-class tuned SM12x profiles for next-gen flagship Qwen4 MoEs, **Gemma 4**, **DeepSeek-V4.1-Flash** (DSA/MLA), **GLM-5.3-Flash**, and **Inkling-2-Mini**.
-- **Self-Hosted Blackwell GPU CI**: Automated `quasar bench --compare` + KL-divergence regression gates on RTX PRO 6000 / PRO 5000 / RTX 5090 hardware runners.
+### `v0.21` – `v0.25` — Expanded Single-Workstation Model Matrix, Self-Hosted GPU CI & Multi-GPU *(Planned / Multi-GPU Deferred)*
+- **Expanded SM12x Model Ecosystem**: First-class tuned SM12x profiles (powered by `quasar tune-gemm` + zero-hardcode `qwen4-generic`/`generic` detection) for next-gen flagship **Qwen4 Flash-Next**, **Gemma 4**, **DeepSeek-V4.1-Flash** (DSA/MLA), **GLM-5.3-Flash**, and **Inkling-2-Mini**.
+- **Self-Hosted Blackwell GPU CI**: Automated `quasar bench --compare` + KL-divergence regression gates on single-GPU RTX PRO 6000 / PRO 5000 / RTX 5090 hardware runners.
+- **Multi-GPU Blackwell SM12x Scale-Out (`2×/4×/8×`) *(Deferred — Hardware / Community-Driven)***: Quasar already ships the generalized `TP > 1` `qf_moe_tc` foundation (`v0.19.5`, verified bit-exact on `TP=2/4/8` shapes) and `--tp N` auto-sizing (`hardware.py`). Further multi-GPU EP/GIN/Ring & fused TP DFlash2 work (`#55476`) is intentionally deferred until 2× SM12x hardware is available for real hardware verification or via community multi-GPU PR collaboration.
 
 ### `v0.30.0` — Next-Gen Multi-Agent Blackwell Inference Platform *(Vision)*
 - **Speculative Decoding 3.0**: Concurrency-aware adaptive speculative router (DFlash2/DMTP + dynamic context-union FR-Spec at low concurrency ↔ tight adaptive verify / NEXTN / DSpark at high concurrency).
