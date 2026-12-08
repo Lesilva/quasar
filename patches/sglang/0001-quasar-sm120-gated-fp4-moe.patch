@@ -2,7 +2,7 @@ diff --git a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py b/pyt
 index 8e11b2a..6e51389 100644
 --- a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
 +++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
-@@ -339,6 +339,32 @@ def _run_flashinfer_cutlass(
+@@ -339,6 +339,33 @@ def _run_flashinfer_cutlass(
          )
          if result is not None:
              return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
@@ -10,7 +10,7 @@ index 8e11b2a..6e51389 100644
 +        quant_info.quant_type == "fp4"
 +        and runner_config.is_gated
 +        and runner_config.activation == "silu"
-+        and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
++        and runner_config.moe_ep_size == 1
 +        and x_sf is None
 +        and not enable_alltoall
 +        and is_sm120()
@@ -25,6 +25,7 @@ index 8e11b2a..6e51389 100644
 +                topk_weights=topk_weights,
 +                output_dtype=output_dtype,
 +                output=output,
++                moe_tp_size=runner_config.moe_tp_size,
 +            )
 +            if q_result is not None:
 +                return _maybe_apply_routed_scaling_factor(

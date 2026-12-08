@@ -2,10 +2,11 @@
 
 First-class direct hook called from SGLang's `flashinfer_cutlass.py` right beside
 upstream `sm120_nvfp4_moe` (which handles non-gated ReLU^2 models only):
-  - T = 1..8   -> nvfp4_moe_decode    (qf_moe<8>: single-kernel W4A4 decode, fastest C1/C2)
-  - T = 9..64  -> nvfp4_moe_tc_decode (qf_moe_tc: SM120 mxf4nvf4.block_scale Tensor Core,
-                                       100.0% bit-exact to FlashInfer CUTLASS, fastest C3..C16)
-  - T > 64     -> returns None (falls through to FlashInfer CUTLASS for prefill)
+  - qf_moe<8>  (nvfp4_moe_decode):    single-kernel DP4A W4A4 decode, fastest at T=1..5 for (2048, 512, 8)
+  - qf_moe_tc  (nvfp4_moe_tc_decode): generalized SM120 mxf4nvf4.block_scale Tensor Core
+                                      (H % 128 == 0, I % 64 == 0, 1 <= top_k <= 32, 1 <= E <= 1024,
+                                       including TP > 1 sharded intermediate sizes, 100.0% bit-exact to CUTLASS)
+  - T > 64     -> returns None (falls through to FlashInfer CUTLASS / B12x for prefill)
 """
 from __future__ import annotations
 
@@ -21,7 +22,8 @@ logger = logging.getLogger(__name__)
 
 _EXT = None
 _EXT_TRIED = False
-_PREALLOC_DONE = False
+_PREALLOC_DP4A_DONE = False
+_PREALLOC_TC_CAP: tuple[int, int, int, int, int] | None = None
 _SM12X_CACHE: dict[int, bool] = {}
 
 
@@ -71,6 +73,36 @@ def _load_ext():
     return _EXT
 
 
+def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, int, int]:
+    """Resolve (dp4a_max_t, tc_min_t, tc_max_t).
+
+    Live RTX PRO 6000 (SM120) microbenchmarks show:
+      - Qwen4-35B TP=1 (2048, 512, 8): DP4A wins at T=1..5; TC wins at T>=6 (90%+ GDDR7 BW).
+      - Qwen3.8-85B (2560, 640, 10) & all other/TP>1 shapes: TC wins at every T=1..64.
+    Explicit env vars QUASAR_MOE_MAX_T / QUASAR_MOE_TC_MIN_T / QUASAR_MOE_TC_MAX_T always override.
+    """
+    dp4a_shape = (tp_size == 1) and ((H, I, topk) in ((2048, 512, 8), (2560, 640, 10)))
+    default_max_t = 5 if (tp_size == 1 and (H, I, topk) == (2048, 512, 8)) else 0
+    default_tc_min_t = (default_max_t + 1) if default_max_t > 0 else 1
+
+    env_max_t = os.environ.get("QUASAR_MOE_MAX_T", os.environ.get("QFUSE_MOE_MAX_T"))
+    env_tc_min = os.environ.get("QUASAR_MOE_TC_MIN_T", os.environ.get("QFUSE_MOE_TC_MIN_T"))
+    env_tc_max = os.environ.get("QUASAR_MOE_TC_MAX_T", os.environ.get("QFUSE_MOE_TC_MAX_T"))
+
+    max_t = int(env_max_t) if env_max_t is not None and env_max_t.lower() != "auto" else default_max_t
+    if not dp4a_shape:
+        max_t = 0
+        tc_min_t = 1
+    else:
+        tc_min_t = (
+            int(env_tc_min)
+            if env_tc_min is not None and env_tc_min.lower() != "auto"
+            else (max_t + 1 if max_t > 0 else default_tc_min_t)
+        )
+    tc_max_t = int(env_tc_max) if env_tc_max is not None and env_tc_max.lower() != "auto" else 64
+    return max_t, tc_min_t, tc_max_t
+
+
 def try_quasar_gated_fp4_moe(
     *,
     x: torch.Tensor,
@@ -79,16 +111,16 @@ def try_quasar_gated_fp4_moe(
     topk_weights: torch.Tensor,
     output_dtype: torch.dtype,
     output: Optional[torch.Tensor] = None,
+    moe_tp_size: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
-    global _PREALLOC_DONE
+    global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP
     if (
         not enabled()
         or output is not None
         or torch.compiler.is_compiling()
         or not x.is_cuda
         or not _is_sm12x(x.device)
-        or getattr(quant_info, "moe_tp_size", 1) != 1
         or getattr(quant_info, "moe_ep_size", 1) != 1
     ):
         return None
@@ -99,18 +131,33 @@ def try_quasar_gated_fp4_moe(
         or topk_ids.dim() != 2
         or quant_info.w13_weight.dtype != torch.uint8
         or quant_info.w2_weight.dtype != torch.uint8
-        or not (1 <= quant_info.w13_weight.shape[0] <= 512)
-        or (int(x.shape[1]), int(quant_info.w2_weight.shape[2]) * 2, int(topk_ids.shape[-1]))
-        not in ((2560, 640, 10), (2048, 512, 8))
         or quant_info.quant_scales is None
         or len(quant_info.quant_scales) != 6
     ):
         return None
 
+    E = int(quant_info.w13_weight.shape[0])
+    H = int(x.shape[1])
+    I = int(quant_info.w2_weight.shape[2]) * 2
+    topk = int(topk_ids.shape[-1])
+    if (
+        not (1 <= E <= 1024)
+        or H < 128
+        or (H % 128) != 0
+        or I < 64
+        or (I % 64) != 0
+        or not (1 <= topk <= 32)
+        or int(quant_info.w13_weight.shape[1]) != 2 * I
+        or int(quant_info.w13_weight.shape[2]) != H // 2
+        or int(quant_info.w2_weight.shape[1]) != H
+    ):
+        return None
+
     T = int(x.shape[0])
-    max_t = int(os.environ.get("QUASAR_MOE_MAX_T", os.environ.get("QFUSE_MOE_MAX_T", "8")))
-    tc_min_t = int(os.environ.get("QUASAR_MOE_TC_MIN_T", os.environ.get("QFUSE_MOE_TC_MIN_T", "9")))
-    tc_max_t = int(os.environ.get("QUASAR_MOE_TC_MAX_T", os.environ.get("QFUSE_MOE_TC_MAX_T", "64")))
+    tp_size = int(moe_tp_size if moe_tp_size is not None else getattr(quant_info, "moe_tp_size", 1))
+    max_t, tc_min_t, tc_max_t = _resolve_thresholds(H, I, topk, tp_size)
+    # 12-bit row_start_global in tile_desc caps T * topk <= 4095.
+    tc_max_t = min(tc_max_t, 64, 4095 // topk)
     eff_max = max(max_t, tc_max_t)
     if T <= 0 or T > eff_max:
         return None
@@ -119,12 +166,36 @@ def try_quasar_gated_fp4_moe(
     if ext is None:
         return None
 
-    if not _PREALLOC_DONE:
+    dev_idx = x.device.index if x.device.index is not None else 0
+    use_dp4a = (1 <= T <= max_t) and (E <= 512)
+    use_tc = (not use_dp4a) and (tc_min_t <= T <= tc_max_t)
+    if not use_dp4a and not use_tc:
+        return None
+
+    if use_dp4a and not _PREALLOC_DP4A_DONE:
         if not torch.cuda.is_current_stream_capturing():
-            ext.nvfp4_moe_prealloc(x, max_t)
-            ext.nvfp4_moe_tc_prealloc(x)
-            _PREALLOC_DONE = True
+            ext.nvfp4_moe_prealloc(x, max(max_t, 8))
+            _PREALLOC_DP4A_DONE = True
         else:
+            return None
+
+    need_tc_prealloc = (
+        _PREALLOC_TC_CAP is None
+        or _PREALLOC_TC_CAP[0] != dev_idx
+        or _PREALLOC_TC_CAP[1] < H
+        or _PREALLOC_TC_CAP[2] < I
+        or _PREALLOC_TC_CAP[3] < topk
+        or _PREALLOC_TC_CAP[4] < E
+    )
+    if need_tc_prealloc:
+        if not torch.cuda.is_current_stream_capturing():
+            req_h = max(H, _PREALLOC_TC_CAP[1]) if (_PREALLOC_TC_CAP and _PREALLOC_TC_CAP[0] == dev_idx) else H
+            req_i = max(I, _PREALLOC_TC_CAP[2]) if (_PREALLOC_TC_CAP and _PREALLOC_TC_CAP[0] == dev_idx) else I
+            req_k = max(topk, _PREALLOC_TC_CAP[3]) if (_PREALLOC_TC_CAP and _PREALLOC_TC_CAP[0] == dev_idx) else topk
+            req_e = max(E, _PREALLOC_TC_CAP[4]) if (_PREALLOC_TC_CAP and _PREALLOC_TC_CAP[0] == dev_idx) else E
+            ext.nvfp4_moe_tc_prealloc(x, req_h, req_i, req_k, req_e)
+            _PREALLOC_TC_CAP = (dev_idx, req_h, req_i, req_k, req_e)
+        elif use_tc:
             return None
 
     qs = quant_info.quant_scales
@@ -132,13 +203,13 @@ def try_quasar_gated_fp4_moe(
     ids_i32 = topk_ids.to(torch.int32).contiguous()
     w_f32 = topk_weights.to(torch.float32).contiguous()
 
-    if T <= max_t:
+    if use_dp4a:
         return ext.nvfp4_moe_decode(
             x_c, ids_i32, w_f32,
             quant_info.w13_weight, qs[1], qs[2], qs[0],
             quant_info.w2_weight, qs[4], qs[5], qs[3],
         )
-    if tc_min_t <= T <= tc_max_t:
+    if use_tc:
         return ext.nvfp4_moe_tc_decode(
             x_c, ids_i32, w_f32,
             quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],

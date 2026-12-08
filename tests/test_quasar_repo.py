@@ -492,25 +492,39 @@ def test_v016_ux_tools():
                 else:
                     os.environ[k] = v
 
-        # Generic model (Llama BF16), FP8 model, and future Qwen4-120B auto-detection
+        # Generic model (Llama BF16), FP8 model, nested ModelOpt NVFP4, and future Qwen4-120B auto-detection
         with tempfile.TemporaryDirectory() as td_m:
             llama_dir = os.path.join(td_m, "llama3")
             fp8_dir = os.path.join(td_m, "qwen3-fp8")
             q4_big_dir = os.path.join(td_m, "qwen4-120b")
-            os.makedirs(llama_dir)
-            os.makedirs(fp8_dir)
-            os.makedirs(q4_big_dir)
+            q4_nested_fp4_dir = os.path.join(td_m, "qwen4-35b-nvfp4")
+            for d in (llama_dir, fp8_dir, q4_big_dir, q4_nested_fp4_dir):
+                os.makedirs(d)
             with open(os.path.join(llama_dir, "config.json"), "w", encoding="utf-8") as fh:
                 _json.dump({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "hidden_size": 8192}, fh)
             with open(os.path.join(fp8_dir, "config.json"), "w", encoding="utf-8") as fh:
                 _json.dump({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"], "quantization_config": {"quant_method": "fp8"}}, fh)
             with open(os.path.join(q4_big_dir, "config.json"), "w", encoding="utf-8") as fh:
                 _json.dump({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForCausalGeneration"], "hidden_size": 4096, "num_experts": 128}, fh)
+            with open(os.path.join(q4_nested_fp4_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump(
+                    {
+                        "model_type": "qwen4_moe",
+                        "architectures": ["Qwen4MoeForCausalGeneration"],
+                        "text_config": {"hidden_size": 2048, "num_experts": 256},
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "quantized_layers": {"mlp.experts": {"quant_algo": "NVFP4"}},
+                        },
+                    },
+                    fh,
+                )
             assert detect_profile(llama_dir) == "generic"
             assert detect_quantization(llama_dir, "generic") is None
             assert detect_profile(fp8_dir) == "generic"
             assert detect_quantization(fp8_dir, "generic") == "fp8"
             assert detect_profile(q4_big_dir) == "qwen4-generic"
+            assert detect_quantization(q4_nested_fp4_dir, "qwen4-35b-1m") == "modelopt_fp4"
             out_llama = subprocess.check_output(
                 [sys.executable, "-m", "quasar.runtime.cli", "serve", "--model-path", llama_dir, "--dry-run"],
                 env=env, text=True,
@@ -519,6 +533,38 @@ def test_v016_ux_tools():
             assert "--quantization modelopt_fp4" not in out_llama, out_llama
             assert "--mamba-radix-cache-strategy" not in out_llama, out_llama
             assert "--speculative-algorithm NEXTN" not in out_llama, out_llama
+
+        # Generalized qf_moe_tc thresholds & TP>1 unlock (no torch import required for pure threshold logic)
+        old_moe_env = {k: os.environ.get(k) for k in ("QUASAR_MOE_MAX_T", "QUASAR_MOE_TC_MIN_T", "QUASAR_MOE_TC_MAX_T")}
+        try:
+            for k in old_moe_env:
+                os.environ.pop(k, None)
+            try:
+                from quasar.runtime.moe import _resolve_thresholds
+            except ImportError:
+                _resolve_thresholds = None
+            if _resolve_thresholds is not None:
+                assert _resolve_thresholds(2048, 512, 8, 1) == (5, 6, 64)
+                assert _resolve_thresholds(2560, 640, 10, 1) == (0, 1, 64)
+                assert _resolve_thresholds(2048, 256, 8, 2) == (0, 1, 64)
+                assert _resolve_thresholds(2560, 320, 10, 2) == (0, 1, 64)
+                assert _resolve_thresholds(4096, 1024, 8, 1) == (0, 1, 64)
+        finally:
+            for k, v in old_moe_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # Verify Track 1 DFlash OPT runtime flags in native env
+        env_120_opt = _build_native_runtime_env(detect_hardware("96g"))
+        for req_k in (
+            "SGLANG_OPT_DFLASH_COMMIT_METADATA",
+            "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
+            "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+            "SGLANG_OPT_FREEZE_ENV_READS",
+        ):
+            assert env_120_opt.get(req_k) == "1", (req_k, env_120_opt.get(req_k))
 
         # Diverse non-repetitive haystack + true SSE streaming bench test
         hay = build_diverse_haystack(4000, "QSR-NIAH-4K-9999", depth=0.5, seed=42)

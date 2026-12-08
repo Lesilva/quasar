@@ -165,12 +165,18 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
         if isinstance(qcfg, dict):
             qm = str(qcfg.get("quant_method") or "").lower()
             algo = str(qcfg.get("quant_algo") or "").upper()
-            if qm == "modelopt" and "FP4" in algo:
-                return "modelopt_fp4"
+            qcfg_blob = json.dumps(qcfg).upper()
+            if qm == "modelopt":
+                if "FP4" in algo or "NVFP4" in qcfg_blob or '"NUM_BITS": 4' in qcfg_blob:
+                    return "modelopt_fp4"
+                hf_q = os.path.join(model_path, "hf_quant_config.json")
+                if os.path.isfile(hf_q):
+                    with open(hf_q, encoding="utf-8") as fh:
+                        if "FP4" in fh.read().upper():
+                            return "modelopt_fp4"
+                return "modelopt_fp8"
             if qm in ("modelopt_fp4", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
                 return qm
-            if qm == "modelopt":
-                return "modelopt_fp8"
         # Checkpoint exists with no quantization_config -> check hf_quant_config.json before assuming BF16.
         hf_q = os.path.join(model_path, "hf_quant_config.json")
         if os.path.isfile(hf_q):
@@ -259,8 +265,8 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
     jit_ok = "1" if (is_sm120 and _has_nvcc_ge_128()) else "0"
     defaults = {
         "QUASAR_MOE": "1" if is_sm12x else "0",
-        "QUASAR_MOE_MAX_T": "8",
-        "QUASAR_MOE_TC_MIN_T": "9",
+        "QUASAR_MOE_MAX_T": "auto",
+        "QUASAR_MOE_TC_MIN_T": "auto",
         "QUASAR_MOE_TC_MAX_T": "64",
         "QUASAR_PREFILL_HC_FP8": "1" if is_sm120 else "0",
         "QUASAR_REASONING_EOS_GUARD": "1",
@@ -288,6 +294,10 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_GDN_VERIFY_CONV_CUDA": jit_ok,
         "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
         "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
+        "SGLANG_OPT_DFLASH_COMMIT_METADATA": "1",
+        "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH": "1",
+        "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY": "1",
+        "SGLANG_OPT_FREEZE_ENV_READS": "1",
         "SGLANG_HICACHE_JIT_PREWARM": "1",
         "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if is_sm12x else "0",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
