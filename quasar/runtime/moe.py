@@ -2,8 +2,8 @@
 
 First-class direct hook called from SGLang's `flashinfer_cutlass.py` right beside
 upstream `sm120_nvfp4_moe` (which handles non-gated ReLU^2 models only):
-  - qf_moe<8>  (nvfp4_moe_decode):    single-kernel DP4A W4A4 decode, fastest at T=1..12 for (2048, 512, 8)
-  - qf_moe_tc  (nvfp4_moe_tc_decode): generalized SM120 mxf4nvf4.block_scale Tensor Core
+  - qf_moe<8>  (nvfp4_moe_decode):    single-kernel DP4A W4A4 decode, fastest at T=1..8 for (2048, 512, 8)
+  - qf_moe_tc  (nvfp4_moe_tc_decode): generalized SM120 mxf4nvf4.block_scale Tensor Core (fused G1+SwiGLU+Quant2!)
                                       (H % 128 == 0, I % 64 == 0, 1 <= top_k <= 32, 1 <= E <= 1024,
                                        including TP > 1 sharded intermediate sizes, 100.0% bit-exact to CUTLASS)
   - T > 64     -> returns None (falls through to FlashInfer CUTLASS / B12x for prefill)
@@ -77,13 +77,13 @@ def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, i
     """Resolve (dp4a_max_t, tc_min_t, tc_max_t).
 
     Live RTX PRO 6000 (SM120) cold-L2 microbenchmarks (200 MB L2 flush) show:
-      - Qwen4-35B TP=1 (2048, 512, 8): DP4A wins at T=1..12 (-0.408 ms across 40L at T=8!);
-        TC wins at T>=13 (90%+ GDDR7 BW).
-      - Qwen3.8-85B (2560, 640, 10) & all other/TP>1 shapes: TC wins at every T=1..64.
+      - Qwen4-35B TP=1 (2048, 512, 8): DP4A wins at T=1..8; fused G1+SwiGLU+Quant2 TC
+        wins from T>=9 (-0.25 to -0.61 ms across 40L at T=12..64!).
+      - Qwen3.8-85B (2560, 640, 10) & all other/TP>1 shapes: fused TC wins at every T=1..64.
     Explicit env vars QUASAR_MOE_MAX_T / QUASAR_MOE_TC_MIN_T / QUASAR_MOE_TC_MAX_T always override.
     """
     dp4a_shape = (tp_size == 1) and ((H, I, topk) in ((2048, 512, 8), (2560, 640, 10)))
-    default_max_t = 12 if (tp_size == 1 and (H, I, topk) == (2048, 512, 8)) else 0
+    default_max_t = 8 if (tp_size == 1 and (H, I, topk) == (2048, 512, 8)) else 0
     default_tc_min_t = (default_max_t + 1) if default_max_t > 0 else 1
 
     env_max_t = os.environ.get("QUASAR_MOE_MAX_T", os.environ.get("QFUSE_MOE_MAX_T"))

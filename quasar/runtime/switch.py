@@ -57,6 +57,13 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "adaptive_verify_widths": "4,6,8",
         "mem_fraction_static": None,
     },
+    "qwen4-35b-12m-dflash": {
+        "profile": "qwen4-35b-12m",
+        "served_name": "qwen4-35b-a3b",
+        "spec_algo": "dflash",
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": None,
+    },
     "qwen4-35b-dmtp": {
         "profile": "qwen4-35b-1m",
         "served_name": "qwen4-35b-a3b",

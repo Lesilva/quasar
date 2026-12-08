@@ -38,26 +38,26 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.19.7`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.8`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.7 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.7 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.8 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.8 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
 #### Same-GPU Four-Way Optimal-Config Head-to-Head (`2026-12-08`, True SSE Streaming, `Qwen4-35B-A3B` NVFP4, 350 W)
 
 Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full --max-tokens 256 --needle-tokens 435000` + deterministic 3-prompt C1 (`prose`/`coding`/`json`) across each engine's latest `2026-12-08` build at its optimal 96 GB 1M-context config (`max_running=16`; full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
-| Metric (True SSE Streaming) | Upstream SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`int8` / `nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.7`** (`8.0M` NVFP4 KV + Ring + `0030` Draft FP8) | Quasar vs Upstream SGLang | Quasar vs Basalt `main` |
+| Metric (True SSE Streaming) | Upstream SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`int8` / `nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.8`** (`8.0M` NVFP4 KV + Dyn FR-Spec + Fused TC MoE) | Quasar vs Upstream SGLang | Quasar vs Basalt `main` |
 |---|---:|---:|---:|---:|---|
-| **Warm Boot / GPU KV Pool** | `140 s` / `2.34M` (`4/5` gates) | **`13–15 s`** / `7.89M`–**`13.22M`** (RAM PLE) | `24.2 s` engine (`36 s` container) / `8.0M` (GPU PLE, `19.8 GB` free) | **`3.9×` boot · `3.4×` KV** | Basalt `2.4–2.8×` boot & elastic KV via RAM PLE |
-| **Det. C1 Avg / Bench C1** | `262.4` / `234.4` | **`821.4`** (`int8`) / `526.9` | `596–616` / **`631.7 tok/s`** (`5.86 ms` ITL95) | **`2.3×–2.7×`** | Basalt `int8` **`+33%`** C1 avg |
-| **C4 / C8 / C16 `T=0.0` Agg** | `582 / 1,105 / 1,422` | `958 / 1,303 / 1,737` (`int8`) | **`1,086 / 1,503 / 2,394 tok/s`** | **`+36%–+86%`** | **`+13%–+38%`** (`2.2×–4.0×` lower TTFT) |
-| **C4 / C8 / C16 `T=0.7` Agg** | `659 / 1,074 / 1,433` | `889 / 1,276 / 1,706` (`int8`) | **`893 / 1,455 / 2,189 tok/s`** | **`+35%–+53%`** | **`+14%–+28%`** C8–C16 (`3.2×–4.3×` lower TTFT) |
-| **128K / 438K Diverse Prefill** | `7.9K / 17.6K tok/s` | `29.5K / 24.5K` (`int8`) · **`31.7K / 26.4K`** (`nvfp4`) | `29.0K / 25.2K` (`29.5K / 25.7K` FP8-PV) | **`+43%–+46%`** @ 438K | Basalt `nvfp4` `+4.7%–+9.2%` · Quasar beats `int8` @ 438K |
+| **Warm Boot / GPU KV Pool** | `140 s` / `2.34M` (`4/5` gates) | **`13–15 s`** / `7.89M`–**`13.22M`** (RAM PLE) | `24.2 s` engine (`36 s` container) / `8.0M` (`20.2 GB` free; `12M` profile) | **`3.9×` boot · `3.4×` KV** | Basalt `2.4–2.8×` boot & elastic KV via RAM PLE |
+| **Det. C1 Avg / `struct_json`** | `262.4` / `315` | **`821.4`** (`int8`) · `693.5` (`nvfp4`) | **`661–693`** / **`1,025.0 tok/s`** (`0.98 ms` TPOT!) | **`2.6×–3.3×`** | **Tied w/ Basalt `nvfp4`**; Basalt `int8` `+18%` avg |
+| **C4 / C8 / C16 `T=0.0` Agg** | `582 / 1,105 / 1,422` | `958 / 1,303 / 1,737` (`int8`) | **`1,004 / 1,507 / 2,443 tok/s`** | **`+36%–+72%`** | **`+5%–+41%`** (`2.1×–4.7×` lower TTFT) |
+| **C4 / C8 / C16 `T=0.7` Agg** | `659 / 1,074 / 1,433` | `889 / 1,276 / 1,706` (`int8`) | **`931 / 1,526 / 2,265 tok/s`** | **`+41%–+58%`** | **`+5%–+35%`** (`2.5×–4.6×` lower TTFT) |
+| **128K / 438K Diverse Prefill** | `7.9K / 17.6K tok/s` | `29.5K / 24.5K` (`int8`) · **`31.7K / 26.4K`** (`nvfp4`) | `28.9K / 25.2K` (`1.69 ms` TPOT @ 438K!) | **`+43%–+46%`** @ 438K | Basalt `nvfp4` `+4.8%–+9.5%` · Quasar beats `int8` @ 438K |
 
-> **Honest summary**: **Basalt `main` (`b22da87`)** wins single-stream C1 (`821` vs `600 tok/s`), cold boot (`13–15 s`), elastic KV ceiling via RAM-offloaded PLE (`13.2M` `nvfp4`), and `--kv nvfp4` 128K/438K prefill. **Quasar `v0.19.7`** crushes **Upstream SGLang `main`** (`2.3×` C1, `+53%–+68%` C16, `3.4×` KV, `3.9×` boot, zero SM120 crashes) and decisively leads **Basalt `main`** at **multi-agent concurrency (`C4–C16`: `+13%–+38%` throughput, `2.2×–4.3×` lower TTFT, lower C16 TPOT)**, native HF safetensors, multi-GPU `TP > 1` (`qf_moe_tc`), and coexisting `0.18 GB` Draft KV Ring + L2/L3 NVMe persistence.
+> **Honest summary**: **Basalt `main` (`b22da87`)** wins single-stream C1 `--kv int8` (`821` vs `661–693 tok/s`), cold boot (`13–15 s`), elastic KV ceiling via RAM-offloaded PLE (`13.2M` `nvfp4`), and `--kv nvfp4` 128K/438K prefill. **Quasar `v0.19.8`** ties Basalt `--kv nvfp4` at C1 (`1,025.0 tok/s` JSON!), crushes **Upstream SGLang `main`** (`2.6×` C1, `+58%–+72%` C16, `3.4×` KV, `3.9×` boot, zero SM120 crashes), and decisively leads **Basalt `main`** at **multi-agent concurrency (`C2–C16`: `+9%–+42%` throughput, `2.1×–4.7×` lower TTFT, lower C16 TPOT)**, native HF safetensors, multi-GPU `TP > 1` (`qf_moe_tc`), and coexisting `0.18 GB` Draft KV Ring + L2/L3 NVMe persistence.
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 

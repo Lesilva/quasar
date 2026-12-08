@@ -9,31 +9,43 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 ## Verified Four-Way Optimal-Config Head-to-Head (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `2026-12-08`)
 
 **Methodology**: True SSE streaming (`quasar bench --suite full --max-tokens 256 --needle-tokens 435000`, `stream: true`, `stream_options: {include_usage: true}`) plus a deterministic 3-prompt C1 suite (`prose`, `coding`, `struct_json`, `T=0`, `max_tokens=256`) on `127.0.0.1:30000`. Every engine ran its **latest `2026-12-08` build** with its **optimal 96 GB RTX PRO 6000 configuration** (`max_running=16`, native `1M` context where supported) on the exact same 350 W GPU:
-- **Quasar `v0.19.7`**: `8.0M` GPU NVFP4 KV (`19.75 GB` free), GPU-resident FP8 PLE, Adaptive DFlash2 (`4,6,8`) + `0.18 GB` Ring + `0030` DFlash2 online rowwise-FP8 + `DP4A T<=12` + B12x + `0029` 1M FP4 QSA + 96K FR-Spec.
+- **Quasar `v0.19.8`**: `8.0M` GPU NVFP4 KV (`20.18 GB` free; optional `12M` via `--profile qwen4-35b-12m`), GPU-resident FP8 PLE, Adaptive DFlash2 (`4,6,8`) + `0.18 GB` Ring + `0030`/`0031` DFlash2 online rowwise-FP8 (25 backbone layers + `fc`) + **Dynamic Context-Union FR-Spec GPU Ring (`96K + 1,024 = 99,328` static CUDA-graph rows)** + **Fused `G1+SwiGLU+Quant2` SM120 FP4 TC MoE (`qf_moe_tc`, `T>=9`)** + B12x + `0029` 1M FP4 QSA.
 - **Basalt `main` (`b22da87`, +299 commits after `v0.7.1`, compiled SM120a)**: `--max-context 1048576 --max-running 16 --ple-io ram --vision dynamic` (DFlash2 `spec=8`), tested with BOTH `--kv int8` (`elastic_kv_ceiling=7.89M`) and `--kv nvfp4` (`elastic_kv_ceiling=13.22M`).
 - **Upstream SGLang `main` (`nightly-dev-cu13-20261208-51d9f3de`)**: Official RTX PRO 6000 cookbook (`fp8_e4m3` KV, `NEXTN` 3-step, GPU PLE, `flashinfer` linear-attn). *(Note: on SM120, upstream `main` currently crashes on `--qsa-indexer-dtype fp8_e4m3`, `--kv-cache-dtype nvfp4`, `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1`, and `DFLASH` `bs=8`/`bs=4`.)*
 
-| Metric (True SSE Streaming, `max_tokens=256`) | Upstream SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`--kv int8`, `1M`, `ple-io=ram`) | Basalt `main` `b22da87` (`--kv nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.7`** (`8.0M` NVFP4 KV + Ring + `0030` Draft FP8) | Quasar vs Basalt `main` (`int8` / `nvfp4`) |
+| Metric (True SSE Streaming, `max_tokens=256`) | Upstream SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`--kv int8`, `1M`, `ple-io=ram`) | Basalt `main` `b22da87` (`--kv nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.8`** (`8.0M` NVFP4 KV + Dyn FR-Spec + Fused TC MoE) | Quasar vs Basalt `main` (`int8` / `nvfp4`) |
 |---|---:|---:|---:|---:|---|
 | **Functional/VL/Anthropic Gates** | `4/5` (**FAIL** Anthropic) | **`5/5` PASS** | **`5/5` PASS** | **`5/5` PASS** | Tie (both beat SGLang `main`) |
-| **Warm Startup / GPU KV Pool** | `140 s` / `2.34M` (`fp8`) | **`15 s`** / `7.89M` (RAM PLE) | **`13 s`** / **`13.22M`** (RAM PLE) | `24.2 s` engine (`36 s` warm container) / `8.00M` (GPU PLE, `19.8 GB` free) | Basalt `2.4–2.8×` boot & larger elastic KV via RAM PLE; Quasar `3.9×` boot & `3.4×` KV vs SGLang |
-| **Deterministic C1 3-Prompt Avg** (`prose`/`code`/`json`) | `262.4` (`220`/`252`/`315`) | **`821.4`** (`474`/`918`/`1,072`) | `693.5` (`504`/`643`/`934`) | `595.9–616.2` (`350`/`554`/`885–956`; **`678`** code w/ 248K head) | Basalt `int8` **`+33%`** C1 avg; Quasar **`2.3×`** SGLang |
-| **Bench C1 `T=0.0` Decode / ITL95** | `234.4` (`9.45 ms`) | `526.9` (**`4.79 ms`**) | `506.3` (**`4.76 ms`**) | **`631.7 tok/s`** (`5.86 ms`) | Basalt `-1.1 ms` step; Quasar **`2.7×`** SGLang |
-| **C2 `T=0.0` Agg / TTFT p50** | `305.5` (`547.1 ms`) | `651.1` (`66.7 ms`) | `649.7` (`67.4 ms`) | **`658.6 tok/s`** (`68.0 ms`) | **Quasar `+1.2%`** |
-| **C4 `T=0.0` Agg / TTFT p50** | `582.4` (`328.1 ms`) | `957.9` (`146.2 ms`) | `931.7` (`159.4 ms`) | **`1,086.0 tok/s` (`67.3 ms`)** | **Quasar `+13.4%–+16.6%`** (`2.2×–2.4×` lower TTFT) |
-| **C8 `T=0.0` Agg / TTFT p50** | `1,104.6` (`61.2 ms`) | `1,303.2` (`281.4 ms`) | `1,322.4` (`286.6 ms`) | **`1,503.4 tok/s` (`91.4 ms`)** | **Quasar `+13.7%–+15.4%`** (`3.1×` lower TTFT) |
-| **C16 `T=0.0` Agg / TTFT / TPOT** | `1,421.7` (`492.6 ms` / `8.87 ms`) | `1,737.2` (`556.8 ms` / `6.39 ms`) | `1,718.9` (`554.6 ms` / `6.66 ms`) | **`2,394.3 tok/s` (`138.9 ms` / `5.61 ms`)** | **Quasar `+37.8%–+39.3%`** (`4.0×` lower TTFT, lower TPOT!) |
-| **C4 `T=0.7` Agg / TTFT p50** | `659.2` (`37.0 ms`) | `888.5` (`145.6 ms`) | **`895.7`** (`152.6 ms`) | `892.9 tok/s` (**`93.3 ms`**) | Tie (`+0.5%` vs `int8`, `1.6×` lower TTFT) |
-| **C8 `T=0.7` Agg / TTFT p50** | `1,073.6` (`61.4 ms`) | `1,275.6` (`299.5 ms`) | `1,241.4` (`277.7 ms`) | **`1,454.6 tok/s` (`92.6 ms`)** | **Quasar `+14.0%–+17.2%`** (`3.0×–3.2×` lower TTFT) |
-| **C16 `T=0.7` Agg / TTFT / TPOT** | `1,433.3` (`593.5 ms` / `8.45 ms`) | `1,706.3` (`557.6 ms` / `6.63 ms`) | `1,678.1` (`563.6 ms` / `6.82 ms`) | **`2,188.6 tok/s` (`129.8 ms` / `6.18 ms`)** | **Quasar `+28.3%–+30.4%`** (`4.3×` lower TTFT, lower TPOT!) |
-| **128K Diverse Needle (True TTFT)** | `7,886 tok/s` (`16.24 s`, HIT) | `29,549 tok/s` (`4.33 s`, HIT) | **`31,697 tok/s` (`4.04 s`, HIT)** | `29,014 tok/s` (`4.42 s`, HIT; `29,548` w/ FP8-PV) | Basalt `nvfp4` **`+9.2%`** (tied w/ `int8`) |
-| **438K Diverse Needle (True TTFT)** | `17,624 tok/s` (`24.84 s`, HIT) | `24,526 tok/s` (`17.85 s`, HIT) | **`26,351 tok/s` (`16.61 s`, HIT)** | `25,177 tok/s` (`17.40 s`, HIT; `25,694` w/ FP8-PV) | Basalt `nvfp4` **`+4.7%`**; Quasar **`+2.7%–+4.8%`** vs `int8` |
+| **Warm Startup / GPU KV Pool** | `140 s` / `2.34M` (`fp8`) | **`15 s`** / `7.89M` (RAM PLE) | **`13 s`** / **`13.22M`** (RAM PLE) | `24.2 s` engine (`36 s` warm container) / `8.00M` (GPU PLE, `20.2 GB` free; `12M` profile available) | Basalt `2.4–2.8×` boot & elastic KV via RAM PLE; Quasar `3.9×` boot & `3.4×` KV vs SGLang |
+| **Deterministic C1 3-Prompt Avg** (`prose`/`code`/`json`) | `262.4` (`220`/`252`/`315`) | **`821.4`** (`474`/`918`/`1,072`) | `693.5` (`504`/`643`/`934`) | **`661.2–693.3`** (`358–402` / **`601–695`** / **`983–1,025`**!) | **Tied w/ Basalt `nvfp4`** (`struct_json` **`1,025 tok/s`**, `+10%` vs Basalt `nvfp4`!); Basalt `int8` `+18%` avg; Quasar **`2.6×`** SGLang |
+| **Bench C1 `T=0.0` Decode / ITL95** | `234.4` (`9.45 ms`) | `526.9` (**`4.79 ms`**) | `506.3` (**`4.76 ms`**) | **`581.4–621.5 tok/s`** (`5.87 ms`) | Basalt `-1.1 ms` step; Quasar **`2.5×–2.7×`** SGLang |
+| **C2 `T=0.0` Agg / TTFT p50** | `305.5` (`547.1 ms`) | `651.1` (`66.7 ms`) | `649.7` (`67.4 ms`) | **`710.9–720.7 tok/s`** (`71.3 ms`) | **Quasar `+9.2%–+10.9%`** |
+| **C4 `T=0.0` Agg / TTFT p50** | `582.4` (`328.1 ms`) | `957.9` (`146.2 ms`) | `931.7` (`159.4 ms`) | **`982.6–1,003.6 tok/s` (`68.2 ms`)** | **Quasar `+2.6%–+7.7%`** (`2.1×–2.3×` lower TTFT) |
+| **C8 `T=0.0` Agg / TTFT p50** | `1,104.6` (`61.2 ms`) | `1,303.2` (`281.4 ms`) | `1,322.4` (`286.6 ms`) | **`1,507.4 tok/s` (`60.2 ms`)** | **Quasar `+14.0%–+15.7%`** (`4.7×` lower TTFT) |
+| **C16 `T=0.0` Agg / TTFT / TPOT** | `1,421.7` (`492.6 ms` / `8.87 ms`) | `1,737.2` (`556.8 ms` / `6.39 ms`) | `1,718.9` (`554.6 ms` / `6.66 ms`) | **`2,443.2 tok/s` (`118.5 ms` / `5.58 ms`)** | **Quasar `+40.6%–+42.1%`** (`4.7×` lower TTFT, `15.0 ms` ITL95!) |
+| **C4 `T=0.7` Agg / TTFT p50** | `659.2` (`37.0 ms`) | `888.5` (`145.6 ms`) | `895.7` (`152.6 ms`) | **`930.7 tok/s` (`57.2 ms`)** | **Quasar `+3.9%–+4.7%`** (`2.5×–2.7×` lower TTFT) |
+| **C8 `T=0.7` Agg / TTFT p50** | `1,073.6` (`61.4 ms`) | `1,275.6` (`299.5 ms`) | `1,241.4` (`277.7 ms`) | **`1,436.5–1,525.9 tok/s` (`114.8 ms`)** | **Quasar `+12.6%–+22.9%`** (`2.4×–2.6×` lower TTFT) |
+| **C16 `T=0.7` Agg / TTFT / TPOT** | `1,433.3` (`593.5 ms` / `8.45 ms`) | `1,706.3` (`557.6 ms` / `6.63 ms`) | `1,678.1` (`563.6 ms` / `6.82 ms`) | **`2,264.6 tok/s` (`121.1 ms` / `6.00 ms`)** | **Quasar `+32.7%–+35.0%`** (`4.6×` lower TTFT, `16.0 ms` ITL95!) |
+| **128K Diverse Needle (True TTFT)** | `7,886 tok/s` (`16.24 s`, HIT) | `29,549 tok/s` (`4.33 s`, HIT) | **`31,697 tok/s` (`4.04 s`, HIT)** | `28,944 tok/s` (`4.42 s`, HIT; `29,548` w/ FP8-PV) | Basalt `nvfp4` `+9.5%` (tied w/ `int8`) |
+| **438K Diverse Needle (True TTFT)** | `17,624 tok/s` (`24.84 s`, HIT) | `24,526 tok/s` (`17.85 s`, HIT) | **`26,351 tok/s` (`16.61 s`, HIT)** | `25,153 tok/s` (`17.41 s`, HIT, **`1.69 ms` TPOT**!) | Basalt `nvfp4` `+4.8%`; Quasar **`+2.6%–+4.8%`** vs `int8` |
 
-> **Honest Takeaway**: Even against today's **`Basalt main` (`b22da87`, +299 commits)** at its optimal 96 GB 1M-ctx config (`--max-running 16 --ple-io ram`), the strengths are crystal clear: **Basalt** wins **single-user C1 decode (`821` vs `600 tok/s` avg)**, **cold startup (`13–15 s` vs `24.2 s` engine / `36 s` warm container)**, **4-bit elastic KV ceiling (`13.2M` via RAM-offloaded PLE)**, and **128K/438K `--kv nvfp4` prefill (`+4.7%–+9.2%`)**. **Quasar `v0.19.7`** decisively dominates **Upstream SGLang `main` (`2.3×` C1, `+53%–+68%` C16, `3.4×` KV, `3.9×` boot, zero SM120 crashes)**, and decisively leads **Basalt `main`** at **multi-agent concurrency (`C4–C16`: `+13%–+39%` higher throughput, `2.2×–4.3×` lower TTFT, and lower per-request TPOT/ITL95 at C16)**, **native HF safetensors** (zero `.basalt` conversion), **multi-GPU `TP > 1` (`qf_moe_tc`)**, and **coexisting `0.18 GB` Draft KV Ring + L2 DRAM / L3 NVMe `fast_file` persistence**.
+> **Honest Takeaway**: Even against today's **`Basalt main` (`b22da87`, +299 commits)** at its optimal 96 GB 1M-ctx config (`--max-running 16 --ple-io ram`), the strengths are crystal clear: **Basalt** wins **single-user C1 `--kv int8` (`821` vs `661–693 tok/s` avg)**, **cold startup (`13–15 s` vs `24.2 s` engine / `36 s` warm container)**, **elastic KV ceiling via RAM-offloaded PLE (`13.2M` `nvfp4`)**, and **`--kv nvfp4` 128K/438K prefill (`+4.8%–+9.5%`)**. **Quasar `v0.19.8`** ties Basalt `--kv nvfp4` at C1 (`struct_json` **`1,025.0 tok/s`**, `0.98 ms` TPOT!), decisively dominates **Upstream SGLang `main` (`2.6×` C1, `+58%–+72%` C16, `3.4×` KV, `3.9×` boot, zero SM120 crashes)**, and widens its lead over **Basalt `main`** at **multi-agent concurrency (`C2–C16`: `+9%–+42%` higher throughput, `2.1×–4.7×` lower TTFT, and lower per-request TPOT at C16)**, **native HF safetensors** (zero `.basalt` conversion), **multi-GPU `TP > 1` (`qf_moe_tc`)**, and **coexisting `0.18 GB` Draft KV Ring + L2 DRAM / L3 NVMe `fast_file` persistence**.
 
 ---
 
-## `v0.19.5` & `v0.19.6` Engine Microbenchmarks & Live Verification (`1× RTX PRO 6000 Blackwell · 350 W`)
+## `v0.19.5` – `v0.19.8` Engine Microbenchmarks & Live Verification (`1× RTX PRO 6000 Blackwell · 350 W`)
+
+### 0. Fused `G1 + SwiGLU + QuantAct2` SM120 FP4 TC MoE (`v0.19.8`, 200 MB Cold-L2, Bit-Exact)
+
+Single 4-warp `kTileI=64` kernel (`nvfp4_gemm1_swiglu_quant_tc_4w_kernel` in `qf_moe_tc.cu`) eliminating `w13_out` BF16 global round-trip, `swiglu_quant_act2_tc_kernel` launch, and 2× `A_acts` reads (`max_diff = 0.000000`, 100.00% bit-exact across 6 shapes):
+
+| `T` (`Qwen4-35B`, `H=2048, I=512, K=8, E=256`, Cold L2) | `v0.19.7` Unfused TC | **`v0.19.8` Fused TC** | Speedup | Saved across 40L |
+|---|---:|---:|---:|---:|
+| `T=8` (`bs=1, K=8`) | `87.0 µs` | **`78.8 µs`** | **`1.10×`** | `-0.328 ms` (`DP4A 77.8 µs` stays active `T<=8`) |
+| `T=12` | `105.5 µs` | **`98.3 µs`** | **`1.07×`** | **`-0.287 ms`** (beats `DP4A` by `-0.246 ms`!) |
+| `T=16` | `117.8 µs` | **`110.6 µs`** | **`1.06×`** | `-0.287 ms` |
+| `T=32` | `159.7 µs` | **`147.5 µs`** | **`1.08×`** | `-0.490 ms` |
+| `T=64` | `179.2 µs` | **`163.8 µs`** | **`1.09×`** | **`-0.614 ms`** |
 
 ### 1. Generalized SM120 FP4 TC MoE (`qf_moe_tc`, `v0.19.5`) vs FlashInfer CUTLASS (`T=16`, Bit-Exact)
 

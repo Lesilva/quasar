@@ -620,6 +620,62 @@ def test_v016_ux_tools():
             assert "--speculative-draft-attention-backend trtllm_mha" in out_ring_hc, out_ring_hc
             assert "--hicache-storage-backend fast_file" in out_ring_hc, out_ring_hc
 
+        # 12. v0.19.8: 12M KV profile + Dynamic Context-Union FR-Spec GPU Ring unit test
+        out_12m = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b-12m", "--gpu-tier", "96g",
+                "--model-path", "/models/nvfp4", "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert "--max-total-tokens 12000000" in out_12m and "--kv-cache-dtype nvfp4" in out_12m, out_12m
+        out_sw_12m = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen4-35b-12m-dflash",
+                "--model-dir", "/models/q4", "--draft-dir", "/models/dflash2", "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert "--profile qwen4-35b-12m" in out_sw_12m and "--adaptive-verify-widths 4,6,8" in out_sw_12m, out_sw_12m
+
+        try:
+            import torch
+            from quasar.runtime.frspec_ring import DynamicFRSpecRing
+
+            full_w = (torch.arange(256 * 8, dtype=torch.float32).reshape(256, 8) % 100).to(torch.float8_e4m3fn)
+            full_w._sm120_rowwise_scale = torch.arange(256, dtype=torch.float32) * 0.5
+            base = torch.arange(64, dtype=torch.long)
+            ring = DynamicFRSpecRing(base_ids=base, full_weight=full_w, vocab_size=256, dyn_slots=8)
+            assert ring.total_rows == 72 and ring.dyn_slots == 8
+            # All 72 initial rows must be strictly distinct and rows match full_w + scale
+            init_ids = ring.hot_token_ids.tolist()
+            assert len(set(init_ids)) == 72, "Duplicate IDs in DynamicFRSpecRing init!"
+            assert torch.equal(ring.hot_head_weight.view(torch.uint8), full_w.view(torch.uint8)[ring.hot_token_ids])
+            assert torch.equal(ring.hot_head_weight._sm120_rowwise_scale, full_w._sm120_rowwise_scale[ring.hot_token_ids])
+
+            class _Req:
+                def __init__(self, inp, out):
+                    self.origin_input_ids = inp
+                    self.output_ids = out
+
+            # Extend: base tokens (0..63) and already-loaded filler tokens (64..71) are skipped; unseen 100..103 scattered
+            n_upd = ring.update_from_reqs([_Req([1, 2, 100, 101, 100, 102, 103, 9999], [])], full_weight=full_w, is_extend=True)
+            assert n_upd == 4 and ring.total_updates == 4, (n_upd, ring.total_updates)
+            assert set([100, 101, 102, 103]).issubset(set(ring.hot_token_ids.tolist()))
+            assert len(set(ring.hot_token_ids.tolist())) == 72
+            assert torch.equal(ring.hot_head_weight.view(torch.uint8), full_w.view(torch.uint8)[ring.hot_token_ids])
+            assert torch.equal(ring.hot_head_weight._sm120_rowwise_scale, full_w._sm120_rowwise_scale[ring.hot_token_ids])
+
+            # Decode FIFO wraparound across 10 unseen tokens (> dyn_slots=8)
+            n_dec = ring.update_from_reqs([_Req([], list(range(200, 210)))], full_weight=full_w, is_extend=False)
+            assert n_dec == 8, n_dec  # decode scans tail [-8:]
+            assert len(set(ring.hot_token_ids.tolist())) == 72
+            assert torch.equal(ring.hot_head_weight.view(torch.uint8), full_w.view(torch.uint8)[ring.hot_token_ids])
+            assert torch.equal(ring.hot_head_weight._sm120_rowwise_scale, full_w._sm120_rowwise_scale[ring.hot_token_ids])
+        except ImportError:
+            pass
+
         # Diverse non-repetitive haystack + true SSE streaming bench test
         hay = build_diverse_haystack(4000, "QSR-NIAH-4K-9999", depth=0.5, seed=42)
         paras = [p.strip() for p in hay.split("\n\n") if p.strip()]

@@ -316,15 +316,16 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             warnings=tuple(warnings),
         )
 
-    if profile in ("qwen4-35b-1m", "qwen4-35b-8m"):
+    if profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m"):
+        is_12m = profile == "qwen4-35b-12m"
         is_8m = profile == "qwen4-35b-8m"
         if eff_vram >= 90.0:
             # RTX PRO 6000 96G (1x), GB10 128G UMA, or multi-GPU >= 96G total.
             return ProfilePlan(
                 profile=profile,
                 context_length=1048576,
-                max_total_tokens=8000000 if is_8m else 4000000,
-                mem_fraction_static=(0.88 if hw.is_uma else (0.95 if is_8m else 0.93)),
+                max_total_tokens=12000000 if is_12m else (8000000 if is_8m else 4000000),
+                mem_fraction_static=(0.88 if hw.is_uma else (0.96 if is_12m else (0.95 if is_8m else 0.93))),
                 max_mamba_cache_size=64,
                 max_running_requests=16,
                 ple_offload=False,
@@ -332,7 +333,11 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="4M–8M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)",
+                estimated_kv_note=(
+                    "12M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)"
+                    if is_12m
+                    else "4M–8M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)"
+                ),
                 warnings=tuple(warnings),
             )
         if eff_vram >= 78.0:
@@ -340,16 +345,16 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             return ProfilePlan(
                 profile=profile,
                 context_length=1048576,
-                max_total_tokens=6000000 if is_8m else 4000000,
-                mem_fraction_static=0.95 if is_8m else 0.93,
+                max_total_tokens=8000000 if is_12m else (6000000 if is_8m else 4000000),
+                mem_fraction_static=0.95 if (is_8m or is_12m) else 0.93,
                 max_mamba_cache_size=64,
                 max_running_requests=16,
-                ple_offload=False,
+                ple_offload=is_12m,
                 ple_offload_token_embedding=False,
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="~4M–6M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)",
+                estimated_kv_note="~4M–8M NVFP4 KV (+ 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
             )
         if eff_vram >= 62.0:

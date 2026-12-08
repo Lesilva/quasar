@@ -164,6 +164,9 @@ TUNED = {
     (98304, 2560, 32): ("tile", 16, 64, 256, 4, 3),
     (98304, 2560, 48): ("tile", 16, 64, 256, 4, 3),
     (98304, 2560, 64): ("tile", 32, 128, 256, 8, 3),
+    (99328, 2560, 32): ("tile", 16, 64, 256, 4, 3),           # 96K + 1024 dynamic FR-Spec hot head
+    (99328, 2560, 48): ("tile", 16, 64, 256, 4, 3),
+    (99328, 2560, 64): ("tile", 32, 128, 256, 8, 3),
     # lever J (jlin/sweep-<shape>-<32|64>.json, 2026-11-24; 48-row calls use the 64 entry). Same-config
     # run-to-run spread on the 2560x6144 shape was up to ~25%, so these are "clearly better than ~40 us", not
     # fine-tuned optima. A ("off",) entry keeps the current CUTLASS W8A8 path for that shape/bucket.
@@ -186,6 +189,9 @@ TUNED = {
     (98304, 2048, 32): ("tile", 16, 64, 256, 4, 3),           # FR-Spec hot head
     (98304, 2048, 48): ("tile", 16, 64, 256, 4, 3),
     (98304, 2048, 64): ("tile", 32, 128, 256, 8, 3),
+    (99328, 2048, 32): ("tile", 16, 64, 256, 4, 3),           # 96K + 1024 dynamic FR-Spec hot head
+    (99328, 2048, 48): ("tile", 16, 64, 256, 4, 3),
+    (99328, 2048, 64): ("tile", 32, 128, 256, 8, 3),
     (2048, 4096, 32): ("splitk", 32, 256, 2, 4, 3, 32),       # GDN out_proj / attn o_proj
     (2048, 4096, 64): ("splitk", 32, 256, 2, 4, 3, 64),
     (12288, 2048, 32): ("tile", 16, 64, 128, 4, 3),           # GDN in_proj_qkvz

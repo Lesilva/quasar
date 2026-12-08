@@ -36,6 +36,8 @@ _PROFILE_ALIASES = {
     "qwen4-35b-1m": "qwen4-35b-1m",
     "qwen4-8m": "qwen4-35b-8m",
     "qwen4-35b-8m": "qwen4-35b-8m",
+    "qwen4-12m": "qwen4-35b-12m",
+    "qwen4-35b-12m": "qwen4-35b-12m",
 }
 
 _RUN_CATALOG: dict[str, dict[str, object]] = {
@@ -190,7 +192,7 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
         return None
     except (OSError, ValueError):
         # Missing config.json (e.g. offline --dry-run): preserve NVFP4 default only for named Qwen NVFP4 profiles.
-        if profile in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m"):
+        if profile in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m"):
             return "modelopt_fp4"
         return None
 
@@ -374,7 +376,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     kv_cache_dtype = args.kv_cache_dtype
     if kv_cache_dtype is None:
         kv_cache_dtype = "auto" if is_generic else "nvfp4"
-    trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-generic"))
+    trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m", "qwen4-generic"))
     spec_algo = args.spec_algo
     if spec_algo is None:
         spec_algo = "none" if is_generic else "nextn"

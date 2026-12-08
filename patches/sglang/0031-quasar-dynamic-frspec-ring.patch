@@ -1,0 +1,126 @@
+# Quasar 0031: Dynamic Context-Union FR-Spec GPU Ring (96K + 1,024 active context rows)
+#              + SM120 Online Rowwise-FP8 for DFlashDraftModel.fc (42 MB -> 21 MB)
+# - Eliminates static 96K FR-Spec draft chain breaks on unseen code/JSON/domain identifiers
+#   while keeping the DFlash2 draft head at a static CUDA-graph-safe shape (99,328 rows).
+# - Zero GPU->CPU sync: scans CPU req.origin_input_ids[-2048:] on prefill and req.output_ids[-8:]
+#   on decode, scattering unseen rows in-place via async GPU index_copy_.
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -1613,7 +1613,11 @@ class DFlashDraftModel(nn.Module):
+             and self.fc.out_features % get_parallel().tp_size == 0
+         ):
+             projected = self._project_target_hidden_tp(target_hidden)
++        elif hasattr(getattr(self.fc, "weight", None), "_sm120_rowwise_scale"):
++            from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++            projected = rowwise_fp8_lm_head_logits(target_hidden, self.fc.weight)
+         else:
+             projected = self.fc(target_hidden)
+         return self.hidden_norm(projected)
+ 
+@@ -1855,7 +1859,25 @@ class DFlashDraftModel(nn.Module):
+         self._checkpoint_loaded = True
+         for layer in self.layers:
+             if isinstance(layer.self_attn, DFlashMLAAttention):
+                 layer.self_attn.absorb_kv_b_proj()
++        if (
++            not self.quantizable
++            and self.fc_tp_columns is None
++            and isinstance(getattr(self, "fc", None), nn.Linear)
++            and getattr(self.fc, "bias", None) is None
++            and self.fc.weight.dtype == torch.bfloat16
++        ):
++            try:
++                from quasar.kernels.sm120_online_fp8 import (
++                    _env_bool,
++                    online_fp8_enabled,
++                    replace_linear_weight_rowwise_fp8,
++                )
++
++                if online_fp8_enabled() and _env_bool("QUASAR_DFLASH_ONLINE_FP8", True):
++                    replace_linear_weight_rowwise_fp8(self.fc)
++            except ImportError:
++                pass
+ 
+ 
+ class DFlashLagunaAttention(DFlashAttention):
+@@ -2270,6 +2292,7 @@ class DFlash2DraftModel(DFlashDraftModel):
+         # (supports both BF16 and Quasar SM120 rowwise-FP8 lm_head).
+         self.hot_token_ids: Optional[torch.Tensor] = None
+         self.hot_head_weight: Optional[torch.Tensor] = None
++        self._hot_dyn_ring = None
+         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
+         # travel in one all-gather and one kernel merges them and applies the transform.
+         # The head's shard count is checked per call: the head is attached later.
+@@ -2303,18 +2326,37 @@ class DFlash2DraftModel(DFlashDraftModel):
+             top_k=self.candidate_selector.top_k,
+         )
+         weight = head.weight
+-        ids = token_ids.to(device=weight.device, dtype=torch.long)
+-        self.hot_token_ids = ids
+-        if hasattr(weight, "_sm120_rowwise_scale"):
+-            from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
+-
+-            self.hot_head_weight = select_rowwise_weight_rows(weight, ids)
+-        else:
+-            self.hot_head_weight = weight[ids].contiguous()
++        try:
++            from quasar.runtime.frspec_ring import DynamicFRSpecRing
++
++            ring = DynamicFRSpecRing(
++                base_ids=token_ids,
++                full_weight=weight,
++                vocab_size=head.org_vocab_size,
++            )
++            self._hot_dyn_ring = ring
++            self.hot_token_ids = ring.hot_token_ids
++            self.hot_head_weight = ring.hot_head_weight
++        except ImportError:
++            ids = token_ids.to(device=weight.device, dtype=torch.long)
++            self.hot_token_ids = ids
++            if hasattr(weight, "_sm120_rowwise_scale"):
++                from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
++
++                self.hot_head_weight = select_rowwise_weight_rows(weight, ids)
++            else:
++                self.hot_head_weight = weight[ids].contiguous()
+         head._derived_weight_cache_error = (
+             "Online weight updates are not supported while DFLASH restricts draft "
+             "candidates with --speculative-token-map: the draft keeps a copy of the "
+             "target lm_head rows."
+         )
++
++    def update_hot_vocab_from_reqs(self, reqs, *, is_extend: bool) -> int:
++        ring = self._hot_dyn_ring
++        head = self.lm_head
++        if ring is None or head is None or ring.dyn_slots <= 0:
++            return 0
++        return ring.update_from_reqs(reqs, full_weight=head.weight, is_extend=is_extend)
+ 
+     def compute_candidates(
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -3546,6 +3546,10 @@ class DFLASHWorkerV2(SpeculativeWorkerBase):
+ 
+         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+             self._note_non_decode_step()
++            if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
++                self.draft_model.update_hot_vocab_from_reqs(
++                    batch.reqs, is_extend=True
++                )
+             self._wait_for_fused_hicache_load(batch)
+             # Target prefill: capture DFlash aux hidden states for prompt tokens.
+             batch_output = self.target_worker.forward_batch_generation(
+@@ -3666,6 +3670,10 @@ class DFLASHWorkerV2(SpeculativeWorkerBase):
+             return batch_output
+ 
+         # Decode / target-verify stage.
++        if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
++            self.draft_model.update_hot_vocab_from_reqs(
++                batch.reqs, is_extend=False
++            )
+         if batch.spec_info is None:
+             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
+ 
