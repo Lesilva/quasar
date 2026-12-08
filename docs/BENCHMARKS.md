@@ -104,3 +104,36 @@ quasar bench \
 
 # 2. Share my_bench.svg on X / r/LocalLLaMA or open a PR adding your row from my_bench.md here!
 ```
+
+### Community Submission — `1× RTX PRO 5000 Blackwell 48 GB · 250 W`
+
+`quasar bench --suite long` on `v0.19.6`, true SSE streaming, `max_tokens=256`, diverse non-repetitive haystacks (`depth=50%`). `doctor` auto-sized this host to tier **`48g`** (`tp=1`, effective VRAM `47.3 GiB`) → `--profile qwen4-35b-1m`, `mem_fraction_static=0.93`, **host-RAM PLE offload**, `mamba=64`, `max_running_requests=16`. Host: **128 GB** physical RAM (`120.7 GiB` visible), 16 cores, Ubuntu 26.04, driver `595.112.07`. `0` runtime errors, `5/5` functional / VL / Anthropic gates PASS.
+
+#### `Qwen4-35B-A3B-NVFP4` (1M context, host-offloaded PLE)
+
+| Hardware | Quasar | Speculative Mode | KV Pool (NVFP4) | C1 (`T=0`) | C4 (`T=0`) | C8 (`T=0`) | C16 (`T=0`) | C16 (`T=0.7`) | Longest Needle HIT | VL 5/5 |
+|---|---|---|---|---:|---:|---:|---:|---:|---|---|
+| 1× RTX PRO 5000 (48 GB, 250 W) | `v0.19.6` | **Adaptive DFlash2 (`4,6,8`) + Host PLE Offload + `mamba=64`** | **2,500,000 GPU** (`3.51 GiB` free) | **334.9** agg / **367.5** decode | `606.3` | `1,082.1` | **1,491.5 tok/s** | `1,328.9 tok/s` | **128K** **`18,701 tok/s`** (`6.85 s`) · **389K HIT** (`18,000 tok/s`, `21.60 s`) | **5/5 PASS** |
+
+#### Resource headroom & concurrency (48 GB tier)
+
+| Check | Result |
+|---|---|
+| Lowest free VRAM across the full `--suite long` run | **`3,590 MiB` (`3.51 GiB`)** — 119 samples @ 2 s; gate `≥1.5 GiB` (2.3× margin) |
+| Idle free VRAM after startup | `4,347 MiB` |
+| Power peak / mean | `251 W` peak (250 W cap), `0` throttle |
+| 16-way concurrent, **unique** 26K-token cold prefills | **`16/16` OK, `0` errors**, `440,730` tok in `19.2 s` (`~22,989 tok/s` aggregate prefill); `mamba_used` peak **`7 / 64`**; `num_queue_reqs` peak `15` |
+| VRAM jitter during a 16-way burst | **`4 MiB`** (`44,556` → `44,560 MiB`); `mem_fraction_static=0.93` pre-allocates the pool |
+| 129K cold prefill with 6 short requests injected mid-prefill | `6/6` OK, TTFT **`0.23–0.73 s`**, `num_queue_reqs=0` at injection |
+| `--hicache-size 32` L2 DRAM + L3 NVMe **with** PLE offload | Stable; host RAM `29 → 59 GB` (`61 GB` still available), free VRAM `3,848 MiB` |
+| 146K ctx: cold → L2 hit → **L3 after container restart** | `14.640 s` → **`0.079 s`** → **`0.508 s`** (`3.3 GB`, `4,865` files on NVMe), needle still HIT |
+
+Notes from this run that may be worth folding into the docs:
+
+1. `bench --suite` concurrency stages reuse one prompt, so C2–C16 mostly hit the prefix cache. On this host the 16-way 26K-token stage reports `1.3 s` with a shared prompt vs `19.2 s` with unique prompts (15×). A `--unique-prompt` flag would keep aggregate numbers honest.
+2. `quasar top` does not surface mamba slot utilisation — `sglang:mamba_used_tokens` / `mamba_available_tokens` / `mamba_usage` exist only in `/metrics`, yet "does 16-way saturate `mamba=64`?" is the first question 32 GB/48 GB users ask (answer here: **7 / 64**).
+3. `bench` defaults to `127.0.0.1:30000` (needs explicit `--url` on other ports), `quasar switch` hard-codes `--restart unless-stopped` with no CLI override, and the documented HiCache example path `/mnt/nvme/quasar-hicache` does not exist by default.
+4. Not measured: per-component VRAM split (weights / KV pool / mamba / ring) — `nvidia-smi` only exposes the `44.5 GiB` total; and `--tp 2` (single-GPU host).
+
+
+---
