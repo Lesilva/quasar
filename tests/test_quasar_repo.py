@@ -31,10 +31,10 @@ def test_python_compile():
 
 def test_csrc_present():
     csrc = os.path.join(REPO, "quasar", "csrc")
-    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "qf_gemv.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
+    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 6 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 5 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -446,32 +446,111 @@ def test_v016_ux_tools():
         env=env, text=True,
     )
     assert ":/hicache-nvme" in out_sw_nvme and "--hicache-nvme /hicache-nvme" in out_sw_nvme, out_sw_nvme
+    # 11. P0 hardening: cross-arch SM121/SM100/SM90 non-crash gating, generic/BF16/FP8/new-Qwen4 profiles, true SSE streaming bench
     sys.path.insert(0, REPO)
     try:
+        from quasar.runtime.bench import _chat_stream, build_diverse_haystack
+        from quasar.runtime.cli import _build_native_runtime_env, detect_profile, detect_quantization
         from quasar.runtime.hardware import detect_hardware, recommend_profile_plan
-        from quasar.runtime.ui import create_ui_server, parse_prometheus_telemetry
+        from http.server import BaseHTTPRequestHandler, HTTPServer
         import threading
-        import urllib.request
 
         plan_32g = recommend_profile_plan("qwen4-35b-1m", detect_hardware("32g"))
         assert plan_32g.dflash_block_size == 8 and "0.18 GB DFlash2 Ring" in plan_32g.estimated_kv_note, plan_32g
 
-        parsed_m = parse_prometheus_telemetry(
-            "sglang:gen_throughput 1028.3\nsglang:spec_accept_length 5.12\nsglang:token_usage 0.14\nsglang:cache_hit_rate 0.999\nsglang:num_running_reqs 2\n"
-        )
-        assert parsed_m["gen_throughput"] == 1028.3 and parsed_m["spec_accept_length"] == 5.12, parsed_m
+        # Cross-arch SM120 online FP8 MUST NOT crash on SM121 / SM100 / SM90 / CPU
+        fp8_src = open(os.path.join(REPO, "quasar", "kernels", "sm120_online_fp8.py"), encoding="utf-8").read()
+        assert 'raise RuntimeError(\n                "SGLANG_SM120_ONLINE_MXFP8 requires exactly SM120' not in fp8_src
+        assert "requires SM120 (12, 0)" in fp8_src
+        try:
+            from quasar.kernels.sm120_online_fp8 import configure_online_fp8
 
-        srv = create_ui_server(backend_url="http://127.0.0.1:1", host="127.0.0.1", port=0)
+            for bad_cap in ((12, 1), (10, 0), (9, 0), None):
+                ok = configure_online_fp8(True, cuda_available=(bad_cap is not None), capability=bad_cap, model_eligible=True)
+                assert ok is False, f"Expected False for capability={bad_cap}"
+            assert configure_online_fp8(True, cuda_available=True, capability=(12, 0), model_eligible=True) is True
+        except ModuleNotFoundError:
+            pass  # torch absent on CPU-only CI runner; verified live inside CUDA image
+
+        # Env gating per hardware tier (even when Docker sets 'auto')
+        old_env = {k: os.environ.get(k) for k in ("QUASAR_ONLINE_FP8", "SGLANG_SM120_ONLINE_MXFP8", "QUASAR_MOE")}
+        try:
+            os.environ["QUASAR_ONLINE_FP8"] = "auto"
+            os.environ["SGLANG_SM120_ONLINE_MXFP8"] = "auto"
+            os.environ.pop("QUASAR_MOE", None)
+            env_121 = _build_native_runtime_env(detect_hardware("uma128g"))
+            assert env_121["QUASAR_ONLINE_FP8"] == "0" and env_121["SGLANG_SM120_ONLINE_MXFP8"] == "false", env_121
+            assert env_121["QUASAR_MOE"] == "1"
+            env_90 = _build_native_runtime_env(detect_hardware("sm90"))
+            assert env_90["QUASAR_ONLINE_FP8"] == "0" and env_90["QUASAR_MOE"] == "0", env_90
+            env_120 = _build_native_runtime_env(detect_hardware("96g"))
+            assert env_120["QUASAR_ONLINE_FP8"] == "1" and env_120["SGLANG_SM120_ONLINE_MXFP8"] == "true", env_120
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # Generic model (Llama BF16), FP8 model, and future Qwen4-120B auto-detection
+        with tempfile.TemporaryDirectory() as td_m:
+            llama_dir = os.path.join(td_m, "llama3")
+            fp8_dir = os.path.join(td_m, "qwen3-fp8")
+            q4_big_dir = os.path.join(td_m, "qwen4-120b")
+            os.makedirs(llama_dir)
+            os.makedirs(fp8_dir)
+            os.makedirs(q4_big_dir)
+            with open(os.path.join(llama_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "hidden_size": 8192}, fh)
+            with open(os.path.join(fp8_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"], "quantization_config": {"quant_method": "fp8"}}, fh)
+            with open(os.path.join(q4_big_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForCausalGeneration"], "hidden_size": 4096, "num_experts": 128}, fh)
+            assert detect_profile(llama_dir) == "generic"
+            assert detect_quantization(llama_dir, "generic") is None
+            assert detect_profile(fp8_dir) == "generic"
+            assert detect_quantization(fp8_dir, "generic") == "fp8"
+            assert detect_profile(q4_big_dir) == "qwen4-generic"
+            out_llama = subprocess.check_output(
+                [sys.executable, "-m", "quasar.runtime.cli", "serve", "--model-path", llama_dir, "--dry-run"],
+                env=env, text=True,
+            )
+            assert "Resolved profile: generic" in out_llama, out_llama
+            assert "--quantization modelopt_fp4" not in out_llama, out_llama
+            assert "--mamba-radix-cache-strategy" not in out_llama, out_llama
+            assert "--speculative-algorithm NEXTN" not in out_llama, out_llama
+
+        # Diverse non-repetitive haystack + true SSE streaming bench test
+        hay = build_diverse_haystack(4000, "QSR-NIAH-4K-9999", depth=0.5, seed=42)
+        paras = [p.strip() for p in hay.split("\n\n") if p.strip()]
+        assert "QSR-NIAH-4K-9999" in hay
+        assert len(set(paras)) == len(paras), "Haystack paragraphs must be non-repetitive!"
+
+        class _MockSSE(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for tok in ("Hello", " ", "Quasar", "!"):
+                    chunk = _json.dumps({"choices": [{"delta": {"content": tok}}]})
+                    self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                usage_chunk = _json.dumps({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4}})
+                self.wfile.write(f"data: {usage_chunk}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+        srv = HTTPServer(("127.0.0.1", 0), _MockSSE)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
-                html = r.read().decode("utf-8")
-            assert "Quasar Local Playground" in html and "/api/chat" in html and "/api/metrics" in html
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=5) as r:
-                m_json = _json.loads(r.read().decode("utf-8"))
-            assert "healthy" in m_json and "gen_throughput" in m_json, m_json
+            sres = _chat_stream(f"http://127.0.0.1:{port}", "mock", [{"role": "user", "content": "hi"}], max_tokens=16)
+            assert sres["status"] == 200 and sres["content"] == "Hello Quasar!", sres
+            assert sres["prompt_tokens"] == 12 and sres["completion_tokens"] == 4, sres
+            assert sres["ttft_s"] > 0 and len(sres["itl_ms"]) == 3, sres
         finally:
             srv.shutdown()
             srv.server_close()
@@ -479,7 +558,7 @@ def test_v016_ux_tools():
     finally:
         if REPO in sys.path:
             sys.path.remove(REPO)
-    print("[PASS] Verified v0.16.0–v0.19.3 UX, switch, doctor --share, B12x, DFlash2 Ring/Fusion, FP4 QSA Prefill, --hicache-nvme, quasar ui, DMTP, SVG cards & GHCR workflow")
+    print("[PASS] Verified P0 fixes: SM121/SM100/SM90 non-crash, generic/BF16/FP8/new-Qwen4 profiles, --hicache-nvme, true SSE bench & diverse NIAH")
 
 
 if __name__ == "__main__":

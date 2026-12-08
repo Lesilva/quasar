@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | ui | bench | card | build-kernels`)."""
+"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | card | build-kernels`)."""
 from __future__ import annotations
 
 import argparse
@@ -27,6 +27,8 @@ _QWEN38_YARN_OVERRIDE = (
 
 _PROFILE_ALIASES = {
     "auto": "auto",
+    "generic": "generic",
+    "qwen4-generic": "qwen4-generic",
     "qwen38": "qwen38-512k",
     "qwen38-512k": "qwen38-512k",
     "qwen4": "qwen4-35b-1m",
@@ -120,27 +122,71 @@ def _is_sliding_window_dflash_draft(draft_model_path: str | None) -> bool:
 
 
 def detect_profile(model_path: str) -> str:
-    """Auto-detect Quasar model profile from <model_path>/config.json."""
+    """Auto-detect Quasar model profile from <model_path>/config.json.
+
+    Recognizes Qwen3.8 Flash-Next (`qwen38-512k`), Qwen4-35B-A3B (`qwen4-35b-1m`),
+    arbitrary/future Qwen4 variants (`qwen4-generic`), and standard HF models such as
+    Llama / DeepSeek / Gemma / Qwen3 / Mistral (`generic`).
+    """
     cfg_path = os.path.join(model_path, "config.json")
     try:
         with open(cfg_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
     except (OSError, ValueError):
-        return "qwen38-512k"
+        return "generic"
     text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     model_types = {
         str(cfg.get("model_type") or "").lower(),
         str(text_cfg.get("model_type") or "").lower(),
     }
     archs = {str(a).lower() for a in (cfg.get("architectures") or ())}
+    hs = text_cfg.get("hidden_size")
+    num_exp = text_cfg.get("num_experts")
+    moe_i = text_cfg.get("moe_intermediate_size")
+    if model_types & {"qwen4_exp", "qwen4_exp_text"} or archs & {"qwen4expforconditionalgeneration"}:
+        return "qwen38-512k"
     if (
         model_types & {"qwen4_moe", "qwen4_moe_text", "qwen4"}
         or archs & {"qwen4moeforconditionalgeneration", "qwen4forconditionalgeneration"}
-        or text_cfg.get("hidden_size") == 2048
-        or int(text_cfg.get("max_position_embeddings") or 0) >= 1048576
     ):
-        return "qwen4-35b-1m"
-    return "qwen38-512k"
+        if hs == 2048 and (num_exp in (None, 256)) and (moe_i in (None, 512)):
+            return "qwen4-35b-1m"
+        return "qwen4-generic"
+    return "generic"
+
+
+def detect_quantization(model_path: str, profile: str) -> str | None:
+    """Auto-detect SGLang `--quantization` from checkpoint metadata (returns None for BF16/FP16)."""
+    cfg_path = os.path.join(model_path, "config.json")
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        qcfg = cfg.get("quantization_config")
+        if isinstance(qcfg, dict):
+            qm = str(qcfg.get("quant_method") or "").lower()
+            algo = str(qcfg.get("quant_algo") or "").upper()
+            if qm == "modelopt" and "FP4" in algo:
+                return "modelopt_fp4"
+            if qm in ("modelopt_fp4", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
+                return qm
+            if qm == "modelopt":
+                return "modelopt_fp8"
+        # Checkpoint exists with no quantization_config -> check hf_quant_config.json before assuming BF16.
+        hf_q = os.path.join(model_path, "hf_quant_config.json")
+        if os.path.isfile(hf_q):
+            with open(hf_q, encoding="utf-8") as fh:
+                hq = json.load(fh)
+            q_algo = str((hq.get("quantization") or {}).get("quant_algo") or "").upper()
+            if "FP4" in q_algo:
+                return "modelopt_fp4"
+            if "FP8" in q_algo:
+                return "fp8"
+        return None
+    except (OSError, ValueError):
+        # Missing config.json (e.g. offline --dry-run): preserve NVFP4 default only for named Qwen NVFP4 profiles.
+        if profile in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m"):
+            return "modelopt_fp4"
+        return None
 
 
 def cmd_info(_args: argparse.Namespace) -> int:
@@ -199,51 +245,58 @@ def _has_nvcc_ge_128() -> bool:
 
 
 def _build_native_runtime_env(hw) -> dict[str, str]:
-    """Populate Quasar SM12x production defaults for native (Colab / bare-metal) launches.
+    """Populate hardware-safe Quasar runtime defaults for Docker and native launches.
 
-    Every variable uses setdefault so explicit user environment overrides always win.
+    Strictly gates SM120-only kernels (`online_fp8`, `w8a16_gemv`, `hc_boundary`,
+    `sparse_prefill_sm120`) on `hw.is_sm120` (cc 12.0) and SM12x kernels (`qf_moe`,
+    `b12x_moe`, `inplace_fp4_decode`) on `hw.is_sm12x` (cc 12.0/12.1), preventing
+    cross-architecture startup crashes on DGX Spark (SM121), B200 (SM100), and H100 (SM90).
+    Explicit user env overrides (other than `"auto"` or empty) are preserved.
     """
     env = dict(os.environ)
+    is_sm120 = bool(getattr(hw, "is_sm120", False))
+    is_sm12x = bool(getattr(hw, "is_sm12x", False))
+    jit_ok = "1" if (is_sm120 and _has_nvcc_ge_128()) else "0"
     defaults = {
-        "QUASAR_MOE": "1",
+        "QUASAR_MOE": "1" if is_sm12x else "0",
         "QUASAR_MOE_MAX_T": "8",
         "QUASAR_MOE_TC_MIN_T": "9",
         "QUASAR_MOE_TC_MAX_T": "64",
-        "QUASAR_PREFILL_HC_FP8": "1",
+        "QUASAR_PREFILL_HC_FP8": "1" if is_sm120 else "0",
         "QUASAR_REASONING_EOS_GUARD": "1",
-        "QUASAR_ONLINE_FP8": "1",
-        "QUASAR_WIDE_LMHEAD": "1",
-        "QUASAR_WIDE_FP8LIN": "1",
-        "QUASAR_HC_WIDE": "1",
-        "QUASAR_HC_BOUNDARY": "1",
-        "QUASAR_MC_TOPK": "1",
+        "QUASAR_ONLINE_FP8": "1" if is_sm120 else "0",
+        "QUASAR_WIDE_LMHEAD": "1" if is_sm120 else "0",
+        "QUASAR_WIDE_FP8LIN": "1" if is_sm120 else "0",
+        "QUASAR_HC_WIDE": "1" if is_sm120 else "0",
+        "QUASAR_HC_BOUNDARY": "1" if is_sm120 else "0",
+        "QUASAR_MC_TOPK": "1" if is_sm120 else "0",
         "QUASAR_FUSED_DRAFT_SAMPLE": "0",
         "QUASAR_QSA_NVFP4_KV": "1",
-        "QUASAR_QSA_INPLACE_FP4_DECODE": "1",
-        "QUASAR_TINY_ROUTER": "1",
+        "QUASAR_QSA_INPLACE_FP4_DECODE": "1" if is_sm12x else "0",
+        "QUASAR_SM120_SPARSE_PREFILL": jit_ok,
+        "QUASAR_TINY_ROUTER": "1" if is_sm120 else "0",
         "SGLANG_QSA_NVFP4_KV": "1",
-        "SGLANG_FP8_W8A16_GEMV": "1",
-        "SGLANG_SM120_ONLINE_MXFP8": "true",
-        "SGLANG_TRITON_PDL": "1",
-        "FLASHINFER_GDN_FP16_ACCUM_MMA": "1",
+        "SGLANG_FP8_W8A16_GEMV": "1" if is_sm120 else "0",
+        "SGLANG_SM120_ONLINE_MXFP8": "true" if is_sm120 else "false",
+        "SGLANG_TRITON_PDL": "1" if is_sm12x else "0",
+        "FLASHINFER_GDN_FP16_ACCUM_MMA": "1" if is_sm12x else "0",
         "FLASHINFER_GDN_WY_STRIDED_QKV": "1",
         "SGLANG_QSA_META_PAGE_PARALLEL": "1",
         "SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION": "0",
         "SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT": "1",
         "SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS": "1",
+        "SGLANG_OPT_GDN_VERIFY_CONV_CUDA": jit_ok,
         "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
         "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
         "SGLANG_HICACHE_JIT_PREWARM": "1",
-        "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if hw.is_sm12x else "0",
+        "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if is_sm12x else "0",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
-    # JIT CUDA kernels (sparse_gqa_prefill_sm120, gdn_verify_conv) need nvcc >= 12.8 on SM12x.
-    jit_ok = "1" if (hw.is_sm12x and _has_nvcc_ge_128()) else "0"
-    defaults["QUASAR_SM120_SPARSE_PREFILL"] = jit_ok
-    defaults["SGLANG_OPT_GDN_VERIFY_CONV_CUDA"] = jit_ok
     for k, v in defaults.items():
-        env.setdefault(k, v)
+        cur = env.get(k, "")
+        if not cur or cur.strip().lower() == "auto":
+            env[k] = v
 
     # Ensure bundled PyTorch cu13 libcudart.so.13 is discoverable on hosts without /usr/local/cuda 13.
     venv_cu13 = glob.glob(os.path.join(sys.prefix, "lib", "python*", "site-packages", "nvidia", "cu13", "lib"))
@@ -286,8 +339,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
     hicache_size = args.hicache_size
     if hicache_nvme and not (hicache_size and hicache_size > 0):
         hicache_size = 20
-    trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m"))
+    is_generic = profile == "generic"
+    quant_arg = getattr(args, "quantization", "auto") or "auto"
+    resolved_quant = (
+        None
+        if quant_arg == "none"
+        else (detect_quantization(args.model_path, profile) if quant_arg == "auto" else quant_arg)
+    )
+    kv_cache_dtype = args.kv_cache_dtype
+    if kv_cache_dtype is None:
+        kv_cache_dtype = "auto" if is_generic else "nvfp4"
+    trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-generic"))
     spec_algo = args.spec_algo
+    if spec_algo is None:
+        spec_algo = "none" if is_generic else "nextn"
     dflash_block_size = args.dflash_block_size if args.dflash_block_size is not None else plan.dflash_block_size
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
     if args.served_model_name and "--served-model-name" not in extra:
@@ -347,7 +412,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     else:
         draft_kv_dtype = args.draft_kv_cache_dtype
         if draft_kv_dtype is None:
-            draft_kv_dtype = "inherit" if (args.kv_cache_dtype == "nvfp4" or (hicache_size and hicache_size > 0)) else "fp8_e4m3"
+            draft_kv_dtype = "inherit" if (kv_cache_dtype == "nvfp4" or (hicache_size and hicache_size > 0)) else "fp8_e4m3"
         draft_kv_flags = (
             []
             if draft_kv_dtype == "inherit"
@@ -419,65 +484,67 @@ def cmd_serve(args: argparse.Namespace) -> int:
         str(args.port),
         *(["--tp", str(tp_size)] if tp_size > 1 else []),
         *(["--trust-remote-code"] if trust_remote_code else []),
-        "--quantization",
-        "modelopt_fp4",
+        *(["--quantization", resolved_quant] if resolved_quant else []),
         "--dtype",
         "bfloat16",
-        "--kv-cache-dtype",
-        args.kv_cache_dtype,
-        "--qsa-indexer-dtype",
-        args.qsa_indexer_dtype,
-        "--max-total-tokens",
-        str(max_total_tokens),
+        *(["--kv-cache-dtype", kv_cache_dtype] if kv_cache_dtype and kv_cache_dtype != "auto" else []),
+        *(["--qsa-indexer-dtype", args.qsa_indexer_dtype] if not is_generic else []),
+        *(["--max-total-tokens", str(max_total_tokens)] if max_total_tokens and max_total_tokens > 0 else []),
         "--mem-fraction-static",
         str(mem_fraction_static),
-        "--context-length",
-        str(context_length),
+        *(["--context-length", str(context_length)] if context_length and context_length > 0 else []),
         "--page-size",
-        "64",
+        "64" if not is_generic else "16",
         "--max-running-requests",
         str(max_running_requests),
         "--chunked-prefill-size",
         str(args.chunked_prefill_size),
-        "--schedule-policy",
-        "shortest-prefill-first",
-        "--prefill-decode-interval",
-        "1",
-        "--mamba-radix-cache-strategy",
-        "extra_buffer_lazy",
-        "--mamba-ssm-dtype",
-        "bfloat16",
-        "--max-mamba-cache-size",
-        str(max_mamba_cache_size),
         *(
-            ["--mamba-max-states-per-path", str(mamba_max_states_per_path)]
-            if mamba_max_states_per_path is not None and "--mamba-max-states-per-path" not in extra
+            [
+                "--schedule-policy",
+                "shortest-prefill-first",
+                "--prefill-decode-interval",
+                "1",
+                "--mamba-radix-cache-strategy",
+                "extra_buffer_lazy",
+                "--mamba-ssm-dtype",
+                "bfloat16",
+                "--max-mamba-cache-size",
+                str(max_mamba_cache_size),
+                *(
+                    ["--mamba-max-states-per-path", str(mamba_max_states_per_path)]
+                    if mamba_max_states_per_path is not None and "--mamba-max-states-per-path" not in extra
+                    else []
+                ),
+                "--hybrid-cache-checkpoints-level",
+                "3",
+                "--mamba-track-interval",
+                "64",
+                "--enable-linear-replayssm-spec",
+                "--linear-attn-decode-backend",
+                "flashinfer",
+                "--linear-attn-prefill-backend",
+                "flashinfer",
+                *(["--ple-offload-embedding"] if ple_offload else []),
+                *(["--ple-offload-token-embedding"] if ple_offload_token_embedding else []),
+            ]
+            if not is_generic
             else []
         ),
-        "--hybrid-cache-checkpoints-level",
-        "3",
-        "--mamba-track-interval",
-        "64",
-        "--enable-linear-replayssm-spec",
-        "--linear-attn-decode-backend",
-        "flashinfer",
-        "--linear-attn-prefill-backend",
-        "flashinfer",
-        *(["--ple-offload-embedding"] if ple_offload else []),
-        *(["--ple-offload-token-embedding"] if ple_offload_token_embedding else []),
         *hicache_flags,
         *spec_flags,
         "--cuda-graph-bs-decode",
         *decode_bs,
         *(
             ["--cuda-graph-bs-prefill", *[str(b) for b in args.prefill_cuda_graph_bs]]
-            if args.prefill_cuda_graph_bs
-            else ["--disable-prefill-cuda-graph"]
+            if (not is_generic and args.prefill_cuda_graph_bs)
+            else (["--disable-prefill-cuda-graph"] if not is_generic else [])
         ),
-        "--reasoning-parser",
-        "qwen3",
-        "--tool-call-parser",
-        "qwen3_coder",
+        *(
+            ["--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder"]
+            if not is_generic
+            else []
+        ),
         *(["--enable-metrics"] if "--enable-metrics" not in extra and "--disable-metrics" not in extra else []),
         *extra,
     ]
@@ -581,7 +648,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         model_path=model_path,
         host=args.host,
         port=args.port,
-        kv_cache_dtype="nvfp4",
+        kv_cache_dtype=None,
+        quantization="auto",
         qsa_indexer_dtype="fp8_e4m3",
         max_total_tokens=None,
         mem_fraction_static=mem_fraction_static,
@@ -662,18 +730,6 @@ def cmd_top(args: argparse.Namespace) -> int:
     )
 
 
-def cmd_ui(args: argparse.Namespace) -> int:
-    from quasar.runtime.ui import run_ui
-
-    return run_ui(
-        url=args.url,
-        host=args.host,
-        port=args.port,
-        api_key=args.api_key,
-        open_browser=args.open,
-    )
-
-
 def cmd_card(args: argparse.Namespace) -> int:
     from quasar.runtime.card import generate_benchmark_card
 
@@ -721,6 +777,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
         kv_pool=args.kv_pool,
         spec_label=args.spec_label,
         dry_run=args.dry_run,
+        skip_functional=args.skip_functional,
+        needle_depth=args.needle_depth,
     )
 
 
@@ -766,7 +824,12 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--model-path", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=30000)
-    p_serve.add_argument("--kv-cache-dtype", default="nvfp4")
+    p_serve.add_argument("--kv-cache-dtype", default=None, help="KV cache dtype (default: nvfp4 for Qwen hybrid profiles, auto for generic models).")
+    p_serve.add_argument(
+        "--quantization",
+        default="auto",
+        help="Weight quantization method (default: auto-detect from config.json; pass 'none' for BF16/FP16 or 'modelopt_fp4'/'fp8'/'compressed-tensors').",
+    )
     p_serve.add_argument(
         "--qsa-indexer-dtype",
         choices=("auto", "bfloat16", "fp8_e4m3"),
@@ -815,8 +878,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument(
         "--spec-algo",
         choices=("nextn", "dflash", "none"),
-        default="nextn",
-        help="Speculative decoding algorithm: nextn (built-in 3-step MTP), dflash (DFlash2 parallel block diffusion), or none.",
+        default=None,
+        help="Speculative decoding algorithm: nextn (default for Qwen hybrid profiles), dflash, or none (default for generic models).",
     )
     p_serve.add_argument("--draft-model-path", default=None, help="Draft checkpoint path when --spec-algo dflash")
     p_serve.add_argument("--dflash-block-size", type=int, default=None, help="DFlash2 block size (default: 8 for qwen4-35b, 4 for qwen38)")
@@ -929,14 +992,6 @@ def main(argv: list[str] | None = None) -> int:
     p_top.add_argument("--no-gpu", action="store_true", help="Skip local nvidia-smi polling (useful for remote Colab tunnels)")
     p_top.set_defaults(func=cmd_top)
 
-    p_ui = sub.add_parser("ui", help="Zero-dependency local web playground (streaming chat, thinking fold, VL drag-drop, live telemetry)")
-    p_ui.add_argument("--url", default="http://127.0.0.1:30000", help="Backend Quasar server or Colab tunnel URL (default: http://127.0.0.1:30000)")
-    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host for the local web UI (default: 127.0.0.1)")
-    p_ui.add_argument("--port", type=int, default=7860, help="Bind port for the local web UI (default: 7860)")
-    p_ui.add_argument("--api-key", default=None, help="Optional Bearer API key forwarded server-side to the Quasar backend")
-    p_ui.add_argument("--open", action="store_true", help="Open the web playground in the default browser on launch")
-    p_ui.set_defaults(func=cmd_ui)
-
     p_card = sub.add_parser("card", help="Render a shareable dark-mode SVG/Markdown scorecard from a `quasar bench` JSON report")
     p_card.add_argument("report", help="Path to `quasar bench --out report.json`")
     p_card.add_argument("-o", "--svg", default=None, help="Output SVG file path (default: <report>.svg)")
@@ -966,6 +1021,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--max-regression-pct", type=float, default=5.0, help="Fail A/B gate if any single throughput metric regresses more than this percent (default: 5.0)")
     p_bench.add_argument("--min-gain-pct", type=float, default=0.0, help="Fail A/B gate if geometric-mean gain is below this percent (default: 0.0; use 3.0 for feature adoption bar)")
     p_bench.add_argument("--api-key", default=None, help="Optional Bearer / x-api-key token for authenticated servers")
+    p_bench.add_argument("--skip-functional", action="store_true", help="Skip functional/VL/Anthropic gates (for cross-engine text throughput benchmarks)")
+    p_bench.add_argument("--needle-depth", type=float, default=0.50, help="Relative depth (0.05..0.95) for needle insertion in diverse haystack (default: 0.50)")
     p_bench.add_argument("--dry-run", action="store_true", help="Print planned suite without sending HTTP requests")
     p_bench.set_defaults(func=cmd_bench)
 

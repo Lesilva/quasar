@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Zero-Docker native installer for Quasar v0.19.3 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, DGX Spark/GB10, bare-metal Ubuntu).
+# Zero-Docker native installer for Quasar v0.19.4 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, DGX Spark/GB10, bare-metal Ubuntu).
 # Creates an isolated Python 3.12 virtualenv under QUASAR_HOME (/opt/quasar/.venv) so Colab's system Python is untouched.
 set -euo pipefail
 
 QUASAR_HOME="${QUASAR_HOME:-/opt/quasar}"
 QUASAR_REPO_URL="${QUASAR_REPO_URL:-https://github.com/Lesilva/quasar.git}"
 QUASAR_REF="${QUASAR_REF:-main}"
-QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.19.3}"
+QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.19.4}"
 SGLANG_REF="${SGLANG_REF:-3f85a4d36a7c8ba06847b25a3ed042e4479e9699}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 TORCH_VERSION="${TORCH_VERSION:-2.14.1}"
@@ -38,6 +38,7 @@ if [[ "$(id -u)" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
   NEED_PKGS=()
   dpkg -s libnuma-dev >/dev/null 2>&1 || NEED_PKGS+=(libnuma-dev)
   dpkg -s ninja-build >/dev/null 2>&1 || NEED_PKGS+=(ninja-build)
+  dpkg -s libssl-dev >/dev/null 2>&1 || NEED_PKGS+=(libssl-dev)
   if [[ ${#NEED_PKGS[@]} -gt 0 ]]; then
     log "Installing system packages: ${NEED_PKGS[*]}"
     DEBIAN_FRONTEND=noninteractive apt-get update -qq

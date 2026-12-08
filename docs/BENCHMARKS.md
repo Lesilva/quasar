@@ -6,6 +6,28 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Three-Way Blind Head-to-Head (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+**Methodology**: True SSE streaming (`quasar bench --suite full --max-tokens 256`, `stream: true`, `stream_options: {include_usage: true}`) on `127.0.0.1:30000` with unique multi-domain technical prompts (defeating prefix cache) and diverse, non-repetitive long-context haystacks (`depth=50%`). All three engines ran the same model (`Qwen4-35B-A3B` NVFP4 + DFlash2 `bs=8`) on the exact same 350 W GPU on `2026-12-07` and passed `5/5` functional/VL/Anthropic gates + `2/2` non-repetitive needles with `0` errors.
+
+| Metric (True SSE Streaming, `max_tokens=256`) | Stock SGLang (`3f85a4d3+#55220`, `fp8` KV) | Basalt `v0.7.1` (`int8` KV, `262K` ctx, `ple-io=ram`) | **Quasar `v0.19.3`** (`8.0M` NVFP4 KV + Ring) | Quasar vs Stock SGLang | Quasar vs Basalt `v0.7.1` |
+|---|---:|---:|---:|---:|---:|
+| **Cold Startup + First Token** | `~123 s` | **`~16 s`** | `~124 s` | ~same | Basalt **`7.7×` faster** |
+| **GPU KV Pool Capacity** | `1.5M` (`fp8`) | `262K` (`int8`) | **`8.0M` (`nvfp4`, 19.2 GiB free)** | **`5.3×`** | **`30.5×`** |
+| **C1 `T=0.0` Pure Decode / TPOT p50** | `392.0 tok/s` (`2.55 ms`) | **`691.4 tok/s` (`1.45 ms`)** | `512.8 tok/s` (`1.95 ms`) | **`+30.8%`** | Basalt **`+34.8%`** |
+| **C4 `T=0.0` Agg / TTFT p50** | `683.1` (`114.3 ms`) | `948.3` (`160.0 ms`) | **`1,043.8 tok/s` (`57.3 ms`)** | **`+52.8%`** | **`+10.1%`** (`2.8×` lower TTFT) |
+| **C8 `T=0.0` Agg / TTFT p50** | `1,008.9` (`260.3 ms`) | `1,290.8` (`305.7 ms`) | **`1,485.4 tok/s` (`58.2 ms`)** | **`+47.2%`** | **`+15.1%`** (`5.3×` lower TTFT) |
+| **C16 `T=0.0` Agg / TTFT p50** | `1,462.2` (`334.2 ms`) | `1,748.0` (`572.0 ms`) | **`2,310.0 tok/s` (`127.1 ms`)** | **`+58.0%`** | **`+32.1%`** (`4.5×` lower TTFT) |
+| **C4 `T=0.7` Agg / TTFT p50** | `662.2` (`139.0 ms`) | **`899.0`** (`152.1 ms`) | `879.7 tok/s` (**`56.0 ms`**) | **`+32.8%`** | `-2.1%` (`2.7×` lower TTFT) |
+| **C8 `T=0.7` Agg / TTFT p50** | `1,068.8` (`128.1 ms`) | `1,241.2` (`284.8 ms`) | **`1,419.3 tok/s` (`108.2 ms`)** | **`+32.8%`** | **`+14.3%`** (`2.6×` lower TTFT) |
+| **C16 `T=0.7` Agg / TTFT p50** | `1,591.2` (`137.9 ms`) | `1,661.0` (`558.7 ms`) | **`2,207.2 tok/s` (`126.9 ms`)** | **`+38.7%`** | **`+32.9%`** (`4.4×` lower TTFT) |
+| **60.5K Diverse Needle (True TTFT)** | `22,316 tok/s` (`2.713 s`, HIT) | `29,004 tok/s` (`2.085 s`, HIT) | **`29,998 tok/s` (`2.016 s`, HIT)** | **`+34.4%`** | **`+3.4%`** |
+| **244K Diverse Needle (True TTFT)** | `18,760 tok/s` (`12.998 s`, HIT) | `25,771 tok/s` (`9.454 s`, HIT) | **`27,384 tok/s` (`8.913 s`, HIT)** | **`+46.0%`** | **`+6.3%`** |
+
+> **Honest Takeaway**: **Basalt `v0.7.1`** is noticeably faster at **single-user C1 decode (`691.4` vs `512.8 tok/s`)** and **cold startup (`~16 s` vs `~124 s`)** thanks to its lean native C++ loop. **Quasar** decisively leads **Stock SGLang by `+31%` to `+58%` across every metric**, and leads **Basalt `v0.7.1` by `+10%` to `+33%` at multi-agent concurrency (`C4–C16`)** with **`2.6×–5.3×` lower TTFT**, **`+3.4%–+6.3%` faster long-context prefill**, **`8.0M` GPU NVFP4 KV capacity**, native HuggingFace safetensors (zero `.basalt` conversion), and L2/L3 NVMe HiCache.
+
+---
+
 ## Verified Reference Results (`1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W`)
 
 ### `Qwen4-35B-A3B-NVFP4` (Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)

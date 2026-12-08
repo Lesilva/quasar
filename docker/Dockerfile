@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.19.3 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
+# Quasar v0.19.4 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
 ARG CUDA_VERSION=13.0.3
@@ -99,14 +99,15 @@ RUN for p in /opt/quasar/patches/sglang/*.patch; do \
 # 4. AOT-compile Quasar SM12x native CUDA kernels (qf_moe + qf_moe_tc fatbin: sm_120a + sm_121a).
 RUN QUASAR_CUDA_ARCHS="${QUASAR_CUDA_ARCHS}" MAX_JOBS=4 quasar build-kernels
 
-# Default Quasar SM120 production feature flags (all individually overridable).
+# Default Quasar SM12x production feature flags (SM120-only kernels default to auto/capability-gated
+# so SM121/DGX Spark, SM100/B200, and SM90/H100 never crash on startup; all individually overridable).
 ENV QUASAR_MOE=1 \
     QUASAR_MOE_MAX_T=8 \
     QUASAR_MOE_TC_MIN_T=9 \
     QUASAR_MOE_TC_MAX_T=64 \
     QUASAR_PREFILL_HC_FP8=1 \
     QUASAR_REASONING_EOS_GUARD=1 \
-    QUASAR_ONLINE_FP8=1 \
+    QUASAR_ONLINE_FP8=auto \
     QUASAR_WIDE_LMHEAD=1 \
     QUASAR_WIDE_FP8LIN=1 \
     QUASAR_HC_WIDE=1 \
@@ -115,11 +116,11 @@ ENV QUASAR_MOE=1 \
     QUASAR_FUSED_DRAFT_SAMPLE=0 \
     QUASAR_QSA_NVFP4_KV=1 \
     QUASAR_QSA_INPLACE_FP4_DECODE=1 \
-    QUASAR_SM120_SPARSE_PREFILL=1 \
+    QUASAR_SM120_SPARSE_PREFILL=auto \
     QUASAR_TINY_ROUTER=1 \
     SGLANG_QSA_NVFP4_KV=1 \
     SGLANG_FP8_W8A16_GEMV=1 \
-    SGLANG_SM120_ONLINE_MXFP8=true \
+    SGLANG_SM120_ONLINE_MXFP8=auto \
     SGLANG_TRITON_PDL=1 \
     FLASHINFER_GDN_FP16_ACCUM_MMA=1 \
     FLASHINFER_GDN_WY_STRIDED_QKV=1 \
@@ -127,7 +128,7 @@ ENV QUASAR_MOE=1 \
     SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION=0 \
     SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT=1 \
     SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS=1 \
-    SGLANG_OPT_GDN_VERIFY_CONV_CUDA=1 \
+    SGLANG_OPT_GDN_VERIFY_CONV_CUDA=auto \
     SGLANG_OPT_SPEC_VERIFY_FUSION=1 \
     SGLANG_OPT_DFLASH_AUX_GRAPH=1 \
     SGLANG_HICACHE_JIT_PREWARM=1 \

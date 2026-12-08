@@ -35,10 +35,12 @@ quasar doctor --gpu-tier 72g --tp 2
 ./scripts/serve.sh --model qwen4-35b --gpu-tier 48g --model-dir /models/qwen4-35b-nvfp4 # RTX PRO 5000 48 GB (auto PLE offload)
 ./scripts/serve.sh --model qwen4-35b --gpu-tier 32g --model-dir /models/qwen4-35b-nvfp4 # RTX 5090 32 GB
 
-# 4. Run with 1-flag L3 NVMe HiCache persistence (0.898 s 146K cold restore across restarts) or built-in Web UI
+# 4. Run with 1-flag L3 NVMe HiCache persistence (0.898 s 146K cold restore across restarts)
 quasar run qwen4-35b-dflash --hicache-nvme /mnt/nvme/quasar-hicache
-quasar ui --url http://127.0.0.1:30000 --port 7860
 
-# 5. Build a multi-arch SM120 + SM121 fatbin (adds GB10 / DGX Spark)
+# 5. Run any generic HuggingFace model (Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8)
+quasar serve --model-path /models/Llama-3.3-70B-Instruct
+
+# 6. Build a multi-arch SM120 + SM121 fatbin (adds GB10 / DGX Spark)
 QUASAR_CUDA_ARCHS="12.0a;12.1a" quasar build-kernels
 ```

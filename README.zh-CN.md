@@ -97,14 +97,13 @@ quasar switch qwen38           --model-dir /models/qwen38-nvfp4
 
 ```bash
 # 实时终端监控面板（tok/s 波形、Spec Accept Length、NVFP4 KV 占用、GPU 功耗/温度/显存）
-# 实时终端仪表盘 & 零依赖本地网页游乐场（支持流式思考折叠、拖图多模态 VL、实时 tok/s 监控）
+# 实时终端监控仪表盘
 quasar top
-quasar ui --url http://127.0.0.1:30000 --port 7860
 
 # 一行开启 L3 NVMe fast_file 前缀持久化（跨重启 0.898 秒冷恢复 146K 上下文！）
 quasar run qwen4-35b-dflash --hicache-nvme /mnt/nvme/quasar-hicache
 
-# 运行内置 5 项功能门禁 + 并发扫描 + 长文本大海捞针测试，并导出可分享 SVG 跑分卡片！
+# 运行内置真 SSE 流式并发扫描（实测 TTFT/TPOT/ITL）+ 多样化非重复长文本大海捞针测试
 quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-pool "8.0M NVFP4"
 ```
 

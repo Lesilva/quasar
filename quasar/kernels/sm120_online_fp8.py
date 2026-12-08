@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import os
 from collections.abc import Callable
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 import os as _quasar_os
 
@@ -85,13 +88,14 @@ def _resolve_switch(
     if requested is False:
         return False, False
     if requested is True:
-        if not cuda_available:
-            raise RuntimeError("SGLANG_SM120_ONLINE_MXFP8 requires CUDA")
-        if capability != (12, 0):
-            raise RuntimeError(
-                "SGLANG_SM120_ONLINE_MXFP8 requires exactly SM120; "
-                f"detected compute capability {capability}"
+        if not cuda_available or capability != (12, 0):
+            logger.warning(
+                "Quasar SM120 online rowwise FP8 disabled: requires SM120 (12, 0); "
+                "detected cuda_available=%s capability=%s — falling back cleanly to upstream SGLang.",
+                cuda_available,
+                capability,
             )
+            return False, False
         # The shared fast paths stay scoped to the Flash-Next family even
         # under an explicit request, so a stray true cannot bleed them onto
         # unrelated models (e.g. the generic 27B FP8 methods).
@@ -236,7 +240,7 @@ def resolve_precision(
     An explicit request names the rowwise build even on hardware where the
     runtime will fail boot before any cache is touched.
     """
-    if requested is True:
+    if requested is True and cuda_available and capability == (12, 0):
         return ROWWISE_FP8_PRECISION
     if (
         requested is None

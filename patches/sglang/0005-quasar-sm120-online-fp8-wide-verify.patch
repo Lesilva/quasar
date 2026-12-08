@@ -132,7 +132,7 @@ diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qw
 index d92771bb..a59b6b78 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -2321,6 +2321,100 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+@@ -2321,6 +2321,107 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
              if self.pp_group.is_last_rank
              else PPMissingLayer()
          )
@@ -141,11 +141,16 @@ index d92771bb..a59b6b78 100644
 +    def _quasar_convert_sm120_online_fp8(self) -> None:
 +        """Quasar SM120 online rowwise FP8 + 1..64-row W8A16 wide-verify."""
 +        import os as _q_os
-+        req = (
-+            _q_os.environ.get("SGLANG_SM120_ONLINE_MXFP8", "").lower() in ("1", "true", "yes", "on")
-+            or _q_os.environ.get("QUASAR_ONLINE_FP8", "").lower() in ("1", "true", "yes", "on")
++        _v1 = _q_os.environ.get("SGLANG_SM120_ONLINE_MXFP8", "").strip().lower()
++        _v2 = _q_os.environ.get("QUASAR_ONLINE_FP8", "").strip().lower()
++        if _v1 in ("0", "false", "no", "off") or _v2 in ("0", "false", "no", "off"):
++            return
++        _req = (
++            True
++            if (_v1 in ("1", "true", "yes", "on") or _v2 in ("1", "true", "yes", "on"))
++            else None
 +        )
-+        if not req:
++        if _req is None and _v1 != "auto" and _v2 != "auto":
 +            return
 +        try:
 +            from quasar.kernels.sm120_online_fp8 import (
@@ -159,7 +164,9 @@ index d92771bb..a59b6b78 100644
 +            return
 +        cuda_ok = torch.cuda.is_available()
 +        cap = torch.cuda.get_device_capability() if cuda_ok else None
-+        if not configure_online_fp8(True, cuda_available=cuda_ok, capability=cap, model_eligible=True):
++        if not cuda_ok or cap != (12, 0):
++            return
++        if not configure_online_fp8(_req, cuda_available=cuda_ok, capability=cap, model_eligible=True):
 +            return
 +
 +        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE

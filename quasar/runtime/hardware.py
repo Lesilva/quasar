@@ -28,6 +28,10 @@ class GpuDevice:
         return f"sm_{self.cc_major}{self.cc_minor}"
 
     @property
+    def is_sm120(self) -> bool:
+        return self.cc_major == 12 and self.cc_minor == 0
+
+    @property
     def is_sm12x(self) -> bool:
         return self.cc_major == 12 and self.cc_minor in (0, 1)
 
@@ -55,6 +59,10 @@ class HardwareSnapshot:
     @property
     def is_uma(self) -> bool:
         return bool(self.gpus and self.gpus[0].is_uma)
+
+    @property
+    def is_sm120(self) -> bool:
+        return bool(self.gpus and self.gpus[0].is_sm120)
 
     @property
     def is_sm12x(self) -> bool:
@@ -265,8 +273,47 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
 
     if hw.gpus and not hw.is_sm12x:
         warnings.append(
-            f"GPU is {hw.gpus[0].cc_str} (non-SM12x): Quasar SM120 native CUDA MoE/HC fast paths "
-            "will automatically fall back to upstream SGLang/FlashInfer backends."
+            f"GPU is {hw.gpus[0].cc_str} (non-SM12x): Quasar SM12x native CUDA MoE/HC/FP8 fast paths "
+            "are auto-disabled and fall back cleanly to upstream SGLang/FlashInfer backends."
+        )
+    elif hw.gpus and not hw.is_sm120:
+        warnings.append(
+            f"GPU is {hw.gpus[0].cc_str} (SM121): SM120-only online rowwise-FP8/W8A16 paths are "
+            "auto-disabled while SM12x fatbin MoE & B12x NVFP4 remain active."
+        )
+
+    if profile == "generic":
+        return ProfilePlan(
+            profile="generic",
+            context_length=0,  # inherit from model config.json
+            max_total_tokens=0,  # let SGLang auto-size KV pool from mem_fraction_static
+            mem_fraction_static=0.85 if hw.is_uma else 0.90,
+            max_mamba_cache_size=0,
+            max_running_requests=32 if eff_vram >= 48.0 else 16,
+            ple_offload=False,
+            ple_offload_token_embedding=False,
+            dflash_block_size=0,
+            tp_size=tp,
+            fits=True,
+            estimated_kv_note="Auto-sized by SGLang (generic Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8)",
+            warnings=tuple(warnings),
+        )
+
+    if profile == "qwen4-generic":
+        return ProfilePlan(
+            profile="qwen4-generic",
+            context_length=0,  # inherit from model config.json
+            max_total_tokens=0,  # auto-size KV pool for new/custom Qwen4 dimensions
+            mem_fraction_static=0.86 if hw.is_uma else 0.92,
+            max_mamba_cache_size=32 if eff_vram < 80.0 else 64,
+            max_running_requests=8 if eff_vram < 48.0 else 16,
+            ple_offload=eff_vram < 64.0,
+            ple_offload_token_embedding=eff_vram < 40.0 and not hw.is_uma,
+            dflash_block_size=8,
+            tp_size=tp,
+            fits=True,
+            estimated_kv_note="Auto-sized NVFP4/BF16 Qwen4 (non-hardcoded dimensions; CUTLASS/B12x MoE fallback)",
+            warnings=tuple(warnings),
         )
 
     if profile in ("qwen4-35b-1m", "qwen4-35b-8m"):

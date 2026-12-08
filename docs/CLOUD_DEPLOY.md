@@ -51,8 +51,7 @@ quasar connect claude-code \
 ```
 
 > **RTX 5090 (32 GB) & PRO 5000 (48 GB) tip**: `quasar run qwen4-35b-dflash` automatically enables the **`0.18 GB` DFlash2 Draft KV Ring** (`trtllm_mha`, down from `19–38 GB`!), host PLE + embed offload (`mamba=32`), and full `block_size=8` Adaptive DFlash2 with `~500K–1.0M` NVFP4 KV on a single 32 GB RTX 5090 — zero manual flag tuning.
-> **Persistent NVMe prefix cache**: Add `--hicache-nvme /workspace/quasar-nvme` to persist KV + Mamba states across pod restarts (`0.898 s` cold restore for 146K tokens!).
-> **Built-in Web Playground**: Run `quasar ui --url https://<YOUR_POD_ID>-30000.proxy.runpod.net --api-key sk-quasar-change-me` on your laptop for instant local streaming chat + thinking fold + VL drag-drop + live telemetry.
+> **Persistent NVMe prefix cache**: Add `--hicache-nvme /workspace/quasar-nvme` to persist KV + Mamba states across pod restarts (`0.898 s` cold restore for 146K tokens; note: HiCache currently disables Draft KV Ring because HiCache owns draft KV).
 
 ---
 

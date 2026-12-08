@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quasar-llm"
-version = "0.19.3"
+version = "0.19.4"
 description = "Quasar: Independent Blackwell SM12x LLM inference stack (RTX PRO 6000/6000D/5000, RTX 5090 & multi-GPU) with NVFP4 KV, FP4 Tensor-Core MoE, DFlash2, QSA 524K-1M, and Host-RAM HiCache built directly on upstream SGLang."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -12,7 +12,20 @@ requires-python = ">=3.11"
 authors = [
     {name = "Lesilva"}
 ]
+# Core CLI (`quasar doctor|bench|card|connect|top|switch`) is intentionally zero-dependency stdlib.
+# Full GPU serving dependencies are pinned and installed via `scripts/install-native.sh` or `docker/Dockerfile`.
 dependencies = []
+
+[project.optional-dependencies]
+runtime = [
+    "torch>=2.14.0",
+    "flashinfer-python>=0.7.6",
+    "tilelang>=0.1.12",
+    "huggingface_hub>=0.26.0",
+]
+dev = [
+    "pytest>=8.0",
+]
 
 [project.scripts]
 quasar = "quasar.runtime.cli:main"
@@ -22,4 +35,4 @@ where = ["."]
 include = ["quasar*"]
 
 [tool.setuptools.package-data]
-quasar = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp", "csrc/*.py", "runtime/boot/*.py"]
+quasar = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp", "csrc/*.py"]

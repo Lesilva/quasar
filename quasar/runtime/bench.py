@@ -1,14 +1,26 @@
-"""Built-in benchmark and acceptance CLI suite (`quasar bench`).
+"""Built-in true-streaming benchmark and acceptance CLI suite (`quasar bench`).
 
-Zero external dependencies (Python stdlib only) so it runs identically inside the
-Quasar container and from any macOS/Linux client host.
+Zero external dependencies (Python stdlib only) so it runs identically inside
+Docker containers and from any macOS/Linux client host against Quasar, stock
+SGLang, vLLM, Basalt, or any OpenAI-compatible server.
+
+Methodology:
+  - All decode & needle latency benchmarks use true SSE streaming (`stream: true`,
+    `stream_options: {include_usage: true}`) to measure genuine TTFT, per-chunk ITL
+    (p50/p95/p99), TPOT (strictly excluding TTFT), and pure decode tok/s.
+  - Long-context needle haystacks are built from deterministic, non-repetitive,
+    multi-domain technical/financial/scientific paragraphs with unique record IDs,
+    metrics, and per-run nonces so prefix caching and repetition compression cannot
+    inflate scores.
 """
 from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
+import random
 import struct
 import time
 import urllib.error
@@ -29,22 +41,46 @@ def _make_solid_png_b64(width: int, height: int, rgb: tuple[int, int, int]) -> s
     return base64.b64encode(png).decode("ascii")
 
 
+def _percentile(vals: list[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    k = (len(s) - 1) * (pct / 100.0)
+    lo = int(math.floor(k))
+    hi = min(len(s) - 1, lo + 1)
+    frac = k - lo
+    return s[lo] + (s[hi] - s[lo]) * frac
+
+
 _ACTIVE_API_KEY: str | None = None
 
 
-def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 300.0, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any], float]:
+def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     hdrs = {"Content-Type": "application/json"}
     if _ACTIVE_API_KEY:
         hdrs["Authorization"] = f"Bearer {_ACTIVE_API_KEY}"
         hdrs["x-api-key"] = _ACTIVE_API_KEY
-    if headers:
-        hdrs.update(headers)
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 300.0,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any], float]:
+    hdrs = _auth_headers(headers)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if data is not None else "GET")
     t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
             return resp.status, body, time.perf_counter() - t0
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
@@ -53,6 +89,18 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
         except Exception:
             body = {"error": raw}
         return e.code, body, time.perf_counter() - t0
+
+
+def _try_flush_cache(base_url: str) -> None:
+    """Best-effort server KV/prefix cache flush (SGLang/Quasar); silently ignored elsewhere."""
+    for _ in range(3):
+        try:
+            st, _, _ = _http_json(f"{base_url}/flush_cache", payload={}, timeout=10.0)
+            if st == 200:
+                return
+        except Exception:
+            return
+        time.sleep(0.2)
 
 
 def _discover_model(base_url: str, requested: str) -> str:
@@ -64,7 +112,15 @@ def _discover_model(base_url: str, requested: str) -> str:
     return str(body["data"][0]["id"])
 
 
-def _chat(base_url: str, model: str, messages: list[dict[str, Any]], max_tokens: int = 128, temperature: float = 0.0, extra: dict[str, Any] | None = None, timeout: float = 300.0) -> tuple[int, dict[str, Any], float]:
+def _chat(
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 128,
+    temperature: float = 0.0,
+    extra: dict[str, Any] | None = None,
+    timeout: float = 300.0,
+) -> tuple[int, dict[str, Any], float]:
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -74,6 +130,250 @@ def _chat(base_url: str, model: str, messages: list[dict[str, Any]], max_tokens:
     if extra:
         payload.update(extra)
     return _http_json(f"{base_url}/v1/chat/completions", payload=payload, timeout=timeout)
+
+
+def _chat_stream(
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    extra: dict[str, Any] | None = None,
+    timeout: float = 600.0,
+) -> dict[str, Any]:
+    """Execute a true SSE streaming `/v1/chat/completions` call and measure exact TTFT/ITL/TPOT."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if extra:
+        payload.update(extra)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=data,
+        headers=_auth_headers({"Accept": "text/event-stream"}),
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    t_first: float | None = None
+    t_prev: float | None = None
+    t_last: float | None = None
+    itl_ms: list[float] = []
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    chunk_events = 0
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(payload_str)
+                except ValueError:
+                    continue
+                usage = ev.get("usage")
+                if isinstance(usage, dict):
+                    if usage.get("prompt_tokens"):
+                        prompt_tokens = int(usage["prompt_tokens"])
+                    if usage.get("completion_tokens"):
+                        completion_tokens = int(usage["completion_tokens"])
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                c_txt = delta.get("content") or ""
+                r_txt = delta.get("reasoning_content") or ""
+                if c_txt or r_txt:
+                    now = time.perf_counter()
+                    if t_first is None:
+                        t_first = now
+                    elif t_prev is not None:
+                        itl_ms.append((now - t_prev) * 1000.0)
+                    t_prev = now
+                    t_last = now
+                    chunk_events += 1
+                    if c_txt:
+                        content_parts.append(c_txt)
+                    if r_txt:
+                        reasoning_parts.append(r_txt)
+    except urllib.error.HTTPError as exc:
+        return {
+            "status": exc.code,
+            "error": exc.read().decode("utf-8", errors="replace")[:300],
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "ttft_s": 0.0,
+            "decode_s": 0.0,
+            "wall_s": time.perf_counter() - t0,
+            "tpot_ms": 0.0,
+            "decode_tok_s": 0.0,
+            "itl_ms": [],
+            "content": "",
+            "reasoning": "",
+        }
+
+    t_end = t_last or time.perf_counter()
+    wall_s = max(t_end - t0, 1e-6)
+    ttft_s = max((t_first - t0) if t_first is not None else wall_s, 1e-6)
+    decode_s = max((t_end - t_first) if t_first is not None else 0.0, 0.0)
+    if completion_tokens <= 0:
+        completion_tokens = chunk_events
+    gen_after_first = max(completion_tokens - 1, 0)
+    if gen_after_first > 0 and decode_s > 0.0:
+        tpot_ms = (decode_s / gen_after_first) * 1000.0
+        decode_tok_s = gen_after_first / decode_s
+    elif completion_tokens > 0:
+        tpot_ms = (wall_s / completion_tokens) * 1000.0
+        decode_tok_s = completion_tokens / wall_s
+    else:
+        tpot_ms = 0.0
+        decode_tok_s = 0.0
+
+    return {
+        "status": status,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "chunk_events": chunk_events,
+        "ttft_s": ttft_s,
+        "decode_s": decode_s,
+        "wall_s": wall_s,
+        "tpot_ms": tpot_ms,
+        "decode_tok_s": decode_tok_s,
+        "itl_ms": itl_ms,
+        "content": "".join(content_parts),
+        "reasoning": "".join(reasoning_parts),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Realistic, non-repetitive multi-domain haystack builder for long-context NIAH
+# ---------------------------------------------------------------------------
+_DOMAINS = (
+    "distributed-storage",
+    "kernel-scheduler",
+    "compiler-codegen",
+    "quant-risk-ledger",
+    "genomics-pipeline",
+    "satellite-telemetry",
+    "database-wal",
+    "network-congestion",
+    "robotics-kinematics",
+    "power-grid-dispatch",
+    "rendering-bvh",
+    "audio-dsp-filter",
+)
+_REGIONS = ("us-west-2", "eu-central-1", "ap-northeast-1", "us-east-1", "eu-west-2", "ap-southeast-1", "ca-central-1")
+_ACTIONS = (
+    "rebalanced shard ownership across quorum replicas after epoch rotation",
+    "compacted write-ahead segments and verified CRC32C block manifest parity",
+    "adjusted proportional-integral thermal control loop gain during peak load",
+    "migrated NUMA memory pages away from contended memory channels on socket",
+    "recomputed sparse matrix preconditioner pivots under mixed-precision tolerance",
+    "reconciled settlement batch deltas against clearinghouse snapshot checksums",
+    "calibrated gyroscope drift residuals using Kalman innovation covariance",
+    "scheduled speculative branch target prefetch hints across instruction caches",
+    "throttled background scrubbing queues to protect tail p99 read latency",
+    "partitioned streaming time-series windows into columnar Parquet micro-blocks",
+    "rewrote loop-invariant register spills inside innermost fused reduction stage",
+    "audited TLS session ticket rotation intervals across ingress edge proxies",
+)
+_OBSERVATIONS = (
+    "Tail latency settled below SLA thresholds without triggering circuit breakers.",
+    "Memory allocator fragmentation remained flat across sustained burst windows.",
+    "Secondary standby verification reported zero diverging Merkle leaf digests.",
+    "Operator review noted nominal queue depth and balanced PCIe lane utilization.",
+    "Downstream consumers acknowledged watermark progression within one heartbeat.",
+    "Post-maintenance regression checks passed with bit-identical state hashes.",
+    "Telemetry histograms showed steady throughput with negligible thermal throttling.",
+    "Automated canary rollout advanced to the next availability zone on schedule.",
+)
+
+
+def build_diverse_haystack(
+    target_tokens: int,
+    needle_code: str,
+    *,
+    depth: float = 0.50,
+    seed: int | None = None,
+) -> str:
+    """Build a diverse, non-repetitive multi-domain haystack (~55-65 tokens/paragraph).
+
+    Every paragraph has unique record IDs, dates, regions, numeric metrics, and
+    shuffled technical prose so trivial repetition shortcuts or prefix caches
+    cannot distort long-context prefill or needle retrieval results.
+    """
+    run_seed = seed if seed is not None else int(time.time() * 1000) & 0xFFFFFFFF
+    rng = random.Random(run_seed)
+    # Empirically ~110 BPE tokens per dense technical paragraph on Qwen/Llama tokenizers.
+    est_paras = max(12, int(target_tokens / 110.0))
+    needle_idx = max(1, min(est_paras - 1, int(est_paras * depth)))
+    nonce = hashlib.sha256(f"{run_seed}:{needle_code}".encode()).hexdigest()[:10].upper()
+
+    parts: list[str] = [
+        f"Engineering Operations Digest (Session {nonce}). Review the heterogeneous field reports below carefully.\n\n"
+    ]
+    for idx in range(est_paras):
+        if idx == needle_idx:
+            parts.append(
+                f"[ARCHIVE-RECORD-{idx:05d}] Special verification directive: the authoritative benchmark "
+                f"identifier for this run is {needle_code}. Preserve this exact string for audit queries.\n\n"
+            )
+            continue
+        dom = _DOMAINS[(idx + rng.randint(0, len(_DOMAINS) - 1)) % len(_DOMAINS)]
+        reg = _REGIONS[rng.randrange(len(_REGIONS))]
+        act = _ACTIONS[rng.randrange(len(_ACTIONS))]
+        obs = _OBSERVATIONS[rng.randrange(len(_OBSERVATIONS))]
+        day = 1 + (idx % 28)
+        month = 1 + ((idx // 28) % 12)
+        hour = rng.randrange(24)
+        minute = rng.randrange(60)
+        p50 = round(rng.uniform(1.2, 48.9), 2)
+        p99 = round(p50 * rng.uniform(1.8, 6.4), 2)
+        bw = round(rng.uniform(12.4, 1680.5), 1)
+        node = f"{dom[:4]}-{reg[:2]}-{rng.randint(100, 999)}"
+        ticket = f"OPS-{rng.randint(10000, 99999)}"
+        parts.append(
+            f"[{ticket} | 2026-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}Z | {dom}@{reg}] "
+            f"Node {node} {act} (p50={p50}ms, p99={p99}ms, bw={bw}GB/s, seq={idx}). {obs}\n\n"
+        )
+    parts.append(
+        "Question: Based strictly on the Special verification directive in the digest above, "
+        "what is the exact authoritative benchmark identifier? Reply with the identifier string only."
+    )
+    return "".join(parts)
+
+
+_CONCURRENCY_TOPICS = (
+    "CUDA warp scheduling, register file banking, and occupancy trade-offs on Blackwell SM120",
+    "Lock-free ring buffers, memory ordering (acquire/release), and cache-line false sharing in C++20",
+    "LSM-tree write amplification, leveled compaction, and Bloom filter tuning in RocksDB",
+    "B+Tree latch crabbing versus optimistic lock coupling in high-concurrency OLTP engines",
+    "QUIC congestion control (BBRv2 vs Cubic), 0-RTT handshakes, and head-of-line blocking elimination",
+    "Linux io_uring submission/completion queues, registered buffers, and zero-copy NVMe direct I/O",
+    "Paged KV cache memory management, radix prefix trees, and fragmentation mitigation in LLM serving",
+    "Speculative decoding rejection sampling, draft acceptance distributions, and tree verification",
+    "FP4 block-scaled quantization (E2M1 + UE4M3 microscaling) and dynamic range preservation",
+    "Compiler register allocation via linear scan versus graph coloring with live-range splitting",
+    "Distributed consensus in Raft: log compaction, PreVote, and leader lease read linearizability",
+    "Sparse matrix-vector multiplication (SpMV) load balancing across warps using CSR-Adaptive",
+    "SIMD vectorization of UTF-8 validation and JSON structural indexing using AVX-512",
+    "GPU Tensor Core warp-group MMA pipelines, TMA asynchronous bulk copies, and shared memory swizzling",
+    "Garbage collection write barriers, colored pointers, and concurrent compaction pauses",
+    "Time-series compression using Gorilla XOR delta-of-delta encoding and SIMD bitpacking",
+)
 
 
 def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
@@ -215,45 +515,62 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
     return results
 
 
-def _run_concurrency_sweep(base_url: str, model: str, conc_list: list[int], temperature: float, max_tokens: int) -> list[dict[str, Any]]:
-    prompts = [
-        f"Request {i}: Write a detailed technical explanation of CUDA warp scheduling, tensor cores, and memory coalescing with a short code example."
-        for i in range(max(conc_list))
-    ]
-    # Warm up decode path once before timed concurrency sweep.
-    _chat(
+def _run_concurrency_sweep(
+    base_url: str,
+    model: str,
+    conc_list: list[int],
+    temperature: float,
+    max_tokens: int,
+    *,
+    thinking: bool = False,
+) -> list[dict[str, Any]]:
+    # Warm up streaming decode path once before timed sweep.
+    _chat_stream(
         base_url,
         model,
-        [{"role": "user", "content": "Say ready."}],
+        [{"role": "user", "content": "Reply with one word: ready."}],
         max_tokens=16,
         temperature=0.0,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
         timeout=60.0,
     )
     rows: list[dict[str, Any]] = []
+    run_tag = f"{int(time.time()) % 100000:05d}"
     for c in conc_list:
+        prompts = [
+            (
+                f"[Run {run_tag} · Slot {i}/{c} · T={temperature:.1f}] "
+                f"Write a concise, concrete engineering deep-dive on {_CONCURRENCY_TOPICS[i % len(_CONCURRENCY_TOPICS)]}, "
+                f"including key performance bottlenecks and a short annotated code snippet."
+            )
+            for i in range(c)
+        ]
         t0 = time.perf_counter()
 
-        def _one(idx: int) -> tuple[int, int, float]:
-            st, body, dt = _chat(
+        def _one(idx: int) -> dict[str, Any]:
+            return _chat_stream(
                 base_url,
                 model,
                 [{"role": "user", "content": prompts[idx]}],
                 max_tokens=max_tokens,
                 temperature=temperature,
-                extra={"chat_template_kwargs": {"enable_thinking": False}},
+                extra={"chat_template_kwargs": {"enable_thinking": thinking}},
                 timeout=300.0,
             )
-            usage = body.get("usage") or {}
-            return st, int(usage.get("completion_tokens") or 0), dt
 
         with ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(_one, range(c)))
-        wall = time.perf_counter() - t0
-        ok_n = sum(1 for st, tok, _ in outs if st == 200 and tok > 0)
-        tot_tok = sum(tok for st, tok, _ in outs if st == 200)
-        agg_tps = tot_tok / max(wall, 1e-6)
+        wall = max(time.perf_counter() - t0, 1e-6)
+        valid = [o for o in outs if o["status"] == 200 and o["completion_tokens"] > 0]
+        ok_n = len(valid)
+        tot_tok = sum(o["completion_tokens"] for o in valid)
+        agg_tps = tot_tok / wall
         per_req = agg_tps / max(c, 1)
+        ttfts_ms = [o["ttft_s"] * 1000.0 for o in valid]
+        tpots_ms = [o["tpot_ms"] for o in valid if o["tpot_ms"] > 0.0]
+        all_itls = [x for o in valid for x in o["itl_ms"]]
+        dec_tps = [o["decode_tok_s"] for o in valid if o["decode_tok_s"] > 0.0]
+        mean_dec_tps = (sum(dec_tps) / len(dec_tps)) if dec_tps else 0.0
         rows.append({
             "temperature": temperature,
             "concurrency": c,
@@ -262,23 +579,30 @@ def _run_concurrency_sweep(base_url: str, model: str, conc_list: list[int], temp
             "wall_s": round(wall, 3),
             "agg_tok_s": round(agg_tps, 1),
             "per_req_tok_s": round(per_req, 1),
+            "decode_tok_s": round(mean_dec_tps, 1),
+            "ttft_p50_ms": round(_percentile(ttfts_ms, 50.0), 1),
+            "ttft_p95_ms": round(_percentile(ttfts_ms, 95.0), 1),
+            "tpot_p50_ms": round(_percentile(tpots_ms, 50.0), 2),
+            "itl_p50_ms": round(_percentile(all_itls, 50.0), 2),
+            "itl_p95_ms": round(_percentile(all_itls, 95.0), 2),
+            "itl_p99_ms": round(_percentile(all_itls, 99.0), 2),
         })
     return rows
 
 
-def _run_needle_test(base_url: str, model: str, target_tokens: int) -> dict[str, Any]:
-    needle_code = f"QUASAR-NEEDLE-{target_tokens // 1000}K-7919"
-    # ~15 tokens per line on Qwen3.8/Qwen4 BPE; place needle near 55% depth.
-    chunk_line = "Telemetry log entry: subsystem nominal, checksum verified, queue balanced.\n"
-    approx_lines = max(100, int(target_tokens / 15.0))
-    mid = int(approx_lines * 0.55)
-    body_text = (
-        chunk_line * mid
-        + f"\nTELEMETRY ARCHIVE RECORD: The benchmark batch identifier is {needle_code}. Record it verbatim.\n\n"
-        + chunk_line * (approx_lines - mid)
-        + "\nQuestion: What is the exact benchmark batch identifier from the TELEMETRY ARCHIVE RECORD? Reply with the identifier only."
-    )
-    st, body, wall = _chat(
+def _run_needle_test(
+    base_url: str,
+    model: str,
+    target_tokens: int,
+    *,
+    depth: float = 0.50,
+    flush_cache: bool = True,
+) -> dict[str, Any]:
+    if flush_cache:
+        _try_flush_cache(base_url)
+    needle_code = f"QSR-NIAH-{target_tokens // 1000}K-{random.randint(1000, 9999)}"
+    body_text = build_diverse_haystack(target_tokens, needle_code, depth=depth)
+    res = _chat_stream(
         base_url,
         model,
         [{"role": "user", "content": body_text}],
@@ -287,17 +611,24 @@ def _run_needle_test(base_url: str, model: str, target_tokens: int) -> dict[str,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
         timeout=600.0,
     )
-    usage = body.get("usage") or {}
-    ptok = int(usage.get("prompt_tokens") or 0)
-    ctok = int(usage.get("completion_tokens") or 0)
-    ans = (((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st == 200 else ""
-    hit = st == 200 and needle_code in ans
+    ptok = int(res["prompt_tokens"] or 0)
+    ctok = int(res["completion_tokens"] or 0)
+    ttft_s = float(res["ttft_s"] or 0.0)
+    wall = float(res["wall_s"] or 0.0)
+    ans = (res["content"] or "").strip()
+    hit = res["status"] == 200 and needle_code in ans
+    # True prefill throughput uses streaming TTFT (excludes answer decode time).
+    prefill_tps = (ptok / max(ttft_s, 1e-6)) if ptok > 0 else 0.0
     return {
         "target_tokens": target_tokens,
+        "depth": depth,
+        "needle_mode": "diverse_non_repetitive",
         "prompt_tokens": ptok,
         "completion_tokens": ctok,
-        "wall_s": round(wall, 2),
-        "prefill_tok_s": round(ptok / max(wall, 1e-6), 1),
+        "ttft_s": round(ttft_s, 3),
+        "wall_s": round(wall, 3),
+        "prefill_tok_s": round(prefill_tps, 1),
+        "tpot_ms": round(float(res["tpot_ms"]), 2),
         "hit": hit,
         "answer": ans[:80],
     }
@@ -425,6 +756,18 @@ def _print_comparison(comp: dict[str, Any]) -> None:
     print(f"  A/B Gate Verdict: {'PASS' if comp['passed'] else 'FAIL'}")
 
 
+def _print_sweep_table(rows: list[dict[str, Any]]) -> None:
+    print("| Temp | Conc | Status | Tok | TTFT p50/p95 (ms) | TPOT p50 (ms) | ITL p95 (ms) | Decode tok/s | Agg tok/s |")
+    print("|------|------|--------|----:|------------------:|--------------:|-------------:|-------------:|----------:|")
+    for r in rows:
+        print(
+            f"| {r['temperature']:.1f} | C{r['concurrency']:<2d} | {'PASS' if r['ok'] else 'FAIL'} | "
+            f"{r['total_tokens']:4d} | {r['ttft_p50_ms']:7.1f} / {r['ttft_p95_ms']:7.1f} | "
+            f"{r['tpot_p50_ms']:13.2f} | {r['itl_p95_ms']:12.2f} | "
+            f"{r['decode_tok_s']:12.1f} | {r['agg_tok_s']:9.1f} |"
+        )
+
+
 def run_bench_suite(
     url: str,
     model: str = "auto",
@@ -444,6 +787,8 @@ def run_bench_suite(
     kv_pool: str | None = None,
     spec_label: str | None = None,
     dry_run: bool = False,
+    skip_functional: bool = False,
+    needle_depth: float = 0.50,
 ) -> int:
     global _ACTIVE_API_KEY
     _ACTIVE_API_KEY = api_key or None
@@ -498,53 +843,54 @@ def run_bench_suite(
     if dry_run:
         print(
             f"[quasar bench] dry-run: url={base_url} model={model} suite={suite} "
+            f"streaming=True needle_mode=diverse_non_repetitive depth={needle_depth} "
             f"t0={plan['t0']} t07={plan['t07']} needles={needles} max_tokens={max_tokens}"
             + (f" compare={compare_path}" if compare_path else "")
         )
         return 0
 
     resolved_model = _discover_model(base_url, model)
-    print(f"[quasar bench] Target: {base_url} | Model: {resolved_model} | Suite: {suite}")
+    print(f"[quasar bench] Target: {base_url} | Model: {resolved_model} | Suite: {suite} | Streaming: SSE")
 
     report: dict[str, Any] = {
         "url": base_url,
         "model": resolved_model,
         "suite": suite,
+        "streaming": True,
+        "needle_mode": "diverse_non_repetitive",
         "functional": [],
         "sweeps": [],
         "needles": [],
     }
 
-    print("\n## Functional & Protocol Gates")
-    report["functional"] = _run_functional_gates(base_url, resolved_model)
-    for r in report["functional"]:
-        mark = "PASS" if r["ok"] else "FAIL"
-        print(f"  [{mark}] {r['name']:26s} {r['latency_s']:6.3f}s | {r['detail']}")
+    if not skip_functional:
+        print("\n## Functional & Protocol Gates")
+        report["functional"] = _run_functional_gates(base_url, resolved_model)
+        for r in report["functional"]:
+            mark = "PASS" if r["ok"] else "FAIL"
+            print(f"  [{mark}] {r['name']:26s} {r['latency_s']:6.3f}s | {r['detail']}")
 
     if plan["t0"]:
-        print(f"\n## Decode Concurrency Sweep (T=0.0, max_tokens={max_tokens})")
+        print(f"\n## Streaming Decode Concurrency Sweep (T=0.0, max_tokens={max_tokens})")
         s0 = _run_concurrency_sweep(base_url, resolved_model, plan["t0"], 0.0, max_tokens)
         report["sweeps"].extend(s0)
-        print("| Temp | Conc | Status | Total Tok | Wall (s) | Agg tok/s | Per-Req tok/s |")
-        print("|------|------|--------|-----------|----------|-----------|---------------|")
-        for r in s0:
-            print(f"| {r['temperature']:.1f} | C{r['concurrency']:<2d} | {'PASS' if r['ok'] else 'FAIL'} | {r['total_tokens']:9d} | {r['wall_s']:8.3f} | {r['agg_tok_s']:9.1f} | {r['per_req_tok_s']:13.1f} |")
+        _print_sweep_table(s0)
 
     if plan["t07"]:
-        print(f"\n## Decode Concurrency Sweep (T=0.7, max_tokens={max_tokens})")
+        print(f"\n## Streaming Decode Concurrency Sweep (T=0.7, max_tokens={max_tokens})")
         s7 = _run_concurrency_sweep(base_url, resolved_model, plan["t07"], 0.7, max_tokens)
         report["sweeps"].extend(s7)
-        print("| Temp | Conc | Status | Total Tok | Wall (s) | Agg tok/s | Per-Req tok/s |")
-        print("|------|------|--------|-----------|----------|-----------|---------------|")
-        for r in s7:
-            print(f"| {r['temperature']:.1f} | C{r['concurrency']:<2d} | {'PASS' if r['ok'] else 'FAIL'} | {r['total_tokens']:9d} | {r['wall_s']:8.3f} | {r['agg_tok_s']:9.1f} | {r['per_req_tok_s']:13.1f} |")
+        _print_sweep_table(s7)
 
     if needles:
-        print("\n## Long-Context Needle Tests")
+        print(f"\n## Long-Context Diverse Non-Repetitive Needle Tests (depth={needle_depth:.0%})")
         for nt in needles:
-            nr = _run_needle_test(base_url, resolved_model, nt)
+            nr = _run_needle_test(base_url, resolved_model, nt, depth=needle_depth)
             report["needles"].append(nr)
-            print(f"  [{'HIT ' if nr['hit'] else 'MISS'}] target={nt} actual={nr['prompt_tokens']} tok | wall={nr['wall_s']}s | prefill~={nr['prefill_tok_s']} tok/s | ans={nr['answer']}")
+            print(
+                f"  [{'HIT ' if nr['hit'] else 'MISS'}] target={nt} actual={nr['prompt_tokens']} tok | "
+                f"TTFT={nr['ttft_s']}s | prefill={nr['prefill_tok_s']} tok/s | TPOT={nr['tpot_ms']}ms | ans={nr['answer']}"
+            )
 
     all_ok = (
         all(r["ok"] for r in report["functional"])
