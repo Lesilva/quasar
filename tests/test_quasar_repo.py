@@ -638,6 +638,19 @@ def test_v016_ux_tools():
             env=env, text=True,
         )
         assert "--profile qwen4-35b-12m" in out_sw_12m and "--adaptive-verify-widths 4,6,8" in out_sw_12m, out_sw_12m
+        out_sw_q38 = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen38-dflash",
+                "--model-dir", "/models/q38", "--draft-dir", "/models/q38-dflash2", "--dry-run",
+            ],
+            env=env, text=True,
+        )
+        assert (
+            "--max-total-tokens 1700000" in out_sw_q38
+            and "--max-mamba-cache-size 64" in out_sw_q38
+            and "--max-running-requests 16" in out_sw_q38
+            and "--dflash-block-size 8" in out_sw_q38
+        ), out_sw_q38
 
         try:
             import torch

@@ -146,11 +146,11 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 | 指标 | 实测成绩 | 核心引擎技术 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **419.0 tok/s** 代码 / **399.2 tok/s** 数学（**DFlash2 Ring + `0028` `+17%`**）· **343.1 tok/s** (NEXTN + B12x) | `qf_moe<2560,640,10>` + FP8 HC 融合 + Adaptive DFlash2 + `0028` CUDA 融合 (`#55399`) + `0.38 GB` Ring (`0027`) |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **810 / 1,244 / 1,770 tok/s** (NEXTN) · **DFlash2 Ring `T=0.7` C4 `479.4` / C8 `704.8 tok/s`** | SM120 FP4 TC MoE + GDN `BV=8` + CUDA Verify Conv + 64 行宽验证 |
-| **146K / 435K / 480K 大海捞针** | **14,014** (`10.42 s`) / **13,344** (`32.57 s`, B12x) / **11,898 tok/s**（**480,065 tok 精确命中**） | 泛化 SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + SM120 FP8 QSA 索引器 |
-| **多模态视觉 & Anthropic 思考链** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.114 s`） | 严格双色 VL 门禁 + 原生 Anthropic Messages API |
-| **GPU NVFP4 KV 池 (单卡 96 GB)** | **2,147,200 tokens**（`4.10×` 524K，DFlash2 Ring `mamba=32`，余 `2.79 GiB`）· **2,079,744** (NEXTN `mamba=32`) · **1,714,240** (`mamba=64`) | `--ple-offload-token-embedding` (`#48252`) + `0.38 GB` DFlash2 Ring (`0027`) / 全 NVFP4 Draft KV |
+| **单路解码 (`T=0`, C1)** | **534.9 tok/s** 代码（**`+27.7%`**）/ **632.9 tok/s** JSON（**85B 仅 `1.58 ms` TPOT!**）· **343.1 tok/s** (NEXTN) | 48 层融合 `G1+SwiGLU+Quant2` `qf_moe_tc`（`T=1..64`）+ `0030`/`0031` 25 层+`fc` 在线 FP8 + 动态 FR-Spec（`99,328` 行） |
+| **多 Agent 并发 (`T=0` / `T=0.7`, C8 / C16)** | **DFlash2 Ring 满血 C16 (`mamba=64`)：C8 `814.5` · C16 `1,142.9` (`T=0`) / `1,132.7 tok/s` (`T=0.7`, `TTFT 276 ms`!)** · NEXTN C16 **1,770 tok/s**（长输出） | `0030`/`0031` 省出 `~550 MB` 显存，单卡 96 GB 解锁完整 `mamba=64 + C16` 不排队（`quasar switch qwen38-dflash` 默认预设） |
+| **128K / 438K / 480K 大海捞针** | **128K `11,979`**（`2.67 ms` TPOT）/ **438K `11,380`**（**`2.70 ms` TPOT = 370 tok/s!**）/ **480K `11,898 tok/s`**（NEXTN） | 泛化 SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + SM120 FP8 QSA 索引器 + 524K YaRN ×2 |
+| **多模态视觉 & Anthropic 思考链** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.114–0.197 s`） | 严格双色 VL 门禁 + 原生 Anthropic Messages API |
+| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`C16` DFlash2 Ring，`mamba=64`，余 **`3.09 GiB`**）· **2,000,000–2,147,200**（`C8` Ring，`mamba=32`，余 **`4.19 GB`**） | `--ple-offload-token-embedding` (`#48252`) + `0.38–0.71 GB` DFlash2 Ring (`0027`) + `0030`/`0031` Draft FP8 |
 
 ---
 

@@ -456,11 +456,11 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             max_running_requests=16,
             ple_offload=True,
             ple_offload_token_embedding=not hw.is_uma,
-            dflash_block_size=4,
+            dflash_block_size=8,
             tp_size=tp,
             fits=True,
             estimated_kv_note=(
-                "1.71M–2.15M NVFP4 KV (verified on 1x 96 GB, NEXTN or 0.38 GB DFlash2 Ring)"
+                "1.70M–2.15M NVFP4 KV (verified on 1x 96 GB: full C16 DFlash2 Ring or NEXTN)"
                 if not hw.is_uma
                 else "1.5M+ NVFP4 KV (128 GB UMA)"
             ),

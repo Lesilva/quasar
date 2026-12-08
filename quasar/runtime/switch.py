@@ -32,9 +32,12 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "profile": "qwen38-512k",
         "served_name": "qwen38-flash-next",
         "spec_algo": "dflash",
+        "dflash_block_size": 8,
         "adaptive_verify_widths": "4,6,8",
-        "mem_fraction_static": 0.945,
-        "max_mamba_cache_size": 32,
+        "mem_fraction_static": 0.940,
+        "max_total_tokens": 1700000,
+        "max_mamba_cache_size": 64,
+        "max_running_requests": 16,
     },
     "qwen4-35b": {
         "profile": "qwen4-35b-1m",
@@ -158,8 +161,14 @@ def build_switch_docker_cmd(
         docker_cmd += ["--hicache-size", str(hicache_size)]
     if hicache_nvme:
         docker_cmd += ["--hicache-nvme", "/hicache-nvme"]
+    if cfg.get("dflash_block_size"):
+        docker_cmd += ["--dflash-block-size", str(cfg["dflash_block_size"])]
+    if cfg.get("max_total_tokens"):
+        docker_cmd += ["--max-total-tokens", str(cfg["max_total_tokens"])]
     if cfg.get("max_mamba_cache_size"):
         docker_cmd += ["--max-mamba-cache-size", str(cfg["max_mamba_cache_size"])]
+    if cfg.get("max_running_requests"):
+        docker_cmd += ["--max-running-requests", str(cfg["max_running_requests"])]
     if api_key:
         docker_cmd += ["--api-key", api_key]
     if eff_widths:

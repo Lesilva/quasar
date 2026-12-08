@@ -75,11 +75,11 @@ Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **419.0 tok/s** coding / **399.2 tok/s** math (**DFlash2 Ring + `0028` `+17%`**) · **343.1 tok/s** (NEXTN + B12x) | `qf_moe<2560,640,10>` + SM120 FP8 HC fusion + Adaptive DFlash2 + `0028` CUDA fusion (`#55399`) + `0.38 GB` Ring (`0027`) |
-| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **810 / 1,244 / 1,390 / 1,770 tok/s** (NEXTN) · **DFlash2 Ring `T=0.7` C4 `479.4` / C8 `704.8 tok/s`** | `qf_moe_tc` SM120 FP4 TC MoE + GDN verify `BV=8` + CUDA verify conv + 64-row wide-verify |
-| **146K / 435K / 480K Cold Needle Retrieval** | **14,014** (`10.42 s`) / **13,344** (`32.57 s`, B12x) / **11,898 tok/s** (`480,065 tok HIT`) | Generalized SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + `--qsa-indexer-dtype fp8_e4m3` + 524K YaRN ×2 |
-| **Multimodal VL & Anthropic Multi-Turn Thinking** | **5/5 PASS** (`vl_red_blue_png: R=Red B=Blue`, `0.114 s` / Turn-2 `500`) | Hardened dual-color VL gate + native Anthropic thinking (`#52560`) |
-| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **2,147,200 NVFP4 tokens** (`4.10×` 524K, DFlash2 Ring `mamba=32`, `2.79 GiB` free) · **2,079,744** (NEXTN `mamba=32`) · **1,714,240** (`mamba=64`, `3.01 GiB` free) | `--ple-offload-token-embedding` (`#48252`) + `0.38 GB` DFlash2 Ring (`0027`) / full NVFP4 draft KV, 0 errors |
+| **Single-stream Decode (`T=0`, C1)** | **534.9 tok/s** coding (**`+27.7%`**) / **632.9 tok/s** JSON (**`1.58 ms` TPOT** on 85B!) · **343.1 tok/s** (NEXTN) | Fused `G1+SwiGLU+Quant2` `qf_moe_tc` (48L, `T=1..64`) + `0030`/`0031` 25L+`fc` Draft FP8 + Dynamic FR-Spec (`99,328`) + `0028` CUDA fusion |
+| **Multi-agent Decode (`T=0` & `T=0.7`, C8 / C16)** | **DFlash2 Ring C16 (`mamba=64`): C8 `814.5` · C16 `1,142.9` (`T=0`) / `1,132.7 tok/s` (`T=0.7`, `TTFT 276 ms`!)** · NEXTN C16 **1,770 tok/s** (long) | `0030`/`0031` frees `~550 MB` unlocking full `mamba=64` + `max_running=16` on 1× 96 GB (`quasar switch qwen38-dflash`) |
+| **128K / 438K / 480K Cold Needle Retrieval** | **128K `11,979`** (`2.67 ms` TPOT) / **438K `11,380`** (**`2.70 ms` TPOT = `370 tok/s` @ 438K!**) / **480K `11,898 tok/s`** (NEXTN) | Generalized SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + `--qsa-indexer-dtype fp8_e4m3` + 524K YaRN ×2 |
+| **Multimodal VL & Anthropic Multi-Turn Thinking** | **5/5 PASS** (`vl_red_blue_png: R=Red B=Blue`, `0.114–0.197 s` / Turn-2 `500`) | Hardened dual-color VL gate + native Anthropic thinking (`#52560`) |
+| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,700,000 NVFP4 tokens** (`C16` DFlash2 Ring, `mamba=64`, **`3.09 GiB` free**) · **2,000,000–2,147,200** (`C8` Ring, `mamba=32`, **`4.19 GB` avail**) | `--ple-offload-token-embedding` (`#48252`) + `0.38–0.71 GB` DFlash2 Ring (`0027`) + `0030`/`0031` Draft FP8, 0 errors |
 
 ## Architecture & Repository Layout
 
