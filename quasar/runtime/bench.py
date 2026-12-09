@@ -376,6 +376,428 @@ _CONCURRENCY_TOPICS = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Multi-turn shared-prefix coding agent benchmark (`quasar bench --suite agent`)
+# ---------------------------------------------------------------------------
+_REPO_COMPONENTS = (
+    ("scheduler", "RequestScheduler", "BatchPlan", "schedule_step"),
+    ("radix_cache", "RadixPrefixTree", "CacheNode", "match_prefix"),
+    ("mamba_pool", "MambaStatePool", "SsmSlot", "checkpoint_state"),
+    ("kv_allocator", "PagedKvAllocator", "PageBlock", "alloc_pages"),
+    ("spec_verifier", "SpecTreeVerifier", "DraftBatch", "verify_block"),
+    ("token_router", "ExpertTokenRouter", "RouteTable", "dispatch_topk"),
+    ("chunk_prefill", "ChunkedPrefillEngine", "PrefillSlice", "enqueue_chunk"),
+    ("tensor_comm", "AllReduceChannel", "ShardBuffer", "sync_shards"),
+    ("metrics_sink", "TelemetryRegistry", "HistogramBucket", "record_sample"),
+    ("http_gateway", "OpenAiIngress", "StreamFrame", "encode_sse"),
+    ("tool_parser", "CoderToolParser", "ToolInvocation", "extract_calls"),
+    ("config_loader", "RuntimeProfileLoader", "HardwareSpec", "resolve_plan"),
+)
+
+_AGENT_TURN1_TASKS = (
+    "Trace how prefix cache eviction interacts with active checkpointed states in this repository, and propose a minimal fix for premature eviction under burst concurrency.",
+    "Audit the request scheduling loop for starvation when long-context prefills mix with short decode batches, and outline a bounded-fairness patch.",
+    "Identify any lock-ordering or race conditions in concurrent page allocation and write a concise fix with unit test assertions.",
+    "Review the SSE streaming encoder and tool-call parser for partial UTF-8 chunk boundary bugs, and provide a targeted patch.",
+    "Inspect the speculative verification path for off-by-one token index handling when a draft block is partially accepted, and write the corrected helper.",
+    "Analyze telemetry histogram bucket clamping and percentile reporting accuracy under tail latency spikes, and propose a zero-allocation improvement.",
+    "Check the hardware profile loader for safe fallback behavior on unknown GPU tiers and write a clean validation helper.",
+    "Examine the shard synchronization buffer lifecycle for potential memory leaks on cancelled requests, and provide an RAII cleanup patch.",
+)
+
+_AGENT_TURN2_FOLLOWUPS = (
+    "Using the failing test output and git diff above, pinpoint the exact root cause and update your patch so all edge cases pass without extra heap allocations.",
+    "Review the regression trace above and revise your implementation to eliminate the assertion mismatch while keeping the hot path branchless.",
+    "Based on the diff and benchmark failure trace above, tighten the boundary check and explain how the fix preserves prefix cache hit rates.",
+    "Address the race failure reported in the test log above with an atomic/lock-free guard and provide the updated function body.",
+)
+
+_AGENT_TURN3_REFACTORS = (
+    "Now apply a targeted refactor to extract the validation logic into a small pure helper function with strict type annotations and a 3-line docstring.",
+    "Refactor the patched routine to minimize shared mutable state, add an explicit invariant check, and return a structured result dictionary.",
+    "Produce the final minimal unified diff for your patch, removing any dead branches and adding a concise regression test case.",
+    "Tighten the error handling in your patched code to surface actionable diagnostics on invalid inputs without changing the public signature.",
+)
+
+
+def build_synthetic_repo_context(
+    target_tokens: int = 16000,
+    *,
+    seed: int = 20260401,
+) -> str:
+    """Build a deterministic, non-repetitive multi-file Python/Rust/TS repo context.
+
+    Simulates a realistic Claude Code / Codex repository snapshot shared across
+    concurrent coding-agent sessions so RadixCache + Mamba prefix reuse can be
+    measured honestly without trivial copy-paste repetition.
+    """
+    rng = random.Random(seed)
+    repo_id = hashlib.sha256(f"quasar-agent-repo:{seed}:{target_tokens}".encode()).hexdigest()[:10].upper()
+    # Empirically ~3.8 chars per BPE token across mixed Python/Rust/TypeScript source.
+    target_chars = max(1200, int(target_tokens * 3.8))
+
+    parts: list[str] = [
+        f"# Workspace Repository Snapshot ({repo_id})\n"
+        f"# Languages: Python, Rust, TypeScript | Target context: ~{target_tokens} tokens\n"
+        "You are an expert systems coding agent. Use the repository files below as the authoritative codebase.\n\n"
+    ]
+    total_chars = len(parts[0])
+    file_idx = 0
+
+    while total_chars < target_chars or file_idx < 3:
+        comp_name, cls_base, dto_base, fn_base = _REPO_COMPONENTS[file_idx % len(_REPO_COMPONENTS)]
+        rev = file_idx // len(_REPO_COMPONENTS)
+        suffix = f"_{rev}" if rev > 0 else ""
+        cls_name = f"{cls_base}{rev if rev > 0 else ''}"
+        dto_name = f"{dto_base}{rev if rev > 0 else ''}"
+        fn_name = f"{fn_base}{suffix}"
+        lang_idx = file_idx % 3
+        cap = rng.choice((64, 128, 256, 512, 1024, 2048, 4096))
+        page_sz = rng.choice((16, 32, 64, 128))
+        watermark = round(rng.uniform(0.62, 0.94), 3)
+        timeout_ms = rng.randint(15, 450)
+        err_code = f"E{1000 + file_idx * 7 + rng.randint(0, 6)}"
+        magic = rng.randint(10000, 99999)
+        tag = hashlib.md5(f"{seed}:{file_idx}:{comp_name}".encode()).hexdigest()[:8]
+
+        if lang_idx == 0:
+            block = (
+                f"## File: src/runtime/{comp_name}{suffix}.py (rev {tag})\n"
+                "```python\n"
+                "from __future__ import annotations\n"
+                "from dataclasses import dataclass\n"
+                "from typing import Sequence\n\n"
+                f"DEFAULT_CAPACITY_{file_idx} = {cap}\n"
+                f"WATERMARK_RATIO_{file_idx} = {watermark}\n"
+                f"ERROR_CODE_{file_idx} = {err_code!r}\n\n"
+                "@dataclass(slots=True)\n"
+                f"class {dto_name}:\n"
+                "    request_id: str\n"
+                "    prefix_len: int\n"
+                "    page_count: int\n"
+                f"    priority_bias: float = {round(rng.uniform(0.1, 2.5), 2)}\n\n"
+                f"class {cls_name}:\n"
+                f'    """Manages {comp_name} state transitions (page_size={page_sz}, magic={magic})."""\n\n'
+                f"    def __init__(self, limit: int = DEFAULT_CAPACITY_{file_idx}, timeout_ms: int = {timeout_ms}) -> None:\n"
+                "        self._limit = max(1, limit)\n"
+                "        self._timeout_ms = timeout_ms\n"
+                "        self._active: dict[str, int] = {}\n"
+                "        self._evictions = 0\n\n"
+                f"    def {fn_name}(self, items: Sequence[{dto_name}]) -> list[str]:\n"
+                f"        budget = int(self._limit * WATERMARK_RATIO_{file_idx})\n"
+                "        accepted: list[str] = []\n"
+                "        used = sum(self._active.values())\n"
+                "        for item in items:\n"
+                f"            need = max(1, (item.prefix_len + {page_sz - 1}) // {page_sz}) + item.page_count\n"
+                "            if used + need > budget and self._active:\n"
+                "                victim = next(iter(self._active))\n"
+                "                used -= self._active.pop(victim)\n"
+                "                self._evictions += 1\n"
+                "            if used + need <= self._limit:\n"
+                "                self._active[item.request_id] = need\n"
+                "                used += need\n"
+                "                accepted.append(item.request_id)\n"
+                "        return accepted\n"
+                "```\n\n"
+            )
+        elif lang_idx == 1:
+            block = (
+                f"## File: crates/engine/src/{comp_name}{suffix}.rs (rev {tag})\n"
+                "```rust\n"
+                "use std::collections::BTreeMap;\n\n"
+                f"pub const PAGE_STRIDE_{file_idx}: usize = {page_sz};\n"
+                f"pub const MAX_SLOTS_{file_idx}: usize = {cap};\n"
+                f'pub const ERR_TAG_{file_idx}: &str = "{err_code}";\n\n'
+                "#[derive(Debug, Clone)]\n"
+                f"pub struct {dto_name} {{\n"
+                "    pub seq_id: u64,\n"
+                "    pub prefix_hash: u64,\n"
+                "    pub pages: usize,\n"
+                "    pub pinned: bool,\n"
+                "}\n\n"
+                f"pub struct {cls_name} {{\n"
+                f"    entries: BTreeMap<u64, {dto_name}>,\n"
+                "    used_pages: usize,\n"
+                "    deadline_ms: u32,\n"
+                "}\n\n"
+                f"impl {cls_name} {{\n"
+                "    pub fn new() -> Self {\n"
+                f"        Self {{ entries: BTreeMap::new(), used_pages: 0, deadline_ms: {timeout_ms} }}\n"
+                "    }\n\n"
+                f"    pub fn {fn_name}(&mut self, item: {dto_name}) -> Result<usize, &'static str> {{\n"
+                f"        let soft_cap = ((MAX_SLOTS_{file_idx} as f64) * {watermark}) as usize;\n"
+                "        if self.used_pages + item.pages > soft_cap {\n"
+                "            if let Some((&k, v)) = self.entries.iter().find(|(_, e)| !e.pinned) {\n"
+                "                let freed = v.pages;\n"
+                "                self.entries.remove(&k);\n"
+                "                self.used_pages = self.used_pages.saturating_sub(freed);\n"
+                "            }\n"
+                "        }\n"
+                f"        if self.used_pages + item.pages > MAX_SLOTS_{file_idx} {{\n"
+                f"            return Err(ERR_TAG_{file_idx});\n"
+                "        }\n"
+                "        self.used_pages += item.pages;\n"
+                "        self.entries.insert(item.seq_id ^ " + f"{magic}u64, item);\n"
+                "        Ok(self.used_pages)\n"
+                "    }\n"
+                "}\n"
+                "```\n\n"
+            )
+        else:
+            block = (
+                f"## File: packages/studio/src/{comp_name}{suffix}.ts (rev {tag})\n"
+                "```typescript\n"
+                f"export const LIMIT_{file_idx} = {cap};\n"
+                f"export const TIMEOUT_MS_{file_idx} = {timeout_ms};\n"
+                f"export const ERR_CODE_{file_idx} = '{err_code}';\n\n"
+                f"export interface {dto_name} {{\n"
+                "  readonly id: string;\n"
+                "  readonly prefixTokens: number;\n"
+                "  readonly genTokens: number;\n"
+                "  readonly latencyMs: number;\n"
+                "}\n\n"
+                f"export class {cls_name} {{\n"
+                f"  private readonly ring: {dto_name}[] = [];\n"
+                f"  private readonly maxItems = LIMIT_{file_idx};\n\n"
+                f"  public {fn_name}(sample: {dto_name}): {{ ok: boolean; ratio: number; code?: string }} {{\n"
+                "    if (sample.prefixTokens < 0 || sample.latencyMs <= 0) {\n"
+                f"      return {{ ok: false, ratio: 0, code: ERR_CODE_{file_idx} }};\n"
+                "    }\n"
+                "    this.ring.push(sample);\n"
+                "    if (this.ring.length > this.maxItems) {\n"
+                "      this.ring.shift();\n"
+                "    }\n"
+                f"    const ratio = (sample.prefixTokens + {page_sz}) / Math.max(sample.latencyMs, 0.1);\n"
+                f"    return {{ ok: ratio >= {round(rng.uniform(0.5, 4.0), 2)}, ratio }};\n"
+                "  }\n"
+                "}\n"
+                "```\n\n"
+            )
+
+        parts.append(block)
+        total_chars += len(block)
+        file_idx += 1
+
+    return "".join(parts)
+
+
+def _build_agent_tool_diff(session_idx: int, run_tag: str) -> str:
+    """Build a ~250-token synthetic tool/test diff output unique to a coding session."""
+    comp_name, cls_base, dto_base, fn_base = _REPO_COMPONENTS[session_idx % len(_REPO_COMPONENTS)]
+    line_no = 42 + session_idx * 13
+    expected = 128 + session_idx * 16
+    got = expected - (7 + session_idx)
+    return (
+        f"[tool:run_tests session={session_idx + 1} tag={run_tag}]\n"
+        f"$ pytest tests/test_{comp_name}.py -k test_{fn_base}_burst -q\n"
+        f"FAILED tests/test_{comp_name}.py::test_{fn_base}_burst - AssertionError: "
+        f"expected active_pages=={expected}, got {got} (evictions=2, pinned_drop=1)\n"
+        f"  File 'src/runtime/{comp_name}.py', line {line_no}, in {fn_base}\n"
+        f"    victim = next(iter(self._active))\n"
+        "E   RuntimeInvariantError: evicted pinned prefix slot still referenced by decode batch\n\n"
+        f"[tool:git_diff src/runtime/{comp_name}.py]\n"
+        f"diff --git a/src/runtime/{comp_name}.py b/src/runtime/{comp_name}.py\n"
+        f"--- a/src/runtime/{comp_name}.py\n"
+        f"+++ b/src/runtime/{comp_name}.py\n"
+        f"@@ -{line_no - 4},10 +{line_no - 4},13 @@ class {cls_base}:\n"
+        f"     def {fn_base}(self, items: Sequence[{dto_base}]) -> list[str]:\n"
+        "         budget = int(self._limit * WATERMARK_RATIO)\n"
+        "         accepted: list[str] = []\n"
+        "         used = sum(self._active.values())\n"
+        "+        # Candidate patch under test:\n"
+        "         for item in items:\n"
+        "             need = max(1, (item.prefix_len + 63) // 64) + item.page_count\n"
+        "-            if used + need > budget and self._active:\n"
+        "+            while used + need > budget and self._active:\n"
+        "                 victim = next(iter(self._active))\n"
+        "                 used -= self._active.pop(victim)\n"
+        "                 self._evictions += 1\n"
+        "             if used + need <= self._limit:\n"
+        "                 self._active[item.request_id] = need\n"
+        "                 used += need\n"
+        "                 accepted.append(item.request_id)\n"
+        "         return accepted\n"
+    )
+
+
+def _summarize_agent_turn(
+    turn_num: int,
+    label: str,
+    conc: int,
+    outs: list[dict[str, Any]],
+    wall: float,
+    t1_ttft_p50_ms: float | None = None,
+) -> dict[str, Any]:
+    valid = [o for o in outs if o["status"] == 200 and o["completion_tokens"] > 0]
+    ok_n = len(valid)
+    tot_tok = sum(o["completion_tokens"] for o in valid)
+    agg_tps = tot_tok / max(wall, 1e-6)
+    per_req = agg_tps / max(conc, 1)
+    prompt_toks = [float(o["prompt_tokens"]) for o in valid if o["prompt_tokens"] > 0]
+    ttfts_ms = [o["ttft_s"] * 1000.0 for o in valid]
+    tpots_ms = [o["tpot_ms"] for o in valid if o["tpot_ms"] > 0.0]
+    all_itls = [x for o in valid for x in o["itl_ms"]]
+    dec_tps = [o["decode_tok_s"] for o in valid if o["decode_tok_s"] > 0.0]
+    mean_dec_tps = (sum(dec_tps) / len(dec_tps)) if dec_tps else 0.0
+    ttft_p50 = _percentile(ttfts_ms, 50.0)
+    ttft_p95 = _percentile(ttfts_ms, 95.0)
+    if turn_num == 1 or not t1_ttft_p50_ms or ttft_p50 <= 0.0:
+        speedup = 1.0
+    else:
+        speedup = t1_ttft_p50_ms / ttft_p50
+
+    return {
+        "turn": turn_num,
+        "label": label,
+        "concurrency": conc,
+        "ok": ok_n == conc,
+        "prompt_tokens_p50": int(round(_percentile(prompt_toks, 50.0))),
+        "total_tokens": tot_tok,
+        "wall_s": round(wall, 3),
+        "agg_tok_s": round(agg_tps, 1),
+        "per_req_tok_s": round(per_req, 1),
+        "decode_tok_s": round(mean_dec_tps, 1),
+        "ttft_p50_ms": round(ttft_p50, 1),
+        "ttft_p95_ms": round(ttft_p95, 1),
+        "tpot_p50_ms": round(_percentile(tpots_ms, 50.0), 2),
+        "itl_p50_ms": round(_percentile(all_itls, 50.0), 2),
+        "itl_p95_ms": round(_percentile(all_itls, 95.0), 2),
+        "itl_p99_ms": round(_percentile(all_itls, 99.0), 2),
+        "ttft_speedup_vs_t1": round(speedup, 2),
+    }
+
+
+def _run_agent_suite(
+    base_url: str,
+    model: str,
+    *,
+    conc_list: tuple[int, ...] = (4, 8),
+    prefix_tokens: int = 16000,
+    max_tokens: int = 128,
+    flush_cache: bool = True,
+) -> list[dict[str, Any]]:
+    """Run multi-turn shared-prefix coding agent sessions at C4 and C8."""
+    # Warm up streaming decode path once before timed sweeps.
+    _chat_stream(
+        base_url,
+        model,
+        [{"role": "user", "content": "Reply with one word: ready."}],
+        max_tokens=16,
+        temperature=0.0,
+        extra={"chat_template_kwargs": {"enable_thinking": False}},
+        timeout=60.0,
+    )
+
+    sweeps: list[dict[str, Any]] = []
+    base_seed = int(time.time()) & 0xFFFF
+    run_tag = f"{base_seed:05d}"
+
+    for conc in conc_list:
+        if flush_cache:
+            _try_flush_cache(base_url)
+
+        # Unique shared repository context per concurrency level so Turn 1 is genuinely cold,
+        # while all `conc` sessions share the exact same repo prefix for Turns 1, 2, and 3.
+        repo_ctx = build_synthetic_repo_context(prefix_tokens, seed=20260401 + base_seed + conc * 997)
+        histories: list[list[dict[str, str]]] = [
+            [
+                {"role": "system", "content": repo_ctx},
+                {
+                    "role": "user",
+                    "content": (
+                        f"{_AGENT_TURN1_TASKS[i % len(_AGENT_TURN1_TASKS)]} "
+                        f"(Session {i + 1}/{conc}, run={run_tag})"
+                    ),
+                },
+            ]
+            for i in range(conc)
+        ]
+
+        def _exec_wave(wave_msgs: list[list[dict[str, str]]]) -> tuple[list[dict[str, Any]], float]:
+            t0 = time.perf_counter()
+
+            def _one(idx: int) -> dict[str, Any]:
+                return _chat_stream(
+                    base_url,
+                    model,
+                    wave_msgs[idx],
+                    max_tokens=max_tokens,
+                    temperature=0.0,
+                    extra={"chat_template_kwargs": {"enable_thinking": False}},
+                    timeout=600.0,
+                )
+
+            with ThreadPoolExecutor(max_workers=conc) as ex:
+                outs = list(ex.map(_one, range(conc)))
+            return outs, max(time.perf_counter() - t0, 1e-6)
+
+        # Turn 1: Cold Shared Repo Prefill
+        outs1, wall1 = _exec_wave(histories)
+        t1_row = _summarize_agent_turn(1, "Cold Prefill", conc, outs1, wall1)
+
+        # Turn 2: Multi-Turn Follow-up / Tool-Result Append (~250 tokens diff + follow-up)
+        for i in range(conc):
+            reply1 = (outs1[i].get("content") or "").strip() or "Inspected the module and proposed an initial patch."
+            histories[i].append({"role": "assistant", "content": reply1})
+            tool_diff = _build_agent_tool_diff(i, run_tag)
+            followup = _AGENT_TURN2_FOLLOWUPS[i % len(_AGENT_TURN2_FOLLOWUPS)]
+            histories[i].append({"role": "user", "content": f"{tool_diff}\n{followup}"})
+        outs2, wall2 = _exec_wave(histories)
+        t2_row = _summarize_agent_turn(2, "Tool Followup", conc, outs2, wall2, t1_ttft_p50_ms=t1_row["ttft_p50_ms"])
+
+        # Turn 3: Targeted Patch Edit
+        for i in range(conc):
+            reply2 = (outs2[i].get("content") or "").strip() or "Updated the eviction guard to respect pinned slots."
+            histories[i].append({"role": "assistant", "content": reply2})
+            refactor = _AGENT_TURN3_REFACTORS[i % len(_AGENT_TURN3_REFACTORS)]
+            histories[i].append({"role": "user", "content": f"{refactor} (Session {i + 1}/{conc})"})
+        outs3, wall3 = _exec_wave(histories)
+        t3_row = _summarize_agent_turn(3, "Patch Edit", conc, outs3, wall3, t1_ttft_p50_ms=t1_row["ttft_p50_ms"])
+
+        warm_p50 = (t2_row["ttft_p50_ms"] + t3_row["ttft_p50_ms"]) / 2.0
+        warm_p95 = (t2_row["ttft_p95_ms"] + t3_row["ttft_p95_ms"]) / 2.0
+        speedup_p50 = (t1_row["ttft_p50_ms"] / warm_p50) if warm_p50 > 0.0 else 0.0
+        speedup_p95 = (t1_row["ttft_p95_ms"] / warm_p95) if warm_p95 > 0.0 else 0.0
+        turns = [t1_row, t2_row, t3_row]
+
+        sweeps.append({
+            "concurrency": conc,
+            "prefix_tokens_target": prefix_tokens,
+            "max_tokens": max_tokens,
+            "ok": all(t["ok"] for t in turns),
+            "cache_speedup_p50_x": round(speedup_p50, 2),
+            "cache_speedup_p95_x": round(speedup_p95, 2),
+            "turns": turns,
+        })
+
+    return sweeps
+
+
+def _print_agent_table(sweeps: list[dict[str, Any]]) -> None:
+    print(
+        "| Conc | Turn | Phase         | Status | Prompt tok | Gen tok | "
+        "TTFT p50/p95 (ms) | TPOT p50 (ms) | ITL p95 (ms) | Agg tok/s | Cache Speedup |"
+    )
+    print(
+        "|------|------|---------------|--------|-----------:|--------:|"
+        "------------------:|--------------:|-------------:|----------:|--------------:|"
+    )
+    for sw in sweeps:
+        for t in sw["turns"]:
+            print(
+                f"| C{t['concurrency']:<2d}  | T{t['turn']}   | {t['label']:<13s} | "
+                f"{'PASS' if t['ok'] else 'FAIL':<6s} | {t['prompt_tokens_p50']:10d} | "
+                f"{t['total_tokens']:7d} | {t['ttft_p50_ms']:7.1f} / {t['ttft_p95_ms']:7.1f} | "
+                f"{t['tpot_p50_ms']:13.2f} | {t['itl_p95_ms']:12.2f} | "
+                f"{t['agg_tok_s']:9.1f} | {t['ttft_speedup_vs_t1']:12.2f}x |"
+            )
+    for sw in sweeps:
+        print(
+            f"  C{sw['concurrency']} prefix-reuse TTFT speedup (T1 / T2+3 mean): "
+            f"p50={sw['cache_speedup_p50_x']:.2f}x | p95={sw['cache_speedup_p95_x']:.2f}x"
+        )
+
+
 def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
@@ -702,6 +1124,31 @@ def compare_reports(
                 "regressed": delta_pct < -max_regression_pct,
             })
 
+    base_agent = {
+        (int(sw["concurrency"]), int(t["turn"])): t
+        for sw in baseline.get("agent_sweeps", [])
+        for t in sw.get("turns", [])
+    }
+    for sw in candidate.get("agent_sweeps", []):
+        for t in sw.get("turns", []):
+            key = (int(sw["concurrency"]), int(t["turn"]))
+            bt = base_agent.get(key)
+            if not bt:
+                continue
+            b_val = float(bt.get("agg_tok_s") or 0.0)
+            c_val = float(t.get("agg_tok_s") or 0.0)
+            if b_val > 0.0 and c_val > 0.0:
+                ratio = c_val / b_val
+                delta_pct = (ratio - 1.0) * 100.0
+                rows.append({
+                    "metric": f"Agent C{key[0]} T{key[1]} agg tok/s",
+                    "baseline": round(b_val, 1),
+                    "candidate": round(c_val, 1),
+                    "ratio": round(ratio, 4),
+                    "delta_pct": round(delta_pct, 2),
+                    "regressed": delta_pct < -max_regression_pct,
+                })
+
     if rows:
         geomean_ratio = math.exp(sum(math.log(r["ratio"]) for r in rows) / len(rows))
         geomean_pct = (geomean_ratio - 1.0) * 100.0
@@ -789,6 +1236,7 @@ def run_bench_suite(
     dry_run: bool = False,
     skip_functional: bool = False,
     needle_depth: float = 0.50,
+    agent_prefix_tokens: int = 16000,
 ) -> int:
     global _ACTIVE_API_KEY
     _ACTIVE_API_KEY = api_key or None
@@ -832,19 +1280,29 @@ def run_bench_suite(
 
     base_url = url.rstrip("/")
     plan = {
-        "quick": {"t0": [1, 4], "t07": [], "needles": []},
-        "full": {"t0": [1, 2, 4, 8, 16], "t07": [4, 8, 16], "needles": [128000]},
-        "long": {"t0": [1, 2, 4, 8, 16], "t07": [4, 8, 16], "needles": [128000, 386000]},
+        "quick": {"t0": [1, 4], "t07": [], "needles": [], "agent_concs": []},
+        "full": {"t0": [1, 2, 4, 8, 16], "t07": [4, 8, 16], "needles": [128000], "agent_concs": []},
+        "long": {"t0": [1, 2, 4, 8, 16], "t07": [4, 8, 16], "needles": [128000, 386000], "agent_concs": []},
+        "agent": {"t0": [], "t07": [], "needles": [], "agent_concs": [4, 8]},
     }[suite]
     needles = list(plan["needles"])
     if needle_tokens is not None and needle_tokens not in needles:
         needles.append(needle_tokens)
+    agent_concs = tuple(plan["agent_concs"])
+    agent_max_tokens = min(max_tokens, 128) if max_tokens > 0 else 128
 
     if dry_run:
+        agent_desc = (
+            f" agent_concs={list(agent_concs)} agent_prefix_tokens={agent_prefix_tokens} "
+            f"agent_turns=3 agent_max_tokens={agent_max_tokens}"
+            if agent_concs
+            else ""
+        )
         print(
             f"[quasar bench] dry-run: url={base_url} model={model} suite={suite} "
             f"streaming=True needle_mode=diverse_non_repetitive depth={needle_depth} "
             f"t0={plan['t0']} t07={plan['t07']} needles={needles} max_tokens={max_tokens}"
+            f"{agent_desc}"
             + (f" compare={compare_path}" if compare_path else "")
         )
         return 0
@@ -861,9 +1319,10 @@ def run_bench_suite(
         "functional": [],
         "sweeps": [],
         "needles": [],
+        "agent_sweeps": [],
     }
 
-    if not skip_functional:
+    if not skip_functional and suite != "agent":
         print("\n## Functional & Protocol Gates")
         report["functional"] = _run_functional_gates(base_url, resolved_model)
         for r in report["functional"]:
@@ -882,6 +1341,21 @@ def run_bench_suite(
         report["sweeps"].extend(s7)
         _print_sweep_table(s7)
 
+    if agent_concs:
+        print(
+            f"\n## Multi-Turn Shared-Prefix Coding Agent Benchmark "
+            f"(prefix~{agent_prefix_tokens} tok, 3 turns, max_tokens={agent_max_tokens})"
+        )
+        agent_rows = _run_agent_suite(
+            base_url,
+            resolved_model,
+            conc_list=agent_concs,
+            prefix_tokens=agent_prefix_tokens,
+            max_tokens=agent_max_tokens,
+        )
+        report["agent_sweeps"] = agent_rows
+        _print_agent_table(agent_rows)
+
     if needles:
         print(f"\n## Long-Context Diverse Non-Repetitive Needle Tests (depth={needle_depth:.0%})")
         for nt in needles:
@@ -896,6 +1370,7 @@ def run_bench_suite(
         all(r["ok"] for r in report["functional"])
         and all(r["ok"] for r in report["sweeps"])
         and all(r["hit"] for r in report["needles"])
+        and all(r["ok"] for r in report["agent_sweeps"])
     )
     if compare_path:
         with open(compare_path, encoding="utf-8") as fh:

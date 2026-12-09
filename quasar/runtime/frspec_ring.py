@@ -8,12 +8,13 @@ exact multiple of 128) and zero GPU-to-CPU synchronization:
   - At startup (`set_hot_vocab`), appends `N_dyn` (default 1024, via
     `QUASAR_FRSPEC_DYN_SLOTS`, 0 to disable) unique valid non-hot filler token IDs
     to the base hot vocabulary so `top_k` never sees duplicate candidate IDs.
-  - On every prefill (`is_extend=True`), scans each request's CPU `origin_input_ids`
-    tail (`-2048:`) in ~50 us against Python sets; on decode steps, scans only
-    `output_ids[-8:]` in ~2 us.
-  - Any unseen token IDs are scattered into the fixed `N_dyn`-slot FIFO tail ring
-    of `hot_token_ids` and `hot_head_weight` (+ `_sm120_rowwise_scale` if FP8)
-    in-place via async GPU `index_copy_`, preserving CUDA graph addresses.
+  - Uses a scan-resistant 2-bit Second-Chance Clock (`CLOCK-2`) replacement policy:
+    active decode output tokens pin `ref=3` so concurrent 2048-token prefill scans
+    (which insert at `ref=1`) cannot thrash hot generation tokens out of the ring.
+  - Any unseen token IDs are scattered into the fixed `N_dyn`-slot tail ring of
+    `hot_token_ids` and `hot_head_weight` (+ `_sm120_rowwise_scale` if FP8)
+    in-place via async GPU `index_copy_` from preallocated pinned staging buffers,
+    preserving CUDA graph addresses with `< 3 us` steady-state decode overhead.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ def resolve_dyn_slots(*, base_len: int, vocab_size: int) -> int:
 
 
 class DynamicFRSpecRing:
-    """In-place FIFO tail ring extending a static FR-Spec hot vocabulary."""
+    """In-place scan-resistant CLOCK-2 tail ring extending a static FR-Spec vocab."""
 
     def __init__(
         self,
@@ -72,8 +73,12 @@ class DynamicFRSpecRing:
                     if len(self.dyn_ring) == n_dyn:
                         break
             self.dyn_slots = len(self.dyn_ring)
-        self.dyn_set: set[int] = set(self.dyn_ring)
-        self.cursor: int = 0
+
+        # CLOCK-2 metadata: tid -> ring slot index; filler slots start with ref=0
+        # so real prompt/decode tokens claim them immediately on the first pass.
+        self.tid_to_slot: dict[int, int] = {tid: pos for pos, tid in enumerate(self.dyn_ring)}
+        self.ref_bits: bytearray = bytearray(self.dyn_slots)
+        self.hand: int = 0
         self.total_updates: int = 0
 
         dev = full_weight.device
@@ -85,14 +90,34 @@ class DynamicFRSpecRing:
             self.hot_head_weight = select_rowwise_weight_rows(full_weight, all_ids)
         else:
             self.hot_head_weight = full_weight[all_ids].contiguous()
+
+        # Preallocated CPU staging buffers (pinned when targeting CUDA) avoid
+        # per-update pageable allocations on the decode critical path.
+        self._slot_cpu: torch.Tensor | None = None
+        self._id_cpu: torch.Tensor | None = None
         if self.dyn_slots > 0:
+            pin = dev.type == "cuda"
+            try:
+                self._slot_cpu = torch.empty(self.dyn_slots, dtype=torch.long, pin_memory=pin)
+                self._id_cpu = torch.empty(self.dyn_slots, dtype=torch.long, pin_memory=pin)
+            except Exception:
+                self._slot_cpu = torch.empty(self.dyn_slots, dtype=torch.long)
+                self._id_cpu = torch.empty(self.dyn_slots, dtype=torch.long)
             logger.info(
-                "Quasar: Dynamic Context-Union FR-Spec ring enabled "
+                "Quasar: Dynamic Context-Union FR-Spec CLOCK-2 ring enabled "
                 "(%d base + %d dynamic = %d static draft head rows)",
                 self.base_len,
                 self.dyn_slots,
                 self.total_rows,
             )
+
+    @property
+    def dyn_set(self) -> set[int]:
+        return set(self.tid_to_slot.keys())
+
+    @property
+    def cursor(self) -> int:
+        return self.hand
 
     @property
     def total_rows(self) -> int:
@@ -103,45 +128,74 @@ class DynamicFRSpecRing:
         token_lists: Iterable[Sequence[int]],
         *,
         full_weight: torch.Tensor,
+        is_decode: bool = False,
     ) -> int:
-        """Scatter any unseen valid token IDs into the dynamic tail ring in-place."""
-        if self.dyn_slots <= 0:
+        """Scatter unseen valid token IDs into the CLOCK-2 dynamic tail ring in-place."""
+        n_dyn = self.dyn_slots
+        if n_dyn <= 0:
             return 0
         new_ids: list[int] = []
         seen_new: set[int] = set()
         base_set = self.base_set
-        dyn_set = self.dyn_set
+        tid_to_slot = self.tid_to_slot
+        ref_bits = self.ref_bits
         vocab_size = self.vocab_size
-        cap = self.dyn_slots
 
         for seq in token_lists:
-            for raw_tid in seq:
-                tid = int(raw_tid)
-                if 0 <= tid < vocab_size and tid not in base_set and tid not in dyn_set and tid not in seen_new:
+            for tid in seq:
+                if tid in base_set:
+                    continue
+                pos = tid_to_slot.get(tid)
+                if pos is not None:
+                    # Refresh hit weight: decode tokens pin at max (3), prefill hits bump +1.
+                    if is_decode:
+                        ref_bits[pos] = 3
+                    elif ref_bits[pos] < 3:
+                        ref_bits[pos] += 1
+                    continue
+                if 0 <= tid < vocab_size and tid not in seen_new:
                     seen_new.add(tid)
                     new_ids.append(tid)
-                    if len(new_ids) >= cap:
+                    if len(new_ids) >= n_dyn:
                         break
-            if len(new_ids) >= cap:
+            if len(new_ids) >= n_dyn:
                 break
 
         if not new_ids:
             return 0
 
+        hand = self.hand
+        dyn_ring = self.dyn_ring
+        base_len = self.base_len
+        init_ref = 3 if is_decode else 1
         slots: list[int] = []
         for tid in new_ids:
-            pos = self.cursor
-            old_tid = self.dyn_ring[pos]
-            dyn_set.discard(old_tid)
-            self.dyn_ring[pos] = tid
-            dyn_set.add(tid)
-            slots.append(self.base_len + pos)
-            self.cursor = (pos + 1) % self.dyn_slots
+            while ref_bits[hand] > 0:
+                ref_bits[hand] -= 1
+                hand = (hand + 1) % n_dyn
+            pos = hand
+            hand = (hand + 1) % n_dyn
+            old_tid = dyn_ring[pos]
+            tid_to_slot.pop(old_tid, None)
+            dyn_ring[pos] = tid
+            tid_to_slot[tid] = pos
+            ref_bits[pos] = init_ref
+            slots.append(base_len + pos)
+        self.hand = hand
 
+        k = len(new_ids)
         dev = self.hot_token_ids.device
         with torch.no_grad():
-            slot_t = torch.tensor(slots, dtype=torch.long, device=dev)
-            id_t = torch.tensor(new_ids, dtype=torch.long, device=dev)
+            if self._slot_cpu is not None and self._id_cpu is not None and k <= n_dyn:
+                slot_host = self._slot_cpu[:k]
+                id_host = self._id_cpu[:k]
+                slot_host.copy_(torch.tensor(slots, dtype=torch.long))
+                id_host.copy_(torch.tensor(new_ids, dtype=torch.long))
+                slot_t = slot_host.to(dev, non_blocking=True)
+                id_t = id_host.to(dev, non_blocking=True)
+            else:
+                slot_t = torch.tensor(slots, dtype=torch.long, device=dev)
+                id_t = torch.tensor(new_ids, dtype=torch.long, device=dev)
             self.hot_token_ids.index_copy_(0, slot_t, id_t)
             if self.hot_head_weight.element_size() == 1 and self.hot_head_weight.dtype != torch.uint8:
                 self.hot_head_weight.view(torch.uint8).index_copy_(
@@ -154,8 +208,8 @@ class DynamicFRSpecRing:
             if full_scale is not None and hot_scale is not None:
                 hot_scale.index_copy_(0, slot_t, full_scale.index_select(0, id_t))
 
-        self.total_updates += len(new_ids)
-        return len(new_ids)
+        self.total_updates += k
+        return k
 
     def update_from_reqs(
         self,
@@ -168,20 +222,28 @@ class DynamicFRSpecRing:
     ) -> int:
         if self.dyn_slots <= 0 or not reqs:
             return 0
-        seqs: list[Sequence[int]] = []
+        prefill_seqs: list[Sequence[int]] = []
+        decode_seqs: list[Sequence[int]] = []
         half = max_prompt_scan // 2
         for req in reqs:
             if is_extend:
                 inp = getattr(req, "origin_input_ids", None)
                 if inp:
                     if len(inp) > max_prompt_scan:
-                        seqs.append(inp[:half])
-                        seqs.append(inp[-half:])
+                        prefill_seqs.append(inp[:half])
+                        prefill_seqs.append(inp[-half:])
                     else:
-                        seqs.append(inp)
+                        prefill_seqs.append(inp)
             out = getattr(req, "output_ids", None)
             if out:
-                seqs.append(out[-max_output_scan:] if len(out) > max_output_scan else out)
-        if not seqs:
-            return 0
-        return self.update_from_token_lists(seqs, full_weight=full_weight)
+                decode_seqs.append(out[-max_output_scan:] if len(out) > max_output_scan else out)
+        updated = 0
+        if prefill_seqs:
+            updated += self.update_from_token_lists(
+                prefill_seqs, full_weight=full_weight, is_decode=False
+            )
+        if decode_seqs:
+            updated += self.update_from_token_lists(
+                decode_seqs, full_weight=full_weight, is_decode=True
+            )
+        return updated

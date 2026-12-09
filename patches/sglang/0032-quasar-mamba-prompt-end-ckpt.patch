@@ -1,0 +1,507 @@
+# Quasar 0032: Backport SGLang PR #55555 — opt-in Mamba prompt-end checkpoint at level 2
+# (--enable-hybrid-cache-prompt-end-checkpoint) + refresh_existing_mamba + safe int8 slot fallback.
+# Lets multi-turn agent/chat sessions reuse exact prompt-end recurrent states without intermediate
+# prefill chunks thrashing limited Mamba cache pools (mamba=32/64).
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index e6a31abf..c0ea37cd 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
+     "disable_mamba_decode_tracking",
+     "allowed_local_media_paths",
+     "ple_offload_token_embedding",
++    "enable_hybrid_cache_prompt_end_checkpoint",
+ )
+ # fmt: on
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index 1fcc8763..3348a5a7 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -624,6 +624,14 @@ class ExecMamba(msgspec.Struct):
+             choices=[2, 3],
+         ),
+     ] = 2
++    enable_hybrid_cache_prompt_end_checkpoint: A[
++        bool,
++        "At --hybrid-cache-checkpoints-level 2, also checkpoint each request's "
++        "recurrent state once its prompt is complete. A chat's next turn usually "
++        "diverges just before that point, so it resumes there instead of "
++        "recomputing from an earlier checkpoint. A PD prefill worker always does "
++        "this.",
++    ] = False
+     enable_mamba_cache_stochastic_rounding: A[
+         bool,
+         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
+diff --git a/python/sglang/srt/mem_cache/base_prefix_cache.py b/python/sglang/srt/mem_cache/base_prefix_cache.py
+index 5e937e36..3130fbde 100644
+--- a/python/sglang/srt/mem_cache/base_prefix_cache.py
++++ b/python/sglang/srt/mem_cache/base_prefix_cache.py
+@@ -104,6 +104,9 @@ class InsertParams:
+     mamba_host_src: Optional[torch.Tensor] = None
+     # Both mamba values stay empty and the leaf already holds the checkpoint.
+     allow_missing_mamba: bool = False
++    # With allow_missing_mamba: the request reuses the leaf's device checkpoint,
++    # so the insert refreshes it as an insert of that state would.
++    refresh_existing_mamba: bool = False
+     # The ping-pong slot prepare picked; cleanup keeps that same slot.
+     mamba_keep_idx: Optional[int] = None
+     # Prepare held the running request's state back from the tree; the request
+diff --git a/python/sglang/srt/mem_cache/rust_tree_core/adapter.py b/python/sglang/srt/mem_cache/rust_tree_core/adapter.py
+index f8d244d6..3f45be8a 100644
+--- a/python/sglang/srt/mem_cache/rust_tree_core/adapter.py
++++ b/python/sglang/srt/mem_cache/rust_tree_core/adapter.py
+@@ -1040,6 +1040,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
+                 mamba_value=params.mamba_value,
+                 mamba_host_value=params.mamba_host_value,
+                 allow_missing_mamba=params.allow_missing_mamba,
++                refresh_existing_mamba=params.refresh_existing_mamba,
+                 prev_prefix_len=params.prev_prefix_len,
+                 swa_evicted_seqlen=params.get_evicted_seqlen(self.slot_id(TREE_WINDOW)),
+                 swa_branching_seqlen=params.swa_branching_seqlen,
+diff --git a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+index 3deab322..8e86c5b4 100644
+--- a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -103,6 +103,9 @@ class MambaComponent(TreeComponent):
+         )
+         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
+         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
++        self.publishes_prompt_end = (
++            get_exec().mamba.enable_hybrid_cache_prompt_end_checkpoint
++        )
+         # --radix-eviction-policy state_cost: None keeps the LRU walk.
+         self.state_cost = (
+             StateCostStrategy(**(params.eviction_policy_config or {}))
+@@ -401,6 +404,11 @@ class MambaComponent(TreeComponent):
+             self._commit_host_only_checkpoint(node, params, result, cache_actions)
+             return
+         if params.mamba_value is None and params.allow_missing_mamba:
++            if (
++                params.refresh_existing_mamba
++                and node.component_data[self.component_type].value is not None
++            ):
++                self._refresh_device_state(node)
+             result.mamba_exist = True
+             return
+         assert params.mamba_value is not None
+@@ -422,10 +430,13 @@ class MambaComponent(TreeComponent):
+             self._cost_forget_gains(node)
+             self._emit_excess_path_states_eviction(node, cache_actions)
+             return
++        self._refresh_device_state(node)
++        result.mamba_exist = True
++
++    def _refresh_device_state(self, node: UnifiedTreeNode) -> None:
+         self.tree_core.lru_lists[self.component_type].reset_node_mru(node)
+         node.last_access_time = get_and_increase_time_counter()
+         self._cost_mark_used(node)
+-        result.mamba_exist = True
+ 
+     def _emit_excess_path_states_eviction(
+         self,
+@@ -919,7 +930,8 @@ class MambaComponent(TreeComponent):
+         storage, sub_pool = self._state()
+         return storage.quantizes_checkpoints(sub_pool)
+ 
+-    def _alloc_int8_ckpt_slot(self) -> torch.Tensor:
++    def _try_alloc_int8_ckpt_slot(self) -> Optional[torch.Tensor]:
++        """A checkpoint slot, or None when running requests lock every cached state."""
+         storage, sub_pool = self._state()
+         slot = storage.take_checkpoint_slot(sub_pool)
+         if slot is None:
+@@ -927,15 +939,22 @@ class MambaComponent(TreeComponent):
+             # allocation demand reads: free one cached state outright.
+             self.cache.evict(EvictParams(mamba_num=1))
+             slot = storage.take_checkpoint_slot(sub_pool)
+-            assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
+         return slot
+ 
+-    def _commit_int8_checkpoint(self, active_slots: torch.Tensor) -> torch.Tensor:
+-        ckpt_slot = self._alloc_int8_ckpt_slot()
+-        storage, sub_pool = self._state()
+-        storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
++    def _commit_int8_checkpoint(
++        self, active_slots: torch.Tensor
++    ) -> Optional[torch.Tensor]:
++        ckpt_slot = self._try_alloc_int8_ckpt_slot()
++        if ckpt_slot is not None:
++            storage, sub_pool = self._state()
++            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
+         return ckpt_slot
+ 
++    def _skip_checkpoint_without_slot(self, insert_params: InsertParams) -> int:
++        if self.publishes_prompt_end and self.checkpoints_level < 3:
++            insert_params.mamba_checkpoint_deferred = True
++        return 0
++
+     def _free_mamba_value(self, mamba_value: torch.Tensor) -> None:
+         storage, sub_pool = self._state()
+         if storage.quantizes_checkpoints(sub_pool):
+@@ -980,10 +999,16 @@ class MambaComponent(TreeComponent):
+         branching_seqlen = req.mamba_branching_seqlen
+         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
+             return False
+-        return not (
+-            get_disagg().disaggregation_mode == "prefill"
+-            and token_ids_len >= len(req.origin_input_ids)
+-        )
++        is_prefill_worker = get_disagg().disaggregation_mode == "prefill"
++        if not (is_prefill_worker or self.publishes_prompt_end):
++            return True
++        completed_len = token_ids_len
++        prompt_len = len(req.origin_input_ids)
++        if is_prefill_worker:
++            return completed_len < prompt_len
++        # A conversation's next turn resumes at the prompt end; decode
++        # checkpoints still wait for the finish.
++        return completed_len < prompt_len or checkpoint_len > prompt_len
+ 
+     def prepare_for_caching_req(
+         self,
+@@ -1024,7 +1049,17 @@ class MambaComponent(TreeComponent):
+                 self._stash_host_checkpoint_source(insert_params, active_value)
+                 return cache_len
+             if self.quantizes_checkpoints:
++                if (
++                    self.cache.enable_mamba_extra_buffer
++                    and req.kv.mamba_last_track_seqlen is None
++                ):
++                    # No new snapshot: reuse the committed prefix's checkpoint.
++                    insert_params.allow_missing_mamba = True
++                    insert_params.refresh_existing_mamba = True
++                    return cache_len
+                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
++                if insert_params.mamba_value is None:
++                    return 0
+             else:
+                 insert_params.mamba_value = active_value
+             return cache_len
+@@ -1051,19 +1086,26 @@ class MambaComponent(TreeComponent):
+                 if self.cache.enable_mamba_extra_buffer:
+                     new_slot = self._try_alloc_mamba_slot(req)
+                     if new_slot is None:
+-                        return 0
++                        return self._skip_checkpoint_without_slot(insert_params)
+                     storage, sub_pool = self._state()
++                    ckpt_slot = self._try_alloc_int8_ckpt_slot()
++                    if ckpt_slot is None:
++                        storage.free_state_slots(sub_pool, new_slot)
++                        return self._skip_checkpoint_without_slot(insert_params)
+                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
+-                    mamba_value_donated = self._commit_int8_checkpoint(src_active)
++                    storage.store_checkpoint(sub_pool, src_active, ckpt_slot)
+                     storage.free_state_slots(sub_pool, src_active)
++                    mamba_value_donated = ckpt_slot
+                 else:
+                     mamba_value_donated = self._commit_int8_checkpoint(
+                         req.kv.mamba_pool_idx.view(-1)
+                     )
++                    if mamba_value_donated is None:
++                        return self._skip_checkpoint_without_slot(insert_params)
+             elif self.cache.enable_mamba_extra_buffer:
+                 new_slot = self._try_alloc_mamba_slot(req)
+                 if new_slot is None:
+-                    return 0
++                    return self._skip_checkpoint_without_slot(insert_params)
+                 storage, sub_pool = self._state()
+                 mamba_value_donated = storage.donate_tracking_slot(
+                     sub_pool, req, new_slot
+diff --git a/rust/sglang-radix-tree/src/components/mamba.rs b/rust/sglang-radix-tree/src/components/mamba.rs
+index 0aa92320..d58e7477 100644
+--- a/rust/sglang-radix-tree/src/components/mamba.rs
++++ b/rust/sglang-radix-tree/src/components/mamba.rs
+@@ -290,6 +290,18 @@ impl MambaComponent {
+         }
+     }
+ 
++    /// Refresh a device state an insert reuses.
++    fn refresh_device_state_<K: ChildKeyType>(
++        &self,
++        tree_core: &mut UnifiedTreeCore<K>,
++        node_id: NodeIdx_,
++    ) {
++        tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
++        let tick = tree_core.arena.get_and_bump_access_counter();
++        tree_core.arena.node_mut(node_id).last_access_counter = tick;
++        self.cost_mark_used_(tree_core, node_id);
++    }
++
+     /// Defer the path-cap eviction so it runs after the insert's BackupKV.
+     fn emit_excess_path_states_eviction_(
+         &self,
+@@ -432,6 +444,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
+         );
+         if params.mamba_value.is_none() && params.mamba_host_value.is_none() {
+             if params.allow_missing_mamba {
++                if params.refresh_existing_mamba && tree_core.arena.has_device_value(node_id, MAMBA)
++                {
++                    self.refresh_device_state_(tree_core, node_id);
++                }
+                 result.mamba_exist = true;
+                 return;
+             }
+@@ -465,10 +481,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
+             self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
+             return;
+         }
+-        tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
+-        let tick = tree_core.arena.get_and_bump_access_counter();
+-        tree_core.arena.node_mut(node_id).last_access_counter = tick;
+-        self.cost_mark_used_(tree_core, node_id);
++        self.refresh_device_state_(tree_core, node_id);
+         result.mamba_exist = true;
+     }
+ 
+diff --git a/rust/sglang-radix-tree/src/python_bindings.rs b/rust/sglang-radix-tree/src/python_bindings.rs
+index 51fcae71..53dbe194 100644
+--- a/rust/sglang-radix-tree/src/python_bindings.rs
++++ b/rust/sglang-radix-tree/src/python_bindings.rs
+@@ -601,6 +601,7 @@ pub struct InsertParamsBinding {
+     pub mamba_value: Option<Py<PyAny>>,
+     pub mamba_host_value: Option<Py<PyAny>>,
+     pub allow_missing_mamba: bool,
++    pub refresh_existing_mamba: bool,
+     pub prev_prefix_len: usize,
+     pub swa_evicted_seqlen: usize,
+     pub swa_branching_seqlen: Option<usize>,
+@@ -612,7 +613,7 @@ pub struct InsertParamsBinding {
+ #[pymethods]
+ impl InsertParamsBinding {
+     #[new]
+-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
++    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, refresh_existing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
+     fn new(
+         py: Python<'_>,
+         key: &Bound<'_, PyAny>,
+@@ -630,6 +631,7 @@ impl InsertParamsBinding {
+         rotation_base: Option<i64>,
+         mamba_host_value: Option<Py<PyAny>>,
+         allow_missing_mamba: bool,
++        refresh_existing_mamba: bool,
+         request_cache_salt: Option<String>,
+         has_request_cache_salt: bool,
+         media_boundaries: Vec<(usize, [u8; 32])>,
+@@ -649,6 +651,7 @@ impl InsertParamsBinding {
+             mamba_value,
+             mamba_host_value,
+             allow_missing_mamba,
++            refresh_existing_mamba,
+             prev_prefix_len,
+             swa_evicted_seqlen,
+             swa_branching_seqlen,
+@@ -1240,6 +1243,7 @@ macro_rules! tree_core_methods {
+                     mamba_value,
+                     mamba_host_value,
+                     allow_missing_mamba: params.allow_missing_mamba,
++                    refresh_existing_mamba: params.refresh_existing_mamba,
+                     prev_prefix_len: params.prev_prefix_len,
+                     swa_evicted_seqlen: params.swa_evicted_seqlen,
+                     swa_branching_seqlen: params.swa_branching_seqlen,
+@@ -1282,6 +1286,7 @@ macro_rules! tree_core_methods {
+                     mamba_value,
+                     mamba_host_value,
+                     allow_missing_mamba: params.allow_missing_mamba,
++                    refresh_existing_mamba: params.refresh_existing_mamba,
+                     prev_prefix_len: params.prev_prefix_len,
+                     swa_evicted_seqlen: params.swa_evicted_seqlen,
+                     swa_branching_seqlen: params.swa_branching_seqlen,
+diff --git a/rust/sglang-radix-tree/src/tests/components/base.rs b/rust/sglang-radix-tree/src/tests/components/base.rs
+index ce8e1495..6b0e37cb 100644
+--- a/rust/sglang-radix-tree/src/tests/components/base.rs
++++ b/rust/sglang-radix-tree/src/tests/components/base.rs
+@@ -139,6 +139,7 @@ fn insert_overlap_default_consumes_nothing() {
+             mamba_value: None,
+             mamba_host_value: None,
+             allow_missing_mamba: false,
++            refresh_existing_mamba: false,
+             prev_prefix_len: 0,
+             swa_evicted_seqlen: 0,
+             swa_branching_seqlen: None,
+diff --git a/rust/sglang-radix-tree/src/tests/components/full.rs b/rust/sglang-radix-tree/src/tests/components/full.rs
+index e033f33b..82056d3a 100644
+--- a/rust/sglang-radix-tree/src/tests/components/full.rs
++++ b/rust/sglang-radix-tree/src/tests/components/full.rs
+@@ -78,6 +78,7 @@ fn insert(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>, value: &[i64]) {
+         mamba_value: None,
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len: 0,
+         swa_evicted_seqlen: 0,
+         swa_branching_seqlen: None,
+@@ -918,6 +919,7 @@ fn host_drive_is_a_noop_without_host_leaves() {
+         mamba_value: None,
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len: 0,
+         swa_evicted_seqlen: 0,
+         swa_branching_seqlen: None,
+diff --git a/rust/sglang-radix-tree/src/tests/components/mamba.rs b/rust/sglang-radix-tree/src/tests/components/mamba.rs
+index 19168ca2..da303a4a 100644
+--- a/rust/sglang-radix-tree/src/tests/components/mamba.rs
++++ b/rust/sglang-radix-tree/src/tests/components/mamba.rs
+@@ -68,6 +68,7 @@ fn insert_params_mamba<'k>(
+         mamba_value: mamba_slot.map(|slot| Tensor::from_slice(&[slot])),
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len: 0,
+         swa_evicted_seqlen: 0,
+         swa_branching_seqlen: None,
+@@ -631,6 +632,7 @@ fn tombstone_refill_moves_the_node_from_host_to_device_lru() {
+             mamba_value: Some(&mamba_value),
+             mamba_host_value: None,
+             allow_missing_mamba: false,
++            refresh_existing_mamba: false,
+         },
+         &mut result,
+         &mut Vec::new(),
+@@ -681,6 +683,29 @@ fn missing_mamba_insert_keeps_the_existing_checkpoint_when_allowed() {
+     );
+ }
+ 
++#[test]
++fn missing_mamba_insert_refreshes_a_reused_device_checkpoint_only_when_asked() {
++    for refresh in [false, true] {
++        let mut tc = mamba_core(/* page_size = */ 1);
++        let (first, second) = (vec![1, 2], vec![3, 4]);
++        tc.insert(&insert_params_mamba(&first, &[10, 11], Some(7)));
++        tc.insert(&insert_params_mamba(&second, &[12, 13], Some(8)));
++
++        let mut reuse = insert_params_mamba(&first, &[10, 11], None);
++        reuse.allow_missing_mamba = true;
++        reuse.refresh_existing_mamba = refresh;
++        let result = tc.insert(&reuse);
++        assert!(result.mamba_exist);
++        let leaf = tc
++            .arena
++            .resolve(result.last_device_node_id.expect("inserted leaf"))
++            .expect("live leaf");
++        let order = lru_order(tc.device_lru_list(MAMBA));
++        assert_eq!(order.len(), 2);
++        assert_eq!(order[0] == leaf, refresh);
++    }
++}
++
+ #[test]
+ fn insert_host_only_checkpoint_keeps_no_gpu_slot() {
+     let mut tc = mamba_core(/* page_size = */ 1);
+diff --git a/rust/sglang-radix-tree/src/tests/components/swa.rs b/rust/sglang-radix-tree/src/tests/components/swa.rs
+index 6717f8fc..91755ed2 100644
+--- a/rust/sglang-radix-tree/src/tests/components/swa.rs
++++ b/rust/sglang-radix-tree/src/tests/components/swa.rs
+@@ -875,6 +875,7 @@ fn insert_params_swa<'k>(
+         mamba_value: None,
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len,
+         swa_evicted_seqlen,
+         swa_branching_seqlen: None,
+diff --git a/rust/sglang-radix-tree/src/tests/unified_tree_core.rs b/rust/sglang-radix-tree/src/tests/unified_tree_core.rs
+index 510b6506..6d6e6b49 100644
+--- a/rust/sglang-radix-tree/src/tests/unified_tree_core.rs
++++ b/rust/sglang-radix-tree/src/tests/unified_tree_core.rs
+@@ -2197,6 +2197,7 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
+         mamba_value: None,
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len: 0,
+         swa_evicted_seqlen: 0,
+         swa_branching_seqlen: None,
+@@ -4134,6 +4135,7 @@ fn bigram_insert_events_carry_pair_token_payloads() {
+         mamba_value: None,
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len: 0,
+         swa_evicted_seqlen: 0,
+         swa_branching_seqlen: None,
+@@ -9123,6 +9125,7 @@ fn check_insert_query_snapshot<K: ChildKeyType>(with_media: bool) {
+                 mamba_value: None,
+                 mamba_host_value: None,
+                 allow_missing_mamba: false,
++                refresh_existing_mamba: false,
+                 inserted_len: 0,
+                 priority: 0,
+                 track_adopted_ranges: true,
+@@ -9220,6 +9223,7 @@ fn check_cold_insert_moves_key_allocation<K: ChildKeyType>(
+                 mamba_value: (component == MAMBA).then(|| Tensor::from_slice(&[97i64])),
+                 mamba_host_value: None,
+                 allow_missing_mamba: false,
++                refresh_existing_mamba: false,
+                 inserted_len: 0,
+                 priority: 0,
+                 track_adopted_ranges: true,
+@@ -9873,6 +9877,7 @@ fn sequence_insert_params<'k>(
+         mamba_value,
+         mamba_host_value: None,
+         allow_missing_mamba: false,
++        refresh_existing_mamba: false,
+         prev_prefix_len,
+         swa_evicted_seqlen: 0,
+         swa_branching_seqlen: None,
+diff --git a/rust/sglang-radix-tree/src/unified_tree_core.rs b/rust/sglang-radix-tree/src/unified_tree_core.rs
+index ee5e271f..29467774 100644
+--- a/rust/sglang-radix-tree/src/unified_tree_core.rs
++++ b/rust/sglang-radix-tree/src/unified_tree_core.rs
+@@ -203,6 +203,9 @@ pub struct InsertParams<'k, K: ChildKeyType> {
+     pub mamba_host_value: Option<Tensor>,
+     /// Both mamba values stay empty and the leaf already holds the checkpoint.
+     pub allow_missing_mamba: bool,
++    /// With `allow_missing_mamba`: the request reuses the leaf's device
++    /// checkpoint, so the insert refreshes it as an insert of that state would.
++    pub refresh_existing_mamba: bool,
+     /// The inserting request already inserted [0, here); only the nodes past it
+     /// count a hit (and get threshold-checked), so a request counts each node once.
+     pub inserted_len: usize,
+@@ -221,6 +224,7 @@ pub struct InsertCommitParams<'a> {
+     pub mamba_value: Option<&'a Tensor>,
+     pub mamba_host_value: Option<&'a Tensor>,
+     pub allow_missing_mamba: bool,
++    pub refresh_existing_mamba: bool,
+ }
+ 
+ /// Result of an insert.
+@@ -318,6 +322,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
+     mamba_value: Option<Tensor>,
+     mamba_host_value: Option<Tensor>,
+     allow_missing_mamba: bool,
++    refresh_existing_mamba: bool,
+     inserted_len: usize,
+     priority: i64,
+     track_adopted_ranges: bool,
+@@ -2024,6 +2029,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
+             mamba_value: params.mamba_value.as_ref().map(Tensor::shallow_clone),
+             mamba_host_value: params.mamba_host_value.as_ref().map(Tensor::shallow_clone),
+             allow_missing_mamba: params.allow_missing_mamba,
++            refresh_existing_mamba: params.refresh_existing_mamba,
+             inserted_len: params.inserted_len,
+             priority: params.priority,
+             track_adopted_ranges: params.track_adopted_ranges,
+@@ -2201,6 +2207,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
+             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
+             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
+             allow_missing_mamba: state.allow_missing_mamba,
++            refresh_existing_mamba: state.refresh_existing_mamba,
+             inserted_len: state.inserted_len,
+             priority: state.priority,
+             track_adopted_ranges: state.track_adopted_ranges,
+@@ -2259,6 +2266,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
+             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
+             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
+             allow_missing_mamba: state.allow_missing_mamba,
++            refresh_existing_mamba: state.refresh_existing_mamba,
+             inserted_len: state.inserted_len,
+             priority: state.priority,
+             track_adopted_ranges: state.track_adopted_ranges,
+@@ -2397,6 +2405,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
+             mamba_value: state.mamba_value.as_ref(),
+             mamba_host_value: state.mamba_host_value.as_ref(),
+             allow_missing_mamba: state.allow_missing_mamba,
++            refresh_existing_mamba: state.refresh_existing_mamba,
+         };
+         for i in 0..self.components.len() {
+             let component = Arc::clone(&self.components[i]);

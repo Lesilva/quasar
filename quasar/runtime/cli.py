@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | card | build-kernels`)."""
+"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | eval-kl | card | build-kernels`)."""
 from __future__ import annotations
 
 import argparse
@@ -264,7 +264,11 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
     env = dict(os.environ)
     is_sm120 = bool(getattr(hw, "is_sm120", False))
     is_sm12x = bool(getattr(hw, "is_sm12x", False))
-    jit_ok = "1" if (is_sm120 and _has_nvcc_ge_128()) else "0"
+    existing_sparse = env.get("QUASAR_SM120_SPARSE_PREFILL", "").strip().lower()
+    if existing_sparse and existing_sparse != "auto":
+        jit_ok = env["QUASAR_SM120_SPARSE_PREFILL"]
+    else:
+        jit_ok = "1" if (is_sm120 and _has_nvcc_ge_128()) else "0"
     defaults = {
         "QUASAR_MOE": "1" if is_sm12x else "0",
         "QUASAR_MOE_MAX_T": "auto",
@@ -542,8 +546,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     if mamba_max_states_per_path is not None and "--mamba-max-states-per-path" not in extra
                     else []
                 ),
-                "--hybrid-cache-checkpoints-level",
-                "3",
+                *(
+                    [
+                        "--hybrid-cache-checkpoints-level",
+                        "2",
+                        "--enable-hybrid-cache-prompt-end-checkpoint",
+                    ]
+                    if getattr(args, "mamba_prompt_end_checkpoint", False)
+                    else ["--hybrid-cache-checkpoints-level", "3"]
+                ),
                 "--mamba-track-interval",
                 "64",
                 "--enable-linear-replayssm-spec",
@@ -583,10 +594,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "1"
     elif getattr(args, "dflash_draft_kv_ring", None) is False:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "0"
-    print("[quasar] Launching:", " ".join(cmd))
+    print("[quasar] Launching:", " ".join(cmd), flush=True)
     if args.dry_run:
         return 0
-    return subprocess.call(cmd, env=runtime_env)
+    os.execvpe(cmd[0], cmd, runtime_env)
 
 
 def _download_hf_repo(repo_id: str, local_dir: str, dry_run: bool = False) -> str:
@@ -841,6 +852,28 @@ def cmd_bench(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         skip_functional=args.skip_functional,
         needle_depth=args.needle_depth,
+        agent_prefix_tokens=args.agent_prefix_tokens,
+    )
+
+
+def cmd_eval_kl(args: argparse.Namespace) -> int:
+    from quasar.runtime.eval_kl import run_eval_kl
+
+    return run_eval_kl(
+        url=args.url,
+        model=args.model,
+        api_key=args.api_key,
+        save_baseline=args.save_baseline,
+        baseline_path=args.baseline,
+        baseline_url=args.baseline_url,
+        baseline_model=args.baseline_model,
+        baseline_api_key=args.baseline_api_key,
+        max_tokens=args.max_tokens,
+        top_logprobs=args.top_logprobs,
+        max_kl=args.max_kl,
+        min_top1_agree=args.min_top1_agree,
+        out_path=args.out,
+        dry_run=args.dry_run,
     )
 
 
@@ -962,6 +995,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Enable/disable fixed-size DFlash2 Draft KV ring with trtllm_mha (~0.18-0.38 GB vs 12-38 GB; auto-enabled on SM12x sliding-window DFlash2, including alongside --hicache-nvme).",
     )
+    p_serve.add_argument(
+        "--mamba-prompt-end-checkpoint",
+        action="store_true",
+        default=False,
+        help="Use hybrid-cache checkpoint level 2 + prompt-end checkpoint (SGLang PR #55555 backport) to prevent intermediate prefill chunks from thrashing Mamba slots while keeping exact multi-turn prompt-end reuse.",
+    )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
     p_serve.add_argument(
@@ -1074,8 +1113,9 @@ def main(argv: list[str] | None = None) -> int:
     p_bench = sub.add_parser("bench", help="Run built-in Quasar functional + throughput + needle benchmark suite")
     p_bench.add_argument("--url", default="http://127.0.0.1:30000", help="Server base URL")
     p_bench.add_argument("--model", default="auto", help="Model ID or 'auto' to query /v1/models")
-    p_bench.add_argument("--suite", choices=("quick", "full", "long"), default="quick", help="Benchmark suite depth")
+    p_bench.add_argument("--suite", choices=("quick", "full", "long", "agent"), default="quick", help="Benchmark suite depth (quick, full, long, or multi-turn coding agent)")
     p_bench.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for concurrency sweeps")
+    p_bench.add_argument("--agent-prefix-tokens", type=int, default=16000, help="Target shared synthetic repo prefix tokens for --suite agent (default: 16000)")
     p_bench.add_argument("--needle-tokens", type=int, default=None, help="Optional extra long-context needle length (e.g. 845000)")
     p_bench.add_argument("--out", default=None, help="Optional output JSON report path")
     p_bench.add_argument("--card", default=None, help="Optional output shareable SVG scorecard path (e.g. bench.svg)")
@@ -1093,6 +1133,26 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--needle-depth", type=float, default=0.50, help="Relative depth (0.05..0.95) for needle insertion in diverse haystack (default: 0.50)")
     p_bench.add_argument("--dry-run", action="store_true", help="Print planned suite without sending HTTP requests")
     p_bench.set_defaults(func=cmd_bench)
+
+    p_eval = sub.add_parser(
+        "eval-kl",
+        help="Logprobs KL-divergence & top-1 agreement quality gate against a baseline capture or server",
+    )
+    p_eval.add_argument("--url", default="http://127.0.0.1:30000", help="Candidate OpenAI-compatible server base URL")
+    p_eval.add_argument("--model", default="auto", help="Candidate model ID or 'auto' to query /v1/models")
+    p_eval.add_argument("--api-key", default=None, help="Optional Bearer / x-api-key token for candidate server")
+    p_eval.add_argument("--save-baseline", default=None, help="Save baseline prompt tokens + top-5 logprobs to JSON path")
+    p_eval.add_argument("--baseline", default=None, help="Saved baseline JSON path to compare candidate against")
+    p_eval.add_argument("--baseline-url", default=None, help="Live baseline server URL to query and compare against")
+    p_eval.add_argument("--baseline-model", default="auto", help="Model ID for --baseline-url (default: auto)")
+    p_eval.add_argument("--baseline-api-key", default=None, help="Optional API key for --baseline-url")
+    p_eval.add_argument("--max-tokens", type=int, default=64, help="Max completion tokens per prompt (default: 64)")
+    p_eval.add_argument("--top-logprobs", type=int, default=5, help="Top-K logprobs per token (default: 5)")
+    p_eval.add_argument("--max-kl", type=float, default=0.05, help="Maximum allowed mean symmetric KL divergence (default: 0.05)")
+    p_eval.add_argument("--min-top1-agree", type=float, default=0.90, help="Minimum allowed top-1 token agreement rate (default: 0.90)")
+    p_eval.add_argument("--out", default=None, help="Optional output JSON path for comparison report")
+    p_eval.add_argument("--dry-run", action="store_true", help="Print prompt battery and gate thresholds without HTTP calls")
+    p_eval.set_defaults(func=cmd_eval_kl)
 
     p_tune = sub.add_parser(
         "tune-gemm",

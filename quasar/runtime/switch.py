@@ -38,6 +38,7 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "max_total_tokens": 1700000,
         "max_mamba_cache_size": 64,
         "max_running_requests": 16,
+        "chunked_prefill_size": 4096,
     },
     "qwen4-35b": {
         "profile": "qwen4-35b-1m",
@@ -169,6 +170,9 @@ def build_switch_docker_cmd(
         docker_cmd += ["--max-mamba-cache-size", str(cfg["max_mamba_cache_size"])]
     if cfg.get("max_running_requests"):
         docker_cmd += ["--max-running-requests", str(cfg["max_running_requests"])]
+    if cfg.get("chunked_prefill_size"):
+        cps = str(cfg["chunked_prefill_size"])
+        docker_cmd += ["--chunked-prefill-size", cps, "--prefill-cuda-graph-bs", cps]
     if api_key:
         docker_cmd += ["--api-key", api_key]
     if eff_widths:

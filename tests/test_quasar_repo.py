@@ -765,11 +765,417 @@ def test_v016_ux_tools():
     print("[PASS] Verified P0 fixes: SM121/SM100/SM90 non-crash, generic/BF16/FP8/new-Qwen4 profiles, --hicache-nvme, true SSE bench & diverse NIAH")
 
 
+def test_track5_agent_bench_and_eval_kl():
+    import json as _json
+    import threading
+    import time as _time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    env = dict(os.environ, PYTHONPATH=REPO, PYTHONDONTWRITEBYTECODE="1")
+
+    # 1. CLI dry-run checks for `quasar bench --suite agent` and `quasar eval-kl`
+    out_agent_dry = subprocess.check_output(
+        [
+            sys.executable, "-B", "-m", "quasar.runtime.cli", "bench",
+            "--suite", "agent", "--agent-prefix-tokens", "8000", "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "suite=agent" in out_agent_dry and "agent_concs=[4, 8]" in out_agent_dry, out_agent_dry
+    assert "agent_prefix_tokens=8000" in out_agent_dry and "agent_turns=3" in out_agent_dry, out_agent_dry
+
+    out_kl_dry = subprocess.check_output(
+        [
+            sys.executable, "-B", "-m", "quasar.runtime.cli", "eval-kl",
+            "--max-kl", "0.05", "--min-top1-agree", "0.90", "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    for pid in ("python_algo", "json_schema", "sql_query", "cpp_cuda", "arithmetic_reasoning", "zh_tech"):
+        assert pid in out_kl_dry, (pid, out_kl_dry)
+    assert "max_kl=0.05" in out_kl_dry and "min_top1_agree=0.90" in out_kl_dry, out_kl_dry
+
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.bench import build_synthetic_repo_context, run_bench_suite
+        from quasar.runtime.eval_kl import (
+            PROMPT_BATTERY,
+            compare_eval_runs,
+            compute_step_symmetric_kl,
+            extract_token_logprobs,
+            run_eval_kl,
+        )
+
+        # 2. Synthetic multi-file repo context checks (Python/Rust/TS, deterministic, non-repetitive)
+        repo_a = build_synthetic_repo_context(2400, seed=1234)
+        repo_b = build_synthetic_repo_context(2400, seed=1234)
+        assert repo_a == repo_b, "Synthetic repo context must be deterministic for a fixed seed"
+        assert "```python" in repo_a and "```rust" in repo_a and "```typescript" in repo_a
+        file_headers = [ln for ln in repo_a.splitlines() if ln.startswith("## File:")]
+        assert len(file_headers) >= 3 and len(set(file_headers)) == len(file_headers), file_headers
+
+        # 3. `eval_kl` pure math & fallback extraction unit tests
+        d_same = {"def": -0.05, "class": -3.4, "async": -4.8, "#": -5.9, "import": -6.5}
+        assert compute_step_symmetric_kl(d_same, dict(d_same)) == 0.0
+        d_small_shift = {"def": -0.08, "class": -3.0, "async": -4.6, "#": -5.8, "import": -6.4}
+        kl_small = compute_step_symmetric_kl(d_small_shift, d_same)
+        assert 0.0 < kl_small < 0.05, kl_small
+        d_big_shift = {"return": -0.10, "yield": -2.6, "pass": -4.1, "raise": -5.2, "break": -6.0}
+        kl_big = compute_step_symmetric_kl(d_same, d_big_shift)
+        assert kl_big > 0.5, kl_big
+
+        # Fallback extraction: `completion_tokens` and legacy parallel arrays
+        fallback_ct = extract_token_logprobs({
+            "logprobs": {
+                "completion_tokens": [
+                    {"token": "ok", "logprob": -0.02, "top_logprobs": [{"token": "ok", "logprob": -0.02}, {"token": "no", "logprob": -4.0}]}
+                ]
+            }
+        })
+        assert len(fallback_ct) == 1 and fallback_ct[0]["token"] == "ok" and "no" in fallback_ct[0]["top_logprobs"]
+        fallback_legacy = extract_token_logprobs({
+            "logprobs": {
+                "tokens": ["42"],
+                "token_logprobs": [-0.01],
+                "top_logprobs": [{"42": -0.01, "41": -5.0}],
+            }
+        })
+        assert len(fallback_legacy) == 1 and fallback_legacy[0]["token"] == "42" and fallback_legacy[0]["top_logprobs"]["41"] == -5.0
+
+        # Compare identical vs shifted runs directly
+        base_synth = {
+            "model": "base-m",
+            "prompts": [
+                {
+                    "id": "python_algo",
+                    "category": "Python Algorithm",
+                    "steps": [
+                        {"token": "def", "logprob": -0.05, "top_logprobs": d_same},
+                        {"token": " ", "logprob": -0.01, "top_logprobs": {" ": -0.01, "\n": -5.0}},
+                    ],
+                }
+            ],
+        }
+        comp_id = compare_eval_runs(base_synth, base_synth, max_kl=0.05, min_top1_agree=0.90)
+        assert comp_id["passed"] is True and comp_id["mean_kl"] == 0.0 and comp_id["top1_agreement"] == 1.0, comp_id
+
+        cand_shifted = {
+            "model": "cand-m",
+            "prompts": [
+                {
+                    "id": "python_algo",
+                    "category": "Python Algorithm",
+                    "steps": [
+                        {"token": "return", "logprob": -0.10, "top_logprobs": d_big_shift},
+                        {"token": " ", "logprob": -0.01, "top_logprobs": {" ": -0.01, "\n": -5.0}},
+                    ],
+                }
+            ],
+        }
+        comp_bad = compare_eval_runs(base_synth, cand_shifted, max_kl=0.05, min_top1_agree=0.90)
+        assert comp_bad["passed"] is False and comp_bad["mean_kl"] > 0.05 and comp_bad["top1_agreement"] == 0.5, comp_bad
+
+        # 4. Mock-HTTP end-to-end test for `quasar bench --suite agent` (C4 + C8, 3 turns)
+        observed_msg_counts: list[int] = []
+        msg_lock = threading.Lock()
+
+        class _MockAgentServer(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = _json.dumps({"data": [{"id": "mock-qwen4"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+                if self.path == "/flush_cache":
+                    body = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                req_json = _json.loads(raw.decode("utf-8"))
+                msgs = req_json.get("messages") or []
+                n_msgs = len(msgs)
+                if n_msgs >= 2:
+                    with msg_lock:
+                        observed_msg_counts.append(n_msgs)
+                # Simulate cold Turn-1 prefill (n_msgs == 2) taking noticeably longer than cached Turn 2/3.
+                if n_msgs == 2:
+                    _time.sleep(0.035)
+                elif n_msgs >= 4:
+                    _time.sleep(0.004)
+                ptok = max(16, sum(len(str(m.get("content", ""))) for m in msgs) // 4)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for tok in ("Patch ", "verified ", "cleanly", "."):
+                    chunk = _json.dumps({"choices": [{"delta": {"content": tok}}]})
+                    self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    _time.sleep(0.001)
+                usage = _json.dumps({"choices": [], "usage": {"prompt_tokens": ptok, "completion_tokens": 4}})
+                self.wfile.write(f"data: {usage}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+        agent_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockAgentServer)
+        agent_port = agent_srv.server_address[1]
+        agent_thr = threading.Thread(target=agent_srv.serve_forever, daemon=True)
+        agent_thr.start()
+        try:
+            with tempfile.TemporaryDirectory() as td_ag:
+                out_rep = os.path.join(td_ag, "agent_report.json")
+                rc = run_bench_suite(
+                    url=f"http://127.0.0.1:{agent_port}",
+                    model="auto",
+                    suite="agent",
+                    max_tokens=32,
+                    agent_prefix_tokens=800,
+                    out_path=out_rep,
+                )
+                assert rc == 0, f"Expected agent bench rc=0, got {rc}"
+                with open(out_rep, encoding="utf-8") as fh:
+                    rep = _json.load(fh)
+                assert rep["passed"] is True and len(rep["agent_sweeps"]) == 2, rep
+                concs = [sw["concurrency"] for sw in rep["agent_sweeps"]]
+                assert concs == [4, 8], concs
+                for sw in rep["agent_sweeps"]:
+                    assert sw["ok"] is True and len(sw["turns"]) == 3, sw
+                    assert sw["cache_speedup_p50_x"] > 1.5, sw
+                    t1, t2, t3 = sw["turns"]
+                    assert t1["prompt_tokens_p50"] < t2["prompt_tokens_p50"] < t3["prompt_tokens_p50"], sw
+                # 4*3 + 8*3 = 36 multi-turn requests (12 each of 2, 4, 6 messages)
+                assert observed_msg_counts.count(2) == 12
+                assert observed_msg_counts.count(4) == 12
+                assert observed_msg_counts.count(6) == 12
+        finally:
+            agent_srv.shutdown()
+            agent_srv.server_close()
+            agent_thr.join(timeout=2)
+
+        # 5. Mock-HTTP end-to-end test for `quasar eval-kl` (--save-baseline + --baseline PASS & FAIL)
+        kl_mode = {"shift": False, "use_fallback": False}
+
+        class _MockKLServer(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = _json.dumps({"data": [{"id": "mock-kl-model"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+                if self.path != "/v1/chat/completions":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                req_json = _json.loads(raw.decode("utf-8"))
+                assert req_json.get("logprobs") is True and req_json.get("top_logprobs") == 5
+                assert req_json.get("temperature") == 0.0
+                if not kl_mode["shift"]:
+                    entries = [
+                        {
+                            "token": "def",
+                            "logprob": -0.04,
+                            "top_logprobs": [
+                                {"token": "def", "logprob": -0.04},
+                                {"token": "class", "logprob": -3.5},
+                                {"token": "async", "logprob": -5.0},
+                                {"token": "import", "logprob": -6.2},
+                                {"token": "#", "logprob": -7.1},
+                            ],
+                        },
+                        {
+                            "token": " solve",
+                            "logprob": -0.02,
+                            "top_logprobs": [
+                                {"token": " solve", "logprob": -0.02},
+                                {"token": " run", "logprob": -4.1},
+                                {"token": " main", "logprob": -5.5},
+                                {"token": " calc", "logprob": -6.3},
+                                {"token": " fn", "logprob": -7.0},
+                            ],
+                        },
+                    ]
+                    content_str = "def solve"
+                else:
+                    entries = [
+                        {
+                            "token": "return",
+                            "logprob": -0.08,
+                            "top_logprobs": [
+                                {"token": "return", "logprob": -0.08},
+                                {"token": "yield", "logprob": -2.8},
+                                {"token": "pass", "logprob": -4.5},
+                                {"token": "raise", "logprob": -5.6},
+                                {"token": "break", "logprob": -6.7},
+                            ],
+                        },
+                        {
+                            "token": " none",
+                            "logprob": -0.06,
+                            "top_logprobs": [
+                                {"token": " none", "logprob": -0.06},
+                                {"token": " zero", "logprob": -3.1},
+                                {"token": " null", "logprob": -4.8},
+                                {"token": " err", "logprob": -5.9},
+                                {"token": " bad", "logprob": -6.8},
+                            ],
+                        },
+                    ]
+                    content_str = "return none"
+                lp_key = "completion_tokens" if kl_mode["use_fallback"] else "content"
+                resp_obj = {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": content_str},
+                            "logprobs": {lp_key: entries},
+                        }
+                    ]
+                }
+                body = _json.dumps(resp_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        kl_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockKLServer)
+        kl_port = kl_srv.server_address[1]
+        kl_thr = threading.Thread(target=kl_srv.serve_forever, daemon=True)
+        kl_thr.start()
+        try:
+            with tempfile.TemporaryDirectory() as td_kl:
+                base_json = os.path.join(td_kl, "kl_base.json")
+                out_ok = os.path.join(td_kl, "kl_ok.json")
+                out_fail = os.path.join(td_kl, "kl_fail.json")
+
+                rc_save = run_eval_kl(
+                    url=f"http://127.0.0.1:{kl_port}",
+                    save_baseline=base_json,
+                )
+                assert rc_save == 0 and os.path.isfile(base_json)
+                saved = _json.load(open(base_json, encoding="utf-8"))
+                assert len(saved["prompts"]) == len(PROMPT_BATTERY) == 6
+
+                # Identical server (using fallback completion_tokens format) -> KL == 0.0, top1 == 1.0, PASS
+                kl_mode["use_fallback"] = True
+                rc_ok = run_eval_kl(
+                    url=f"http://127.0.0.1:{kl_port}",
+                    baseline_path=base_json,
+                    out_path=out_ok,
+                )
+                assert rc_ok == 0
+                rep_ok = _json.load(open(out_ok, encoding="utf-8"))
+                assert rep_ok["passed"] is True and rep_ok["mean_kl"] == 0.0 and rep_ok["top1_agreement"] == 1.0, rep_ok
+
+                # Identical server via --baseline-url live comparison -> PASS
+                rc_live = run_eval_kl(
+                    url=f"http://127.0.0.1:{kl_port}",
+                    baseline_url=f"http://127.0.0.1:{kl_port}",
+                )
+                assert rc_live == 0
+
+                # Shifted server -> KL > 0, top1 == 0.0, FAIL
+                kl_mode["shift"] = True
+                rc_fail = run_eval_kl(
+                    url=f"http://127.0.0.1:{kl_port}",
+                    baseline_path=base_json,
+                    out_path=out_fail,
+                )
+                assert rc_fail == 1
+                rep_fail = _json.load(open(out_fail, encoding="utf-8"))
+                assert rep_fail["passed"] is False and rep_fail["mean_kl"] > 0.05 and rep_fail["top1_agreement"] == 0.0, rep_fail
+        finally:
+            kl_srv.shutdown()
+            kl_srv.server_close()
+            kl_thr.join(timeout=2)
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+    print("[PASS] Verified Track 5: `quasar bench --suite agent` (C4/C8 3-turn) and `quasar eval-kl` (KL math, fallback & mock-HTTP gate)")
+
+
+def test_clock2_frspec_and_prompt_end_ckpt():
+    # 1. Verify --mamba-prompt-end-checkpoint CLI wiring
+    out_ckpt = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "quasar.runtime.cli",
+            "serve",
+            "--model",
+            "/tmp/fake-qwen38",
+            "--profile",
+            "qwen38-512k",
+            "--gpu-tier",
+            "96g",
+            "--mamba-prompt-end-checkpoint",
+            "--dry-run",
+        ],
+        cwd=REPO,
+        text=True,
+    )
+    assert "--hybrid-cache-checkpoints-level 2" in out_ckpt, out_ckpt
+    assert "--enable-hybrid-cache-prompt-end-checkpoint" in out_ckpt, out_ckpt
+
+    # 2. Verify DynamicFRSpecRing CLOCK-2 scan resistance (if torch is installed)
+    try:
+        import torch
+    except Exception:
+        print("[PASS] Verified `--mamba-prompt-end-checkpoint` CLI flag (torch absent; skipped CLOCK-2 tensor check)")
+        return
+
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.frspec_ring import DynamicFRSpecRing
+
+        base_ids = torch.arange(0, 8, dtype=torch.long)
+        full_w = torch.randn(64, 4, dtype=torch.bfloat16)
+        ring = DynamicFRSpecRing(base_ids=base_ids, full_weight=full_w, vocab_size=64, dyn_slots=4)
+        # Pin 2 active decode tokens (ref=3)
+        n1 = ring.update_from_token_lists([[20, 21]], full_weight=full_w, is_decode=True)
+        assert n1 == 2 and {20, 21}.issubset(ring.dyn_set)
+        # Flood with 4 one-off prefill tokens (ref=1): must NOT evict pinned decode tokens 20, 21!
+        ring.update_from_token_lists([[30, 31]], full_weight=full_w, is_decode=False)
+        ring.update_from_token_lists([[32, 33]], full_weight=full_w, is_decode=False)
+        assert 20 in ring.dyn_set and 21 in ring.dyn_set, f"CLOCK-2 failed to protect decode tokens: {ring.dyn_set}"
+        assert len(ring.dyn_set) == 4 and len(set(ring.hot_token_ids.tolist())) == 12
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+    print("[PASS] Verified CLOCK-2 FR-Spec scan-resistance and `--mamba-prompt-end-checkpoint` CLI")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
     test_cli_dry_run()
     test_colab_notebook_and_installer()
     test_v016_ux_tools()
+    test_track5_agent_bench_and_eval_kl()
+    test_clock2_frspec_and_prompt_end_ckpt()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

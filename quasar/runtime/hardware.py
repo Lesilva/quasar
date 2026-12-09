@@ -143,33 +143,119 @@ def _detect_host_ram_gib() -> float:
     return 0.0
 
 
-def _probe_live_gpus() -> tuple[GpuDevice, ...]:
-    # 1. Prefer torch.cuda when available (gives exact SM count and capability).
+def _estimate_sm_count(name: str) -> int:
+    upper = name.upper()
+    if "6000D" in upper:
+        return 156
+    if "PRO 6000" in upper:
+        return 188
+    if "5090" in upper:
+        return 170
+    if "PRO 5000" in upper:
+        return 110
+    if "GB10" in upper:
+        return 48
+    if "B200" in upper or "B300" in upper:
+        return 148
+    if "H100" in upper or "H200" in upper:
+        return 132
+    return 0
+
+
+def _probe_gpus_nvml() -> tuple[GpuDevice, ...]:
+    """Fast (~15 ms) zero-torch, zero-CUDA-context GPU probe via libnvidia-ml."""
+    import ctypes
+
+    visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible_indices: Optional[list[int]] = None
+    if visible_raw is not None:
+        raw = visible_raw.strip()
+        if raw in ("", "-1"):
+            return ()
+        try:
+            visible_indices = [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
+        except ValueError:
+            # UUID / MIG string: defer to nvidia-smi or torch fallback.
+            return ()
+
+    lib = None
+    for soname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+        try:
+            lib = ctypes.CDLL(soname)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        return ()
+
+    class _NvmlMemory(ctypes.Structure):
+        _fields_ = [
+            ("total", ctypes.c_ulonglong),
+            ("free", ctypes.c_ulonglong),
+            ("used", ctypes.c_ulonglong),
+        ]
+
+    if lib.nvmlInit_v2() != 0:
+        return ()
     try:
-        import torch
-
-        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            devs = []
-            for idx in range(torch.cuda.device_count()):
-                p = torch.cuda.get_device_properties(idx)
-                name = str(p.name)
-                is_uma = (p.major == 12 and p.minor == 1) or ("GB10" in name.upper())
-                devs.append(
-                    GpuDevice(
-                        index=idx,
-                        name=name,
-                        vram_gib=round(p.total_memory / (1024.0**3), 1),
-                        cc_major=int(p.major),
-                        cc_minor=int(p.minor),
-                        sm_count=int(p.multi_processor_count),
-                        is_uma=is_uma,
-                    )
+        count = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0 or count.value == 0:
+            return ()
+        indices = visible_indices if visible_indices is not None else list(range(count.value))
+        devs: list[GpuDevice] = []
+        for out_idx, dev_idx in enumerate(indices):
+            if dev_idx < 0 or dev_idx >= count.value:
+                continue
+            handle = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(dev_idx), ctypes.byref(handle)) != 0:
+                continue
+            name_buf = ctypes.create_string_buffer(128)
+            if lib.nvmlDeviceGetName(handle, name_buf, ctypes.c_uint(128)) != 0:
+                continue
+            name = name_buf.value.decode("utf-8", errors="replace").strip()
+            mem = _NvmlMemory()
+            if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
+                continue
+            major = ctypes.c_int(0)
+            minor = ctypes.c_int(0)
+            if (
+                lib.nvmlDeviceGetCudaComputeCapability(
+                    handle, ctypes.byref(major), ctypes.byref(minor)
                 )
-            return tuple(devs)
+                != 0
+            ):
+                continue
+            vram_gib = round(mem.total / (1024.0**3), 1)
+            is_uma = (major.value == 12 and minor.value == 1) or ("GB10" in name.upper())
+            devs.append(
+                GpuDevice(
+                    index=out_idx,
+                    name=name,
+                    vram_gib=vram_gib,
+                    cc_major=int(major.value),
+                    cc_minor=int(minor.value),
+                    sm_count=_estimate_sm_count(name),
+                    is_uma=is_uma,
+                )
+            )
+        return tuple(devs)
     except Exception:
-        pass
+        return ()
+    finally:
+        try:
+            lib.nvmlShutdown()
+        except Exception:
+            pass
 
-    # 2. Fallback to nvidia-smi CLI (works outside container / without torch).
+
+def _probe_live_gpus() -> tuple[GpuDevice, ...]:
+    # 1. Prefer zero-import ctypes NVML (~15 ms, avoids importing torch + creating a
+    #    throwaway CUDA context in the `quasar serve` wrapper before exec'ing SGLang).
+    nvml_devs = _probe_gpus_nvml()
+    if nvml_devs:
+        return nvml_devs
+
+    # 2. Fallback to nvidia-smi CLI (~40 ms, also zero-torch / zero-CUDA-context).
     try:
         out = subprocess.check_output(
             [
@@ -193,22 +279,33 @@ def _probe_live_gpus() -> tuple[GpuDevice, ...]:
             major = int(cc_parts[0])
             minor = int(cc_parts[1]) if len(cc_parts) > 1 else 0
             is_uma = (major == 12 and minor == 1) or ("GB10" in name.upper())
-            # Estimate SM count from known Blackwell SKUs when torch is absent.
-            upper = name.upper()
-            if "6000D" in upper:
-                sms = 156
-            elif "PRO 6000" in upper:
-                sms = 188
-            elif "5090" in upper:
-                sms = 170
-            elif "PRO 5000" in upper:
-                sms = 110
-            elif "GB10" in upper:
-                sms = 48
-            else:
-                sms = 0
-            devs.append(GpuDevice(idx, name, vram_gib, major, minor, sms, is_uma))
+            devs.append(GpuDevice(idx, name, vram_gib, major, minor, _estimate_sm_count(name), is_uma))
         if devs:
+            return tuple(devs)
+    except Exception:
+        pass
+
+    # 3. Final fallback: torch.cuda (when NVML/nvidia-smi unavailable or UUID mask active).
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            devs = []
+            for idx in range(torch.cuda.device_count()):
+                p = torch.cuda.get_device_properties(idx)
+                name = str(p.name)
+                is_uma = (p.major == 12 and p.minor == 1) or ("GB10" in name.upper())
+                devs.append(
+                    GpuDevice(
+                        index=idx,
+                        name=name,
+                        vram_gib=round(p.total_memory / (1024.0**3), 1),
+                        cc_major=int(p.major),
+                        cc_minor=int(p.minor),
+                        sm_count=int(p.multi_processor_count),
+                        is_uma=is_uma,
+                    )
+                )
             return tuple(devs)
     except Exception:
         pass
