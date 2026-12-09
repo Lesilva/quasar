@@ -1,0 +1,75 @@
+{
+  "url": "http://127.0.0.1:30010",
+  "model": "/mnt/vector4t/models/Qwen4-35B-A3B-NVFP4-Quasar",
+  "suite": "quick",
+  "streaming": true,
+  "needle_mode": "diverse_non_repetitive",
+  "functional": [
+    {
+      "name": "math_non_thinking",
+      "ok": true,
+      "latency_s": 0.349,
+      "detail": "391"
+    },
+    {
+      "name": "zh_thinking",
+      "ok": true,
+      "latency_s": 0.794,
+      "detail": "content=77c reasoning=845c"
+    },
+    {
+      "name": "tool_call",
+      "ok": true,
+      "latency_s": 0.524,
+      "detail": "calls=1"
+    },
+    {
+      "name": "vl_red_blue_png",
+      "ok": true,
+      "latency_s": 0.17,
+      "detail": "R=red B=blue"
+    },
+    {
+      "name": "anthropic_2turn_thinking",
+      "ok": true,
+      "latency_s": 8.511,
+      "detail": "t2_http=200 ans=450 + 50 = 500\n\n500"
+    }
+  ],
+  "sweeps": [
+    {
+      "temperature": 0.0,
+      "concurrency": 1,
+      "ok": true,
+      "total_tokens": 256,
+      "wall_s": 0.877,
+      "agg_tok_s": 291.9,
+      "per_req_tok_s": 291.9,
+      "decode_tok_s": 314.9,
+      "ttft_p50_ms": 66.9,
+      "ttft_p95_ms": 66.9,
+      "tpot_p50_ms": 3.18,
+      "itl_p50_ms": 8.01,
+      "itl_p95_ms": 8.35,
+      "itl_p99_ms": 8.53
+    },
+    {
+      "temperature": 0.0,
+      "concurrency": 4,
+      "ok": true,
+      "total_tokens": 1024,
+      "wall_s": 2.298,
+      "agg_tok_s": 445.6,
+      "per_req_tok_s": 111.4,
+      "decode_tok_s": 176.8,
+      "ttft_p50_ms": 677.2,
+      "ttft_p95_ms": 677.5,
+      "tpot_p50_ms": 5.59,
+      "itl_p50_ms": 12.18,
+      "itl_p95_ms": 12.8,
+      "itl_p99_ms": 89.33
+    }
+  ],
+  "needles": [],
+  "passed": true
+}
