@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Zero-Docker native installer for Quasar v0.19.4 (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, DGX Spark/GB10, bare-metal Ubuntu).
+# Zero-Docker native installer for Quasar (Google Colab G4 RTX PRO 6000, RunPod, Vast.ai, DGX Spark/GB10, bare-metal Ubuntu).
 # Creates an isolated Python 3.12 virtualenv under QUASAR_HOME (/opt/quasar/.venv) so Colab's system Python is untouched.
 set -euo pipefail
 
 QUASAR_HOME="${QUASAR_HOME:-/opt/quasar}"
 QUASAR_REPO_URL="${QUASAR_REPO_URL:-https://github.com/Lesilva/quasar.git}"
 QUASAR_REF="${QUASAR_REF:-main}"
-QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-v0.19.4}"
+QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-auto}"
 SGLANG_REF="${SGLANG_REF:-3f85a4d36a7c8ba06847b25a3ed042e4479e9699}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 TORCH_VERSION="${TORCH_VERSION:-2.14.1}"
@@ -15,12 +15,6 @@ TILELANG_VERSION="${TILELANG_VERSION:-0.1.12}"
 QUASAR_BUILD_FROM_SOURCE="${QUASAR_BUILD_FROM_SOURCE:-0}"
 CACHE_DIR="${CACHE_DIR:-/tmp/quasar-cache}"
 HOST_ARCH="$(uname -m)"
-
-PREBUILT_SO_CANDIDATES=(
-  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm12x-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
-  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm120a-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
-)
-PREBUILT_BASE_URL="https://github.com/Lesilva/quasar/releases/download/${QUASAR_RELEASE_TAG}"
 
 log() { echo "[quasar-install] $*"; }
 
@@ -129,13 +123,34 @@ SGLANG_BUILD_RUST_EXTS=none uv pip install \
   --extra-index-url https://pypi.org/simple \
   -e "${SGLANG_DIR}/python"
 
-# Re-pin FlashInfer + jit-cache so SGLang's pyproject pin cannot downgrade FlashInfer.
+# Re-pin FlashInfer + jit-cache + cubin so SGLang's pyproject pin cannot downgrade FlashInfer.
 uv pip install --no-deps \
   --extra-index-url https://flashinfer.ai/whl/cu130 \
   "flashinfer-python==${FLASHINFER_VERSION}" \
   "flashinfer-jit-cache==${FLASHINFER_VERSION}"
+uv pip install --no-deps \
+  --extra-index-url https://flashinfer.ai/whl/cu130 \
+  "flashinfer-cubin==${FLASHINFER_VERSION}" 2>/dev/null || true
 
 uv pip install --no-deps -e "${QUASAR_REPO}"
+
+# Verify FlashInfer did not silently downgrade to SGLang's older pyproject pin.
+INSTALLED_FI="$(python3 -c 'import importlib.metadata as m; print(m.version("flashinfer-python"))' 2>/dev/null || echo missing)"
+if [[ "${INSTALLED_FI}" != "${FLASHINFER_VERSION}" ]]; then
+  log "WARNING: flashinfer-python=${INSTALLED_FI} (expected ${FLASHINFER_VERSION}); check pip index."
+fi
+
+# Resolve release tag from the checked-out Quasar version when set to auto (prevents stale ABI downloads).
+if [[ "${QUASAR_RELEASE_TAG}" == "auto" ]]; then
+  QUASAR_RELEASE_TAG="v$(python3 -c 'import quasar; print(quasar.__version__)')"
+fi
+PREBUILT_SO_CANDIDATES=(
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm12x-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-cp312-cu130-sm120a-sm121a-linux_${HOST_ARCH}.so"
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm120a-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-cp312-cu130-sm120a-linux_${HOST_ARCH}.so"
+)
+PREBUILT_BASE_URL="https://github.com/Lesilva/quasar/releases/download/${QUASAR_RELEASE_TAG}"
 
 # 7. Provision SM12x AOT qfuse_ext.so (instant prebuilt sm120a+sm121a fatbin download w/ SHA256 check, or source build fallback).
 BUILD_DIR="${QUASAR_REPO}/quasar/build"

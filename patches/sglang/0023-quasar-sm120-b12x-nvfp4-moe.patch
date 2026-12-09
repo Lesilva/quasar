@@ -20,7 +20,7 @@ new file mode 100644
 index 00000000..14855e44
 --- /dev/null
 +++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_b12x.py
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,189 @@
 +"""Optional SM120/SM121 W4A4 fast path for ModelOpt's FlashInfer CUTLASS layout."""
 +
 +from __future__ import annotations
@@ -96,6 +96,13 @@ index 00000000..14855e44
 +    def maybe_create(cls, layer, min_tokens: int):
 +        if not 1 <= min_tokens <= _MAX_TOKENS or not _supported(layer):
 +            return None
++        try:
++            from quasar.runtime.moe import zen_prefill_handles_layer
++
++            if zen_prefill_handles_layer(layer):
++                return None
++        except Exception:
++            pass
 +        return cls(layer, min_tokens)
 +
 +    def __init__(self, layer, min_tokens: int):

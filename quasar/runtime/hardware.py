@@ -618,6 +618,63 @@ def _probe_driver_version() -> str:
         return "unavailable"
 
 
+def _dist_version(dist_name: str) -> Optional[str]:
+    """Read installed distribution version via importlib.metadata (~1 ms, zero torch import)."""
+    try:
+        import importlib.metadata as _im
+
+        return _im.version(dist_name)
+    except Exception:
+        return None
+
+
+def _parse_ver_tuple(ver: Optional[str]) -> tuple[int, ...]:
+    if not ver:
+        return ()
+    parts: list[int] = []
+    for tok in ver.replace("-", ".").split("."):
+        digits = ""
+        for ch in tok:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            parts.append(int(digits))
+        else:
+            break
+    return tuple(parts)
+
+
+def _stack_health_warnings(hw: HardwareSnapshot, so_files: list[str]) -> list[str]:
+    warns: list[str] = []
+    fi_ver = _dist_version("flashinfer-python")
+    fi_jit = _dist_version("flashinfer-jit-cache")
+    if fi_ver is not None:
+        vt = _parse_ver_tuple(fi_ver)
+        if vt and vt < (0, 7, 6):
+            warns.append(
+                f"flashinfer-python=={fi_ver} is below recommended >=0.7.6.post1 "
+                "(likely downgraded by SGLang pyproject); re-pin with "
+                "`uv pip install --no-deps --extra-index-url https://flashinfer.ai/whl/cu130 "
+                "flashinfer-python==0.7.6.post1 flashinfer-jit-cache==0.7.6.post1`."
+            )
+        if fi_jit is None:
+            warns.append(
+                "flashinfer-jit-cache is not installed (cold JIT compilation will add several minutes on startup)."
+            )
+        elif fi_jit.split("+")[0] != fi_ver.split("+")[0]:
+            warns.append(
+                f"flashinfer-jit-cache=={fi_jit} does not match flashinfer-python=={fi_ver}; kernels will fall back to slow JIT."
+            )
+    if hw.is_sm12x and not hw.simulated and not so_files:
+        warns.append(
+            "AOT qfuse_ext.so is NOT BUILT; SM12x FP4 TC MoE fast path will fall back to FlashInfer CUTLASS "
+            "(run `quasar build-kernels` or download matching release .so)."
+        )
+    return warns
+
+
 def format_doctor_share_markdown(gpu_tier: str = "auto", tp_size: Optional[int] = None) -> str:
     """Build an anonymized Markdown diagnostic bundle safe to paste into GitHub Issues."""
     import platform
@@ -628,13 +685,16 @@ def format_doctor_share_markdown(gpu_tier: str = "auto", tp_size: Optional[int] 
     build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "build"))
     so_files = sorted(glob.glob(os.path.join(build_dir, "qfuse_ext*.so")))
     pkgs: list[str] = []
-    for mod_name in ("torch", "triton", "flashinfer", "tilelang", "sglang"):
-        try:
-            m = __import__(mod_name)
-            extra = f" (cuda={m.version.cuda})" if mod_name == "torch" and getattr(m, "version", None) else ""
-            pkgs.append(f"`{mod_name}={getattr(m, '__version__', 'installed')}{extra}`")
-        except Exception:
-            pkgs.append(f"`{mod_name}=not-installed`")
+    for label, dist in (
+        ("torch", "torch"),
+        ("triton", "triton"),
+        ("flashinfer", "flashinfer-python"),
+        ("flashinfer-jit-cache", "flashinfer-jit-cache"),
+        ("tilelang", "tilelang"),
+        ("sglang", "sglang"),
+    ):
+        v = _dist_version(dist)
+        pkgs.append(f"`{label}={v or 'not-installed'}`")
 
     lines = [
         "### Quasar Anonymized Diagnostic Report",
@@ -680,12 +740,15 @@ def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None, share: boo
     hw = detect_hardware(gpu_tier=gpu_tier, tp_size=tp_size)
     build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "build"))
     so_files = sorted(glob.glob(os.path.join(build_dir, "qfuse_ext*.so")))
+    fi_ver = _dist_version("flashinfer-python")
+    fi_jit = _dist_version("flashinfer-jit-cache")
+    torch_ver = _dist_version("torch")
 
     print(f"Quasar Doctor v{__version__}")
     print(f"  Upstream SGLang ref : {UPSTREAM_SGLANG_REF}")
     print(f"  Build target arch   : {TARGET_ARCH}")
     print(
-        f"  Hardware mode       : {'simulated (' + gpu_tier + ')' if hw.simulated else 'live CUDA probe'}"
+        f"  Hardware mode       : {'simulated (' + gpu_tier + ')' if hw.simulated else 'live NVML/CUDA probe'}"
     )
     print(f"  Host RAM            : {hw.host_ram_gib:.1f} GiB")
     print(f"  Resolved GPU tier   : {hw.tier} (tp={hw.tp_size}, effective VRAM={hw.total_vram_gib:.1f} GiB)")
@@ -694,12 +757,18 @@ def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None, share: boo
         uma_txt = ", UMA" if g.is_uma else ""
         print(f"    GPU {g.index}: {g.name} | {g.vram_gib:.1f} GiB | {g.cc_str}{sm_txt}{uma_txt}")
 
+    if torch_ver or fi_ver:
+        print(
+            f"  Stack packages      : torch={torch_ver or 'n/a'} | flashinfer={fi_ver or 'n/a'} | jit-cache={fi_jit or 'missing'}"
+        )
     print(
         f"  SM12x AOT qfuse_ext : {'READY (' + os.path.basename(so_files[-1]) + ')' if so_files else 'NOT BUILT (run `quasar build-kernels`)'}"
     )
-    print(
-        f"  SM12x fast kernels  : {'ENABLED (MoE FP4 TC + Rowwise-FP8 HC + In-Place NVFP4 QSA)' if hw.is_sm12x else 'FALLBACK (upstream SGLang/FlashInfer)'}"
-    )
+    if hw.is_sm12x:
+        moe_label = "MoE FP4 TC + " if so_files else "CUTLASS MoE (build qfuse_ext for FP4 TC) + "
+        print(f"  SM12x fast kernels  : ENABLED ({moe_label}Rowwise-FP8 HC + In-Place NVFP4 QSA)")
+    else:
+        print("  SM12x fast kernels  : FALLBACK (upstream SGLang/FlashInfer)")
     if hw.tp_size > 1:
         print(
             "  Multi-GPU TP note   : TP > 1 active; single-rank SM120 MoE/HC hooks auto-fallback cleanly to TP-safe SGLang kernels."
@@ -718,6 +787,8 @@ def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None, share: boo
         for w in plan.warnings:
             print(f"         !  {w}")
 
+    for warn in _stack_health_warnings(hw, so_files):
+        print(f"\n  [WARN] {warn}")
     if hw.host_ram_gib and hw.host_ram_gib < 64.0:
         print(
             f"\n  [WARN] Host RAM is {hw.host_ram_gib:.1f} GiB; Qwen3.8 PLE host offload needs ~50 GiB free RAM."

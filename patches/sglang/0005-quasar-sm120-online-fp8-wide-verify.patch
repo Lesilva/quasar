@@ -139,7 +139,7 @@ index d92771bb..a59b6b78 100644
 +        self._quasar_convert_sm120_online_fp8()
 +
 +    def _quasar_convert_sm120_online_fp8(self) -> None:
-+        """Quasar SM120 online rowwise FP8 + 1..64-row W8A16 wide-verify."""
++        """Quasar SM120 online rowwise FP8 + 1..128-row W8A16 wide-verify."""
 +        import os as _q_os
 +        _v1 = _q_os.environ.get("SGLANG_SM120_ONLINE_MXFP8", "").strip().lower()
 +        _v2 = _q_os.environ.get("QUASAR_ONLINE_FP8", "").strip().lower()
@@ -236,7 +236,7 @@ index d92771bb..a59b6b78 100644
 +            excluded_module_type=(FusedMoE,),
 +        )
 +        if n:
-+            logger.info("Quasar: converted %d dense BF16 linears to SM120 online rowwise FP8 (1..64 row W8A16)", len(n))
++            logger.info("Quasar: converted %d dense BF16 linears to SM120 online rowwise FP8 (1..128 row W8A16)", len(n))
  
      def prewarm_fused_hc(self) -> None:
          # Every layer's HC sites share one kernel specialization; the mixer has no inject.

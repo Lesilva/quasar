@@ -31,10 +31,10 @@ def test_python_compile():
 
 def test_csrc_present():
     csrc = os.path.join(REPO, "quasar", "csrc")
-    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
+    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "qf_moe_zen_prefill.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 5 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 6 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():

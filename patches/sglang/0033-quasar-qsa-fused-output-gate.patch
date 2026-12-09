@@ -1,0 +1,107 @@
+# Quasar 0033: Backport upstream SGLang PR #55680 (qsa: Fuse Qwen4 attention output gate into QSA backend)
+# - Passes `output_gate` into `QwenSparseAttnBackend.forward_extend` / `forward_decode` on CUDA QSA layers
+#   and registers `output_gate` as a per-row attention kwarg in `graph_utils.py` for piecewise CUDA graphs.
+# - Finishes QSA outputs via `_finish_output` using `fused_sigmoid_mul` in place when output dtype matches
+#   `q.dtype`, enabling downstream QSA kernels to fuse the output gate with output projection/cast.
+diff --git a/python/sglang/srt/layers/attention/graph_utils.py b/python/sglang/srt/layers/attention/graph_utils.py
+index 6869b1d8..a94ffd34 100644
+--- a/python/sglang/srt/layers/attention/graph_utils.py
++++ b/python/sglang/srt/layers/attention/graph_utils.py
+@@ -71,6 +71,7 @@ def attention_input_scope(
+     for name in (
+         "q_rope",
+         "topk_indices",
++        "output_gate",
+         "rel_bias",
+         "q_descale",
+         "idx_q",
+@@ -149,6 +150,7 @@ def _new_attention_output(
+ # Per-row attention inputs beside Q, K and V that the tc-piecewise op schema
+ # cannot carry. The padded paths narrow them with the rows they belong to.
+ _PER_ROW_EXTRA_KWARGS = (
++    "output_gate",
+     "rel_bias",
+     "q_descale",
+     "k_descale",
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 45c7ed96..8887aef0 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.qsa_fp4_prefill_sm120 import (
+     can_use_qsa_fp4_prefill_sm120,
+     qsa_fp4_prefill_sm120,
+ )
++from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+ from sglang.srt.batch_invariant_ops import (
+     is_batch_invariant_mode_enabled as _is_batch_invariant_mode_enabled,
+ )
+@@ -1762,7 +1763,31 @@ class QwenSparseAttnBackend(AttentionBackend):
+             layer, forward_batch.out_cache_loc, k, v
+         )
+ 
++    @staticmethod
++    def _finish_output(output, dtype, output_gate):
++        if output_gate is None:
++            return output.to(dtype)
++        out = fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
++        return out if out.dtype == dtype else out.to(dtype)
++
+     def forward_extend(
++        self,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        v: torch.Tensor,
++        layer,
++        forward_batch,
++        save_kv_cache: bool = True,
++        topk_indices: Optional[torch.Tensor] = None,
++        output_gate: Optional[torch.Tensor] = None,
++        **kwargs,
++    ) -> torch.Tensor:
++        output = self._forward_extend(
++            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
++        )
++        return self._finish_output(output, q.dtype, output_gate)
++
++    def _forward_extend(
+         self,
+         q: torch.Tensor,
+         k: torch.Tensor,
+@@ -2558,6 +2583,23 @@ class QwenSparseAttnBackend(AttentionBackend):
+         return self._flydsl_decode_workspace
+ 
+     def forward_decode(
++        self,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        v: torch.Tensor,
++        layer,
++        forward_batch,
++        save_kv_cache: bool = True,
++        topk_indices: Optional[torch.Tensor] = None,
++        output_gate: Optional[torch.Tensor] = None,
++        **kwargs,
++    ) -> torch.Tensor:
++        output = self._forward_decode(
++            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
++        )
++        return self._finish_output(output, q.dtype, output_gate)
++
++    def _forward_decode(
+         self,
+         q: torch.Tensor,
+         k: torch.Tensor,
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index e9e25e18..4357c6cd 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2377,6 +2377,9 @@ class Qwen4ExpAttentionDecoderLayer(
+                 hidden_states, positions, forward_batch
+             )
+ 
++        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
++            attention_kwargs["output_gate"] = gate
++            gate = None
+         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+         if gate is not None:
+             if attn_output.is_cuda:

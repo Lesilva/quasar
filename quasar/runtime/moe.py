@@ -24,7 +24,10 @@ _EXT = None
 _EXT_TRIED = False
 _PREALLOC_DP4A_DONE = False
 _PREALLOC_TC_CAP: tuple[int, int, int, int, int] | None = None
+_PREALLOC_ZEN_CAP: tuple[int, int, int, int, int, int, bool] | None = None
+_ZEN_LOGGED_SHAPES: set[tuple[int, int, int, int]] = set()
 _SM12X_CACHE: dict[int, bool] = {}
+_ZEN_SUPPORTED_SHAPES = frozenset(((256, 8, 2048, 512), (512, 10, 2560, 640)))
 
 
 def _is_sm12x(device: torch.device) -> bool:
@@ -44,6 +47,96 @@ def _is_sm12x(device: torch.device) -> bool:
 def enabled() -> bool:
     val = os.environ.get("QUASAR_MOE", os.environ.get("QFUSE_MOE_TC", "1"))
     return val.lower() in ("1", "true", "yes", "on")
+
+
+def zen_prefill_mode() -> int:
+    """Return ZenMoE-SM120 prefill mode: 0=off, 1=W4A4-1L (auto BM64/128), 2=ZenMargin W4A4-2L."""
+    raw = os.environ.get("QUASAR_ZEN_PREFILL_MOE", "1").strip().lower()
+    if raw in ("0", "false", "no", "off", ""):
+        return 0
+    if raw == "2":
+        return 2
+    return 1
+
+
+def zen_prefill_min_tokens() -> int:
+    raw = os.environ.get("QUASAR_ZEN_PREFILL_MIN_T", "256").strip()
+    try:
+        return max(65, int(raw))
+    except ValueError:
+        return 256
+
+
+def zen_prefill_handles_layer(layer) -> bool:
+    """Return True if Quasar's AOT in-place ZenMoE-SM120 prefill covers this MoE layer.
+
+    Used by B12xMoE.maybe_create() to skip allocating B12x's duplicate MMA block-scale
+    copies (reclaiming +7.03 GiB on Qwen3.8 Flash-Next and +1.88 GiB on Qwen4-35B!).
+    """
+    if not enabled() or zen_prefill_mode() <= 0:
+        return False
+    try:
+        cfg = layer.moe_runner_config
+        w1, w2 = layer.w13_weight, layer.w2_weight
+        if (
+            getattr(layer, "is_draft", False)
+            or getattr(layer, "moe_ep_size", 1) != 1
+            or cfg.activation != "silu"
+            or not cfg.is_gated
+            or cfg.no_combine
+            or cfg.apply_router_weight_on_input
+            or cfg.gemm1_clamp_limit is not None
+            or cfg.swiglu_limit is not None
+            or w1.dtype != torch.uint8
+            or w2.dtype != torch.uint8
+            or not w1.is_cuda
+            or not _is_sm12x(w1.device)
+        ):
+            return False
+        shape = (
+            int(w1.shape[0]),
+            int(cfg.top_k),
+            int(w2.shape[1]),
+            int(cfg.intermediate_size_per_partition),
+        )
+        if shape not in _ZEN_SUPPORTED_SHAPES:
+            return False
+        ext = _load_ext()
+        if ext is None or not hasattr(ext, "nvfp4_moe_zen_prefill"):
+            return False
+        global _PREALLOC_ZEN_CAP
+        dev_idx = w1.device.index if w1.device.index is not None else 0
+        two_limb = zen_prefill_mode() == 2
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and (
+                _PREALLOC_ZEN_CAP is None
+                or _PREALLOC_ZEN_CAP[0] != dev_idx
+                or _PREALLOC_ZEN_CAP[1] < 8192
+                or _PREALLOC_ZEN_CAP[2] < shape[0]
+                or _PREALLOC_ZEN_CAP[3] < shape[1]
+                or _PREALLOC_ZEN_CAP[4] < shape[2]
+                or _PREALLOC_ZEN_CAP[5] < shape[3]
+                or (two_limb and not _PREALLOC_ZEN_CAP[6])
+            )
+        ):
+            ext.nvfp4_moe_zen_prealloc(w1, 8192, shape[0], shape[1], shape[2], shape[3], two_limb)
+            _PREALLOC_ZEN_CAP = (dev_idx, 8192, shape[0], shape[1], shape[2], shape[3], two_limb)
+        if shape not in _ZEN_LOGGED_SHAPES:
+            _ZEN_LOGGED_SHAPES.add(shape)
+            logger.info(
+                "Quasar: AOT ZenMoE-SM120 in-place prefill active for (E=%d, top_k=%d, H=%d, I=%d) "
+                "mode=%d (T>=%d); skipping B12x duplicate scale allocation",
+                shape[0],
+                shape[1],
+                shape[2],
+                shape[3],
+                zen_prefill_mode(),
+                zen_prefill_min_tokens(),
+            )
+        return True
+    except Exception:
+        return False
 
 
 def _load_ext():
@@ -117,7 +210,7 @@ def try_quasar_gated_fp4_moe(
     moe_tp_size: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
-    global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP
+    global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_ZEN_CAP
     if (
         not enabled()
         or output is not None
@@ -162,7 +255,14 @@ def try_quasar_gated_fp4_moe(
     # 12-bit row_start_global in tile_desc caps T * topk <= 4095.
     tc_max_t = min(tc_max_t, 128, 4095 // topk)
     eff_max = max(max_t, tc_max_t)
-    if T <= 0 or T > eff_max:
+
+    z_mode = zen_prefill_mode()
+    use_zen_prefill = (
+        z_mode > 0
+        and T >= zen_prefill_min_tokens()
+        and (E, topk, H, I) in _ZEN_SUPPORTED_SHAPES
+    )
+    if T <= 0 or (T > eff_max and not use_zen_prefill):
         return None
 
     ext = _load_ext()
@@ -170,6 +270,43 @@ def try_quasar_gated_fp4_moe(
         return None
 
     dev_idx = x.device.index if x.device.index is not None else 0
+    if use_zen_prefill:
+        if not hasattr(ext, "nvfp4_moe_zen_prefill"):
+            return None
+        two_limb = z_mode == 2
+        need_zen_prealloc = (
+            _PREALLOC_ZEN_CAP is None
+            or _PREALLOC_ZEN_CAP[0] != dev_idx
+            or _PREALLOC_ZEN_CAP[1] < T
+            or _PREALLOC_ZEN_CAP[2] < E
+            or _PREALLOC_ZEN_CAP[3] < topk
+            or _PREALLOC_ZEN_CAP[4] < H
+            or _PREALLOC_ZEN_CAP[5] < I
+            or (two_limb and not _PREALLOC_ZEN_CAP[6])
+        )
+        if need_zen_prealloc:
+            if not torch.cuda.is_current_stream_capturing():
+                req_t = max(T, 8192, _PREALLOC_ZEN_CAP[1] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else 0)
+                req_e = max(E, _PREALLOC_ZEN_CAP[2] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else E)
+                req_k = max(topk, _PREALLOC_ZEN_CAP[3] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else topk)
+                req_h = max(H, _PREALLOC_ZEN_CAP[4] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else H)
+                req_i = max(I, _PREALLOC_ZEN_CAP[5] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else I)
+                ext.nvfp4_moe_zen_prealloc(x, req_t, req_e, req_k, req_h, req_i, two_limb)
+                _PREALLOC_ZEN_CAP = (dev_idx, req_t, req_e, req_k, req_h, req_i, two_limb)
+            else:
+                return None
+        qs = quant_info.quant_scales
+        x_c = x.contiguous()
+        ids_i32 = topk_ids.to(torch.int32).contiguous()
+        w_f32 = topk_weights.to(torch.float32).contiguous()
+        variant = 2 if two_limb else -1
+        return ext.nvfp4_moe_zen_prefill(
+            x_c, ids_i32, w_f32,
+            quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],
+            quant_info.w2_weight, qs[4].view(torch.uint8), qs[5], qs[3],
+            variant,
+        )
+
     use_dp4a = (1 <= T <= max_t) and (E <= 512)
     use_tc = (not use_dp4a) and (tc_min_t <= T <= tc_max_t)
     if not use_dp4a and not use_tc:
