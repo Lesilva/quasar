@@ -60,11 +60,11 @@ def zen_prefill_mode() -> int:
 
 
 def zen_prefill_min_tokens() -> int:
-    raw = os.environ.get("QUASAR_ZEN_PREFILL_MIN_T", "256").strip()
+    raw = os.environ.get("QUASAR_ZEN_PREFILL_MIN_T", "129").strip()
     try:
         return max(65, int(raw))
     except ValueError:
-        return 256
+        return 129
 
 
 def zen_prefill_handles_layer(layer) -> bool:
@@ -169,16 +169,23 @@ def _load_ext():
 def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, int, int]:
     """Resolve (dp4a_max_t, tc_min_t, tc_max_t).
 
-    Live RTX PRO 6000 (SM120) cold-L2 microbenchmarks & skewed-routing A/B show:
+    Live RTX PRO 6000 (SM120) 200 MiB cold-L2 microbenchmarks show:
       - Qwen4-35B TP=1 (2048, 512, 8): DP4A wins at T=1..8; fused G1+SwiGLU+Quant2 TC
-        wins from T=9..64 (opt-in up to T=128 via QUASAR_MOE_TC_MAX_T=128).
-      - Qwen3.8-85B (2560, 640, 10) & all other/TP>1 shapes: fused TC wins at T=1..64;
-        at T>64 under skewed Zipfian routing, CUTLASS large-M tiles save ~7.4 ms C16 ITL95
-        vs kMaxRows=8 (opt-in QUASAR_MOE_TC_MAX_T=128 remains available for balanced routing).
+        wins from T=9..128 (1.17x-1.28x over CUTLASS & ZenMoE-BM64 even under Zipf 1.2);
+        ZenMoE-SM120 BM64 takes over seamlessly at T>=129 (zero T=65..255 dead zone!).
+      - Qwen3.8-85B TP=1 (2560, 640, 10): DP4A wins at T=1..2 (-0.15 to -0.24 ms/48L);
+        fused TC wins at T=3..128 (1.14x-1.28x over CUTLASS, -6.0 to -9.2 ms/48L at T=96..128);
+        ZenMoE-SM120 BM64 takes over seamlessly at T>=129.
+      - Other / TP>1 shapes: fused TC covers T=1..128.
     Explicit env vars QUASAR_MOE_MAX_T / QUASAR_MOE_TC_MIN_T / QUASAR_MOE_TC_MAX_T always override.
     """
     dp4a_shape = (tp_size == 1) and ((H, I, topk) in ((2048, 512, 8), (2560, 640, 10)))
-    default_max_t = 8 if (tp_size == 1 and (H, I, topk) == (2048, 512, 8)) else 0
+    if tp_size == 1 and (H, I, topk) == (2048, 512, 8):
+        default_max_t = 8
+    elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):
+        default_max_t = 2
+    else:
+        default_max_t = 0
     default_tc_min_t = (default_max_t + 1) if default_max_t > 0 else 1
 
     env_max_t = os.environ.get("QUASAR_MOE_MAX_T", os.environ.get("QFUSE_MOE_MAX_T"))
@@ -195,7 +202,7 @@ def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, i
             if env_tc_min is not None and env_tc_min.lower() != "auto"
             else (max_t + 1 if max_t > 0 else default_tc_min_t)
         )
-    tc_max_t = int(env_tc_max) if env_tc_max is not None and env_tc_max.lower() != "auto" else 64
+    tc_max_t = int(env_tc_max) if env_tc_max is not None and env_tc_max.lower() != "auto" else 128
     return max_t, tc_min_t, tc_max_t
 
 

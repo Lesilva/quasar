@@ -273,7 +273,8 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_MOE": "1" if is_sm12x else "0",
         "QUASAR_MOE_MAX_T": "auto",
         "QUASAR_MOE_TC_MIN_T": "auto",
-        "QUASAR_MOE_TC_MAX_T": "64",
+        "QUASAR_MOE_TC_MAX_T": "128",
+        "QUASAR_ZEN_PREFILL_MIN_T": "129",
         "QUASAR_PREFILL_HC_FP8": "1" if is_sm120 else "0",
         "QUASAR_REASONING_EOS_GUARD": "1",
         "QUASAR_ONLINE_FP8": "1" if is_sm120 else "0",
@@ -578,7 +579,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
             else (["--disable-prefill-cuda-graph"] if not is_generic else [])
         ),
         *(
-            ["--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder"]
+            [
+                *(["--reasoning-parser", "qwen3"] if "--reasoning-parser" not in extra else []),
+                *(
+                    [
+                        "--tool-call-parser",
+                        "qwen4" if profile.startswith("qwen4") else "qwen3_coder",
+                    ]
+                    if "--tool-call-parser" not in extra
+                    else []
+                ),
+            ]
             if not is_generic
             else []
         ),

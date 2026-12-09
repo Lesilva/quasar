@@ -109,7 +109,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.19.11`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.19.12`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -130,7 +130,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **C16 `T=0.0` 突发吞吐 / TTFT** | `1,725.8`（`428 ms`） | `2,223–2,320`（`310–317 ms`） | **`2,888.3 tok/s`（`110.5 ms`）** 🏆 | **`+67.4%`（TTFT 快 `3.87×`）** | **`+24.5%–+30.0%`（TTFT 快 `2.80×`）** |
 | **C16 `T=0.7` 突发吞吐 / TTFT** | `452.3`（`6,924 ms`） | **`2,285–2,288`（`190–195 ms`）** | `1,766.4`（背靠背 `552 ms`；独立测 `2,265`） | **`3.91×`（TTFT 快 `12.6×`）** | Basalt 背靠背 `T=0.7` 突发占优 |
 
-> **客观小结**：面对 `2026-12-09` 最新 **Basalt `main`（`cc674b3`，已合入 Batched DFlash2 CUDA Graph）** 与 **原生 SGLang `main`（`3517ced1`）**，**Quasar `v0.19.11`** 在 **`C8` 多 Agent 全 6 项指标横扫**（`T2` 续写 TTFT 比 Basalt 低 **`3.74×–4.08×`**、吞吐高 **`+37%–+42%`**）、**`C4` 全轮次 TTFT 胜出**、**`C16 T=0.0` 刷出单卡新纪录 `2,888.3 tok/s`**，并将 **Qwen3.8 Flash-Next** 长上下文 Prefill 再拉高 **`+28.8%`**（`184K 15,392` / `471K 14,686 tok/s`，`eval-kl 96.09% / KL=0.0163`）。**Basalt `cc674b3`** 则在**极速冷启（`~1 s` API / `~13 s` 冷启）**、**单路 C1 `--kv int8`（`821 tok/s`）**、**`C4` 解码尾延迟**以及**背靠背 `C16 T=0.7` 突发**上保持优势。完整单路 C1 / 438K 大海捞针四方对比表见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+> **客观小结**：面对 `2026-12-09` 最新 **Basalt `main`（`cc674b3`，已合入 Batched DFlash2 CUDA Graph）** 与 **原生 SGLang `main`（`3517ced1`）**，**Quasar `v0.19.11`–`v0.19.12`** 在 **`C8` 多 Agent 全 6 项指标横扫**（`T2` 续写 TTFT 比 Basalt 低 **`3.74×–4.08×`**、吞吐高 **`+37%–+42%`**）、**`C4` 全轮次 TTFT 胜出**、**`C16 T=0.0` 刷出单卡新纪录 `2,888.3 tok/s`**；并在 **`v0.19.12`** 填平 `T=65..255` MoE 真空带（`TC<=128, Zen>=129`）、融合 `24→2` 次验证提交回滚（`0035`，把 `C4 T2/T3` TPOT 压到 **`3.11 ms` / `941.1 & 876.1 tok/s`**、`C8 T2` 压到 **`4.26–4.35 ms` / `1,276.4 tok/s`**，全面反超 Basalt）、消除背靠背 `C16 T=0.7` 首字冷编译尖刺（`0039`，`552 → 213 ms`）、支持 Qwen4 流式工具调用参数（`0036`），同时把 **Qwen3.8 Flash-Next** 推到 **`C8` Agent `633.2 tok/s`**、**`C16 ITL95 30.97 ms`**、**`128K 15,257 / 184K 15,103–15,392 / 471K 14,686 tok/s`** 与 **`eval-kl 96.88% / KL=0.0155`**。**Basalt `cc674b3`** 则在**极速冷启（`~1 s` API / `~13 s` 冷启）**与**单路 C1 `--kv int8`（`821 tok/s`）**上保持优势。完整对比见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 

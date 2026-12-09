@@ -1,0 +1,98 @@
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 79d0a1f..5661fa7 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1358,6 +1358,28 @@ class ModelRunner:
+ 
+     def prewarm_sampling(self) -> SamplingPrewarmResult:
+         """Warm the sampling path after graph initialization."""
++        if (
++            getattr(self, "device", None) == "cuda"
++            and getattr(self.server_args, "sampling_backend", "") == "flashinfer"
++        ):
++            try:
++                from sglang.srt.layers.sampler import top_k_top_p_sampling_from_probs
++
++                vocab_size = int(self.model_config.vocab_size)
++                probs = torch.full(
++                    (1, vocab_size),
++                    1.0 / max(vocab_size, 1),
++                    dtype=torch.float32,
++                    device="cuda",
++                )
++                top_ks = torch.tensor([20], dtype=torch.int32, device="cuda")
++                top_ps = torch.tensor([0.95], dtype=torch.float32, device="cuda")
++                top_k_top_p_sampling_from_probs(
++                    probs, top_ks, top_ps, filter_apply_order="joint"
++                )
++                torch.cuda.synchronize()
++            except Exception as exc:
++                logger.debug("Quasar FlashInfer sampling prewarm skipped: %s", exc)
+         self.sampling_prewarm_result = SamplingPrewarmResult()
+         return self.sampling_prewarm_result
+ 
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index a359a40..10282bc 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1457,6 +1457,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 selector_top_k=self.selector.top_k,
+                 tp_group=get_parallel().tp_group,
+             )
++        self.model_runner.prewarm_sampling()
+ 
+         block_size = int(self.block_size)
+         vocab_size = self.model_config.vocab_size
+@@ -1491,6 +1492,52 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 target_logits=target_logits,
+                 sampling_info=sampling_info,
+             )
++            # Quasar: also rehearse top-k+top-p (compiles @torch.compile
++            # _adjust_top_p_for_top_k) and selector block-verification sampling
++            # so the first live T>0 batch never pays a ~400 ms cold-compile stall.
++            try:
++                from types import SimpleNamespace
++
++                tk_info = SamplingBatchInfo(
++                    temperatures=torch.ones((1, 1), dtype=torch.float32, device=device),
++                    top_ps=torch.full((1,), 0.95, dtype=torch.float32, device=device),
++                    top_ks=torch.full((1,), 20, dtype=torch.int32, device=device),
++                    min_ps=torch.zeros(1, dtype=torch.float32, device=device),
++                    facts=SamplingFacts(need_top_k=True, need_top_p=True),
++                    vocab_size=vocab_size,
++                )
++                tk_cands = candidates[:1]
++                tk_logits = target_logits[:block_size]
++                self._measure_sampling_peak(
++                    candidates=tk_cands,
++                    target_logits=tk_logits,
++                    sampling_info=tk_info,
++                )
++                if self.selector is not None and self._selector_sampling_enabled and block_size > 1:
++                    gamma = block_size - 1
++                    sel_k = int(self.selector.top_k)
++                    bs_sel = min(bs, 16)
++                    sel_info = SamplingBatchInfo(
++                        temperatures=torch.ones((bs_sel, 1), dtype=torch.float32, device=device),
++                        top_ps=torch.full((bs_sel,), 0.95, dtype=torch.float32, device=device),
++                        top_ks=torch.full((bs_sel,), 20, dtype=torch.int32, device=device),
++                        min_ps=torch.zeros(bs_sel, dtype=torch.float32, device=device),
++                        facts=SamplingFacts(need_top_k=True, need_top_p=True),
++                        vocab_size=vocab_size,
++                    )
++                    sel_cids = torch.arange(sel_k, dtype=torch.int64, device=device).view(1, 1, sel_k).expand(bs_sel, gamma, sel_k).contiguous()
++                    sel_q = torch.full((bs_sel, gamma, sel_k), 1.0 / max(sel_k, 1), dtype=torch.float32, device=device)
++                    self._selector_sampling_accept(
++                        candidates=candidates[:bs_sel],
++                        next_token_logits=target_logits[: bs_sel * block_size],
++                        candidate_ids=sel_cids,
++                        q_rows=sel_q,
++                        sampling_info=sel_info,
++                        draft_input=SimpleNamespace(max_top_k=20, uniform_top_k_value=20),
++                    )
++                    torch.cuda.synchronize()
++            except Exception as exc:
++                logger.debug("Quasar DFlash top-k/selector sampling prewarm skipped: %s", exc)
+ 
+         borrowing = graph_pool_borrow_enabled()
+         try:

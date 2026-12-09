@@ -564,11 +564,11 @@ def test_v016_ux_tools():
             except ImportError:
                 _resolve_thresholds = None
             if _resolve_thresholds is not None:
-                assert _resolve_thresholds(2048, 512, 8, 1) == (8, 9, 64)
-                assert _resolve_thresholds(2560, 640, 10, 1) == (0, 1, 64)
-                assert _resolve_thresholds(2048, 256, 8, 2) == (0, 1, 64)
-                assert _resolve_thresholds(2560, 320, 10, 2) == (0, 1, 64)
-                assert _resolve_thresholds(4096, 1024, 8, 1) == (0, 1, 64)
+                assert _resolve_thresholds(2048, 512, 8, 1) == (8, 9, 128)
+                assert _resolve_thresholds(2560, 640, 10, 1) == (2, 3, 128)
+                assert _resolve_thresholds(2048, 256, 8, 2) == (0, 1, 128)
+                assert _resolve_thresholds(2560, 320, 10, 2) == (0, 1, 128)
+                assert _resolve_thresholds(4096, 1024, 8, 1) == (0, 1, 128)
         finally:
             for k, v in old_moe_env.items():
                 if v is None:
@@ -1140,6 +1140,26 @@ def test_clock2_frspec_and_prompt_end_ckpt():
     )
     assert "--hybrid-cache-checkpoints-level 2" in out_ckpt, out_ckpt
     assert "--enable-hybrid-cache-prompt-end-checkpoint" in out_ckpt, out_ckpt
+    assert "--tool-call-parser qwen3_coder" in out_ckpt, out_ckpt
+
+    out_q4 = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "quasar.runtime.cli",
+            "serve",
+            "--model",
+            "/tmp/fake-qwen4",
+            "--profile",
+            "qwen4-35b-1m",
+            "--gpu-tier",
+            "96g",
+            "--dry-run",
+        ],
+        cwd=REPO,
+        text=True,
+    )
+    assert "--tool-call-parser qwen4" in out_q4, out_q4
 
     # 2. Verify DynamicFRSpecRing CLOCK-2 scan resistance (if torch is installed)
     try:

@@ -946,13 +946,13 @@ def _run_concurrency_sweep(
     *,
     thinking: bool = False,
 ) -> list[dict[str, Any]]:
-    # Warm up streaming decode path once before timed sweep.
+    # Warm up streaming decode path once in the target temperature regime before timed sweep.
     _chat_stream(
         base_url,
         model,
         [{"role": "user", "content": "Reply with one word: ready."}],
         max_tokens=16,
-        temperature=0.0,
+        temperature=temperature,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
         timeout=60.0,
     )
