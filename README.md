@@ -38,33 +38,35 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.19.9`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.19.11`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.9 Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.9 Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
-#### Same-GPU Four-Way Optimal-Config Head-to-Head (`2026-12-08`, True SSE Streaming, `Qwen4-35B-A3B` NVFP4, 350 W)
+#### Same-GPU Four-Way Multi-Agent Head-to-Head (`2026-12-09`, `Qwen4-35B-A3B` NVFP4, 350 W)
 
-Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full --max-tokens 256 --needle-tokens 435000` + deterministic 3-prompt C1 (`prose`/`coding`/`json`) across each engine's latest `2026-12-08` build at its optimal 96 GB 1M-context config (`max_running=16`; full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite agent --agent-prefix-tokens 16000 --max-tokens 128` (`~19K` shared repo prefix, 3-turn SSE: `T1 Cold → T2 Tool → T3 Patch`) + `C16` burst (`256 tok`) across each engine's latest `2026-12-09` build (full 4-arm breakdown + single-stream/438K suite in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
-| Metric (True SSE Streaming) | Upstream SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`int8` / `nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.8`** (`8.0M` NVFP4 KV + Dyn FR-Spec + Fused TC MoE) | Quasar vs Upstream SGLang | Quasar vs Basalt `main` |
+| Multi-Agent Metric (`Qwen4-35B-A3B-NVFP4`, True SSE) | Upstream SGLang `main` (`3517ced1`, `fp8`+`NEXTN`) | Basalt `main` `cc674b3` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.19.11`** (`8.0M` NVFP4 + AOT `ZenMoE` + `0032/0033`) | Quasar vs Upstream SGLang | Quasar vs Basalt `cc674b3` |
 |---|---:|---:|---:|---:|---|
-| **Warm Boot / GPU KV Pool** | `140 s` / `2.34M` (`4/5` gates) | **`13–15 s`** / `7.89M`–**`13.22M`** (RAM PLE) | `24.2 s` engine (`36 s` container) / `8.0M` (`20.2 GB` free; `12M` profile) | **`3.9×` boot · `3.4×` KV** | Basalt `2.4–2.8×` boot & elastic KV via RAM PLE |
-| **Det. C1 Avg / `struct_json`** | `262.4` / `315` | **`821.4`** (`int8`) · `693.5` (`nvfp4`) | **`661–693`** / **`1,025.0 tok/s`** (`0.98 ms` TPOT!) | **`2.6×–3.3×`** | **Tied w/ Basalt `nvfp4`**; Basalt `int8` `+18%` avg |
-| **C4 / C8 / C16 `T=0.0` Agg** | `582 / 1,105 / 1,422` | `958 / 1,303 / 1,737` (`int8`) | **`1,004 / 1,507 / 2,443 tok/s`** | **`+36%–+72%`** | **`+5%–+41%`** (`2.1×–4.7×` lower TTFT) |
-| **C4 / C8 / C16 `T=0.7` Agg** | `659 / 1,074 / 1,433` | `889 / 1,276 / 1,706` (`int8`) | **`931 / 1,526 / 2,265 tok/s`** | **`+41%–+58%`** | **`+5%–+35%`** (`2.5×–4.6×` lower TTFT) |
-| **128K / 438K Diverse Prefill** | `7.9K / 17.6K tok/s` | `29.5K / 24.5K` (`int8`) · **`31.7K / 26.4K`** (`nvfp4`) | `28.9K / 25.2K` (`1.69 ms` TPOT @ 438K!) | **`+43%–+46%`** @ 438K | Basalt `nvfp4` `+4.8%–+9.5%` · Quasar beats `int8` @ 438K |
+| **GPU KV Pool / Ready Free VRAM** | `4.76M` / `3.3 GB` | `1.05M` (lazy alloc; **`~1 s` API boot**) | **`8.00M` / `19.6 GB` free** (`113 s` warm) | **`1.68×` KV · `5.9×` VRAM** | `7.6×` pre-alloc KV · Basalt faster boot |
+| **C4 · T1 Cold / T2 Tool / T3 Patch TTFT** | `4,236 / 3,477 / 3,699 ms` | `735 / 289 / 146 ms` (best) | **`654 / 126 / 114 ms`** (`5.46×` cache!) | **`6.5× / 27.6× / 32.5×`** | **`1.12× / 2.30× / 1.28×` lower TTFT** |
+| **C4 · T2 Tool / T3 Patch Agg** | `121.0 / 115.5 tok/s` | `701.3` / **`860.5 tok/s`** | **`876.1`** / `803.1 tok/s` | **`7.24× / 6.95×`** | **`+24.9%` T2** · Basalt `+7.1%` T3 |
+| **C8 · T1 Cold / T2 Tool / T3 Patch TTFT** | `1,582 / 246 / 285 ms` | `889 / 507 / 284 ms` (best) | **`725 / 136 / 120 ms`** (`5.68×` cache!) | **`2.18× / 1.81× / 2.38×`** | **`1.23× / 3.74× / 2.37×` lower TTFT** |
+| **C8 · T1 / T2 / T3 Agg** | `416 / 914 / 895 tok/s` | `651 / 911 / 1,143 tok/s` (best) | **`774 / 1,252 / 1,354 tok/s`** | **`+37%–+86%`** | **`+18.5%–+37.4%` across all 3 turns!** |
+| **C16 `T=0.0` Burst Agg / TTFT** | `1,725.8` (`428 ms`) | `2,223–2,320` (`310–317 ms`) | **`2,888.3 tok/s` (`110.5 ms`)** 🏆 | **`+67.4%` (`3.87×` TTFT)** | **`+24.5%–+30.0%` (`2.80×` TTFT)** |
+| **C16 `T=0.7` Burst Agg / TTFT** | `452.3` (`6,924 ms`) | **`2,285–2,288` (`190–195 ms`)** | `1,766.4` (`552 ms` back-to-back; `2,265` standalone) | **`3.91×` (`12.6×` TTFT)** | Basalt wins back-to-back `T=0.7` burst |
 
-> **Honest summary**: **Basalt `main` (`b22da87`)** wins single-stream C1 `--kv int8` (`821` vs `661–693 tok/s`), cold boot (`13–15 s`), elastic KV ceiling via RAM-offloaded PLE (`13.2M` `nvfp4`), and `--kv nvfp4` 128K/438K prefill. **Quasar `v0.19.8`** ties Basalt `--kv nvfp4` at C1 (`1,025.0 tok/s` JSON!), crushes **Upstream SGLang `main`** (`2.6×` C1, `+58%–+72%` C16, `3.4×` KV, `3.9×` boot, zero SM120 crashes), and decisively leads **Basalt `main`** at **multi-agent concurrency (`C2–C16`: `+9%–+42%` throughput, `2.1×–4.7×` lower TTFT, lower C16 TPOT)**, native HF safetensors, multi-GPU `TP > 1` (`qf_moe_tc`), and coexisting `0.18 GB` Draft KV Ring + L2/L3 NVMe persistence.
+> **Honest summary**: Against latest `2026-12-09` **Basalt `main` (`cc674b3`, Batched DFlash2 CUDA Graphs)** and **Upstream SGLang `main` (`3517ced1`)**, **Quasar `v0.19.11`** sweeps **6/6 `C8` multi-agent metrics**, wins **every `C4` TTFT** (`3.74×–4.08×` lower `C8 T2` TTFT than Basalt!), sets a new **`2,888.3 tok/s` `C16 T=0.0` single-GPU record**, and lifts **Qwen3.8 Flash-Next** long-context prefill by **`+28.8%`** (`184K 15,392 tok/s`, `471K 14,686 tok/s`, `eval-kl 96.09% / KL=0.0163`). **Basalt `cc674b3`** retains clear wins in **cold startup (`~1 s` API / `~13 s` cold)**, **single-stream C1 `--kv int8` (`821 tok/s`)**, **`C4` decode tail**, and **back-to-back `C16 T=0.7` burst**. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete `2026-12-08` C1 / 438K needle table as well.
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
 | Metric | Result | Engine Feature |
 |---|---:|---|
 | **Single-stream Decode (`T=0`, C1)** | **1,028.3 tok/s** math (**>1K C1!**) / **649.3 tok/s** coding (Adaptive DFlash2 `4,6,8` + CUDA Fusion + Ring) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | Dual-shape SM120 `qf_moe<2048,512,8>` + FP8 HC fusion + Adaptive DFlash2 + `0028` CUDA conv-norm/lazy selector (`#55399`) + `0.18 GB` Ring |
-| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **1,246 / 1,719 / 2,207 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 Ring C16 `2,621.9–2,626.2 tok/s`** (`1.56 s`, 8M KV!) | SM120 FP4 TC `qf_moe_tc` + GDN verify `BV=8` + in-place NVFP4 QSA decode + Adaptive Verify Widths (`D-cut`, TVD=0) |
+| **Multi-agent Decode (`T=0`, C4 / C8 / C12 / C16)** | **Adaptive DFlash2 Ring C16 `2,888.3 tok/s`** (`v0.19.11` all-time record, `110.5 ms` TTFT, `8M` KV!) · **NEXTN `1,246 / 1,719 / 2,207 / 2,646 tok/s`** | AOT `ZenMoE-SM120` + SM120 FP4 TC `qf_moe_tc` + `0032` Mamba Prompt-End Ckpt + `0033` Fused QSA Gate + CLOCK-2 FR-Spec |
 | **Sampled Decode (`T=0.7`, C4 / C8 / C16 / C32)** | **1,139 / 1,712 / 2,339 tok/s** (DFlash2+B12x) · **C32 `2,054 tok/s`** · NEXTN C16 **2,499 tok/s** | Upstream `3f85a4d3` + PR `#55220` + FlashInfer `0.7.6.post1` + default SM12x B12x NVFP4 MoE (`0023`) |
 | **Multimodal VL & Anthropic Thinking** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.103–0.200 s` / Turn-2 `500`) | Auto-wired `tokenizer-compat/chat_template.jinja` + native Anthropic `/v1/messages` |
 | **36K / 146K / 246K / 386K / 1.01M Cold Needle** | **31,071** (`31,456` FP8-PV, **`+36%`**) / **27,809–29,015** / **27,980–28,358** / **29,114** (`13.26 s`) / **18,405 tok/s** (`1.01M HIT`) | SM120 in-place FP4-pool tile-union QSA prefill (`0029`, `#55960`) + default B12x (`0023`) + `0025` UAF fix |
@@ -77,7 +79,7 @@ Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite full
 |---|---:|---|
 | **Single-stream Decode (`T=0`, C1)** | **534.9 tok/s** coding (**`+27.7%`**) / **671.6 tok/s** JSON (**`1.49 ms` TPOT** on 85B!) · **343.1 tok/s** (NEXTN) | Fused `G1+SwiGLU+Quant2` `qf_moe_tc` (48L) + `0030`/`0031` 25L+`fc` Draft FP8 + Dynamic FR-Spec (`99,328`) + cold-L2 `H=2560` `wide_gemm` |
 | **Multi-agent Decode (`T=0` & `T=0.7`, C4 / C8 / C16)** | **DFlash2 Ring C16 (`v0.19.9`): C4 `546.4` (`+15%`) · C8 `778.9` (`766.9` `T=0.7`) · C16 `1,177.4` (`ITL95 31.5 ms`!) / `1,096.5 tok/s` (`T=0.7`)** · NEXTN C16 **1,770 tok/s** (long) | Full `mamba=64` + `max_running=16` on 1× 96 GB (`quasar switch qwen38-dflash`) + `M=96/128` `wide_gemm` buckets + `quasar tune-gemm` |
-| **128K / 438K / 480K Cold Needle Retrieval** | **128K `11,937–12,247`** (**`2.64 ms` TPOT**) / **438K `11,373`** (**`2.66 ms` TPOT = `376 tok/s` @ 438K!**) / **480K `11,898 tok/s`** (NEXTN) | Generalized SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + `--qsa-indexer-dtype fp8_e4m3` + 524K YaRN ×2 |
+| **184K / 471K / 480K Cold Needle Retrieval** | **`v0.19.11`: 184K `15,392 tok/s` (`11.95 s`, `+28.3%`!) / 471K `14,686 tok/s` (`32.11 s`, `+28.8%`!)** · Agent `C4` T1 `-32.7%` (`1,518 ms`) | AOT `ZenMoE-SM120` in-place NVFP4 SwiGLU (`E=512, K=10, H=2560, I=640`) + `chunk=4096` + `0032` + `0033` + 524K YaRN ×2 |
 | **Multimodal VL & Anthropic Multi-Turn Thinking** | **5/5 PASS** (`vl_red_blue_png: R=Red B=Blue`, `0.114–0.197 s` / Turn-2 `500`) | Hardened dual-color VL gate + native Anthropic thinking (`#52560`) |
 | **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,700,000 NVFP4 tokens** (`C16` DFlash2 Ring, `mamba=64`, **`3.09 GiB` free**) · **2,000,000–2,147,200** (`C8` Ring, `mamba=32`, **`4.19 GB` avail**) | `--ple-offload-token-embedding` (`#48252`) + `0.38–0.71 GB` DFlash2 Ring (`0027`) + `0030`/`0031` Draft FP8, 0 errors |
 

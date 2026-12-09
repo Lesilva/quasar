@@ -109,33 +109,35 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.19.9`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.19.11`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
-  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar v0.19.9 Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
-  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar v0.19.9 Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
+  <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar Qwen3.8-Flash-Next RTX PRO 6000 实测跑分卡" width="49%" />
 </p>
 
-### 同机四方最新满配真流式对比（`2026-12-08`，`Qwen4-35B-A3B` NVFP4，RTX PRO 6000 350 W）
+### 同机四方最新多 Agent 实测对比（`2026-12-09`，`Qwen4-35B-A3B` NVFP4，RTX PRO 6000 350 W）
 
-同一张显卡、同一套真 SSE 流式 `quasar bench --suite full --max-tokens 256 --needle-tokens 435000` + 确定性 3-prompt C1（各引擎均使用 `2026-12-08` 最新版本及 96 GB 最佳 1M 上下文 `max_running=16` 配置；完整拆解见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
+同一张显卡、同一套真 SSE 流式 `quasar bench --suite agent --agent-prefix-tokens 16000 --max-tokens 128`（~19K 共享代码仓前缀，3 轮多并发 `T1 Cold → T2 Tool → T3 Patch`）+ `C16` 并发突发（各引擎均为 `2026-12-09` 当日最新 `main`；完整四方明细及单路 C1 / 438K 大海捞针见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
 
-| 指标（真 SSE 流式） | 原生 SGLang `main` (`51d9f3de`, `fp8`+`NEXTN`) | Basalt `main` `b22da87` (`int8` / `nvfp4`, `1M`, `ple-io=ram`) | **Quasar `v0.19.8`** (`8.0M` NVFP4 KV + 动态 FR-Spec + 融合 TC MoE) | Quasar vs 原生 SGLang | Quasar vs Basalt `main` |
+| 多 Agent 核心指标（真 SSE 流式） | 原生 SGLang `main` (`3517ced1`, `fp8`+`NEXTN`) | Basalt `main` `cc674b3` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.19.11`** (`8.0M` NVFP4 + AOT `ZenMoE` + `0032/0033`) | Quasar vs 原生 SGLang | Quasar vs Basalt `cc674b3` |
 |---|---:|---:|---:|---:|---|
-| **热启动 / GPU KV 池** | `140 s` / `2.34M`（`4/5` 门禁） | **`13–15 s`** / `7.89M`–**`13.22M`**（内存 PLE） | `24.2 s` 引擎（`36 s` 容器）/ `8.0M`（余 `20.2 GB`，可选 `12M`） | **启动快 `3.9×` · KV `3.4×`** | Basalt 启动快 `2.4–2.8×` 且内存 PLE 弹性 KV 更大 |
-| **确定性 C1 均速 / JSON** | `262.4` / `315` | **`821.4`** (`int8`) · `693.5` (`nvfp4`) | **`661–693`** / **`1,025.0 tok/s`**（`0.98 ms` TPOT!） | **`2.6×–3.3×`** | **追平 Basalt `nvfp4`**；Basalt `int8` 单路领先 `+18%` |
-| **C4 / C8 / C16 `T=0.0` 聚合** | `582 / 1,105 / 1,422` | `958 / 1,303 / 1,737` (`int8`) | **`1,004 / 1,507 / 2,443 tok/s`** | **`+36%–+72%`** | **`+5%–+41%`**（TTFT 低 `2.1×–4.7×`） |
-| **C4 / C8 / C16 `T=0.7` 聚合** | `659 / 1,074 / 1,433` | `889 / 1,276 / 1,706` (`int8`) | **`931 / 1,526 / 2,265 tok/s`** | **`+41%–+58%`** | **`+5%–+35%`**（TTFT 低 `2.5×–4.6×`） |
-| **128K / 438K 非重复 Prefill** | `7.9K / 17.6K tok/s` | `29.5K / 24.5K` (`int8`) · **`31.7K / 26.4K`** (`nvfp4`) | `28.9K / 25.2K`（438K TPOT 仅 `1.69 ms`!） | 438K **`+43%–+46%`** | Basalt `nvfp4` 快 `+4.8%–+9.5%`；438K 胜 `int8` |
+| **GPU KV 池 / 就绪空闲显存** | `4.76M` / `3.3 GB` | `1.05M`（按需分配；**`~1 s` API 就绪**） | **`8.00M` / 余 `19.6 GB`**（`113 s` 温启） | **KV `1.68×` · 空闲显存 `5.9×`** | 预分配 KV `7.6×` · Basalt 冷启极快 |
+| **C4 · T1 / T2 / T3 TTFT (p50)** | `4,236 / 3,477 / 3,699 ms` | `735 / 289 / 146 ms`（最优） | **`654 / 126 / 114 ms`**（`5.46×` 复用） | **快 `6.5× / 27.6× / 32.5×`** | **TTFT 低 `1.12× / 2.30× / 1.28×`** |
+| **C4 · T2 Tool / T3 Patch 聚合** | `121.0 / 115.5 tok/s` | `701.3` / **`860.5 tok/s`** | **`876.1`** / `803.1 tok/s` | **`7.24× / 6.95×`** | **T2 `+24.9%`** · Basalt T3 `+7.1%` |
+| **C8 · T1 / T2 / T3 TTFT (p50)** | `1,582 / 246 / 285 ms` | `889 / 507 / 284 ms`（最优） | **`725 / 136 / 120 ms`**（`5.68×` 复用） | **快 `2.18× / 1.81× / 2.38×`** | **TTFT 低 `1.23× / 3.74× / 2.37×`** |
+| **C8 · T1 / T2 / T3 聚合吞吐** | `416 / 914 / 895 tok/s` | `651 / 911 / 1,143 tok/s`（最优） | **`774 / 1,252 / 1,354 tok/s`** | **`+37%–+86%`** | **全 3 轮横扫 `+18.5%–+37.4%`！** |
+| **C16 `T=0.0` 突发吞吐 / TTFT** | `1,725.8`（`428 ms`） | `2,223–2,320`（`310–317 ms`） | **`2,888.3 tok/s`（`110.5 ms`）** 🏆 | **`+67.4%`（TTFT 快 `3.87×`）** | **`+24.5%–+30.0%`（TTFT 快 `2.80×`）** |
+| **C16 `T=0.7` 突发吞吐 / TTFT** | `452.3`（`6,924 ms`） | **`2,285–2,288`（`190–195 ms`）** | `1,766.4`（背靠背 `552 ms`；独立测 `2,265`） | **`3.91×`（TTFT 快 `12.6×`）** | Basalt 背靠背 `T=0.7` 突发占优 |
 
-> **客观小结**：**Basalt `main`（`b22da87`）** 在单路 C1 `--kv int8`（`821` vs `661–693 tok/s`）、冷启动（`13–15 s`）、内存 PLE 弹性 KV 上限（`13.2M` `nvfp4`）及 `--kv nvfp4` 长文本 Prefill 占优；**Quasar `v0.19.8`** 单路已追平 Basalt `nvfp4`（结构化 JSON 突破 **`1,025.0 tok/s`**），全面碾压最新原生 SGLang `main`（单路 `2.6×`、C16 `+58%–+72%`、KV `3.4×`、启动 `3.9×` 且修复 SM120 4 项崩溃），并在 **多 Agent 并发（C2–C16 吞吐领先 Basalt `main` `+9%–+42%`、TTFT 低 `2.1×–4.7×`、C16 TPOT 更低）**、原生 HF safetensors、多卡 `TP > 1` 泛化 MoE 及 **`0.18 GB` Ring + L2/L3 NVMe 持久化**上持续扩大护城河。
+> **客观小结**：面对 `2026-12-09` 最新 **Basalt `main`（`cc674b3`，已合入 Batched DFlash2 CUDA Graph）** 与 **原生 SGLang `main`（`3517ced1`）**，**Quasar `v0.19.11`** 在 **`C8` 多 Agent 全 6 项指标横扫**（`T2` 续写 TTFT 比 Basalt 低 **`3.74×–4.08×`**、吞吐高 **`+37%–+42%`**）、**`C4` 全轮次 TTFT 胜出**、**`C16 T=0.0` 刷出单卡新纪录 `2,888.3 tok/s`**，并将 **Qwen3.8 Flash-Next** 长上下文 Prefill 再拉高 **`+28.8%`**（`184K 15,392` / `471K 14,686 tok/s`，`eval-kl 96.09% / KL=0.0163`）。**Basalt `cc674b3`** 则在**极速冷启（`~1 s` API / `~13 s` 冷启）**、**单路 C1 `--kv int8`（`821 tok/s`）**、**`C4` 解码尾延迟**以及**背靠背 `C16 T=0.7` 突发**上保持优势。完整单路 C1 / 438K 大海捞针四方对比表见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 
 | 指标 | 实测成绩 | 核心引擎技术 |
 |---|---:|---|
 | **单路解码 (`T=0`, C1)** | **1,028.3 tok/s** 数学（**首破千 token/s！**）/ **649.3 tok/s** 代码 (Adaptive DFlash2 + `0028` CUDA 融合 + Ring) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe` + FP8 HC 融合 + Adaptive DFlash2 + `0028` CUDA conv-norm/lazy selector (`#55399`) + `0.18 GB` Ring |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **1,246 / 1,719 / 2,646 tok/s** (NEXTN) · **Adaptive DFlash2 Ring C16 `2,621.9–2,626.2 tok/s`**（8M KV!） | SM120 FP4 TC `qf_moe_tc` + GDN `BV=8` + 原地 NVFP4 QSA 解码 + 自适应验证宽度 (`D-cut`) |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **Adaptive DFlash2 Ring C16 `2,888.3 tok/s`**（`v0.19.11` 单卡新纪录，`110.5 ms` TTFT，8M KV!）· **NEXTN `1,246 / 1,719 / 2,646 tok/s`** | AOT `ZenMoE-SM120` + SM120 FP4 TC `qf_moe_tc` + `0032` Mamba 末段检查点 + `0033` Fused QSA Gate + CLOCK-2 FR-Spec |
 | **多模态视觉 & Anthropic 思考** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.103–0.200 s`） | 自动挂载 `tokenizer-compat/chat_template.jinja` + 原生 Anthropic `/v1/messages` |
 | **采样并发 (`T=0.7`, C4 / C8 / C16 / C32)** | **1,139 / 1,712 / 2,339 tok/s** (DFlash2+B12x) · **C32 `2,054 tok/s`** · NEXTN C16 **2,499 tok/s** | 上游 `3f85a4d3` + FlashInfer `0.7.6.post1` + 默认开启 SM12x B12x MoE (`0023`) |
 | **36K / 146K / 246K / 386K / 1.01M 大海捞针** | **31,071**（FP8-PV `31,456`，**`+36%`**）/ **27,809–29,015** / **27,980–28,358** / **29,114** / **18,405 tok/s**（**1.01M 命中**） | SM120 原位 FP4-pool Tile-Union QSA Prefill (`0029`, `#55960`) + 默认 B12x (`0023`) + `0025` UAF 修复 |
@@ -148,7 +150,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 |---|---:|---|
 | **单路解码 (`T=0`, C1)** | **534.9 tok/s** 代码（**`+27.7%`**）/ **671.6 tok/s** JSON（**85B 仅 `1.49 ms` TPOT!**）· **343.1 tok/s** (NEXTN) | 48 层融合 `G1+SwiGLU+Quant2` `qf_moe_tc` + `0030`/`0031` 25 层+`fc` 在线 FP8 + 动态 FR-Spec + 冷 L2 `H=2560` `wide_gemm` |
 | **多 Agent 并发 (`T=0` / `T=0.7`, C4 / C8 / C16)** | **DFlash2 Ring 满血 C16 (`v0.19.9`)：C4 `546.4`（`+15%`）· C8 `778.9`（`T=0.7` `766.9`）· C16 `1,177.4`（`ITL95 31.5 ms`!）/ `1,096.5 tok/s`** · NEXTN C16 **1,770 tok/s**（长输出） | 单卡 96 GB 默认满血 `mamba=64 + C16`（`quasar switch qwen38-dflash`）+ `M=96/128` 调优分桶 + `quasar tune-gemm` |
-| **128K / 438K / 480K 大海捞针** | **128K `11,937–12,247`**（**`2.64 ms` TPOT**）/ **438K `11,373`**（**`2.66 ms` TPOT = 376 tok/s!**）/ **480K `11,898 tok/s`**（NEXTN） | 泛化 SM12x B12x (`E=512, top_k=10, H=2560, I=640`, `0023`) + SM120 FP8 QSA 索引器 + 524K YaRN ×2 |
+| **184K / 471K / 480K 大海捞针** | **`v0.19.11`：184K `15,392 tok/s`（`11.95 s`, `+28.3%`!）/ 471K `14,686 tok/s`（`32.11 s`, `+28.8%`!）** · Agent `C4` T1 `-32.7%`（`1,518 ms`） | AOT `ZenMoE-SM120` 原地 NVFP4 SwiGLU（`E=512, K=10, H=2560, I=640`）+ `chunk=4096` + `0032` + `0033` + 524K YaRN ×2 |
 | **多模态视觉 & Anthropic 思考链** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.114–0.197 s`） | 严格双色 VL 门禁 + 原生 Anthropic Messages API |
 | **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`C16` DFlash2 Ring，`mamba=64`，余 **`3.09 GiB`**）· **2,000,000–2,147,200**（`C8` Ring，`mamba=32`，余 **`4.19 GB`**） | `--ple-offload-token-embedding` (`#48252`) + `0.38–0.71 GB` DFlash2 Ring (`0027`) + `0030`/`0031` Draft FP8 |
 
