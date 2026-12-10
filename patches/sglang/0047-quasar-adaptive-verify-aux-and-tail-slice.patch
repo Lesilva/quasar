@@ -1,0 +1,565 @@
+# Quasar 0047: Adaptive Verify Widths for DFlashAuxGraphRunner + Prefill Tail-Window Slicing
+# 1. Capture per-width DFlashAuxGraphRunner instances for every adaptive verify
+#    width K < B (aliasing each target graph_runner_k.buffers.aux_hidden_states,
+#    sharing _aux_stream and private graph pool, before freezing FusedKV workspace)
+#    and enable 0044 early aux commit + graphed decode aux append for all widths.
+# 2. Slice out-of-window rows on DFlashDraftKVRing extend chunks on CPU (zero
+#    GPU->CPU sync, zero-copy view for single/coalesced spans) before fc + 5-layer
+#    draft KV materialization, keeping all live ring slots bitwise identical.
+diff --git a/python/sglang/srt/speculative/dflash_aux_graph_runner.py b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+index 71d8d41..65e965e 100644
+--- a/python/sglang/srt/speculative/dflash_aux_graph_runner.py
++++ b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+@@ -83,9 +83,14 @@ class DFlashAuxGraphRunner:
+             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
+         )
+ 
+-    def capture(self, *, stream: Optional[torch.cuda.Stream] = None) -> None:
++    def capture(
++        self,
++        *,
++        stream: Optional[torch.cuda.Stream] = None,
++        pool=None,
++    ) -> None:
+         # A private pool: the graphs may replay on a side stream beside other graphs.
+-        self._pool = torch.cuda.graph_pool_handle()
++        self._pool = torch.cuda.graph_pool_handle() if pool is None else pool
+         # Largest first, so smaller buckets reuse the pool's blocks.
+         if stream is None:
+             stream = torch.cuda.Stream(device=self.device)
+diff --git a/python/sglang/srt/speculative/dflash_draft_ring.py b/python/sglang/srt/speculative/dflash_draft_ring.py
+index 70a1810..342f932 100644
+--- a/python/sglang/srt/speculative/dflash_draft_ring.py
++++ b/python/sglang/srt/speculative/dflash_draft_ring.py
+@@ -29,7 +29,7 @@ its rows are relative to only from that transfer.
+ """
+ 
+ from contextlib import nullcontext
+-from typing import Any, Callable, List, Optional, Tuple
++from typing import Any, Callable, List, Optional, Sequence, Tuple
+ 
+ import numpy as np
+ import torch
+@@ -222,6 +222,59 @@ def draft_kv_ring_pool_rows_from_config(
+     )
+ 
+ 
++def plan_ring_extend_tail_slice(
++    *,
++    prefix_lens: Sequence[int],
++    extend_lens: Sequence[int],
++    span: int,
++    remaining_after_chunk: Optional[Sequence[int]] = None,
++) -> Tuple[List[int], List[int], List[Tuple[int, int]], int, int]:
++    """Compute per-request kept tail windows for a draft KV ring extend.
++
++    A ring with ``span`` slots per request wraps modulo ``span``: any prompt
++    position strictly before ``final_end - span`` (where ``final_end =
++    prefix_len + extend_len + remaining``) is guaranteed to be overwritten by a
++    later prompt token before decode starts (or mapped to sink row 0 within this
++    chunk). Dropping those rows before ``fc`` and draft KV materialization keeps
++    every live ring slot at decode start bitwise identical.
++
++    Returns ``(kept_prefix_lens, kept_extend_lens, token_spans, kept_tokens, total_tokens)``
++    where ``token_spans`` are coalesced ``(start, end)`` slices into the
++    request-major chunk token tensors.
++    """
++    span = int(span)
++    kept_prefix_lens: List[int] = []
++    kept_extend_lens: List[int] = []
++    token_spans: List[Tuple[int, int]] = []
++    offset = 0
++    kept_tokens = 0
++    for idx, (pre_raw, ext_raw) in enumerate(zip(prefix_lens, extend_lens)):
++        pre = int(pre_raw)
++        ext = int(ext_raw)
++        rem = (
++            max(0, int(remaining_after_chunk[idx]))
++            if remaining_after_chunk is not None
++            else 0
++        )
++        if ext <= 0 or span <= 0:
++            keep_len = 0
++        else:
++            keep_len = max(0, min(ext, span - rem))
++        drop_len = ext - keep_len
++        kept_prefix_lens.append(pre + drop_len)
++        kept_extend_lens.append(keep_len)
++        if keep_len > 0:
++            start = offset + drop_len
++            end = offset + ext
++            if token_spans and token_spans[-1][1] == start:
++                token_spans[-1] = (token_spans[-1][0], end)
++            else:
++                token_spans.append((start, end))
++            kept_tokens += keep_len
++        offset += ext
++    return kept_prefix_lens, kept_extend_lens, token_spans, kept_tokens, offset
++
++
+ class DFlashDraftKVRing:
+     def __init__(
+         self,
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 3c0a607..d9c0bbb 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -94,6 +94,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
+     DFlashDraftKVRing,
+     draft_kv_ring_is_paged,
+     draft_kv_ring_rows_per_req_from_config,
++    plan_ring_extend_tail_slice,
+ )
+ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+@@ -931,7 +932,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+             lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
+         )
+         self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
++        self._aux_graph_runners_by_width: dict[int, DFlashAuxGraphRunner] = {}
+         self._logged_aux_graph_mismatch = False
++        self._logged_early_aux_widths: set[int] = set()
+         self._mamba_commit_buffers = None
+         self._use_commit_metadata = (
+             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
+@@ -1314,11 +1317,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+             )
+             if target_dp_enabled and not _is_npu and self.selector is not None:
+                 self._warm_eager_selector()
++        self._init_adaptive_verify_target_states()
+         if capture_decode_cuda_graph and self._use_aux_graph:
+-            # After the target decode capture fixes its batch buckets, and before
+-            # post-capture KV sizing measures the free memory.
++            # After the target decode capture (including adaptive verify widths)
++            # fixes its batch buckets and aux buffers, and before post-capture
++            # KV sizing measures the free memory.
+             self._init_aux_graph_runner()
+-        self._init_adaptive_verify_target_states()
+ 
+     def _init_adaptive_verify_target_states(self) -> None:
+         """Capture secondary target-verify states for adaptive uniform widths K < B."""
+@@ -2974,23 +2978,27 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 corrector_locs=corrector,
+             )
+ 
+-        shared_hidden = None
+-        if not projected:
+-            target_graph_runner = getattr(
+-                target_runner, "decode_cuda_graph_runner", None
+-            )
+-            target_buffers = (
+-                getattr(target_graph_runner, "buffers", None)
+-                if target_graph_runner is not None
+-                else None
+-            )
++        def _buckets_for_runner(target_graph_runner) -> list[int]:
++            runner_bs = getattr(target_graph_runner, "capture_bs", None)
++            bs_list = sorted(runner_bs) if runner_bs else decode_bs
++            b = [bs for bs in bs_list if bs < running]
++            b.append(next((bs for bs in bs_list if bs >= running), bs_list[-1]))
++            return b
++
++        self_dev = torch.device(self.device)
++
++        def _resolve_shared_hidden(
++            target_graph_runner, block_width: int, max_bs: int
++        ) -> Optional[torch.Tensor]:
++            if projected or target_graph_runner is None:
++                return None
++            target_buffers = getattr(target_graph_runner, "buffers", None)
+             target_aux = (
+                 getattr(target_buffers, "aux_hidden_states", None)
+                 if target_buffers is not None
+                 else None
+             )
+-            max_rows = buckets[-1] * int(self.block_size)
+-            self_dev = torch.device(self.device)
++            max_rows = max_bs * block_width
+             dev_match = (
+                 target_aux is not None
+                 and target_aux.device.type == self_dev.type
+@@ -3008,12 +3016,21 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 and target_aux.is_contiguous()
+                 and not target_aux.is_inference()
+             ):
+-                shared_hidden = target_aux[:max_rows]
++                return target_aux[:max_rows]
++            return None
++
++        full_width = int(self.block_size)
++        primary_target_graph_runner = getattr(
++            target_runner, "decode_cuda_graph_runner", None
++        )
++        shared_hidden = _resolve_shared_hidden(
++            primary_target_graph_runner, full_width, buckets[-1]
++        )
+ 
+         runner = DFlashAuxGraphRunner(
+             append,
+             capture_bs=buckets,
+-            block_size=int(self.block_size),
++            block_size=full_width,
+             hidden_width=width,
+             hidden_dtype=hidden_dtype,
+             with_corrector=self.corrector is not None,
+@@ -3021,10 +3038,40 @@ class DFlashWorkerV2(BaseSpecWorker):
+             batched_small_copy=self._batched_small_copy,
+             shared_hidden=shared_hidden,
+         )
++
++        secondary_specs: list[tuple[int, DFlashAuxGraphRunner, bool]] = []
++        for width_k in sorted(
++            self._adaptive_verify_target_states.keys(), reverse=True
++        ):
++            width_k = int(width_k)
++            if width_k == full_width or width_k < 1:
++                continue
++            _, graph_runner_k = self._adaptive_verify_target_states[width_k]
++            buckets_k = _buckets_for_runner(graph_runner_k)
++            shared_hidden_k = _resolve_shared_hidden(
++                graph_runner_k, width_k, buckets_k[-1]
++            )
++            runner_k = DFlashAuxGraphRunner(
++                append,
++                capture_bs=buckets_k,
++                block_size=width_k,
++                hidden_width=width,
++                hidden_dtype=hidden_dtype,
++                with_corrector=self.corrector is not None,
++                device=self.device,
++                batched_small_copy=self._batched_small_copy,
++                shared_hidden=shared_hidden_k,
++            )
++            secondary_specs.append((width_k, runner_k, shared_hidden_k is not None))
++
+         if self._fused_kv_helper is not None:
++            max_aux_rows = max(
++                [runner.max_bs * runner.block_size]
++                + [r_k.max_bs * r_k.block_size for _, r_k, _ in secondary_specs]
++            )
+             pre_cap = max(
+                 int(getattr(self.server_args, "chunked_prefill_size", 0) or 0),
+-                runner.max_bs * runner.block_size,
++                max_aux_rows,
+             )
+             self._fused_kv_helper._ensure_workspace(
+                 pre_cap, self._fused_kv_helper.flat_kv_weight.dtype
+@@ -3036,15 +3083,48 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 self._aux_done = torch.cuda.Event()
+             capture_stream = self._aux_stream
+         runner.capture(stream=capture_stream)
+-        if self._fused_kv_helper is not None:
+-            self._fused_kv_helper.freeze_workspace()
+         self._aux_graph_runner = runner
++        self._aux_graph_runners_by_width = {full_width: runner}
+         logger.info(
+             "DFLASH aux CUDA graphs captured: bs %s, block %d (shared_hidden=%s)",
+             runner.capture_bs,
+             runner.block_size,
+             shared_hidden is not None,
+         )
++        secondary_stream = (
++            capture_stream if capture_stream is not None else runner._capture_stream
++        )
++        for width_k, runner_k, has_shared_k in secondary_specs:
++            try:
++                runner_k.capture(stream=secondary_stream, pool=runner._pool)
++                self._aux_graph_runners_by_width[width_k] = runner_k
++                logger.info(
++                    "DFLASH aux CUDA graphs captured: bs %s, block %d "
++                    "(adaptive verify, shared_hidden=%s)",
++                    runner_k.capture_bs,
++                    runner_k.block_size,
++                    has_shared_k,
++                )
++            except Exception as exc:
++                logger.warning(
++                    "DFLASH aux CUDA graph capture failed for adaptive verify "
++                    "width=%d (falling back to eager for width=%d): %s",
++                    width_k,
++                    width_k,
++                    exc,
++                )
++        if self._fused_kv_helper is not None:
++            self._fused_kv_helper.freeze_workspace()
++
++    def _get_aux_graph_runner(
++        self, verify_width: int
++    ) -> Optional[DFlashAuxGraphRunner]:
++        runner = self._aux_graph_runners_by_width.get(int(verify_width))
++        if runner is not None:
++            return runner
++        if int(verify_width) == int(self.block_size):
++            return self._aux_graph_runner
++        return None
+ 
+     @in_draft_model_scope
+     def _append_target_hidden_decode(
+@@ -3058,7 +3138,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+         swa_cache_loc: Optional[torch.Tensor] = None,
+         corrector_locs: Optional[torch.Tensor] = None,
+     ) -> None:
+-        runner = self._aux_graph_runner
++        verify_width = (
++            int(cache_loc_2d.shape[1])
++            if cache_loc_2d.ndim == 2
++            else int(self.block_size)
++        )
++        runner = self._get_aux_graph_runner(verify_width)
+         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
+         if runner is None or swa_cache_loc is not None:
+             self._append_target_hidden_to_draft_kv_by_loc(
+@@ -3130,13 +3215,15 @@ class DFlashWorkerV2(BaseSpecWorker):
+         wait_event: torch.cuda.Event,
+         target_hidden: torch.Tensor,
+         rows: int,
++        runner: Optional[DFlashAuxGraphRunner] = None,
+     ) -> None:
+         if self._aux_stream is None:
+             self._aux_stream = torch.cuda.Stream(device=self.device)
+             self._aux_done = torch.cuda.Event()
++        aux_runner = runner if runner is not None else self._aux_graph_runner
+         self._aux_stream.wait_event(wait_event)
+         with torch.cuda.stream(self._aux_stream):
+-            self._aux_graph_runner.copy_hidden_if_needed(target_hidden, rows)
++            aux_runner.copy_hidden_if_needed(target_hidden, rows)
+             graph.replay()
+         self._aux_done.record(self._aux_stream)
+         self._aux_pending = True
+@@ -3785,67 +3872,127 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     "but got None."
+                 )
+ 
+-            # Materialize prompt tokens into the draft KV cache immediately. This is required
+-            # for radix cache safety (the scheduler may update radix after prefill returns).
+-            device = next_token_ids.device
+-            # Enqueue metadata copies without waiting for the target prefill's
+-            # outstanding GPU work; the same stream orders their consumers.
+-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
+-            draft_seq_lens = async_h2d(
+-                batch.prefix_lens, dtype=torch.int32, device=device
+-            )
+-
+             if batch.out_cache_loc is None:
+                 raise RuntimeError(
+                     "DFLASH prefill expected out_cache_loc, but got None."
+                 )
+-            positions, _ = compute_position(
+-                self.model_runner.prefill_attention_backend_str,
+-                draft_seq_lens,
+-                ctx_lens,
+-                int(sum(batch.extend_lens)),
++            target_hidden, extra_hidden = self._split_target_hidden(
++                logits_output.hidden_states
+             )
++
++            # Materialize prompt tokens into the draft KV cache immediately. This is required
++            # for radix cache safety (the scheduler may update radix after prefill returns).
++            device = next_token_ids.device
++            total_extend_tokens = int(sum(batch.extend_lens))
+             if self.draft_kv_ring is not None:
+                 self.draft_kv_ring.record_floors(
+                     batch.reqs,
+                     batch.prefix_lens,
+                     self.model_runner.req_to_token_pool.req_generation,
+                 )
+-                draft_cache_loc = self.draft_kv_ring.extend_locs(
+-                    req_pool_indices=batch.req_pool_indices,
++
++            eff_prefix_lens = batch.prefix_lens
++            eff_extend_lens = batch.extend_lens
++            eff_total_tokens = total_extend_tokens
++            skip_ring_append = False
++            if (
++                self.draft_kv_ring is not None
++                and self.corrector is None
++                and self.lilicorr is None
++                and target_hidden is not None
++                and target_hidden.ndim == 2
++                and int(target_hidden.shape[0]) >= total_extend_tokens
++                and len(batch.prefix_lens) == len(batch.extend_lens)
++            ):
++                remaining_after_chunk = None
++                if (
++                    not batch.forward_mode.is_mixed()
++                    and not batch.decoding_reqs
++                    and batch.reqs
++                    and len(batch.reqs) == len(batch.extend_lens)
++                ):
++                    remaining_after_chunk = []
++                    for req, pre, ext in zip(
++                        batch.reqs, batch.prefix_lens, batch.extend_lens
++                    ):
++                        full_ids = getattr(req, "full_untruncated_fill_ids", None)
++                        remaining_after_chunk.append(
++                            max(0, len(full_ids) - (int(pre) + int(ext)))
++                            if full_ids is not None
++                            else 0
++                        )
++                (
++                    kept_prefix_lens,
++                    kept_extend_lens,
++                    token_spans,
++                    kept_tokens,
++                    _,
++                ) = plan_ring_extend_tail_slice(
++                    prefix_lens=batch.prefix_lens,
++                    extend_lens=batch.extend_lens,
++                    span=int(self.draft_kv_ring.span),
++                    remaining_after_chunk=remaining_after_chunk,
++                )
++                if kept_tokens == 0:
++                    skip_ring_append = True
++                elif kept_tokens < total_extend_tokens:
++                    if len(token_spans) == 1:
++                        s, e = token_spans[0]
++                        target_hidden = target_hidden[s:e]
++                    else:
++                        target_hidden = torch.cat(
++                            [target_hidden[s:e] for s, e in token_spans], dim=0
++                        )
++                    eff_prefix_lens = kept_prefix_lens
++                    eff_extend_lens = kept_extend_lens
++                    eff_total_tokens = kept_tokens
++
++            if not skip_ring_append:
++                # Enqueue metadata copies without waiting for the target prefill's
++                # outstanding GPU work; the same stream orders their consumers.
++                ctx_lens = async_h2d(eff_extend_lens, dtype=torch.int32, device=device)
++                draft_seq_lens = async_h2d(
++                    eff_prefix_lens, dtype=torch.int32, device=device
++                )
++                positions, _ = compute_position(
++                    self.model_runner.prefill_attention_backend_str,
++                    draft_seq_lens,
++                    ctx_lens,
++                    eff_total_tokens,
++                )
++                if self.draft_kv_ring is not None:
++                    draft_cache_loc = self.draft_kv_ring.extend_locs(
++                        req_pool_indices=batch.req_pool_indices,
++                        positions=positions,
++                        extend_lens=ctx_lens,
++                        seq_ends=draft_seq_lens + ctx_lens,
++                    )
++                else:
++                    # The draft KV goes to the slots the target prefill just wrote.
++                    draft_cache_loc = self._draft_write_ids(iteration_ids)
++                self._append_target_hidden_to_draft_kv_by_loc(
++                    target_hidden=target_hidden,
++                    cache_loc=draft_cache_loc,
++                    swa_cache_loc=(
++                        None
++                        if self.draft_kv_ring is not None
++                        else self._draft_write_ids(
++                            iteration_ids, IdSpaceKind.SLIDING_WINDOW
++                        )
++                    ),
+                     positions=positions,
+                     extend_lens=ctx_lens,
+-                    seq_ends=draft_seq_lens + ctx_lens,
++                    corrector_locs=(
++                        self.corrector_context.extend_locs(
++                            batch,
++                            positions,
++                            ctx_lens,
++                            self.model_runner.req_to_token_pool.req_generation,
++                        )
++                        if self.corrector is not None
++                        else None
++                    ),
+                 )
+-            else:
+-                # The draft KV goes to the slots the target prefill just wrote.
+-                draft_cache_loc = self._draft_write_ids(iteration_ids)
+-            target_hidden, extra_hidden = self._split_target_hidden(
+-                logits_output.hidden_states
+-            )
+-            self._append_target_hidden_to_draft_kv_by_loc(
+-                target_hidden=target_hidden,
+-                cache_loc=draft_cache_loc,
+-                swa_cache_loc=(
+-                    None
+-                    if self.draft_kv_ring is not None
+-                    else self._draft_write_ids(
+-                        iteration_ids, IdSpaceKind.SLIDING_WINDOW
+-                    )
+-                ),
+-                positions=positions,
+-                extend_lens=ctx_lens,
+-                corrector_locs=(
+-                    self.corrector_context.extend_locs(
+-                        batch,
+-                        positions,
+-                        ctx_lens,
+-                        self.model_runner.req_to_token_pool.req_generation,
+-                    )
+-                    if self.corrector is not None
+-                    else None
+-                ),
+-            )
+ 
+             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+             logits_output.hidden_states = None
+@@ -4392,17 +4539,17 @@ class DFlashWorkerV2(BaseSpecWorker):
+         run_compact = self._verify_planner is not None and (
+             self._verify_planner.should_run_compact(layout=layout)
+         )
++        aux_runner = self._get_aux_graph_runner(verify_width)
+         can_early_aux = (
+             self._aux_overlap
+-            and self._aux_graph_runner is not None
++            and aux_runner is not None
+             and self.draft_kv_ring is not None
+             and verify_ring_block_locs is not None
+             and self.corrector is None
+             and self.lilicorr is None
+             and self.draft_model.fc_tp_columns is None
+             and not run_compact
+-            and verify_width == int(self.block_size)
+-            and bs <= self._aux_graph_runner.max_bs
++            and bs <= aux_runner.max_bs
+             and not batch.forward_mode.is_idle()
+             and not batch.is_extend_in_batch
+             and type(self)._split_target_hidden is DFlashWorkerV2._split_target_hidden
+@@ -4413,7 +4560,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             # target verify starts; the in-graph aux_ready_event happens-after
+             # this copy and all target aux taps, so aux_graph can replay on
+             # _aux_stream concurrently with target lm_head + accept + Mamba commit.
+-            early_aux_graph = self._aux_graph_runner.load_metadata(
++            early_aux_graph = aux_runner.load_metadata(
+                 cache_loc=verify_ring_block_locs,
+                 positions=verify_positions,
+                 bs=bs,
+@@ -4482,21 +4629,24 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 if (
+                     aux_ready_event is not None
+                     and target_hidden is not None
+-                    and self._aux_graph_runner.can_run_graph(bs, target_hidden)
++                    and aux_runner.can_run_graph(bs, target_hidden)
+                 ):
+                     self._replay_aux_overlapped_early(
+                         early_aux_graph,
++                        runner=aux_runner,
+                         wait_event=aux_ready_event,
+                         target_hidden=target_hidden,
+-                        rows=bs * int(self.block_size),
++                        rows=bs * verify_width,
+                     )
+                     aux_launched_early = True
+-                    if not getattr(self, "_logged_early_aux_active", False):
+-                        self._logged_early_aux_active = True
++                    if verify_width not in self._logged_early_aux_widths:
++                        self._logged_early_aux_widths.add(verify_width)
+                         logger.info(
+-                            "Quasar: DFLASH early aux commit active (overlapping "
+-                            "target lm_head + Mamba commit, shared_hidden=%s)",
+-                            not self._aux_graph_runner._owns_hidden,
++                            "Quasar: DFLASH early aux commit active for width=%d "
++                            "(overlapping target lm_head + Mamba commit, "
++                            "shared_hidden=%s)",
++                            verify_width,
++                            not aux_runner._owns_hidden,
+                         )
+             target_lp = self._target_logits_processor
+             # Deferred vocab shard: the accept reads its argmax only, or its top-k

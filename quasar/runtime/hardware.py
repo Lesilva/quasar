@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import dataclasses
 import glob
+import json
 import os
 import subprocess
-from typing import Optional
+from typing import Any, Optional
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +85,138 @@ class ProfilePlan:
     fits: bool
     estimated_kv_note: str
     warnings: tuple[str, ...] = ()
+    ple_offload_backend: Optional[str] = None
+    kv_cache_dtype: str = "auto"
+    qsa_indexer_dtype: Optional[str] = None
+    chunked_prefill_size: int = 2048
+    spec_algo_default: str = "none"
+    tool_call_parser: Optional[str] = None
+    reasoning_parser: Optional[str] = None
+    is_hybrid_qwen: bool = False
+    preserve_multimodal: bool = False
+
+
+# Audited SM12x Day-0 model architecture matrix backed by sglang@3f85a4d3.
+SGLANG_SM12X_MODEL_MATRIX: dict[str, dict[str, Any]] = {
+    "qwen4-flash-next": {
+        "display_name": "Qwen4 Flash-Next (Qwen4Exp GDN + QSA + PLE)",
+        "sglang_classes": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"),
+        "model_types": ("qwen4_exp", "qwen4_exp_text", "qwen4_flash_next", "qwen4_flash", "qwen4_next"),
+        "kv_cache_dtype": "nvfp4",
+        "qsa_indexer_dtype": "fp8_e4m3",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen3",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": True,
+    },
+    "qwen38-512k": {
+        "display_name": "Qwen3.8 Flash-Next 85B-A10B (Qwen4Exp)",
+        "sglang_classes": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"),
+        "model_types": ("qwen4_exp", "qwen4_exp_text"),
+        "kv_cache_dtype": "nvfp4",
+        "qsa_indexer_dtype": "fp8_e4m3",
+        "tool_call_parser": "qwen3_coder",
+        "reasoning_parser": "qwen3",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": True,
+    },
+    "qwen4-35b-1m": {
+        "display_name": "Qwen4-35B-A3B (1M-12M NVFP4 KV)",
+        "sglang_classes": ("Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration"),
+        "model_types": ("qwen4_moe", "qwen4_moe_text", "qwen4"),
+        "kv_cache_dtype": "nvfp4",
+        "qsa_indexer_dtype": "fp8_e4m3",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen3",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": True,
+    },
+    "gemma4-26b": {
+        "display_name": "Gemma-4-26B-A4B MoE / Multimodal",
+        "sglang_classes": (
+            "Gemma4ForCausalLM",
+            "Gemma4ForConditionalGeneration",
+            "Gemma4UnifiedForConditionalGeneration",
+        ),
+        "model_types": ("gemma4", "gemma4_text", "gemma4_moe", "gemma4_unified"),
+        "kv_cache_dtype": "auto",
+        "qsa_indexer_dtype": None,
+        "tool_call_parser": "gemma4",
+        "reasoning_parser": "gemma4",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": False,
+    },
+    "glm5-flash": {
+        "display_name": "GLM-4.7 / GLM-5-Flash (MLA / MoE)",
+        "sglang_classes": (
+            "Glm4MoeForCausalLM",
+            "GlmMoeDsaForCausalLM",
+            "Glm4MoeLiteForCausalLM",
+            "Glm4vMoeForConditionalGeneration",
+            "Glm5NextForConditionalGeneration",
+        ),
+        "model_types": (
+            "glm4_moe",
+            "glm4_moe_lite",
+            "glm_moe_dsa",
+            "glm4v_moe",
+            "glm47_moe",
+            "glm5",
+            "glm5_moe",
+            "glm5_next",
+            "glm5_next_text",
+        ),
+        "kv_cache_dtype": "auto",
+        "qsa_indexer_dtype": None,
+        "tool_call_parser": "glm47",
+        "tool_call_parser_aliases": ("glm45", "glm47", "glm", "qwen"),
+        "reasoning_parser": "glm45",
+        "multimodal": True,
+        "mla": True,
+        "hybrid_qwen": False,
+    },
+    "deepseek-flash": {
+        "display_name": "DeepSeek-V3 / V4-Flash (MLA / MoE)",
+        "sglang_classes": (
+            "DeepseekV2ForCausalLM",
+            "DeepseekV3ForCausalLM",
+            "DeepseekV32ForCausalLM",
+            "DeepseekV4ForCausalLM",
+        ),
+        "model_types": (
+            "deepseek_v2",
+            "deepseek_v3",
+            "deepseek_v32",
+            "deepseek_v4",
+            "deepseek_v41",
+            "deepseek_vl_v2",
+        ),
+        "kv_cache_dtype": "auto",
+        "qsa_indexer_dtype": None,
+        "tool_call_parser": "deepseekv32",
+        "reasoning_parser": "deepseek-v3",
+        "multimodal": False,
+        "mla": True,
+        "hybrid_qwen": False,
+    },
+}
+
+DAY0_PROFILE_CHOICES = (
+    "qwen38-512k",
+    "qwen4-35b-1m",
+    "qwen4-35b-8m",
+    "qwen4-35b-12m",
+    "qwen4-flash-next",
+    "qwen4-generic",
+    "gemma4-26b",
+    "glm5-flash",
+    "deepseek-flash",
+    "generic",
+)
 
 
 _TIER_SPECS: dict[str, tuple[str, float, int, int, int, bool]] = {
@@ -362,11 +495,255 @@ def detect_hardware(
     )
 
 
-def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
-    """Compute hardware-aware serving defaults for Qwen3.8 or Qwen4-35B."""
+def _detect_config_quantization(raw: dict[str, Any], model_dir: Optional[str] = None) -> Optional[str]:
+    """Detect weight quantization method from config.json / hf_quant_config.json."""
+    qcfg = raw.get("quantization_config")
+    if isinstance(qcfg, dict):
+        qm = str(qcfg.get("quant_method") or "").lower()
+        algo = str(qcfg.get("quant_algo") or "").upper()
+        qcfg_blob = json.dumps(qcfg).upper()
+        if qm == "modelopt":
+            if "FP4" in algo or "NVFP4" in qcfg_blob or '"NUM_BITS": 4' in qcfg_blob:
+                return "modelopt_fp4"
+            if model_dir:
+                hf_q = os.path.join(model_dir, "hf_quant_config.json")
+                if os.path.isfile(hf_q):
+                    try:
+                        with open(hf_q, encoding="utf-8") as fh:
+                            if "FP4" in fh.read().upper():
+                                return "modelopt_fp4"
+                    except OSError:
+                        pass
+            return "modelopt_fp8"
+        if qm in ("modelopt_fp4", "modelopt_fp8", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
+            return qm
+    if model_dir:
+        hf_q = os.path.join(model_dir, "hf_quant_config.json")
+        if os.path.isfile(hf_q):
+            try:
+                with open(hf_q, encoding="utf-8") as fh:
+                    hq = json.load(fh)
+                q_algo = str((hq.get("quantization") or {}).get("quant_algo") or "").upper()
+                if "FP4" in q_algo:
+                    return "modelopt_fp4"
+                if "FP8" in q_algo:
+                    return "fp8"
+            except (OSError, ValueError):
+                pass
+    return None
+
+
+def inspect_model_config(model_path: Optional[str]) -> dict[str, Any]:
+    """Read key architecture/sizing metadata from a model directory or config.json path."""
+    if not model_path:
+        return {}
+    cfg_path = os.path.join(model_path, "config.json") if os.path.isdir(model_path) else model_path
+    model_dir = model_path if os.path.isdir(model_path) else os.path.dirname(cfg_path)
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    text_cfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+    archs = [str(a) for a in (raw.get("architectures") or ())]
+    model_types = [
+        mt
+        for mt in (
+            str(raw.get("model_type") or "").strip(),
+            str(text_cfg.get("model_type") or "").strip(),
+        )
+        if mt
+    ]
+    num_experts = text_cfg.get("num_experts")
+    if num_experts is None:
+        num_experts = text_cfg.get("n_routed_experts")
+    has_vision = bool(
+        raw.get("vision_config")
+        or raw.get("vision_tower")
+        or any("conditionalgeneration" in a.lower() or "vl" in a.lower() for a in archs)
+    )
+    is_mla = bool(
+        text_cfg.get("kv_lora_rank")
+        or text_cfg.get("q_lora_rank")
+        or text_cfg.get("mla")
+    )
+    return {
+        "raw": raw,
+        "text_config": text_cfg,
+        "architectures": archs,
+        "model_types": model_types,
+        "hidden_size": text_cfg.get("hidden_size"),
+        "num_hidden_layers": text_cfg.get("num_hidden_layers"),
+        "ple_embed_dim": text_cfg.get("ple_embed_dim") if "ple_embed_dim" in text_cfg else raw.get("ple_embed_dim"),
+        "ple_layer_ids": text_cfg.get("ple_layer_ids") if "ple_layer_ids" in text_cfg else raw.get("ple_layer_ids"),
+        "num_experts": num_experts,
+        "moe_intermediate_size": text_cfg.get("moe_intermediate_size"),
+        "intermediate_size": text_cfg.get("intermediate_size"),
+        "vocab_size": text_cfg.get("vocab_size") or raw.get("vocab_size"),
+        "max_position_embeddings": text_cfg.get("max_position_embeddings") or raw.get("max_position_embeddings"),
+        "quantization": _detect_config_quantization(raw, model_dir=model_dir),
+        "has_vision": has_vision,
+        "is_mla": is_mla,
+        "name_hint": str(raw.get("_name_or_path") or os.path.basename(os.path.normpath(model_dir)) or ""),
+    }
+
+
+def detect_model_family(model_path: str) -> str:
+    """Auto-detect the best Quasar SM12x profile from `<model_path>/config.json`.
+
+    Returns one of:
+      - `qwen4-35b-1m`
+      - `qwen38-512k`
+      - `qwen4-flash-next`
+      - `qwen4-generic`
+      - `gemma4-26b`
+      - `glm5-flash`
+      - `deepseek-flash`
+      - `generic`
+    """
+    meta = inspect_model_config(model_path)
+    if not meta:
+        return "generic"
+
+    model_types = {mt.lower() for mt in meta.get("model_types") or ()}
+    archs = {a.lower() for a in meta.get("architectures") or ()}
+    hs = meta.get("hidden_size")
+    num_layers = meta.get("num_hidden_layers")
+    num_exp = meta.get("num_experts")
+    moe_i = meta.get("moe_intermediate_size")
+    ple_dim = meta.get("ple_embed_dim")
+    ple_layers = meta.get("ple_layer_ids")
+    max_pos = meta.get("max_position_embeddings")
+    name_hint = str(meta.get("name_hint") or "").lower()
+
+    # 1. Explicit Qwen4 Flash-Next identifiers
+    if (
+        model_types & {"qwen4_flash_next", "qwen4_flash", "qwen4_next"}
+        or any(a.startswith(("qwen4flash", "qwen4next")) for a in archs)
+    ):
+        return "qwen4-flash-next"
+
+    # 2. Qwen4Exp family: Qwen3.8 Flash-Next (H=2560, <=256K base) vs Day-0 Qwen4 Flash-Next
+    if model_types & {"qwen4_exp", "qwen4_exp_text"} or any(a.startswith("qwen4exp") for a in archs):
+        is_explicit_qwen4_flash = any(
+            tok in name_hint for tok in ("qwen4-flash", "qwen4_flash", "qwen4-next", "qwen4_next")
+        )
+        if (
+            is_explicit_qwen4_flash
+            or (hs is not None and int(hs) != 2560)
+            or (max_pos is not None and int(max_pos) >= 524288)
+            or (num_layers is not None and int(num_layers) > 64)
+        ):
+            return "qwen4-flash-next"
+        return "qwen38-512k"
+
+    # 3. Qwen4 MoE family: Qwen4-35B-A3B (H=2048, E=256, I=512) vs PLE Qwen4 Flash-Next vs qwen4-generic
+    if (
+        model_types & {"qwen4_moe", "qwen4_moe_text", "qwen4"}
+        or any(a.startswith("qwen4") for a in archs)
+    ):
+        if hs == 2048 and (num_exp in (None, 256)) and (moe_i in (None, 512)) and not ple_dim:
+            return "qwen4-35b-1m"
+        if ple_dim or ple_layers:
+            return "qwen4-flash-next"
+        return "qwen4-generic"
+
+    # 4. Gemma-4 MoE / Multimodal (sglang@3f85a4d3: Gemma4ForCausalLM / ConditionalGeneration / Unified)
+    if any(mt.startswith("gemma4") for mt in model_types) or any(a.startswith("gemma4") for a in archs):
+        return "gemma4-26b"
+
+    # 5. GLM-4.7 / GLM-5-Flash MLA/MoE (sglang@3f85a4d3: Glm4Moe / Glm4MoeLite / GlmMoeDsa / Glm5Next)
+    if (
+        any(mt.startswith(("glm4_moe", "glm_moe", "glm4v_moe", "glm47", "glm5")) for mt in model_types)
+        or any(a.startswith(("glm4moe", "glmmoedsa", "glm4vmoe", "glm5")) for a in archs)
+    ):
+        return "glm5-flash"
+
+    # 6. DeepSeek-V3 / V4-Flash MLA/MoE (sglang@3f85a4d3: DeepseekV2/V3/V32/V4ForCausalLM)
+    if (
+        any(mt.startswith(("deepseek_v2", "deepseek_v3", "deepseek_v4")) for mt in model_types)
+        or any(a.startswith(("deepseekv2", "deepseekv3", "deepseekv4")) for a in archs)
+    ):
+        return "deepseek-flash"
+
+    return "generic"
+
+
+def _select_ple_offload_backend(hw: HardwareSnapshot) -> tuple[str, Optional[str]]:
+    """Select PLE host-offload backend: pinned on discrete GPUs with >=60 GiB RAM, file on SM121/GB10 or <60 GiB RAM.
+
+    Note: On discrete PCIe GPUs with Open Kernel Modules, `file` triggers HMM
+    page faults during decode (~5x slower decode despite -62s restart & -48 GiB
+    RAM), whereas 64/96/128 GiB hosts (e.g. 89 GiB usable on 96 GB systems) run
+    47.7 GiB `pinned` PLE at full speed. Only SM121/GB10 UMA (ATS host page
+    tables, zero HMM faults) or <60 GiB hosts auto-select `file`.
+    """
+    is_sm121 = bool(hw.is_uma or (hw.primary and hw.primary.cc_major == 12 and hw.primary.cc_minor == 1))
+    if is_sm121:
+        return (
+            "file",
+            "SM121/GB10 UMA detected: auto-selected `file` sparse-mmap PLE offload backend to preserve unified memory headroom.",
+        )
+    if hw.host_ram_gib > 0.0 and hw.host_ram_gib < 60.0:
+        return (
+            "file",
+            f"Host RAM is {hw.host_ram_gib:.1f} GiB (< 60 GiB needed for 47.7 GiB pinned PLE): auto-selected `file` sparse-mmap PLE offload backend.",
+        )
+    return ("pinned", None)
+
+
+def recommend_profile_plan(
+    profile: str,
+    hw: HardwareSnapshot,
+    *,
+    model_path: Optional[str] = None,
+    model_config: Optional[dict[str, Any]] = None,
+) -> ProfilePlan:
+    """Compute hardware-aware serving defaults across the SM12x Day-0 model matrix."""
     eff_vram = hw.total_vram_gib
     tp = max(1, hw.tp_size)
     warnings: list[str] = []
+
+    cfg_meta: dict[str, Any] = {}
+    if model_config is not None:
+        text_cfg = model_config.get("text_config") if isinstance(model_config.get("text_config"), dict) else model_config
+        num_exp = text_cfg.get("num_experts")
+        if num_exp is None:
+            num_exp = text_cfg.get("n_routed_experts")
+        archs = [str(a) for a in (model_config.get("architectures") or ())]
+        cfg_meta = {
+            "raw": model_config,
+            "text_config": text_cfg,
+            "architectures": archs,
+            "model_types": [
+                mt
+                for mt in (
+                    str(model_config.get("model_type") or "").strip(),
+                    str(text_cfg.get("model_type") or "").strip(),
+                )
+                if mt
+            ],
+            "hidden_size": text_cfg.get("hidden_size"),
+            "num_hidden_layers": text_cfg.get("num_hidden_layers"),
+            "ple_embed_dim": text_cfg.get("ple_embed_dim") if "ple_embed_dim" in text_cfg else model_config.get("ple_embed_dim"),
+            "ple_layer_ids": text_cfg.get("ple_layer_ids") if "ple_layer_ids" in text_cfg else model_config.get("ple_layer_ids"),
+            "num_experts": num_exp,
+            "moe_intermediate_size": text_cfg.get("moe_intermediate_size"),
+            "intermediate_size": text_cfg.get("intermediate_size"),
+            "vocab_size": text_cfg.get("vocab_size") or model_config.get("vocab_size"),
+            "max_position_embeddings": text_cfg.get("max_position_embeddings") or model_config.get("max_position_embeddings"),
+            "quantization": _detect_config_quantization(model_config),
+            "has_vision": bool(
+                model_config.get("vision_config")
+                or model_config.get("vision_tower")
+                or any("conditionalgeneration" in a.lower() for a in archs)
+            ),
+            "is_mla": bool(text_cfg.get("kv_lora_rank") or text_cfg.get("q_lora_rank") or text_cfg.get("mla")),
+        }
+    elif model_path:
+        cfg_meta = inspect_model_config(model_path)
 
     if hw.gpus and not hw.is_sm12x:
         warnings.append(
@@ -394,9 +771,284 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             fits=True,
             estimated_kv_note="Auto-sized by SGLang (generic Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8)",
             warnings=tuple(warnings),
+            kv_cache_dtype="auto",
+            qsa_indexer_dtype=None,
+            chunked_prefill_size=2048,
+            spec_algo_default="none",
+            is_hybrid_qwen=False,
+            preserve_multimodal=bool(cfg_meta.get("has_vision")),
+        )
+
+    if profile == "qwen4-flash-next":
+        hs = int(cfg_meta.get("hidden_size") or 3072)
+        num_layers = int(cfg_meta.get("num_hidden_layers") or 60)
+        ple_dim_raw = cfg_meta.get("ple_embed_dim")
+        has_ple = True if ple_dim_raw is None else (int(ple_dim_raw) > 0)
+        ple_dim = int(ple_dim_raw) if ple_dim_raw is not None else 1024
+        quant = cfg_meta.get("quantization") or "modelopt_fp4"
+        max_pos = int(cfg_meta.get("max_position_embeddings") or 0)
+        default_ctx = max_pos if max_pos >= 262144 else (1048576 if eff_vram >= 90.0 else 524288)
+
+        # Estimate active GPU weight footprint (post-PLE offload) for fit & KV sizing.
+        quant_factor = 0.58 if "fp4" in str(quant).lower() else (1.05 if "fp8" in str(quant).lower() else 2.05)
+        scale_ratio = (hs / 2560.0) * (num_layers / 52.0)
+        # Reference: Qwen3.8-85B NVFP4 post-PLE is ~69.5 GiB; smaller H<=2048 Qwen4 is ~22-35 GiB.
+        if hs <= 2048:
+            est_weights_gib = 24.0 * (num_layers / 48.0) * (quant_factor / 0.58)
+        else:
+            est_weights_gib = 66.0 * min(scale_ratio, 1.35) * (quant_factor / 0.58)
+
+        # PLE offload: enable whenever PLE exists and GPU VRAM isn't comfortably multi-GPU / B200.
+        ple_offload = bool(has_ple and (eff_vram < 140.0 or hw.is_uma))
+        ple_backend: Optional[str] = None
+        if ple_offload:
+            ple_backend, ple_warn = _select_ple_offload_backend(hw)
+            if ple_warn:
+                warnings.append(ple_warn)
+        ple_offload_embed = bool(ple_offload and not hw.is_uma and eff_vram < 140.0)
+
+        min_fit_vram = max(28.0, est_weights_gib + 6.0)
+        fits = eff_vram >= min_fit_vram
+        if not fits:
+            needed_tp = 2 if (hw.per_gpu_vram_gib * 2.0 >= min_fit_vram) else 4
+            warnings.append(
+                f"Qwen4 Flash-Next (H={hs}, L={num_layers}, quant={quant}, est. {est_weights_gib:.1f} GiB post-PLE) "
+                f"needs >= {min_fit_vram:.0f} GiB effective VRAM (have {eff_vram:.1f} GiB at tp={tp}); "
+                f"use --tp {needed_tp} or NVFP4 quantization."
+            )
+
+        if eff_vram >= 140.0:
+            max_tot, mem_frac, mamba, max_req = 4000000, 0.93, 64, 16
+        elif eff_vram >= 90.0:
+            max_tot = 2000000 if hs >= 2560 else 4000000
+            mem_frac = 0.88 if hw.is_uma else 0.955
+            mamba, max_req = 64, 16
+        elif eff_vram >= 78.0:
+            max_tot, mem_frac, mamba, max_req = 1100000, 0.950, 32, 12
+        elif eff_vram >= 44.0:
+            max_tot, mem_frac, mamba, max_req = 1500000, 0.93, 32, 12
+        else:
+            max_tot, mem_frac, mamba, max_req = 512000, 0.91, 16, 8
+
+        ple_desc = f"PLE={ple_backend}" if ple_offload else ("PLE=resident" if has_ple else "PLE=none")
+        note = (
+            f"Auto-scaled (H={hs}, L={num_layers}, ple_dim={ple_dim if has_ple else 0}, quant={quant}): "
+            f"NVFP4 KV + FP8 QSA indexer + chunk=4096 + 0.38 GB DFlash2 Ring ({ple_desc})"
+        )
+        return ProfilePlan(
+            profile="qwen4-flash-next",
+            context_length=default_ctx,
+            max_total_tokens=max_tot,
+            mem_fraction_static=mem_frac,
+            max_mamba_cache_size=mamba,
+            max_running_requests=max_req,
+            ple_offload=ple_offload,
+            ple_offload_token_embedding=ple_offload_embed,
+            dflash_block_size=8,
+            tp_size=tp,
+            fits=fits,
+            estimated_kv_note=note,
+            warnings=tuple(warnings),
+            ple_offload_backend=ple_backend,
+            kv_cache_dtype="nvfp4",
+            qsa_indexer_dtype="fp8_e4m3",
+            chunked_prefill_size=4096,
+            spec_algo_default="dflash",
+            tool_call_parser="qwen4",
+            reasoning_parser="qwen3",
+            is_hybrid_qwen=True,
+            preserve_multimodal=True,
+        )
+
+    if profile == "gemma4-26b":
+        quant = cfg_meta.get("quantization")
+        is_bf16 = quant is None and bool(cfg_meta)
+        max_pos = int(cfg_meta.get("max_position_embeddings") or 0)
+        base_ctx = max_pos if max_pos > 0 else 262144
+        if eff_vram >= 120.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 2097152, (0.86 if hw.is_uma else 0.90), 32, True
+            note = "Gemma-4-26B-A4B MoE + native vision (~2M KV pool on 128 GB UMA / multi-GPU, auto-quant)"
+        elif eff_vram >= 90.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 1572864, 0.90, 32, True
+            note = "Gemma-4-26B-A4B MoE + native vision (~1.5M KV pool on 96 GB PRO 6000, auto-quant)"
+        elif eff_vram >= 78.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 1048576, 0.90, 24, True
+            note = "Gemma-4-26B-A4B MoE + native vision (~1.0M KV pool on 84 GB PRO 6000D, auto-quant)"
+        elif eff_vram >= 62.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 1048576, 0.90, 24, True
+            note = "Gemma-4-26B-A4B MoE + native vision (~1.0M KV pool on 72 GB PRO 5000, auto-quant)"
+        elif eff_vram >= 44.0:
+            ctx, max_tot, mem_frac, max_req = base_ctx, 524288, 0.88, 16
+            fits = not is_bf16
+            if is_bf16:
+                warnings.append(
+                    "Gemma-4-26B BF16 (~52 GB weights) exceeds 48 GB VRAM; use FP8/NVFP4 quantization or --tp 2."
+                )
+            note = "Gemma-4-26B-A4B MoE + native vision (~512K KV pool on 48 GB PRO 5000, FP8/NVFP4)"
+        elif eff_vram >= 28.0:
+            ctx, max_tot, mem_frac, max_req = min(base_ctx, 131072), 262144, 0.86, 8
+            fits = not is_bf16
+            if is_bf16:
+                warnings.append(
+                    "Gemma-4-26B BF16 (~52 GB weights) does not fit on 32 GB RTX 5090; use NVFP4/FP8 quantization or --tp 2."
+                )
+            note = "Gemma-4-26B-A4B MoE + native vision (~256K KV pool on 32 GB RTX 5090, NVFP4/FP8 recommended)"
+        else:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 65536), 131072, 0.85, 4, False
+            warnings.append(f"Effective VRAM {eff_vram:.1f} GiB is below the 32 GB minimum for Gemma-4-26B-A4B.")
+            note = "Insufficient VRAM (needs >= 32 GB NVFP4 or --tp 2)"
+        return ProfilePlan(
+            profile="gemma4-26b",
+            context_length=ctx,
+            max_total_tokens=max_tot,
+            mem_fraction_static=mem_frac,
+            max_mamba_cache_size=0,
+            max_running_requests=max_req,
+            ple_offload=False,
+            ple_offload_token_embedding=False,
+            dflash_block_size=0,
+            tp_size=tp,
+            fits=fits,
+            estimated_kv_note=note,
+            warnings=tuple(warnings),
+            kv_cache_dtype="auto",
+            qsa_indexer_dtype=None,
+            chunked_prefill_size=2048,
+            spec_algo_default="none",
+            tool_call_parser="gemma4",
+            reasoning_parser="gemma4",
+            is_hybrid_qwen=False,
+            preserve_multimodal=True,
+        )
+
+    if profile == "glm5-flash":
+        quant = cfg_meta.get("quantization")
+        is_bf16 = quant is None and bool(cfg_meta)
+        max_pos = int(cfg_meta.get("max_position_embeddings") or 0)
+        base_ctx = max_pos if max_pos > 0 else 202752
+        if eff_vram >= 90.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 2097152, (0.86 if hw.is_uma else 0.90), 32, True
+            note = "GLM-4.7/5-Flash MLA/MoE (~2M MLA-compressed KV pool, auto-quant, parsers: glm47/glm45/qwen)"
+        elif eff_vram >= 78.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 1572864, 0.90, 24, True
+            note = "GLM-4.7/5-Flash MLA/MoE (~1.5M MLA-compressed KV pool on 84 GB, auto-quant, parsers: glm47/glm45/qwen)"
+        elif eff_vram >= 62.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 1048576, 0.90, 24, True
+            note = "GLM-4.7/5-Flash MLA/MoE (~1.0M MLA-compressed KV pool on 72 GB, auto-quant)"
+        elif eff_vram >= 44.0:
+            ctx, max_tot, mem_frac, max_req = min(base_ctx, 131072), 524288, 0.88, 16
+            fits = not is_bf16
+            if is_bf16:
+                warnings.append(
+                    "GLM-4.7/5-Flash BF16 weights exceed 48 GB VRAM; use NVFP4/FP8 quantization or --tp 2."
+                )
+            note = "GLM-4.7/5-Flash MLA/MoE (~512K MLA-compressed KV pool on 48 GB, NVFP4/FP8)"
+        elif eff_vram >= 28.0:
+            ctx, max_tot, mem_frac, max_req = min(base_ctx, 131072), 262144, 0.86, 8
+            fits = not is_bf16
+            if is_bf16:
+                warnings.append(
+                    "GLM-4.7/5-Flash BF16 weights do not fit on 32 GB RTX 5090; use NVFP4/FP8 quantization or --tp 2."
+                )
+            note = "GLM-4.7/5-Flash MLA/MoE (~256K MLA-compressed KV pool on 32 GB RTX 5090, NVFP4)"
+        else:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 65536), 131072, 0.85, 4, False
+            warnings.append(f"Effective VRAM {eff_vram:.1f} GiB is below the 32 GB minimum for GLM-4.7/5-Flash.")
+            note = "Insufficient VRAM (needs >= 32 GB NVFP4 or --tp 2)"
+        return ProfilePlan(
+            profile="glm5-flash",
+            context_length=ctx,
+            max_total_tokens=max_tot,
+            mem_fraction_static=mem_frac,
+            max_mamba_cache_size=0,
+            max_running_requests=max_req,
+            ple_offload=False,
+            ple_offload_token_embedding=False,
+            dflash_block_size=0,
+            tp_size=tp,
+            fits=fits,
+            estimated_kv_note=note,
+            warnings=tuple(warnings),
+            kv_cache_dtype="auto",
+            qsa_indexer_dtype=None,
+            chunked_prefill_size=2048,
+            spec_algo_default="none",
+            tool_call_parser="glm47",
+            reasoning_parser="glm45",
+            is_hybrid_qwen=False,
+            preserve_multimodal=bool(cfg_meta.get("has_vision")),
+        )
+
+    if profile == "deepseek-flash":
+        archs_lower = {a.lower() for a in (cfg_meta.get("architectures") or ())}
+        mts_lower = {m.lower() for m in (cfg_meta.get("model_types") or ())}
+        is_v4 = any("v4" in a for a in archs_lower) or any("v4" in m for m in mts_lower)
+        num_layers = int(cfg_meta.get("num_hidden_layers") or 0)
+        num_exp = int(cfg_meta.get("num_experts") or 0)
+        quant = cfg_meta.get("quantization")
+        max_pos = int(cfg_meta.get("max_position_embeddings") or 0)
+        base_ctx = max_pos if max_pos > 0 else 163840
+        is_full_flagship = num_layers >= 60 and num_exp >= 256
+
+        if eff_vram >= 140.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 2097152, 0.90, 32, True
+            note = "DeepSeek-V3/V4-Flash MLA/MoE (~2M MLA KV pool on multi-GPU / high-VRAM, auto-quant)"
+        elif eff_vram >= 90.0:
+            ctx, max_tot, mem_frac, max_req, fits = base_ctx, 1572864, (0.86 if hw.is_uma else 0.90), 24, True
+            note = "DeepSeek-V3/V4-Flash MLA/MoE (~1.5M MLA KV pool on 96 GB / 128 GB UMA, auto-quant)"
+        elif eff_vram >= 78.0:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 131072), 1048576, 0.90, 16, True
+            note = "DeepSeek-V3/V4-Flash MLA/MoE (~1.0M MLA KV pool on 84 GB PRO 6000D, auto-quant)"
+        elif eff_vram >= 62.0:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 131072), 786432, 0.89, 16, True
+            note = "DeepSeek-V3/V4-Flash MLA/MoE (~768K MLA KV pool on 72 GB PRO 5000, auto-quant)"
+        elif eff_vram >= 44.0:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 131072), 524288, 0.88, 12, True
+            note = "DeepSeek-V3/V4-Flash MLA/MoE (~512K MLA KV pool on 48 GB PRO 5000, NVFP4/FP8)"
+        elif eff_vram >= 28.0:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 65536), 196608, 0.86, 8, True
+            note = "DeepSeek-V3/V4-Flash MLA/MoE (~192K MLA KV pool on 32 GB RTX 5090, NVFP4)"
+        else:
+            ctx, max_tot, mem_frac, max_req, fits = min(base_ctx, 65536), 131072, 0.85, 4, False
+            warnings.append(f"Effective VRAM {eff_vram:.1f} GiB is below the 32 GB minimum for DeepSeek-Flash.")
+            note = "Insufficient VRAM (needs >= 32 GB NVFP4 or --tp 2)"
+
+        if is_full_flagship:
+            min_full_vram = 340.0 if (quant and "fp4" in str(quant).lower()) else 640.0
+            if eff_vram < min_full_vram:
+                fits = False
+                warnings.append(
+                    f"Full-scale DeepSeek-V3/V4 checkpoint (L={num_layers}, E={num_exp}) needs >= {min_full_vram:.0f} GiB "
+                    f"total VRAM across --tp (have {eff_vram:.1f} GiB)."
+                )
+
+        return ProfilePlan(
+            profile="deepseek-flash",
+            context_length=ctx,
+            max_total_tokens=max_tot,
+            mem_fraction_static=mem_frac,
+            max_mamba_cache_size=0,
+            max_running_requests=max_req,
+            ple_offload=False,
+            ple_offload_token_embedding=False,
+            dflash_block_size=0,
+            tp_size=tp,
+            fits=fits,
+            estimated_kv_note=note,
+            warnings=tuple(warnings),
+            kv_cache_dtype="auto",
+            qsa_indexer_dtype=None,
+            chunked_prefill_size=2048,
+            spec_algo_default="none",
+            tool_call_parser="deepseekv4" if is_v4 else "deepseekv32",
+            reasoning_parser="deepseek-v4" if is_v4 else "deepseek-v3",
+            is_hybrid_qwen=False,
+            preserve_multimodal=bool(cfg_meta.get("has_vision")),
         )
 
     if profile == "qwen4-generic":
+        ple_offload = eff_vram < 64.0
+        ple_backend = _select_ple_offload_backend(hw)[0] if ple_offload else None
         return ProfilePlan(
             profile="qwen4-generic",
             context_length=0,  # inherit from model config.json
@@ -404,18 +1056,38 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             mem_fraction_static=0.86 if hw.is_uma else 0.92,
             max_mamba_cache_size=32 if eff_vram < 80.0 else 64,
             max_running_requests=8 if eff_vram < 48.0 else 16,
-            ple_offload=eff_vram < 64.0,
+            ple_offload=ple_offload,
             ple_offload_token_embedding=eff_vram < 40.0 and not hw.is_uma,
             dflash_block_size=8,
             tp_size=tp,
             fits=True,
             estimated_kv_note="Auto-sized NVFP4/BF16 Qwen4 (non-hardcoded dimensions; CUTLASS/B12x MoE fallback)",
             warnings=tuple(warnings),
+            ple_offload_backend=ple_backend,
+            kv_cache_dtype="nvfp4",
+            qsa_indexer_dtype="fp8_e4m3",
+            chunked_prefill_size=2048,
+            spec_algo_default="nextn",
+            tool_call_parser="qwen4",
+            reasoning_parser="qwen3",
+            is_hybrid_qwen=True,
+            preserve_multimodal=True,
         )
 
     if profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m"):
         is_12m = profile == "qwen4-35b-12m"
         is_8m = profile == "qwen4-35b-8m"
+        q4_meta = {
+            "kv_cache_dtype": "nvfp4",
+            "qsa_indexer_dtype": "fp8_e4m3",
+            "chunked_prefill_size": 2048,
+            "spec_algo_default": "nextn",
+            "tool_call_parser": "qwen4",
+            "reasoning_parser": "qwen3",
+            "is_hybrid_qwen": True,
+            "preserve_multimodal": True,
+        }
+        ple_bk = _select_ple_offload_backend(hw)[0]
         if eff_vram >= 90.0:
             # RTX PRO 6000 96G (1x), GB10 128G UMA, or multi-GPU >= 96G total.
             return ProfilePlan(
@@ -436,6 +1108,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                     else "4M–8M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)"
                 ),
                 warnings=tuple(warnings),
+                **q4_meta,
             )
         if eff_vram >= 78.0:
             # RTX PRO 6000D 84 GB (1x) or H100 80 GB.
@@ -453,6 +1126,8 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 fits=True,
                 estimated_kv_note="~4M–8M NVFP4 KV (+ 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
+                ple_offload_backend=ple_bk if is_12m else None,
+                **q4_meta,
             )
         if eff_vram >= 62.0:
             # RTX PRO 5000 72 GB (1x) or 2x RTX 5090 (64 GB).
@@ -470,6 +1145,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 fits=True,
                 estimated_kv_note="~2.5M–3.5M NVFP4 KV (GPU-resident FP8 PLE + 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
+                **q4_meta,
             )
         if eff_vram >= 44.0:
             # RTX PRO 5000 48 GB (1x): offload FP8 PLE to host RAM (~22 GB GPU weights).
@@ -487,6 +1163,8 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 fits=True,
                 estimated_kv_note="~2.0M–3.0M NVFP4 KV (host-offloaded PLE + 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
+                ple_offload_backend=ple_bk,
+                **q4_meta,
             )
         if eff_vram >= 28.0:
             # RTX 5090 / 5090D 32 GB (1x): offload both PLE + BF16 embed_tokens.
@@ -504,6 +1182,8 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 fits=True,
                 estimated_kv_note="~500K–1.0M NVFP4 KV (host PLE + embed offload + 0.18 GB DFlash2 Ring, mamba=32)",
                 warnings=tuple(warnings),
+                ple_offload_backend=ple_bk,
+                **q4_meta,
             )
         warnings.append(
             f"Effective VRAM {eff_vram:.1f} GiB is below the 32 GB minimum for Qwen4-35B-A3B-NVFP4."
@@ -522,9 +1202,22 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             fits=False,
             estimated_kv_note="Insufficient VRAM (needs >= 32 GB or --tp 2)",
             warnings=tuple(warnings),
+            ple_offload_backend=ple_bk,
+            **q4_meta,
         )
 
     # qwen38-512k (85B-A10B: ~69.51 GB target + ~1.35 GB MTP w/ PLE & embed offload)
+    q38_meta = {
+        "ple_offload_backend": _select_ple_offload_backend(hw)[0],
+        "kv_cache_dtype": "nvfp4",
+        "qsa_indexer_dtype": "fp8_e4m3",
+        "chunked_prefill_size": 2048,
+        "spec_algo_default": "nextn",
+        "tool_call_parser": "qwen3_coder",
+        "reasoning_parser": "qwen3",
+        "is_hybrid_qwen": True,
+        "preserve_multimodal": True,
+    }
     if eff_vram >= 140.0:
         # 2x PRO 6000D (168G), 2x PRO 5000 72G (144G), 2x PRO 6000 (192G), B200 (180G).
         return ProfilePlan(
@@ -541,6 +1234,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             fits=True,
             estimated_kv_note="4M+ NVFP4 KV (multi-GPU / high-VRAM headroom)",
             warnings=tuple(warnings),
+            **q38_meta,
         )
     if eff_vram >= 90.0:
         # 1x RTX PRO 6000 96G (verified 1,714,240 KV), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
@@ -562,6 +1256,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
                 else "1.5M+ NVFP4 KV (128 GB UMA)"
             ),
             warnings=tuple(warnings),
+            **q38_meta,
         )
     if eff_vram >= 78.0:
         # 1x RTX PRO 6000D 84 GB (or H100 80 GB): trim Mamba slots 64->32 (+1.81 GiB!)
@@ -581,6 +1276,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
             fits=True,
             estimated_kv_note="~750K–1.0M NVFP4 KV on 1x 84 GB PRO 6000D (mamba=32, max_req=12)",
             warnings=tuple(warnings),
+            **q38_meta,
         )
 
     needed_tp = 2 if hw.per_gpu_vram_gib >= 44.0 else 4
@@ -602,6 +1298,7 @@ def recommend_profile_plan(profile: str, hw: HardwareSnapshot) -> ProfilePlan:
         fits=False,
         estimated_kv_note=f"Needs >= 84 GB single-GPU or --tp {needed_tp}",
         warnings=tuple(warnings),
+        **q38_meta,
     )
 
 
@@ -717,7 +1414,15 @@ def format_doctor_share_markdown(gpu_tier: str = "auto", tp_size: Optional[int] 
         uma_txt = ", UMA" if g.is_uma else ""
         lines.append(f"- `GPU {g.index}`: {g.name} (`{g.vram_gib:.1f} GiB`, `{g.cc_str}`{sm_txt}{uma_txt})")
     lines.extend(["", "#### Profile Fit Summary"])
-    for prof in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m"):
+    for prof in (
+        "qwen38-512k",
+        "qwen4-35b-1m",
+        "qwen4-35b-8m",
+        "qwen4-flash-next",
+        "gemma4-26b",
+        "glm5-flash",
+        "deepseek-flash",
+    ):
         plan = recommend_profile_plan(prof, hw)
         badge = "FIT" if plan.fits else "NO"
         lines.append(
@@ -775,11 +1480,19 @@ def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None, share: boo
         )
 
     print("\nRecommended Profiles on This Hardware:")
-    for prof in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m"):
+    for prof in (
+        "qwen38-512k",
+        "qwen4-35b-1m",
+        "qwen4-35b-8m",
+        "qwen4-flash-next",
+        "gemma4-26b",
+        "glm5-flash",
+        "deepseek-flash",
+    ):
         plan = recommend_profile_plan(prof, hw)
         badge = "FIT " if plan.fits else "NO  "
         print(
-            f"  [{badge}] {prof:13s} | ctx={plan.context_length:<7d} | kv_cap={plan.max_total_tokens:<7d} "
+            f"  [{badge}] {prof:16s} | ctx={plan.context_length:<7d} | kv_cap={plan.max_total_tokens:<7d} "
             f"| mem={plan.mem_fraction_static:<5.3f} | mamba={plan.max_mamba_cache_size:<2d} | req={plan.max_running_requests:<2d} "
             f"| ple_offload={str(plan.ple_offload):<5s} | embed_offload={str(plan.ple_offload_token_embedding):<5s}"
         )

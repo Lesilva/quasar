@@ -1561,6 +1561,121 @@ def test_v021_ple_reuse_and_nvfp4_draft_head():
             sys.path.remove(REPO)
 
 
+def test_v021_wave2_day0_matrix_and_regress():
+    """Verify v0.21.0 Wave 2: Day-0 SM12x model matrix, tune-gemm multi-arch, --session-pin-ttl & quasar regress."""
+    import json as _json
+    import tempfile
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Auto-detect model families from config.json + serve --dry-run
+        samples = [
+            (
+                "qwen4_flash_next",
+                {"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type": "qwen4_exp",
+                 "text_config": {"hidden_size": 3072, "num_hidden_layers": 56, "ple_embed_dim": 160}},
+                "qwen4-flash-next",
+            ),
+            (
+                "gemma4_26b",
+                {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
+                 "text_config": {"hidden_size": 2816, "num_attention_heads": 16, "head_dim": 256, "attention_k_eq_v": True}},
+                "gemma4-26b",
+            ),
+            (
+                "glm5_flash",
+                {"architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
+                 "text_config": {"hidden_size": 4096, "num_attention_heads": 32, "kv_lora_rank": 512, "q_lora_rank": 1536, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128, "intermediate_size": 10240}},
+                "glm5-flash",
+            ),
+            (
+                "deepseek_v4",
+                {"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4",
+                 "hidden_size": 5120, "num_attention_heads": 64, "kv_lora_rank": 512, "q_lora_rank": 1536, "o_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128, "intermediate_size": 12288},
+                "deepseek-flash",
+            ),
+        ]
+        sys.path.insert(0, REPO)
+        try:
+            from quasar.runtime.hardware import detect_model_family
+            from quasar.runtime.tune_gemm import extract_shapes_from_config
+
+            for sub_name, cfg, expected_family in samples:
+                d = os.path.join(td, sub_name)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as fh:
+                    _json.dump(cfg, fh)
+                got = detect_model_family(d)
+                assert got == expected_family, f"{sub_name}: expected {expected_family}, got {got}"
+                shapes = extract_shapes_from_config(d)
+                assert len(shapes) >= 1, f"{sub_name}: no shapes extracted"
+        finally:
+            if REPO in sys.path:
+                sys.path.remove(REPO)
+
+        # 2. CLI dry-run checks for new profiles + --session-pin-ttl + quasar regress --dry-run
+        out_q4fn = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-flash-next",
+                "--model-path", os.path.join(td, "qwen4_flash_next"),
+                "--gpu-tier", "uma128g",
+                "--session-pin-ttl", "450",
+                "--dry-run",
+            ],
+            env=env,
+            text=True,
+        )
+        assert "--ple-offload-embedding" in out_q4fn and "--ple-offload-backend file" in out_q4fn, out_q4fn
+
+        out_g4 = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "gemma4-26b",
+                "--model-path", os.path.join(td, "gemma4_26b"),
+                "--gpu-tier", "96g",
+                "--dry-run",
+            ],
+            env=env,
+            text=True,
+        )
+        assert "--tool-call-parser gemma4" in out_g4, out_g4
+
+        out_reg = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "regress",
+                "--url", "http://127.0.0.1:30000",
+                "--out-dir", os.path.join(td, "reg_out"),
+                "--dry-run",
+            ],
+            env=env,
+            text=True,
+        )
+        assert "kl_gate=" in out_reg and "include_agent=True" in out_reg, out_reg
+
+        # 3. Regression guard: discrete 96 GB workstation reporting 89 GiB usable RAM MUST stay `pinned` (not HMM `file`).
+        sys.path.insert(0, REPO)
+        try:
+            from quasar.runtime.hardware import GpuDevice, HardwareSnapshot, recommend_profile_plan
+
+            hw_89g = HardwareSnapshot(
+                gpus=(GpuDevice(0, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 95.0, 12, 0, 188),),
+                tp_size=1,
+                tier="96g",
+                host_ram_gib=89.0,
+                simulated=True,
+            )
+            p_q38_89g = recommend_profile_plan("qwen38-512k", hw_89g)
+            assert p_q38_89g.ple_offload_backend == "pinned", p_q38_89g
+            p_q4fn_89g = recommend_profile_plan("qwen4-flash-next", hw_89g, model_path=os.path.join(td, "qwen4_flash_next"))
+            assert p_q4fn_89g.ple_offload_backend == "pinned", p_q4fn_89g
+        finally:
+            if REPO in sys.path:
+                sys.path.remove(REPO)
+
+    print("[PASS] Verified v0.21.0 Wave 2: Day-0 SM12x model matrix, multi-arch tune-gemm, --session-pin-ttl & quasar regress")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1571,5 +1686,6 @@ if __name__ == "__main__":
     test_clock2_frspec_and_prompt_end_ckpt()
     test_v021_unique_prompt_and_agent_scorecard()
     test_v021_ple_reuse_and_nvfp4_draft_head()
+    test_v021_wave2_day0_matrix_and_regress()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

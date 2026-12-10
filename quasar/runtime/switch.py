@@ -1,8 +1,9 @@
 """1-command Docker live model switcher (`quasar switch <preset>`).
 
 Cleanly swaps the active Quasar Docker container between Qwen3.8, Qwen4-35B (NEXTN /
-Adaptive DFlash2 / DMTP / 8M KV), or custom checkpoints, waits for /health, and prints
-the ready-to-use `quasar connect` command.
+Adaptive DFlash2 / DMTP / 8M-12M KV), Day-0 Qwen4 Flash-Next, Gemma-4-26B, GLM-5-Flash,
+DeepSeek-Flash, or custom checkpoints, waits for /health, and prints the ready-to-use
+`quasar connect` command.
 """
 from __future__ import annotations
 
@@ -79,6 +80,44 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "profile": "qwen4-35b-8m",
         "served_name": "qwen4-35b-a3b",
         "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+    },
+    "qwen4-flash-next": {
+        "profile": "qwen4-flash-next",
+        "served_name": "qwen4-flash-next",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+        "chunked_prefill_size": 4096,
+    },
+    "qwen4-flash-next-dflash": {
+        "profile": "qwen4-flash-next",
+        "served_name": "qwen4-flash-next",
+        "spec_algo": "dflash",
+        "dflash_block_size": 8,
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": None,
+        "chunked_prefill_size": 4096,
+    },
+    "gemma4-26b": {
+        "profile": "gemma4-26b",
+        "served_name": "gemma4-26b-a4b",
+        "spec_algo": "none",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+    },
+    "glm5-flash": {
+        "profile": "glm5-flash",
+        "served_name": "glm5-flash",
+        "spec_algo": "none",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+    },
+    "deepseek-flash": {
+        "profile": "deepseek-flash",
+        "served_name": "deepseek-flash",
+        "spec_algo": "none",
         "adaptive_verify_widths": None,
         "mem_fraction_static": None,
     },

@@ -1,4 +1,4 @@
-"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | eval-kl | card | build-kernels`)."""
+"""Quasar CLI (`quasar info | doctor | run | serve | switch | connect | top | bench | eval-kl | regress | card | build-kernels`)."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,7 @@ from quasar.runtime.connect import CLIENT_CHOICES
 from quasar.runtime.hardware import (
     GPU_TIER_CHOICES,
     detect_hardware,
+    detect_model_family,
     recommend_profile_plan,
     run_doctor,
 )
@@ -31,6 +32,7 @@ _PROFILE_ALIASES = {
     "qwen4-generic": "qwen4-generic",
     "qwen38": "qwen38-512k",
     "qwen38-512k": "qwen38-512k",
+    "qwen4-flash-next": "qwen4-flash-next",
     "qwen4": "qwen4-35b-1m",
     "qwen4-35b": "qwen4-35b-1m",
     "qwen4-35b-1m": "qwen4-35b-1m",
@@ -38,6 +40,12 @@ _PROFILE_ALIASES = {
     "qwen4-35b-8m": "qwen4-35b-8m",
     "qwen4-12m": "qwen4-35b-12m",
     "qwen4-35b-12m": "qwen4-35b-12m",
+    "gemma4": "gemma4-26b",
+    "gemma4-26b": "gemma4-26b",
+    "glm5": "glm5-flash",
+    "glm5-flash": "glm5-flash",
+    "deepseek": "deepseek-flash",
+    "deepseek-flash": "deepseek-flash",
 }
 
 _RUN_CATALOG: dict[str, dict[str, object]] = {
@@ -126,35 +134,12 @@ def _is_sliding_window_dflash_draft(draft_model_path: str | None) -> bool:
 def detect_profile(model_path: str) -> str:
     """Auto-detect Quasar model profile from <model_path>/config.json.
 
-    Recognizes Qwen3.8 Flash-Next (`qwen38-512k`), Qwen4-35B-A3B (`qwen4-35b-1m`),
-    arbitrary/future Qwen4 variants (`qwen4-generic`), and standard HF models such as
-    Llama / DeepSeek / Gemma / Qwen3 / Mistral (`generic`).
+    Recognizes Qwen3.8 Flash-Next (`qwen38-512k`), future Qwen4 Flash-Next
+    (`qwen4-flash-next`), Qwen4-35B-A3B (`qwen4-35b-1m`), Gemma-4 (`gemma4-26b`),
+    GLM-4.7/5 (`glm5-flash`), DeepSeek-V3/V4 (`deepseek-flash`), arbitrary Qwen4
+    variants (`qwen4-generic`), and standard HF models (`generic`).
     """
-    cfg_path = os.path.join(model_path, "config.json")
-    try:
-        with open(cfg_path, encoding="utf-8") as fh:
-            cfg = json.load(fh)
-    except (OSError, ValueError):
-        return "generic"
-    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-    model_types = {
-        str(cfg.get("model_type") or "").lower(),
-        str(text_cfg.get("model_type") or "").lower(),
-    }
-    archs = {str(a).lower() for a in (cfg.get("architectures") or ())}
-    hs = text_cfg.get("hidden_size")
-    num_exp = text_cfg.get("num_experts")
-    moe_i = text_cfg.get("moe_intermediate_size")
-    if model_types & {"qwen4_exp", "qwen4_exp_text"} or archs & {"qwen4expforconditionalgeneration"}:
-        return "qwen38-512k"
-    if (
-        model_types & {"qwen4_moe", "qwen4_moe_text", "qwen4"}
-        or archs & {"qwen4moeforconditionalgeneration", "qwen4forconditionalgeneration"}
-    ):
-        if hs == 2048 and (num_exp in (None, 256)) and (moe_i in (None, 512)):
-            return "qwen4-35b-1m"
-        return "qwen4-generic"
-    return "generic"
+    return detect_model_family(model_path)
 
 
 def detect_quantization(model_path: str, profile: str) -> str | None:
@@ -286,6 +271,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_ONLINE_FP8": "1" if is_sm120 else "0",
         "QUASAR_DRAFT_LM_HEAD_DTYPE": "auto",
         "QUASAR_PLE_FILE_REUSE": "1",
+        "QUASAR_SESSION_PIN_TTL_S": "300",
         "QUASAR_WIDE_LMHEAD": "1" if is_sm120 else "0",
         "QUASAR_WIDE_FP8LIN": "1" if is_sm120 else "0",
         "QUASAR_HC_WIDE": "1" if is_sm120 else "0",
@@ -357,7 +343,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     profile = detect_profile(args.model_path) if requested == "auto" else requested
     tp_size = max(1, int(args.tp))
     hw = detect_hardware(gpu_tier=args.gpu_tier, tp_size=tp_size)
-    plan = recommend_profile_plan(profile, hw)
+    plan = recommend_profile_plan(profile, hw, model_path=args.model_path)
     for w in plan.warnings:
         print(f"[quasar] WARN: {w}", file=sys.stderr)
 
@@ -384,7 +370,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     hicache_size = args.hicache_size
     if hicache_nvme and not (hicache_size and hicache_size > 0):
         hicache_size = 20
-    is_generic = profile == "generic"
+    is_generic = not getattr(plan, "is_hybrid_qwen", profile != "generic")
     quant_arg = getattr(args, "quantization", "auto") or "auto"
     resolved_quant = (
         None
@@ -393,11 +379,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
     kv_cache_dtype = args.kv_cache_dtype
     if kv_cache_dtype is None:
-        kv_cache_dtype = "auto" if is_generic else "nvfp4"
-    trust_remote_code = args.trust_remote_code or (profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m", "qwen4-generic"))
+        kv_cache_dtype = getattr(plan, "kv_cache_dtype", "auto" if is_generic else "nvfp4")
+    trust_remote_code = args.trust_remote_code or (
+        profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m", "qwen4-generic", "qwen4-flash-next")
+    )
     spec_algo = args.spec_algo
     if spec_algo is None:
-        spec_algo = "none" if is_generic else "nextn"
+        spec_algo = getattr(plan, "spec_algo_default", "none" if is_generic else "nextn")
+        if spec_algo == "dflash" and not getattr(args, "draft_model_path", None):
+            spec_algo = "nextn"
     dflash_block_size = args.dflash_block_size if args.dflash_block_size is not None else plan.dflash_block_size
     extra = list(args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra)
     if args.served_model_name and "--served-model-name" not in extra:
@@ -591,10 +581,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "flashinfer",
                 *(["--ple-offload-embedding"] if ple_offload else []),
                 *(
-                    ["--ple-offload-backend", args.ple_offload_backend]
+                    [
+                        "--ple-offload-backend",
+                        getattr(args, "ple_offload_backend", None) or plan.ple_offload_backend,
+                    ]
                     if (
                         ple_offload
-                        and getattr(args, "ple_offload_backend", None)
+                        and (
+                            getattr(args, "ple_offload_backend", None)
+                            or getattr(plan, "ple_offload_backend", None) == "file"
+                        )
                         and "--ple-offload-backend" not in extra
                     )
                     else []
@@ -626,18 +622,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         ),
         *(
             [
-                *(["--reasoning-parser", "qwen3"] if "--reasoning-parser" not in extra else []),
                 *(
-                    [
-                        "--tool-call-parser",
-                        "qwen4" if profile.startswith("qwen4") else "qwen3_coder",
-                    ]
-                    if "--tool-call-parser" not in extra
+                    ["--reasoning-parser", plan.reasoning_parser]
+                    if getattr(plan, "reasoning_parser", None) and "--reasoning-parser" not in extra
+                    else []
+                ),
+                *(
+                    ["--tool-call-parser", plan.tool_call_parser]
+                    if getattr(plan, "tool_call_parser", None) and "--tool-call-parser" not in extra
                     else []
                 ),
             ]
-            if not is_generic
-            else []
         ),
         *(["--enable-metrics"] if "--enable-metrics" not in extra and "--disable-metrics" not in extra else []),
         *extra,
@@ -646,6 +641,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
     if getattr(args, "draft_lm_head_dtype", None):
         runtime_env["QUASAR_DRAFT_LM_HEAD_DTYPE"] = str(args.draft_lm_head_dtype)
+    if getattr(args, "session_pin_ttl", None) is not None:
+        runtime_env["QUASAR_SESSION_PIN_TTL_S"] = str(args.session_pin_ttl)
     if getattr(args, "b12x_moe_min_tokens", None) is not None:
         runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
     if use_dflash_ring:
@@ -1046,6 +1043,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Draft candidate lm_head precision (auto: NVFP4 Marlin on SM121/GB10, SM120 rowwise-FP8 on PRO 6000/5090; pass 'nvfp4' to opt in on SM120).",
     )
+    p_serve.add_argument(
+        "--session-pin-ttl",
+        type=float,
+        default=None,
+        help="TTL in seconds for agent session-affinity Radix/Mamba soft pinning via x-claude-code-session-id / x-session-id (default: 300; 0 to disable).",
+    )
     p_serve.add_argument("--trust-remote-code", action="store_true", default=False)
     p_serve.add_argument(
         "--spec-algo",
@@ -1256,6 +1259,10 @@ def main(argv: list[str] | None = None) -> int:
     p_tune.add_argument("--out", default=None, help="Optional JSON output path")
     p_tune.add_argument("--dry-run", action="store_true", help="Extract and print shapes without running CUDA kernels")
     p_tune.set_defaults(func=cmd_tune_gemm)
+
+    from quasar.runtime.regression import register_regression_subparser
+
+    register_regression_subparser(sub)
 
     args = parser.parse_args(argv)
     return args.func(args)
