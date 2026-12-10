@@ -52,6 +52,7 @@ class DynamicFRSpecRing:
         full_weight: torch.Tensor,
         vocab_size: int,
         dyn_slots: int | None = None,
+        split_base_weight: bool = False,
     ) -> None:
         base_list = [int(x) for x in base_ids.detach().to("cpu").tolist()]
         self.vocab_size = int(vocab_size)
@@ -84,12 +85,27 @@ class DynamicFRSpecRing:
         dev = full_weight.device
         all_ids = torch.tensor(base_list + self.dyn_ring, dtype=torch.long, device=dev)
         self.hot_token_ids = all_ids
-        if hasattr(full_weight, "_sm120_rowwise_scale"):
-            from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
+        self.split_base_weight = bool(split_base_weight)
+        self.hot_head_weight: torch.Tensor | None = None
+        self.dyn_head_weight: torch.Tensor | None = None
+        if self.split_base_weight:
+            # Base rows are owned by an external quantized head (e.g. NVFP4 Marlin),
+            # so allocate only the tiny [dyn_slots, K] dynamic tail buffer.
+            if self.dyn_slots > 0:
+                dyn_ids = all_ids[self.base_len :]
+                if hasattr(full_weight, "_sm120_rowwise_scale"):
+                    from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
 
-            self.hot_head_weight = select_rowwise_weight_rows(full_weight, all_ids)
+                    self.dyn_head_weight = select_rowwise_weight_rows(full_weight, dyn_ids)
+                else:
+                    self.dyn_head_weight = full_weight[dyn_ids].contiguous()
         else:
-            self.hot_head_weight = full_weight[all_ids].contiguous()
+            if hasattr(full_weight, "_sm120_rowwise_scale"):
+                from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
+
+                self.hot_head_weight = select_rowwise_weight_rows(full_weight, all_ids)
+            else:
+                self.hot_head_weight = full_weight[all_ids].contiguous()
 
         # Preallocated CPU staging buffers (pinned when targeting CUDA) avoid
         # per-update pageable allocations on the decode critical path.
@@ -197,16 +213,30 @@ class DynamicFRSpecRing:
                 slot_t = torch.tensor(slots, dtype=torch.long, device=dev)
                 id_t = torch.tensor(new_ids, dtype=torch.long, device=dev)
             self.hot_token_ids.index_copy_(0, slot_t, id_t)
-            if self.hot_head_weight.element_size() == 1 and self.hot_head_weight.dtype != torch.uint8:
-                self.hot_head_weight.view(torch.uint8).index_copy_(
-                    0, slot_t, full_weight.view(torch.uint8).index_select(0, id_t)
-                )
-            else:
-                self.hot_head_weight.index_copy_(0, slot_t, full_weight.index_select(0, id_t))
-            full_scale = getattr(full_weight, "_sm120_rowwise_scale", None)
-            hot_scale = getattr(self.hot_head_weight, "_sm120_rowwise_scale", None)
-            if full_scale is not None and hot_scale is not None:
-                hot_scale.index_copy_(0, slot_t, full_scale.index_select(0, id_t))
+            target_weight = (
+                self.dyn_head_weight if self.split_base_weight else self.hot_head_weight
+            )
+            if target_weight is not None:
+                weight_slot_t = slot_t - base_len if self.split_base_weight else slot_t
+                if (
+                    target_weight.element_size() == 1
+                    and target_weight.dtype != torch.uint8
+                ):
+                    target_weight.view(torch.uint8).index_copy_(
+                        0,
+                        weight_slot_t,
+                        full_weight.view(torch.uint8).index_select(0, id_t),
+                    )
+                else:
+                    target_weight.index_copy_(
+                        0, weight_slot_t, full_weight.index_select(0, id_t)
+                    )
+                full_scale = getattr(full_weight, "_sm120_rowwise_scale", None)
+                hot_scale = getattr(target_weight, "_sm120_rowwise_scale", None)
+                if full_scale is not None and hot_scale is not None:
+                    hot_scale.index_copy_(
+                        0, weight_slot_t, full_scale.index_select(0, id_t)
+                    )
 
         self.total_updates += k
         return k

@@ -1,0 +1,693 @@
+# Quasar 0044: Qwen4ExpModel AuxHiddenStatePacker + True Early Drafter Aux Commit
+# - Preallocates target aux_hidden_states (outside inference_mode) and aliases
+#   DFlashAuxGraphRunner.hidden directly to target_aux (zero-copy).
+# - Writes Qwen3.8 5-layer HC-mean directly into packed aux buffer (0 clones/cat).
+# - Records external CUDA event right before lm_head to overlap DFlash aux commit
+#   with target lm_head + accept + Mamba commit on ring-buffer decode steps.
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index c2261f6..731583c 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -720,6 +720,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+ 
+     # Decode-graph-owned destination for AuxHiddenStatePacker; None when eager.
+     aux_hidden_states_buffer: Optional[torch.Tensor] = None
++    # External CUDA event recorded inside a decode/verify graph once all aux
++    # hidden states have been packed into aux_hidden_states_buffer (before lm_head).
++    aux_ready_event: Optional[torch.cuda.Event] = None
++    aux_ready_event_recorded: bool = False
+ 
+     # Prefill body-CUDA-graph context limit. Attention backends that allocate
+     # context-shaped metadata use this fixed maximum instead of deriving a
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 5661fa7..45f96b8 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -552,6 +552,9 @@ class ModelRunner:
+         # Read-done mailbox: the scheduler's WAR barrier reads it from the runner
+         # its worker names, and treats None as the coarse whole-forward fence.
+         self.shared_read_done_event: Optional[torch.cuda.Event] = None
++        # External CUDA event recorded inside the latest decode/verify graph once
++        # aux_hidden_states_buffer is populated (before lm_head); None on eager.
++        self.last_aux_ready_event: Optional[torch.cuda.Event] = None
+         # Set by the scheduler when every KV offload copy waits for forward_stream.
+         self.kv_offload_fenced_on_forward_stream = False
+ 
+@@ -2287,6 +2290,7 @@ class ModelRunner:
+         pp_proxy_tensors: Optional[PPProxyTensors],
+     ) -> ModelRunnerOutput:
+         # The model's hooks must see this model's values.
++        self.last_aux_ready_event = None
+         prepare = getattr(self.model, "prepare_for_forward", None)
+         if prepare is not None:
+             prepare(forward_batch)
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index dbe2300..9fe13a0 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -335,6 +335,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+ 
+         # In-graph metadata prep: shared buffers -> in-graph private data
+         self.in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
++        # External event recorded inside decode/verify graphs once aux hidden
++        # states are packed (before lm_head) so DFlash aux commit can overlap.
++        self.in_graph_aux_ready_event: Optional[torch.cuda.Event] = None
++        self._aux_ready_captured_keys: set = set()
+         # SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: the (input_ids, positions)
+         # tensors the plan-time load already copied into this runner's buffers.
+         self._prefilled_inputs: Optional[tuple] = None
+@@ -1210,6 +1214,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             if buffers.aux_hidden_states is not None
+             else None
+         )
++        aux_ready_event = None
++        if (
++            aux_hidden_states_buffer is not None
++            and self.backend.supports_shared_read_events
++        ):
++            if self.in_graph_aux_ready_event is None:
++                self.in_graph_aux_ready_event = make_external_event(
++                    self.device_module
++                )
++            aux_ready_event = self.in_graph_aux_ready_event
+         rids_int = buffers.rids_int[:bs] if buffers.rids_int is not None else None
+         bootstrap_room_ids_int = (
+             buffers.bootstrap_room_ids_int[:bs]
+@@ -1293,6 +1307,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             seq_lens_cpu=seq_lens_cpu,
+             next_token_logits_buffer=next_token_logits_buffer,
+             aux_hidden_states_buffer=aux_hidden_states_buffer,
++            aux_ready_event=aux_ready_event,
+             orig_seq_lens=seq_lens,
+             out_cache_loc=out_cache_loc,
+             seq_lens_sum=seq_lens.sum().item(),
+@@ -1530,6 +1545,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+ 
+             def run_once():
++                forward_batch.aux_ready_event_recorded = False
+                 if self.uocr_graph_io is not None:
+                     self.uocr_graph_io.record_prologue(forward_batch)
+                 # Debug replay retains this callback beyond the capture scope.
+@@ -1642,6 +1658,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                     run_once,
+                     post_warmup_hook,
+                 )
++                if forward_batch.aux_ready_event_recorded:
++                    self._aux_ready_captured_keys.add(shape_key)
++                else:
++                    self._aux_ready_captured_keys.discard(shape_key)
+ 
+     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
+         # An idle DP rank replays a fabricated batch whose count may not reach
+@@ -2235,6 +2255,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                 self._publish_read_done(in_graph=False)
+ 
+             output = self.backend.replay(self._replay_graph_key, forward_batch)
++            self.model_runner.last_aux_ready_event = (
++                self.in_graph_aux_ready_event
++                if self._replay_graph_key in self._aux_ready_captured_keys
++                else None
++            )
+ 
+             if shared_read_ends is SharedReadEnds.IN_REPLAY:
+                 self._publish_read_done(in_graph=True)
+diff --git a/python/sglang/srt/model_executor/runner_utils/buffers.py b/python/sglang/srt/model_executor/runner_utils/buffers.py
+index 1e8f5a6..a50e2ab 100644
+--- a/python/sglang/srt/model_executor/runner_utils/buffers.py
++++ b/python/sglang/srt/model_executor/runner_utils/buffers.py
+@@ -181,11 +181,13 @@ class DecodeInputBuffers(ForwardInputBuffers):
+             mamba_track_mask = (
+                 torch.zeros((max_bs,), dtype=torch.bool) if enable_mamba_track else None
+             )
+-            aux_hidden_states = (
+-                torch.zeros((max_num_token, aux_hidden_states_width), dtype=dtype)
+-                if aux_hidden_states_width
+-                else None
+-            )
++            if aux_hidden_states_width:
++                with torch.inference_mode(False):
++                    aux_hidden_states = torch.zeros(
++                        (max_num_token, aux_hidden_states_width), dtype=dtype
++                    )
++            else:
++                aux_hidden_states = None
+ 
+             pp_proxy_tensors = (
+                 allocate_pp_proxy_tensors(
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index b9bd102..8e56d52 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -31,7 +31,10 @@ from sglang.srt.layers import layernorm_sp
+ from sglang.srt.layers.attention.linear.utils import (
+     pp_spec_stable_rows_enabled,
+ )
+-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
++from sglang.srt.layers.aux_hidden_states import (
++    AuxHiddenStateAccumulator,
++    AuxHiddenStatePacker,
++)
+ from sglang.srt.layers.cp.utils import (
+     cp_gather_after_forward,
+     cp_shard_hidden_states,
+@@ -2072,7 +2075,7 @@ class Qwen4ExpLayerExtensionMixin:
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+-        captured: Optional[AuxHiddenStateList] = None,
++        captured: Optional[AuxHiddenStateAccumulator] = None,
+     ) -> torch.Tensor:
+         # The read runs inside prepare and reaches the PLE batch through the
+         # layer for the duration of that call.
+@@ -2484,6 +2487,19 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         )
+         self.layers_to_capture = layers_to_capture
+ 
++    def _num_aux_captures(self) -> int:
++        completed = getattr(self, "_dflash_completed_layer_ids", ())
++        if completed:
++            return sum(self.start_layer <= i < self.end_layer for i in completed)
++        n = sum(
++            1
++            for i in range(self.start_layer, self.end_layer)
++            if getattr(self.layers[i], "_is_layer_to_capture", False)
++        )
++        if self.pp_group.is_last_rank and self.capture_final_mix:
++            n += 1
++        return n
++
+     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
+         if not self.pp_group.is_first_rank:
+             return PPMissingLayer()
+@@ -2719,7 +2735,20 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             )
+         capture = forward_batch.capture_hidden_mode
+         need_aux_capture = capture is not None and capture.need_capture()
+-        aux_hidden_states = AuxHiddenStateList()
++        num_aux_captures = self._num_aux_captures() if need_aux_capture else 0
++        aux_out = (
++            forward_batch.aux_hidden_states_buffer
++            if (
++                num_aux_captures > 0
++                and not shards_rows
++                and forward_batch.aux_hidden_states_buffer is not None
++                and forward_batch.aux_hidden_states_buffer.shape
++                == (hidden_states.shape[0], num_aux_captures * self.hidden_size)
++                and forward_batch.aux_hidden_states_buffer.dtype == hidden_states.dtype
++            )
++            else None
++        )
++        aux_hidden_states = AuxHiddenStatePacker(num_aux_captures, out=aux_out)
+         prepared_norm = None
+         try:
+             for i in range(self.start_layer, self.end_layer):
+@@ -2770,14 +2799,17 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                     self, "_dflash_completed_layer_ids", ()
+                 ):
+                     # Qwen3.8 incoai DFlash2 captures completed zero-based layer outputs
+-                    # averaged across the four hyper-connection streams.
++                    # averaged across the four hyper-connection streams directly into
++                    # the preallocated packed aux buffer.
+                     assert not shards_rows, "DFlash2 completed-layer capture requires TP1/CP1"
+                     assert hidden_states.shape[-1] == self.hc_count * self.hidden_size
+-                    aux_hidden_states.capture(
+-                        hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
+-                            dim=-2
+-                        ),
+-                        owned=True,
++                    hc_view = hidden_states.unflatten(
++                        -1, (self.hc_count, self.hidden_size)
++                    )
++                    torch.mean(
++                        hc_view,
++                        dim=-2,
++                        out=aux_hidden_states.slot(hc_view[..., 0, :]),
+                     )
+         except Exception:
+             # Callers may catch a failed forward and reuse the model.
+@@ -2808,6 +2840,21 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         )
+         if need_aux_capture and self.capture_final_mix:
+             aux_hidden_states.capture(hidden_states)
++        packed_aux_hidden_states = (
++            aux_hidden_states.finalize() if len(aux_hidden_states) > 0 else None
++        )
++        aux_ready_event = forward_batch.aux_ready_event
++        if (
++            packed_aux_hidden_states is not None
++            and aux_ready_event is not None
++            and not shards_rows
++            and not torch.compiler.is_compiling()
++            and torch.cuda.is_current_stream_capturing()
++        ):
++            # External graph event recorded after all aux taps & final norm,
++            # right before lm_head, so DFlash aux commit can overlap lm_head.
++            aux_ready_event.record()
++            forward_batch.aux_ready_event_recorded = True
+         if shards_rows:
+             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
+             # Only hidden-state capture reads the streams; gather them for it.
+@@ -2817,13 +2864,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 if capture is not None and capture.need_capture()
+                 else None
+             )
++        self.last_aux_hidden_states = packed_aux_hidden_states
+         if not forward_batch.forward_mode.is_idle():
+-            self.last_aux_hidden_states = aux_hidden_states
+             return hidden_states, hc_hidden_states
+ 
+-        if len(aux_hidden_states) == 0:
++        if packed_aux_hidden_states is None:
+             return hidden_states
+-        return hidden_states, aux_hidden_states
++        return hidden_states, packed_aux_hidden_states
+ 
+ 
+ class Qwen4ExpVLModel(Qwen4ExpModel):
+@@ -2835,6 +2882,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+     ) -> None:
+         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+         self.last_hc_hidden_states = None
++        self.last_aux_hidden_states = None
+ 
+     def get_input_embeddings(self) -> nn.Module:
+         return self.embed_tokens
+@@ -2866,6 +2914,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+         input_deepstack_embeds: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         self.last_hc_hidden_states = None
++        self.last_aux_hidden_states = None
+         # mm routine passes input_ids=None; PLE needs the real ids.
+         if input_ids is None:
+             input_ids = forward_batch.input_ids
+@@ -2888,11 +2937,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+             if getattr(self, "_dflash_completed_layer_ids", ()) or getattr(
+                 self, "layers_to_capture", None
+             ):
+-                return hidden_states, (
+-                    self.last_aux_hidden_states
+-                    if len(self.last_aux_hidden_states) > 0
+-                    else None
+-                )
++                return hidden_states, self.last_aux_hidden_states
+             return hidden_states
+         return model_output
+ 
+@@ -2976,6 +3021,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             and list(layer_ids) == [5, 15, 25, 35, 45]
+         ):
+             self.capture_aux_hidden_states = True
++            self.model.capture_final_mix = False
+             self.model._dflash_completed_layer_ids = tuple(layer_ids)
+             for layer in self.model.layers:
+                 layer._is_layer_to_capture = False
+@@ -2986,6 +3032,16 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             return
+         super().set_dflash_layers_to_capture(layer_ids)
+ 
++    def get_aux_hidden_states_width(self) -> int:
++        if not self.pp_group.is_last_rank or getattr(
++            self, "capture_hc_with_aux", False
++        ):
++            return 0
++        num_captures = self.model._num_aux_captures()
++        if num_captures <= 0:
++            return 0
++        return num_captures * self.model.hidden_size
++
+     def get_embed_and_head(self):
+         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
+         head = self.lm_head.weight if self.pp_group.is_last_rank else None
+diff --git a/python/sglang/srt/speculative/dflash_aux_graph_runner.py b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+index 7dd06d2..71d8d41 100644
+--- a/python/sglang/srt/speculative/dflash_aux_graph_runner.py
++++ b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+@@ -35,6 +35,7 @@ class DFlashAuxGraphRunner:
+         with_corrector: bool,
+         device: torch.device,
+         batched_small_copy: bool = False,
++        shared_hidden: Optional[torch.Tensor] = None,
+     ):
+         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
+         if not self.capture_bs or self.capture_bs[0] < 1:
+@@ -48,12 +49,20 @@ class DFlashAuxGraphRunner:
+         self._batched_small_copy = batched_small_copy
+         rows = self.max_bs * self.block_size
+         # Serving copies into these outside inference mode, so no inference tensors.
+-        self.hidden = torch.zeros(
+-            (rows, self.hidden_width), dtype=hidden_dtype, device=device
+-        )
++        if shared_hidden is not None:
++            self.hidden = shared_hidden
++            self._owns_hidden = False
++        else:
++            self.hidden = torch.zeros(
++                (rows, self.hidden_width), dtype=hidden_dtype, device=device
++            )
++            self._owns_hidden = True
+         self.cache_loc = torch.zeros((rows,), dtype=torch.int64, device=device)
+         self.positions = torch.zeros((rows,), dtype=torch.int64, device=device)
+         self.commit_lens = torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
++        self._full_commit_lens = torch.full(
++            (self.max_bs,), self.block_size, dtype=torch.int32, device=device
++        )
+         self.corrector_locs = (
+             torch.zeros((rows,), dtype=torch.int64, device=device)
+             if with_corrector
+@@ -74,11 +83,13 @@ class DFlashAuxGraphRunner:
+             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
+         )
+ 
+-    def capture(self) -> None:
++    def capture(self, *, stream: Optional[torch.cuda.Stream] = None) -> None:
+         # A private pool: the graphs may replay on a side stream beside other graphs.
+         self._pool = torch.cuda.graph_pool_handle()
+         # Largest first, so smaller buckets reuse the pool's blocks.
+-        stream = torch.cuda.Stream(device=self.device)
++        if stream is None:
++            stream = torch.cuda.Stream(device=self.device)
++        self._capture_stream = stream
+         current = torch.cuda.current_stream(self.device)
+         for bs in reversed(self.capture_bs):
+             stream.wait_stream(current)
+@@ -102,17 +113,22 @@ class DFlashAuxGraphRunner:
+     def bucket_for(self, bs: int) -> int:
+         return self.capture_bs[bisect.bisect_left(self.capture_bs, bs)]
+ 
+-    def load_batch(
++    def load_metadata(
+         self,
+         *,
+-        target_hidden: torch.Tensor,
+         cache_loc: torch.Tensor,
+         positions: torch.Tensor,
+-        commit_lens: torch.Tensor,
++        commit_lens: Optional[torch.Tensor] = None,
+         corrector_locs: Optional[torch.Tensor] = None,
++        bs: Optional[int] = None,
+     ) -> torch.cuda.CUDAGraph:
+-        """Copy a batch into the static inputs and return the graph to replay."""
+-        bs = int(commit_lens.shape[0])
++        """Copy slot/position/commit metadata into static inputs and return the graph."""
++        if commit_lens is None:
++            if bs is None:
++                bs = int(cache_loc.numel()) // self.block_size
++            commit_lens = self._full_commit_lens[:bs]
++        else:
++            bs = int(commit_lens.shape[0])
+         bucket = self.bucket_for(bs)
+         rows = bs * self.block_size
+         small_dsts = [
+@@ -127,7 +143,6 @@ class DFlashAuxGraphRunner:
+         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
+             for dst, src in zip(small_dsts, small_srcs):
+                 dst.copy_(src)
+-        self.hidden[:rows].copy_(target_hidden)
+         if bucket > bs:
+             padded_rows = bucket * self.block_size
+             # The corrector writes every location it gets, so padding points at its sink row 0.
+@@ -136,3 +151,32 @@ class DFlashAuxGraphRunner:
+             if self.corrector_locs is not None:
+                 self.corrector_locs[rows:padded_rows].zero_()
+         return self.graphs[bucket]
++
++    def copy_hidden_if_needed(self, target_hidden: torch.Tensor, rows: int) -> None:
++        dst = self.hidden[:rows]
++        if (
++            target_hidden.data_ptr() != dst.data_ptr()
++            or target_hidden.stride() != dst.stride()
++        ):
++            dst.copy_(target_hidden)
++
++    def load_batch(
++        self,
++        *,
++        target_hidden: torch.Tensor,
++        cache_loc: torch.Tensor,
++        positions: torch.Tensor,
++        commit_lens: torch.Tensor,
++        corrector_locs: Optional[torch.Tensor] = None,
++    ) -> torch.cuda.CUDAGraph:
++        """Copy a batch into the static inputs and return the graph to replay."""
++        bs = int(commit_lens.shape[0])
++        graph = self.load_metadata(
++            cache_loc=cache_loc,
++            positions=positions,
++            commit_lens=commit_lens,
++            corrector_locs=corrector_locs,
++            bs=bs,
++        )
++        self.copy_hidden_if_needed(target_hidden, bs * self.block_size)
++        return graph
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index ac28aef..3c0a607 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -2974,6 +2974,42 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 corrector_locs=corrector,
+             )
+ 
++        shared_hidden = None
++        if not projected:
++            target_graph_runner = getattr(
++                target_runner, "decode_cuda_graph_runner", None
++            )
++            target_buffers = (
++                getattr(target_graph_runner, "buffers", None)
++                if target_graph_runner is not None
++                else None
++            )
++            target_aux = (
++                getattr(target_buffers, "aux_hidden_states", None)
++                if target_buffers is not None
++                else None
++            )
++            max_rows = buckets[-1] * int(self.block_size)
++            self_dev = torch.device(self.device)
++            dev_match = (
++                target_aux is not None
++                and target_aux.device.type == self_dev.type
++                and (
++                    self_dev.index is None
++                    or target_aux.device.index == self_dev.index
++                )
++            )
++            if (
++                dev_match
++                and target_aux.ndim == 2
++                and target_aux.shape[0] >= max_rows
++                and target_aux.shape[1] == width
++                and target_aux.dtype == hidden_dtype
++                and target_aux.is_contiguous()
++                and not target_aux.is_inference()
++            ):
++                shared_hidden = target_aux[:max_rows]
++
+         runner = DFlashAuxGraphRunner(
+             append,
+             capture_bs=buckets,
+@@ -2983,6 +3019,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             with_corrector=self.corrector is not None,
+             device=self.device,
+             batched_small_copy=self._batched_small_copy,
++            shared_hidden=shared_hidden,
+         )
+         if self._fused_kv_helper is not None:
+             pre_cap = max(
+@@ -2992,14 +3029,21 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._fused_kv_helper._ensure_workspace(
+                 pre_cap, self._fused_kv_helper.flat_kv_weight.dtype
+             )
+-        runner.capture()
++        capture_stream = None
++        if self._aux_overlap:
++            if self._aux_stream is None:
++                self._aux_stream = torch.cuda.Stream(device=self.device)
++                self._aux_done = torch.cuda.Event()
++            capture_stream = self._aux_stream
++        runner.capture(stream=capture_stream)
+         if self._fused_kv_helper is not None:
+             self._fused_kv_helper.freeze_workspace()
+         self._aux_graph_runner = runner
+         logger.info(
+-            "DFLASH aux CUDA graphs captured: bs %s, block %d",
++            "DFLASH aux CUDA graphs captured: bs %s, block %d (shared_hidden=%s)",
+             runner.capture_bs,
+             runner.block_size,
++            shared_hidden is not None,
+         )
+ 
+     @in_draft_model_scope
+@@ -3079,6 +3123,24 @@ class DFlashWorkerV2(BaseSpecWorker):
+         self._aux_done.record(self._aux_stream)
+         self._aux_pending = True
+ 
++    def _replay_aux_overlapped_early(
++        self,
++        graph: torch.cuda.CUDAGraph,
++        *,
++        wait_event: torch.cuda.Event,
++        target_hidden: torch.Tensor,
++        rows: int,
++    ) -> None:
++        if self._aux_stream is None:
++            self._aux_stream = torch.cuda.Stream(device=self.device)
++            self._aux_done = torch.cuda.Event()
++        self._aux_stream.wait_event(wait_event)
++        with torch.cuda.stream(self._aux_stream):
++            self._aux_graph_runner.copy_hidden_if_needed(target_hidden, rows)
++            graph.replay()
++        self._aux_done.record(self._aux_stream)
++        self._aux_pending = True
++
+     def _join_aux(self) -> None:
+         if self._aux_pending:
+             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
+@@ -4330,6 +4392,33 @@ class DFlashWorkerV2(BaseSpecWorker):
+         run_compact = self._verify_planner is not None and (
+             self._verify_planner.should_run_compact(layout=layout)
+         )
++        can_early_aux = (
++            self._aux_overlap
++            and self._aux_graph_runner is not None
++            and self.draft_kv_ring is not None
++            and verify_ring_block_locs is not None
++            and self.corrector is None
++            and self.lilicorr is None
++            and self.draft_model.fc_tp_columns is None
++            and not run_compact
++            and verify_width == int(self.block_size)
++            and bs <= self._aux_graph_runner.max_bs
++            and not batch.forward_mode.is_idle()
++            and not batch.is_extend_in_batch
++            and type(self)._split_target_hidden is DFlashWorkerV2._split_target_hidden
++        )
++        early_aux_graph = None
++        if can_early_aux:
++            # Stage slot/position/full-block metadata on the main stream before
++            # target verify starts; the in-graph aux_ready_event happens-after
++            # this copy and all target aux taps, so aux_graph can replay on
++            # _aux_stream concurrently with target lm_head + accept + Mamba commit.
++            early_aux_graph = self._aux_graph_runner.load_metadata(
++                cache_loc=verify_ring_block_locs,
++                positions=verify_positions,
++                bs=bs,
++            )
++        aux_launched_early = False
+         with self._use_adaptive_verify_target_state(
+             verify_width=verify_width, active=not run_compact
+         ):
+@@ -4385,6 +4474,30 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 kv_weight_version_record = target_out.kv_weight_version_record
+             logits_output = target_out.logits_output
+             can_run_cuda_graph = target_out.can_run_cuda_graph
++            if early_aux_graph is not None and can_run_cuda_graph:
++                aux_ready_event = getattr(
++                    self.target_worker.model_runner, "last_aux_ready_event", None
++                )
++                target_hidden = logits_output.hidden_states
++                if (
++                    aux_ready_event is not None
++                    and target_hidden is not None
++                    and self._aux_graph_runner.can_run_graph(bs, target_hidden)
++                ):
++                    self._replay_aux_overlapped_early(
++                        early_aux_graph,
++                        wait_event=aux_ready_event,
++                        target_hidden=target_hidden,
++                        rows=bs * int(self.block_size),
++                    )
++                    aux_launched_early = True
++                    if not getattr(self, "_logged_early_aux_active", False):
++                        self._logged_early_aux_active = True
++                        logger.info(
++                            "Quasar: DFLASH early aux commit active (overlapping "
++                            "target lm_head + Mamba commit, shared_hidden=%s)",
++                            not self._aux_graph_runner._owns_hidden,
++                        )
+             target_lp = self._target_logits_processor
+             # Deferred vocab shard: the accept reads its argmax only, or its top-k
+             # support (sparse verify), or the gather finishes.
+@@ -4522,43 +4635,46 @@ class DFlashWorkerV2(BaseSpecWorker):
+             )
+ 
+         # --- 3) Materialize committed verify-input tokens into draft KV cache.
+-        hidden, extra_hidden = self._split_target_hidden(logits_output.hidden_states)
+-        if hidden is None:
+-            raise RuntimeError(
+-                "DFLASH verify requires target hidden states, but got None."
+-            )
+-        hidden = hidden.view(bs, verify_width, -1)
+-
+-        # Consume in this step: every decode graph size shares one aux output,
+-        # which the next target forward overwrites (resolve_aux_hidden_states_width).
+-        cache_loc = (
+-            verify_ring_block_locs
+-            if verify_ring_block_locs is not None
+-            else self._draft_write_ids(verify_iteration_ids)
+-        )
+-        self._append_target_hidden_decode(
+-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+-            cache_loc=cache_loc,
+-            cache_loc_2d=cache_loc.view(verify_cache_loc_2d.shape),
+-            positions=verify_positions,
+-            commit_lens=accept.accept_lens,
+-            corrector_locs=(
+-                self.corrector_context.verify_locs(
+-                    batch.req_pool_indices,
+-                    verify_positions.view(bs, verify_width),
+-                    accept.accept_lens,
++        if aux_launched_early:
++            extra_hidden = None
++        else:
++            hidden, extra_hidden = self._split_target_hidden(logits_output.hidden_states)
++            if hidden is None:
++                raise RuntimeError(
++                    "DFLASH verify requires target hidden states, but got None."
+                 )
+-                if self.corrector is not None
+-                else None
+-            ),
+-            swa_cache_loc=(
+-                None
++            hidden = hidden.view(bs, verify_width, -1)
++
++            # Consume in this step: every decode graph size shares one aux output,
++            # which the next target forward overwrites (resolve_aux_hidden_states_width).
++            cache_loc = (
++                verify_ring_block_locs
+                 if verify_ring_block_locs is not None
+-                else self._draft_write_ids(
+-                    verify_iteration_ids, IdSpaceKind.SLIDING_WINDOW
+-                )
+-            ),
+-        )
++                else self._draft_write_ids(verify_iteration_ids)
++            )
++            self._append_target_hidden_decode(
++                target_hidden=hidden.reshape(-1, hidden.shape[-1]),
++                cache_loc=cache_loc,
++                cache_loc_2d=cache_loc.view(verify_cache_loc_2d.shape),
++                positions=verify_positions,
++                commit_lens=accept.accept_lens,
++                corrector_locs=(
++                    self.corrector_context.verify_locs(
++                        batch.req_pool_indices,
++                        verify_positions.view(bs, verify_width),
++                        accept.accept_lens,
++                    )
++                    if self.corrector is not None
++                    else None
++                ),
++                swa_cache_loc=(
++                    None
++                    if verify_ring_block_locs is not None
++                    else self._draft_write_ids(
++                        verify_iteration_ids, IdSpaceKind.SLIDING_WINDOW
++                    )
++                ),
++            )
+ 
+         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+         logits_output.hidden_states = None

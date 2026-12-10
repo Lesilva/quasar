@@ -284,6 +284,8 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_PREFILL_HC_FP8": "1" if is_sm120 else "0",
         "QUASAR_REASONING_EOS_GUARD": "1",
         "QUASAR_ONLINE_FP8": "1" if is_sm120 else "0",
+        "QUASAR_DRAFT_LM_HEAD_DTYPE": "auto",
+        "QUASAR_PLE_FILE_REUSE": "1",
         "QUASAR_WIDE_LMHEAD": "1" if is_sm120 else "0",
         "QUASAR_WIDE_FP8LIN": "1" if is_sm120 else "0",
         "QUASAR_HC_WIDE": "1" if is_sm120 else "0",
@@ -588,6 +590,24 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "--linear-attn-prefill-backend",
                 "flashinfer",
                 *(["--ple-offload-embedding"] if ple_offload else []),
+                *(
+                    ["--ple-offload-backend", args.ple_offload_backend]
+                    if (
+                        ple_offload
+                        and getattr(args, "ple_offload_backend", None)
+                        and "--ple-offload-backend" not in extra
+                    )
+                    else []
+                ),
+                *(
+                    ["--ple-offload-dir", args.ple_offload_dir]
+                    if (
+                        ple_offload
+                        and getattr(args, "ple_offload_dir", None)
+                        and "--ple-offload-dir" not in extra
+                    )
+                    else []
+                ),
                 *(["--ple-offload-token-embedding"] if ple_offload_token_embedding else []),
                 *(["--weight-loader-drop-cache-after-load"] if auto_drop_cache else []),
                 *(["--disable-flashinfer-autotune"] if auto_disable_fi_autotune else []),
@@ -624,6 +644,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ]
     if getattr(args, "adaptive_verify_widths", None):
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
+    if getattr(args, "draft_lm_head_dtype", None):
+        runtime_env["QUASAR_DRAFT_LM_HEAD_DTYPE"] = str(args.draft_lm_head_dtype)
     if getattr(args, "b12x_moe_min_tokens", None) is not None:
         runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
     if use_dflash_ring:
@@ -889,6 +911,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
         skip_functional=args.skip_functional,
         needle_depth=args.needle_depth,
         agent_prefix_tokens=args.agent_prefix_tokens,
+        unique_prompt=args.unique_prompt,
+        unique_prompt_tokens=args.unique_prompt_tokens,
     )
 
 
@@ -978,6 +1002,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Keep PLE embedding resident on GPU (default: off for qwen38-512k, on for qwen4-35b-1m).",
     )
     p_serve.add_argument(
+        "--ple-offload-backend",
+        choices=("pinned", "file"),
+        default=None,
+        help="Host backend for --ple-offload-embedding: 'pinned' (default) or 'file' (persistent sparse mmap with verified restart reuse; ideal for GB10/Spark or HMM hosts).",
+    )
+    p_serve.add_argument(
+        "--ple-offload-dir",
+        default=None,
+        help="Persistent directory for --ple-offload-backend file (defaults to $SGLANG_QWEN4_PLE_FILE_DIR/<model>).",
+    )
+    p_serve.add_argument(
         "--ple-offload-token-embedding",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1004,6 +1039,12 @@ def main(argv: list[str] | None = None) -> int:
         "--draft-kv-cache-dtype",
         default=None,
         help="Optional override for speculative draft KV cache dtype (default: fp8_e4m3 for nextn, bf16 for dflash).",
+    )
+    p_serve.add_argument(
+        "--draft-lm-head-dtype",
+        choices=("auto", "nvfp4", "fp8", "bf16"),
+        default=None,
+        help="Draft candidate lm_head precision (auto: NVFP4 Marlin on SM121/GB10, SM120 rowwise-FP8 on PRO 6000/5090; pass 'nvfp4' to opt in on SM120).",
     )
     p_serve.add_argument("--trust-remote-code", action="store_true", default=False)
     p_serve.add_argument(
@@ -1151,6 +1192,18 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--model", default="auto", help="Model ID or 'auto' to query /v1/models")
     p_bench.add_argument("--suite", choices=("quick", "full", "long", "agent"), default="quick", help="Benchmark suite depth (quick, full, long, or multi-turn coding agent)")
     p_bench.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens for concurrency sweeps")
+    p_bench.add_argument(
+        "--unique-prompt",
+        action="store_true",
+        default=False,
+        help="Use distinct zero-shared-prefix system+user prompts (>=256 tok) per concurrent slot so RadixCache hits are guaranteed 0%%",
+    )
+    p_bench.add_argument(
+        "--unique-prompt-tokens",
+        type=int,
+        default=256,
+        help="Target unique context tokens per slot when --unique-prompt is enabled (default: 256)",
+    )
     p_bench.add_argument("--agent-prefix-tokens", type=int, default=16000, help="Target shared synthetic repo prefix tokens for --suite agent (default: 16000)")
     p_bench.add_argument("--needle-tokens", type=int, default=None, help="Optional extra long-context needle length (e.g. 845000)")
     p_bench.add_argument("--out", default=None, help="Optional output JSON report path")

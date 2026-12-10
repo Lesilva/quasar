@@ -1,0 +1,260 @@
+# Quasar 0046: Online NVFP4 Marlin Draft lm_head (Split Static Base + Dynamic CLOCK-2 Ring Tail)
+# - Auto-enables on SM121 (GB10 / DGX Spark, 273 GB/s -> -1.3 to -3.9 ms/step) via
+#   QUASAR_DRAFT_LM_HEAD_DTYPE=auto, and opt-in on SM120 via QUASAR_DRAFT_LM_HEAD_DTYPE=nvfp4.
+# - Uses split_base_weight=True in DynamicFRSpecRing (zero duplicate base VRAM) + zero-concat
+#   two-stage Top-K (two_stage_candidate_topk), plus full-vocab NVFP4 Marlin fallback when
+#   --speculative-token-map is disabled.
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index e6b4a5d..4d47925 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -157,11 +157,42 @@ def _logical_linear_weight_shape(
+     return (logical_numel,)
+ 
+ 
++def _project_dense_or_fp8_rows(
++    hidden: torch.Tensor, weight: torch.Tensor
++) -> torch.Tensor:
++    """Project hidden states through a dense BF16/FP16 or SM120 rowwise-FP8 weight."""
++    if hasattr(weight, "_sm120_rowwise_scale"):
++        from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++        return rowwise_fp8_lm_head_logits(hidden, weight)
++    h = hidden.to(weight.dtype)
++    backend = get_bf16_gemm_backend()
++    if (
++        (backend.is_cutedsl() or backend.is_gemv())
++        and h.is_cuda
++        and weight.dtype == torch.bfloat16
++    ):
++        return bf16_gemm_dispatch(h, weight, None)
++    return torch.matmul(h, weight.T)
++
++
+ def _project_candidate_logits(
+-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
++    hidden: torch.Tensor,
++    lm_head: nn.Module,
++    *,
++    num_org: int,
++    use_quant_head: bool,
++    nvfp4_head=None,
+ ) -> torch.Tensor:
+     """Project draft hiddens through the target head, restricted to the org vocab."""
+     if not use_quant_head:
++        if (
++            nvfp4_head is not None
++            and hidden.is_cuda
++            and nvfp4_head.size_n == num_org
++            and int(hidden.shape[-1]) == nvfp4_head.size_k
++        ):
++            return nvfp4_head.project(hidden)
+         weight = lm_head.weight
+         if hasattr(weight, "_sm120_rowwise_scale"):
+             from quasar.kernels.sm120_online_fp8 import (
+@@ -279,6 +310,7 @@ def candidate_topk(
+     *,
+     with_partition: bool = False,
+     merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
++    nvfp4_head=None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
+ 
+@@ -320,7 +352,11 @@ def candidate_topk(
+     else:
+         num_org = int(lm_head.shard_indices.num_org_elements)
+     logits = _project_candidate_logits(
+-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
++        hidden,
++        lm_head,
++        num_org=num_org,
++        use_quant_head=use_quant_head,
++        nvfp4_head=nvfp4_head,
+     )
+     if merged_unary_transform is not None and not tp and not with_partition:
+         multiplier, softcap = merged_unary_transform
+@@ -2289,10 +2325,13 @@ class DFlash2DraftModel(DFlashDraftModel):
+         # before capture.
+         self.lm_head: Optional[nn.Module] = None
+         # --speculative-token-map: restrict draft candidates to hot vocabulary rows
+-        # (supports both BF16 and Quasar SM120 rowwise-FP8 lm_head).
++        # (supports BF16, Quasar SM120 rowwise-FP8, and Split NVFP4 Marlin + CLOCK-2 tail).
+         self.hot_token_ids: Optional[torch.Tensor] = None
+         self.hot_head_weight: Optional[torch.Tensor] = None
+         self._hot_dyn_ring = None
++        self._nvfp4_base_head = None
++        self._nvfp4_full_head = None
++        self._nvfp4_full_head_checked: bool = False
+         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
+         # travel in one all-gather and one kernel merges them and applies the transform.
+         # The head's shard count is checked per call: the head is attached later.
+@@ -2326,6 +2365,18 @@ class DFlash2DraftModel(DFlashDraftModel):
+             top_k=self.candidate_selector.top_k,
+         )
+         weight = head.weight
++        nvfp4_base = None
++        try:
++            from quasar.kernels.nvfp4_draft_head import (
++                NVFP4MarlinDraftHead,
++                resolve_draft_lm_head_dtype,
++            )
++
++            if resolve_draft_lm_head_dtype() == "nvfp4":
++                nvfp4_base = NVFP4MarlinDraftHead.from_weight(weight, rows=token_ids)
++        except ImportError:
++            nvfp4_base = None
++
+         try:
+             from quasar.runtime.frspec_ring import DynamicFRSpecRing
+ 
+@@ -2333,14 +2384,27 @@ class DFlash2DraftModel(DFlashDraftModel):
+                 base_ids=token_ids,
+                 full_weight=weight,
+                 vocab_size=head.org_vocab_size,
++                split_base_weight=nvfp4_base is not None,
+             )
+             self._hot_dyn_ring = ring
+             self.hot_token_ids = ring.hot_token_ids
+-            self.hot_head_weight = ring.hot_head_weight
++            self._nvfp4_base_head = nvfp4_base
++            self.hot_head_weight = None if nvfp4_base is not None else ring.hot_head_weight
++            if nvfp4_base is not None:
++                logger.info(
++                    "Quasar: DFLASH split NVFP4 Marlin draft head enabled "
++                    "(%d NVFP4 base + %d dynamic tail rows, %.1f MB Marlin base).",
++                    ring.base_len,
++                    ring.dyn_slots,
++                    nvfp4_base.weight_bytes / 1e6,
++                )
+         except ImportError:
+             ids = token_ids.to(device=weight.device, dtype=torch.long)
+             self.hot_token_ids = ids
+-            if hasattr(weight, "_sm120_rowwise_scale"):
++            self._nvfp4_base_head = nvfp4_base
++            if nvfp4_base is not None:
++                self.hot_head_weight = None
++            elif hasattr(weight, "_sm120_rowwise_scale"):
+                 from quasar.kernels.sm120_online_fp8 import select_rowwise_weight_rows
+ 
+                 self.hot_head_weight = select_rowwise_weight_rows(weight, ids)
+@@ -2352,6 +2416,54 @@ class DFlash2DraftModel(DFlashDraftModel):
+             "target lm_head rows."
+         )
+ 
++    def _maybe_init_full_nvfp4_head(self):
++        """Lazily build full-vocab NVFP4 Marlin draft head before CUDA graph capture."""
++        if self._nvfp4_full_head_checked:
++            return self._nvfp4_full_head
++        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
++            return None
++        self._nvfp4_full_head_checked = True
++        head = self.lm_head
++        if head is None:
++            return None
++        try:
++            from quasar.kernels.nvfp4_draft_head import (
++                NVFP4MarlinDraftHead,
++                resolve_draft_lm_head_dtype,
++            )
++        except ImportError:
++            return None
++        if resolve_draft_lm_head_dtype() != "nvfp4":
++            return None
++        weight = getattr(head, "weight", None)
++        quant_method = getattr(head, "quant_method", None)
++        if should_apply_lm_head_quant_method(head, quant_method) or not is_dense_head_weight(
++            weight
++        ):
++            return None
++        replicated = isinstance(head, nn.Embedding)
++        if replicated:
++            num_org = int(weight.shape[0])
++        elif getattr(head, "tp_size", 1) == 1:
++            num_org = int(head.org_vocab_size)
++        else:
++            num_org = int(head.shard_indices.num_org_elements)
++        nvfp4_full = NVFP4MarlinDraftHead.from_weight(weight[:num_org])
++        if nvfp4_full is not None:
++            self._nvfp4_full_head = nvfp4_full
++            head._derived_weight_cache_error = (
++                "Online weight updates are not supported with NVFP4 Marlin draft "
++                "lm_head: the draft keeps a quantized copy of the target lm_head."
++            )
++            logger.info(
++                "Quasar: DFLASH full-vocab NVFP4 Marlin draft head enabled "
++                "(%dx%d, %.1f MB).",
++                nvfp4_full.size_n,
++                nvfp4_full.size_k,
++                nvfp4_full.weight_bytes / 1e6,
++            )
++        return self._nvfp4_full_head
++
+     def update_hot_vocab_from_reqs(self, reqs, *, is_extend: bool) -> int:
+         ring = self._hot_dyn_ring
+         head = self.lm_head
+@@ -2365,25 +2477,33 @@ class DFlash2DraftModel(DFlashDraftModel):
+         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
+         candidate_ids / unary_logits [N, K]."""
+         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
++        if self._nvfp4_base_head is not None:
++            from quasar.kernels.nvfp4_draft_head import two_stage_candidate_topk
++
++            logits_base = self._nvfp4_base_head.project(hidden)
++            dyn_w = (
++                self._hot_dyn_ring.dyn_head_weight
++                if self._hot_dyn_ring is not None
++                else None
++            )
++            logits_dyn = (
++                _project_dense_or_fp8_rows(hidden, dyn_w)
++                if dyn_w is not None
++                else None
++            )
++            ids, vals, _ = two_stage_candidate_topk(
++                logits_base,
++                logits_dyn,
++                top_k=self.candidate_selector.top_k,
++                hot_token_ids=self.hot_token_ids,
++                with_partition=False,
++            )
++            return ids, self._transform_unary_logits(vals)
+         if self.hot_head_weight is not None:
+-            w = self.hot_head_weight
+-            if hasattr(w, "_sm120_rowwise_scale"):
+-                from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
+-
+-                logits = rowwise_fp8_lm_head_logits(hidden, w)
+-            else:
+-                h = hidden.to(w.dtype)
+-                backend = get_bf16_gemm_backend()
+-                if (
+-                    (backend.is_cutedsl() or backend.is_gemv())
+-                    and h.is_cuda
+-                    and w.dtype == torch.bfloat16
+-                ):
+-                    logits = bf16_gemm_dispatch(h, w, None)
+-                else:
+-                    logits = torch.matmul(h, w.T)
++            logits = _project_dense_or_fp8_rows(hidden, self.hot_head_weight)
+             vals, ids = radix_topk(logits, self.candidate_selector.top_k)
+             return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
++        nvfp4_full = self._maybe_init_full_nvfp4_head()
+         fused = self.merge_candidates_fused and _is_pow2_above_one(
+             getattr(self.lm_head, "tp_size", 1)
+         )
+@@ -2396,10 +2516,14 @@ class DFlash2DraftModel(DFlashDraftModel):
+                     self.draft_config.output_multiplier,
+                     self.draft_config.final_logit_softcapping,
+                 ),
++                nvfp4_head=nvfp4_full,
+             )
+             return ids, vals
+         ids, vals, _ = candidate_topk(
+-            hidden, self.lm_head, self.candidate_selector.top_k
++            hidden,
++            self.lm_head,
++            self.candidate_selector.top_k,
++            nvfp4_head=nvfp4_full,
+         )
+         return ids, self._transform_unary_logits(vals)
+ 

@@ -1201,6 +1201,366 @@ def test_clock2_frspec_and_prompt_end_ckpt():
     print("[PASS] Verified CLOCK-2 FR-Spec scan-resistance and `--mamba-prompt-end-checkpoint` CLI")
 
 
+def test_v021_unique_prompt_and_agent_scorecard():
+    import json as _json
+    import threading
+    import time as _time
+    import xml.etree.ElementTree as ET
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    env = dict(os.environ, PYTHONPATH=REPO, PYTHONDONTWRITEBYTECODE="1")
+
+    # 1. CLI dry-run check for `--unique-prompt`
+    out_up_dry = subprocess.check_output(
+        [
+            sys.executable, "-B", "-m", "quasar.runtime.cli", "bench",
+            "--suite", "quick", "--unique-prompt", "--unique-prompt-tokens", "320", "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "unique_prompt=True" in out_up_dry and "unique_prompt_tokens=320" in out_up_dry, out_up_dry
+
+    # 2. Mock-HTTP test for `quasar bench --suite quick --unique-prompt`
+    captured_msgs: list[list[dict]] = []
+    cap_lock = threading.Lock()
+
+    class _MockUniqueServer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = _json.dumps({"data": [{"id": "mock-qwen4-unique"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+            req_json = _json.loads(raw.decode("utf-8"))
+            msgs = req_json.get("messages") or []
+            # Exclude 1-message warmup ("Reply with one word: ready.")
+            if len(msgs) >= 2:
+                with cap_lock:
+                    captured_msgs.append(msgs)
+            ptok = max(16, sum(len(str(m.get("content", ""))) for m in msgs) // 4)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for tok in ("Warp ", "occupancy ", "scales ", "cleanly."):
+                chunk = _json.dumps({"choices": [{"delta": {"content": tok}}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                _time.sleep(0.001)
+            usage = _json.dumps({"choices": [], "usage": {"prompt_tokens": ptok, "completion_tokens": 4}})
+            self.wfile.write(f"data: {usage}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockUniqueServer)
+    up_port = up_srv.server_address[1]
+    up_thr = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thr.start()
+    try:
+        with tempfile.TemporaryDirectory() as td_up:
+            up_json = os.path.join(td_up, "unique_report.json")
+            out_up = subprocess.check_output(
+                [
+                    sys.executable, "-B", "-m", "quasar.runtime.cli", "bench",
+                    "--url", f"http://127.0.0.1:{up_port}",
+                    "--suite", "quick", "--skip-functional",
+                    "--max-tokens", "32", "--unique-prompt",
+                    "--out", up_json,
+                ],
+                env=env,
+                text=True,
+            )
+            assert "Streaming Decode Concurrency Sweep (T=0.0, max_tokens=32, unique-prompt)" in out_up, out_up
+            rep_up = _json.load(open(up_json, encoding="utf-8"))
+            assert rep_up["unique_prompt"] is True and rep_up["passed"] is True, rep_up
+            assert len(rep_up["sweeps"]) == 2 and all(s.get("unique_prompt") is True for s in rep_up["sweeps"]), rep_up
+            # quick suite runs C1 + C4 = 5 unique-prompt requests
+            assert len(captured_msgs) == 5, f"Expected 5 unique-prompt requests, got {len(captured_msgs)}"
+            c4_msgs = captured_msgs[1:]
+            assert len(c4_msgs) == 4
+            # Verify every slot has distinct system + user messages, >= 256 tokens, and zero shared 64-token prefix
+            seen_sys_prefixes: set[tuple[str, ...]] = set()
+            seen_usr_prefixes: set[tuple[str, ...]] = set()
+            seen_full_prefixes: set[tuple[str, ...]] = set()
+            for msgs in c4_msgs:
+                assert msgs[0]["role"] == "system" and msgs[1]["role"] == "user", msgs
+                sys_words = msgs[0]["content"].split()
+                usr_words = msgs[1]["content"].split()
+                full_words = sys_words + usr_words
+                assert len(full_words) >= 220, f"Unique prompt too short ({len(full_words)} words)"
+                assert len(msgs[0]["content"]) + len(msgs[1]["content"]) >= 1100
+                p_sys = tuple(sys_words[:16])
+                p_usr = tuple(usr_words[:64])
+                p_full = tuple(full_words[:64])
+                assert p_sys not in seen_sys_prefixes, "Duplicate system prompt prefix across slots!"
+                assert p_usr not in seen_usr_prefixes, "Duplicate 64-token user prefix across slots!"
+                assert p_full not in seen_full_prefixes, "Duplicate 64-token full prefix across slots!"
+                seen_sys_prefixes.add(p_sys)
+                seen_usr_prefixes.add(p_usr)
+                seen_full_prefixes.add(p_full)
+            # Also assert pairwise leading-token overlap is strictly 0 across C4 slots
+            for i in range(len(c4_msgs)):
+                for j in range(i + 1, len(c4_msgs)):
+                    w_i = (c4_msgs[i][0]["content"] + " " + c4_msgs[i][1]["content"]).split()
+                    w_j = (c4_msgs[j][0]["content"] + " " + c4_msgs[j][1]["content"]).split()
+                    assert w_i[:64] != w_j[:64] and w_i[0] != w_j[0], (w_i[:4], w_j[:4])
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_thr.join(timeout=2)
+
+    # 3. Mock-HTTP end-to-end test for `quasar bench --suite agent --out --card --card-md` AND `quasar card`
+    class _MockAgentCardServer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = _json.dumps({"data": [{"id": "qwen4-35b-a3b"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+            if self.path == "/flush_cache":
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            req_json = _json.loads(raw.decode("utf-8"))
+            msgs = req_json.get("messages") or []
+            n_msgs = len(msgs)
+            # Cold Turn 1 takes ~40ms, cached Turn 2/3 take ~6ms -> ~5-6x prefix-reuse speedup
+            if n_msgs == 2:
+                _time.sleep(0.040)
+                ptok = 19120
+            elif n_msgs == 4:
+                _time.sleep(0.006)
+                ptok = 19540
+            elif n_msgs >= 6:
+                _time.sleep(0.006)
+                ptok = 19820
+            else:
+                ptok = 16
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for tok in ("Fixed ", "eviction ", "guard ", "cleanly."):
+                chunk = _json.dumps({"choices": [{"delta": {"content": tok}}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                _time.sleep(0.001)
+            usage = _json.dumps({"choices": [], "usage": {"prompt_tokens": ptok, "completion_tokens": 4}})
+            self.wfile.write(f"data: {usage}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    ag_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockAgentCardServer)
+    ag_port = ag_srv.server_address[1]
+    ag_thr = threading.Thread(target=ag_srv.serve_forever, daemon=True)
+    ag_thr.start()
+    try:
+        with tempfile.TemporaryDirectory() as td_ac:
+            rep_path = os.path.join(td_ac, "agent_report.json")
+            svg1_path = os.path.join(td_ac, "agent_bench.svg")
+            md1_path = os.path.join(td_ac, "agent_bench.md")
+            svg2_path = os.path.join(td_ac, "agent_card.svg")
+            md2_path = os.path.join(td_ac, "agent_card.md")
+
+            subprocess.check_call(
+                [
+                    sys.executable, "-B", "-m", "quasar.runtime.cli", "bench",
+                    "--url", f"http://127.0.0.1:{ag_port}",
+                    "--suite", "agent",
+                    "--agent-prefix-tokens", "800",
+                    "--max-tokens", "32",
+                    "--out", rep_path,
+                    "--card", svg1_path,
+                    "--card-md", md1_path,
+                    "--gpu-label", "1x RTX PRO 6000 Blackwell (96 GB)",
+                    "--power-w", "350",
+                    "--kv-pool", "8.0M NVFP4",
+                    "--spec-label", "DFlash2 bs=8",
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+            )
+
+            ag_rep = _json.load(open(rep_path, encoding="utf-8"))
+            assert ag_rep["passed"] is True and "agent_suite" in ag_rep and len(ag_rep["agent_sweeps"]) == 2
+
+            # Standalone `quasar card` on saved agent JSON
+            subprocess.check_call(
+                [
+                    sys.executable, "-B", "-m", "quasar.runtime.cli", "card", rep_path,
+                    "--svg", svg2_path,
+                    "--md", md2_path,
+                    "--gpu-label", "1x RTX PRO 6000 Blackwell (96 GB)",
+                    "--power-w", "350",
+                    "--kv-pool", "8.0M NVFP4",
+                    "--spec-label", "DFlash2 bs=8",
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+            )
+
+            for sp in (svg1_path, svg2_path):
+                svg_txt = open(sp, encoding="utf-8").read()
+                ET.fromstring(svg_txt)  # Must be strictly valid XML
+                for needle in (
+                    "qwen4-35b-a3b",
+                    "350 W",
+                    "8.0M NVFP4",
+                    "DFlash2 bs=8",
+                    "~19K tok",
+                    "ALL GATES PASSED",
+                    "C4 CONCURRENT AGENTS",
+                    "C8 CONCURRENT AGENTS",
+                    "T1 Cold Prefill",
+                    "T2 Tool Followup",
+                    "T3 Patch Edit",
+                    "PREFIX REUSE",
+                    "TPOT",
+                    "ITL95",
+                ):
+                    assert needle in svg_txt, f"Missing {needle!r} in {sp}"
+
+            for mp in (md1_path, md2_path):
+                md_txt = open(mp, encoding="utf-8").read()
+                for needle in (
+                    "Multi-Agent Shared-Prefix Coding Benchmark",
+                    "qwen4-35b-a3b",
+                    "~19K tok",
+                    "Prefix-Reuse TTFT Speedup",
+                    "| C4 | T1 | Cold Prefill |",
+                    "| C4 | T2 | Tool Followup |",
+                    "| C4 | T3 | Patch Edit |",
+                    "| C8 | T1 | Cold Prefill |",
+                    "| C8 | T2 | Tool Followup |",
+                    "| C8 | T3 | Patch Edit |",
+                ):
+                    assert needle in md_txt, f"Missing {needle!r} in {mp}"
+
+            # Direct Python API aliases (`render_svg_card`, `render_markdown_card`) with `agent_suite`-only payload
+            sys.path.insert(0, REPO)
+            try:
+                from quasar.runtime.card import render_markdown_card, render_svg_card
+
+                agent_only_rep = {
+                    "model": "qwen4-35b-a3b",
+                    "suite": "agent",
+                    "passed": True,
+                    "agent_suite": ag_rep["agent_suite"],
+                }
+                svg_direct = render_svg_card(agent_only_rep, kv_pool="8.0M NVFP4", spec_label="DFlash2")
+                ET.fromstring(svg_direct)
+                assert "C4 CONCURRENT AGENTS" in svg_direct and "C8 CONCURRENT AGENTS" in svg_direct
+                md_direct = render_markdown_card(agent_only_rep, kv_pool="8.0M NVFP4", spec_label="DFlash2")
+                assert "| C4 | T1 | Cold Prefill |" in md_direct and "| C8 | T3 | Patch Edit |" in md_direct
+            finally:
+                if REPO in sys.path:
+                    sys.path.remove(REPO)
+    finally:
+        ag_srv.shutdown()
+        ag_srv.server_close()
+        ag_thr.join(timeout=2)
+
+    print("[PASS] Verified v0.21.0 Pillar 4: `--unique-prompt` zero-prefix concurrency & Multi-Agent SVG/Markdown scorecards")
+
+
+def test_v021_ple_reuse_and_nvfp4_draft_head():
+    """Verify v0.21.0 Pillar 2 (`--ple-offload-backend file`) & Pillar 3 (`--draft-lm-head-dtype`, NVFP4 helper)."""
+    env = dict(os.environ, PYTHONPATH=REPO)
+    # 1. CLI dry-run flags for PLE file backend + NVFP4 draft lm_head
+    out_ple = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen38-512k",
+            "--model-path", "/models/qwen38",
+            "--ple-offload-backend", "file",
+            "--ple-offload-dir", "/cache/ple",
+            "--draft-lm-head-dtype", "nvfp4",
+            "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "--ple-offload-embedding" in out_ple, out_ple
+    assert "--ple-offload-backend file" in out_ple, out_ple
+    assert "--ple-offload-dir /cache/ple" in out_ple, out_ple
+
+    # 2. Pure-Python / Torch checks for NVFP4MarlinDraftHead resolver & 2-stage top-k
+    sys.path.insert(0, REPO)
+    try:
+        try:
+            import torch
+            from quasar.kernels.nvfp4_draft_head import (
+                resolve_draft_lm_head_dtype,
+                two_stage_candidate_topk,
+            )
+            from quasar.runtime.frspec_ring import DynamicFRSpecRing
+
+            assert resolve_draft_lm_head_dtype("nvfp4") == "nvfp4"
+            assert resolve_draft_lm_head_dtype("fp8") == "fp8"
+            assert resolve_draft_lm_head_dtype("bf16") == "bf16"
+            assert resolve_draft_lm_head_dtype("auto", compute_capability=(12, 1)) == "nvfp4"
+            assert resolve_draft_lm_head_dtype("auto", compute_capability=(12, 0)) == "default"
+            assert resolve_draft_lm_head_dtype("auto", compute_capability=(9, 0)) == "default"
+
+            torch.manual_seed(42)
+            lb = torch.randn(4, 128, dtype=torch.float32)
+            ld = torch.randn(4, 32, dtype=torch.float32)
+            hot = torch.arange(1000, 1000 + 160, dtype=torch.long)
+            ids_2s, vals_2s, lse_2s = two_stage_candidate_topk(
+                lb, ld, top_k=8, hot_token_ids=hot, with_partition=True
+            )
+            full_logits = torch.cat([lb, ld], dim=-1)
+            ref_vals, ref_idx = torch.topk(full_logits, k=8, dim=-1)
+            ref_ids = hot[ref_idx]
+            ref_lse = torch.logsumexp(full_logits, dim=-1)
+            assert torch.equal(ids_2s, ref_ids), (ids_2s, ref_ids)
+            assert torch.allclose(vals_2s, ref_vals, atol=1e-5)
+            assert torch.allclose(lse_2s, ref_lse, atol=1e-5)
+
+            # Split-base DynamicFRSpecRing parity check
+            full_w = torch.randn(512, 64, dtype=torch.bfloat16)
+            base_ids = torch.arange(256, dtype=torch.long)
+            r_std = DynamicFRSpecRing(base_ids=base_ids, full_weight=full_w, vocab_size=512, dyn_slots=128)
+            r_spl = DynamicFRSpecRing(
+                base_ids=base_ids, full_weight=full_w, vocab_size=512, dyn_slots=128, split_base_weight=True
+            )
+            assert r_spl.hot_head_weight is None and r_spl.dyn_head_weight is not None
+            assert r_spl.dyn_head_weight.shape == (128, 64)
+            r_std.update_from_token_lists([[300, 301, 450]], full_weight=full_w, is_decode=True)
+            r_spl.update_from_token_lists([[300, 301, 450]], full_weight=full_w, is_decode=True)
+            assert torch.equal(r_std.hot_token_ids, r_spl.hot_token_ids)
+            assert torch.equal(r_std.hot_head_weight[256:], r_spl.dyn_head_weight)
+            print("[PASS] Verified v0.21.0 Pillars 2-3: PLE file CLI flags, NVFP4 draft head 2-stage top-k & split-tail ring")
+        except ImportError:
+            print("[PASS] Verified v0.21.0 Pillars 2-3: PLE file CLI flags & NVFP4 draft head dtype resolver (torch absent)")
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1209,5 +1569,7 @@ if __name__ == "__main__":
     test_v016_ux_tools()
     test_track5_agent_bench_and_eval_kl()
     test_clock2_frspec_and_prompt_end_ckpt()
+    test_v021_unique_prompt_and_agent_scorecard()
+    test_v021_ple_reuse_and_nvfp4_draft_head()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

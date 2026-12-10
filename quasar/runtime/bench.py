@@ -375,6 +375,110 @@ _CONCURRENCY_TOPICS = (
     "Time-series compression using Gorilla XOR delta-of-delta encoding and SIMD bitpacking",
 )
 
+_UNIQUE_SYSTEM_ROLES = (
+    "principal GPU microarchitecture engineer specializing in warp divergence and tensor pipelines",
+    "distributed storage architect reviewing multi-region consensus and WAL durability invariants",
+    "systems compiler engineer optimizing register pressure and instruction scheduling heuristics",
+    "low-latency networking specialist auditing kernel-bypass packet queues and congestion loops",
+    "database internals engineer dissecting latch-free index concurrency and MVCC garbage collection",
+    "numerical computing researcher analyzing mixed-precision quantization error bounds",
+    "operating systems kernel developer profiling io_uring submission rings and NUMA locality",
+    "LLM inference runtime engineer tuning paged KV allocation and speculative tree verification",
+    "high-frequency telemetry engineer designing zero-allocation histogram and ring-buffer pipelines",
+    "embedded robotics control engineer calibrating real-time state estimation and filter stability",
+    "cryptographic protocol auditor checking session key rotation and constant-time primitives",
+    "graphics rendering engineer optimizing BVH traversal coherence and ray compaction kernels",
+    "audio DSP engineer designing multi-rate polyphase filters and lock-free real-time mixers",
+    "cloud infrastructure SRE diagnosing tail-latency amplification across sharded microservices",
+    "bioinformatics pipeline engineer accelerating streaming alignment and columnar compression",
+    "virtualization hypervisor engineer inspecting shadow page tables and paravirtual I/O rings",
+)
+
+_UNIQUE_PROMPT_CONSTRAINTS = (
+    "Prioritize memory-bandwidth ceilings, cache-line alignment, and concrete bottleneck formulas.",
+    "Emphasize tail-latency isolation (p99/p999), backpressure thresholds, and failure recovery steps.",
+    "Focus on hardware counter diagnostics, lock contention hotspots, and minimal-diff mitigations.",
+    "Detail data-structure layouts, amortized complexity bounds, and reproducible microbenchmark checks.",
+)
+
+
+def build_unique_slot_messages(
+    slot_idx: int,
+    concurrency: int,
+    temperature: float,
+    *,
+    target_tokens: int = 256,
+    run_tag: str = "00000",
+    seed: int = 20260401,
+) -> list[dict[str, str]]:
+    """Build guaranteed zero-shared-prefix system+user messages for one concurrent slot.
+
+    Both the system prompt and user prompt begin with cryptographically salted,
+    slot-unique identifiers, personas, domains, and multi-paragraph technical context
+    (>= max(256, target_tokens) tokens) so RadixCache / prefix-caching hit rate is
+    strictly 0% across all concurrent slots and across repeated sweeps.
+    """
+    effective_target = max(256, int(target_tokens))
+    digest = hashlib.sha256(
+        f"quasar-unique:{seed}:{run_tag}:T{temperature:.2f}:C{concurrency}:S{slot_idx}".encode("utf-8")
+    ).hexdigest()
+    slot_seed = int(digest[:16], 16)
+    rng = random.Random(slot_seed)
+
+    role_desc = _UNIQUE_SYSTEM_ROLES[(slot_idx + rng.randrange(len(_UNIQUE_SYSTEM_ROLES))) % len(_UNIQUE_SYSTEM_ROLES)]
+    constraint = _UNIQUE_PROMPT_CONSTRAINTS[(slot_idx + rng.randrange(len(_UNIQUE_PROMPT_CONSTRAINTS))) % len(_UNIQUE_PROMPT_CONSTRAINTS)]
+    topic = _CONCURRENCY_TOPICS[(slot_idx + rng.randrange(len(_CONCURRENCY_TOPICS))) % len(_CONCURRENCY_TOPICS)]
+    lead_domain = _DOMAINS[(slot_idx + rng.randrange(len(_DOMAINS))) % len(_DOMAINS)]
+    lead_region = _REGIONS[(slot_idx + rng.randrange(len(_REGIONS))) % len(_REGIONS)]
+
+    sys_tag = digest[:12].upper()
+    usr_tag = digest[12:24].upper()
+    sys_prompt = (
+        f"Session-{sys_tag} ({lead_domain}/{lead_region}, slot {slot_idx + 1}/{concurrency}, T={temperature:.1f}): "
+        f"Act as a {role_desc}. {constraint} "
+        f"Provide direct technical depth grounded in the incident dossier below."
+    )
+
+    user_parts: list[str] = [
+        f"Dossier-{usr_tag} | Subject: {topic} | Cluster: {lead_domain}-{lead_region}-{rng.randint(100, 999)}.\n\n"
+    ]
+    # Target >= effective_target BPE tokens (conservatively ~0.80 words/token & ~4.0 chars/token).
+    target_words = max(220, int(effective_target * 0.85))
+    target_chars = max(1150, int(effective_target * 4.0))
+    total_words = len(sys_prompt.split()) + len(user_parts[0].split())
+    total_chars = len(sys_prompt) + len(user_parts[0])
+    para_idx = 0
+
+    while total_words < target_words or total_chars < target_chars or para_idx < 4:
+        dom = _DOMAINS[(slot_idx * 5 + para_idx + rng.randrange(len(_DOMAINS))) % len(_DOMAINS)]
+        reg = _REGIONS[rng.randrange(len(_REGIONS))]
+        act = _ACTIONS[rng.randrange(len(_ACTIONS))]
+        obs = _OBSERVATIONS[rng.randrange(len(_OBSERVATIONS))]
+        ev_id = hashlib.sha256(f"{digest}:{para_idx}".encode("utf-8")).hexdigest()[:8].upper()
+        p50 = round(rng.uniform(0.8, 64.5), 2)
+        p99 = round(p50 * rng.uniform(1.7, 5.9), 2)
+        bw = round(rng.uniform(18.5, 1920.0), 1)
+        qdepth = rng.randint(4, 512)
+        node = f"{dom[:4]}-{reg[:2]}-{rng.randint(1000, 9999)}"
+        para = (
+            f"Record-{ev_id} ({dom}@{reg}, host {node}, qdepth={qdepth}): "
+            f"During workload window #{para_idx + 1} for slot {slot_idx + 1}, operators {act} "
+            f"(p50={p50}ms, p99={p99}ms, throughput={bw}GB/s). {obs}\n\n"
+        )
+        user_parts.append(para)
+        total_words += len(para.split())
+        total_chars += len(para)
+        para_idx += 1
+
+    user_parts.append(
+        f"Task-{digest[24:32].upper()}: Synthesize the {para_idx} records above into a concise engineering "
+        f"deep-dive on {topic}, citing specific latency/bandwidth bottlenecks and a short annotated code snippet."
+    )
+    return [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": "".join(user_parts)},
+    ]
+
 
 # ---------------------------------------------------------------------------
 # Multi-turn shared-prefix coding agent benchmark (`quasar bench --suite agent`)
@@ -945,6 +1049,8 @@ def _run_concurrency_sweep(
     max_tokens: int,
     *,
     thinking: bool = False,
+    unique_prompt: bool = False,
+    unique_prompt_tokens: int = 256,
 ) -> list[dict[str, Any]]:
     # Warm up streaming decode path once in the target temperature regime before timed sweep.
     _chat_stream(
@@ -957,23 +1063,42 @@ def _run_concurrency_sweep(
         timeout=60.0,
     )
     rows: list[dict[str, Any]] = []
+    run_seed = int(time.time_ns() & 0xFFFFFFFF)
     run_tag = f"{int(time.time()) % 100000:05d}"
     for c in conc_list:
-        prompts = [
-            (
-                f"[Run {run_tag} · Slot {i}/{c} · T={temperature:.1f}] "
-                f"Write a concise, concrete engineering deep-dive on {_CONCURRENCY_TOPICS[i % len(_CONCURRENCY_TOPICS)]}, "
-                f"including key performance bottlenecks and a short annotated code snippet."
-            )
-            for i in range(c)
-        ]
+        if unique_prompt:
+            slot_messages = [
+                build_unique_slot_messages(
+                    i,
+                    c,
+                    temperature,
+                    target_tokens=unique_prompt_tokens,
+                    run_tag=run_tag,
+                    seed=run_seed + c * 7919 + int(round(temperature * 100)) * 31,
+                )
+                for i in range(c)
+            ]
+        else:
+            slot_messages = [
+                [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Run {run_tag} · Slot {i}/{c} · T={temperature:.1f}] "
+                            f"Write a concise, concrete engineering deep-dive on {_CONCURRENCY_TOPICS[i % len(_CONCURRENCY_TOPICS)]}, "
+                            f"including key performance bottlenecks and a short annotated code snippet."
+                        ),
+                    }
+                ]
+                for i in range(c)
+            ]
         t0 = time.perf_counter()
 
         def _one(idx: int) -> dict[str, Any]:
             return _chat_stream(
                 base_url,
                 model,
-                [{"role": "user", "content": prompts[idx]}],
+                slot_messages[idx],
                 max_tokens=max_tokens,
                 temperature=temperature,
                 extra={"chat_template_kwargs": {"enable_thinking": thinking}},
@@ -993,7 +1118,7 @@ def _run_concurrency_sweep(
         all_itls = [x for o in valid for x in o["itl_ms"]]
         dec_tps = [o["decode_tok_s"] for o in valid if o["decode_tok_s"] > 0.0]
         mean_dec_tps = (sum(dec_tps) / len(dec_tps)) if dec_tps else 0.0
-        rows.append({
+        row: dict[str, Any] = {
             "temperature": temperature,
             "concurrency": c,
             "ok": ok_n == c,
@@ -1008,7 +1133,10 @@ def _run_concurrency_sweep(
             "itl_p50_ms": round(_percentile(all_itls, 50.0), 2),
             "itl_p95_ms": round(_percentile(all_itls, 95.0), 2),
             "itl_p99_ms": round(_percentile(all_itls, 99.0), 2),
-        })
+        }
+        if unique_prompt:
+            row["unique_prompt"] = True
+        rows.append(row)
     return rows
 
 
@@ -1237,6 +1365,8 @@ def run_bench_suite(
     skip_functional: bool = False,
     needle_depth: float = 0.50,
     agent_prefix_tokens: int = 16000,
+    unique_prompt: bool = False,
+    unique_prompt_tokens: int = 256,
 ) -> int:
     global _ACTIVE_API_KEY
     _ACTIVE_API_KEY = api_key or None
@@ -1298,11 +1428,16 @@ def run_bench_suite(
             if agent_concs
             else ""
         )
+        unique_desc = (
+            f" unique_prompt=True unique_prompt_tokens={max(256, int(unique_prompt_tokens))}"
+            if unique_prompt
+            else " unique_prompt=False"
+        )
         print(
             f"[quasar bench] dry-run: url={base_url} model={model} suite={suite} "
             f"streaming=True needle_mode=diverse_non_repetitive depth={needle_depth} "
             f"t0={plan['t0']} t07={plan['t07']} needles={needles} max_tokens={max_tokens}"
-            f"{agent_desc}"
+            f"{unique_desc}{agent_desc}"
             + (f" compare={compare_path}" if compare_path else "")
         )
         return 0
@@ -1315,12 +1450,15 @@ def run_bench_suite(
         "model": resolved_model,
         "suite": suite,
         "streaming": True,
+        "unique_prompt": bool(unique_prompt),
         "needle_mode": "diverse_non_repetitive",
         "functional": [],
         "sweeps": [],
         "needles": [],
         "agent_sweeps": [],
     }
+    if unique_prompt:
+        report["unique_prompt_tokens"] = max(256, int(unique_prompt_tokens))
 
     if not skip_functional and suite != "agent":
         print("\n## Functional & Protocol Gates")
@@ -1329,15 +1467,32 @@ def run_bench_suite(
             mark = "PASS" if r["ok"] else "FAIL"
             print(f"  [{mark}] {r['name']:26s} {r['latency_s']:6.3f}s | {r['detail']}")
 
+    unique_hdr = ", unique-prompt" if unique_prompt else ""
     if plan["t0"]:
-        print(f"\n## Streaming Decode Concurrency Sweep (T=0.0, max_tokens={max_tokens})")
-        s0 = _run_concurrency_sweep(base_url, resolved_model, plan["t0"], 0.0, max_tokens)
+        print(f"\n## Streaming Decode Concurrency Sweep (T=0.0, max_tokens={max_tokens}{unique_hdr})")
+        s0 = _run_concurrency_sweep(
+            base_url,
+            resolved_model,
+            plan["t0"],
+            0.0,
+            max_tokens,
+            unique_prompt=unique_prompt,
+            unique_prompt_tokens=unique_prompt_tokens,
+        )
         report["sweeps"].extend(s0)
         _print_sweep_table(s0)
 
     if plan["t07"]:
-        print(f"\n## Streaming Decode Concurrency Sweep (T=0.7, max_tokens={max_tokens})")
-        s7 = _run_concurrency_sweep(base_url, resolved_model, plan["t07"], 0.7, max_tokens)
+        print(f"\n## Streaming Decode Concurrency Sweep (T=0.7, max_tokens={max_tokens}{unique_hdr})")
+        s7 = _run_concurrency_sweep(
+            base_url,
+            resolved_model,
+            plan["t07"],
+            0.7,
+            max_tokens,
+            unique_prompt=unique_prompt,
+            unique_prompt_tokens=unique_prompt_tokens,
+        )
         report["sweeps"].extend(s7)
         _print_sweep_table(s7)
 
@@ -1354,6 +1509,12 @@ def run_bench_suite(
             max_tokens=agent_max_tokens,
         )
         report["agent_sweeps"] = agent_rows
+        report["agent_suite"] = {
+            "prefix_tokens_target": agent_prefix_tokens,
+            "max_tokens": agent_max_tokens,
+            "turns": 3,
+            "sweeps": agent_rows,
+        }
         _print_agent_table(agent_rows)
 
     if needles:

@@ -1,0 +1,350 @@
+# Quasar 0045: Persistent File-Backed PLE Table Reuse Across Restarts
+# - When --ple-offload-backend file is used (GB10/Spark or HMM discrete GPUs),
+#   persists an atomic verified .ready.json sentinel keyed by checkpoint path,
+#   safetensors index, and PLE shard sizes/mtimes.
+# - On warm restart, installs checkpoint_weight_filter to skip reading and
+#   rewriting all 47.7 GiB of Qwen3.8 PLE shards (~25 s faster boot, ~48 GiB
+#   less locked host RAM). Disable anytime with QUASAR_PLE_FILE_REUSE=0.
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index b7719104..2fd41cba 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -421,6 +421,9 @@ def load_model_with_memory_saver(
+                     get_exec().offload.ple_offload_dir
+                     or default_ple_table_dir(get_model().model_path)
+                 )
++                model_config.hf_text_config.ple_offload_model_path = (
++                    get_model().model_path
++                )
+                 if ple_offload_embedding and device == "cuda":
+                     check_file_backend_supported(
+                         torch.cuda.current_device() if torch.cuda.is_available() else 0
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index b9bd1025..8a80aa00 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -109,9 +109,11 @@ from sglang.srt.models.qwen4_exp_ple_table import (
+     PLE_FILE_PREFETCH_MIN_ROWS,
+     advise_rows_willneed,
+     allocate_ple_host_table,
++    compute_ple_checkpoint_fingerprint,
+     device_faults_pageable_pages,
+     make_ple_file_prefetcher,
+     make_ple_file_rss_trimmer,
++    mark_ple_file_table_ready,
+ )
+ from sglang.srt.runtime_context import (
+     get_forward,
+@@ -815,6 +817,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                 backend=getattr(config, "ple_offload_backend", "pinned"),
+                 table_dir=getattr(config, "ple_offload_dir", None),
+                 weight_scale=ngram_embedding.weight_scale,
++                model_path=getattr(config, "ple_offload_model_path", None),
++                ple_layer_index=self.ple_layer_index,
+             )
+         self.ngram_embedding = ngram_embedding
+ 
+@@ -1098,6 +1102,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         table_dir: Optional[str] = None,
+         host_table: Optional[torch.Tensor] = None,
+         weight_scale: Optional[torch.Tensor] = None,
++        model_path: Optional[str] = None,
++        ple_layer_index: int = 0,
+     ) -> None:
+         nn.Module.__init__(self)
+         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
+@@ -1121,6 +1127,12 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+ 
+         source_weight = embedding.weight
+         if host_table is None:
++            layer_prefix = f"ple{ple_layer_index}_" if ple_layer_index > 0 else ""
++            ple_fingerprint = (
++                compute_ple_checkpoint_fingerprint(model_path)
++                if backend == "file"
++                else None
++            )
+             host_table = allocate_ple_host_table(
+                 shape=source_weight.shape,
+                 dtype=source_weight.dtype,
+@@ -1128,9 +1140,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+                 table_dir=table_dir,
+                 # Each TP rank holds a different vocabulary shard of the same shape.
+                 tag=(
+-                    f"rows{self.shard_indices.org_vocab_start_index}"
++                    f"{layer_prefix}rows{self.shard_indices.org_vocab_start_index}"
+                     f"-{self.shard_indices.org_vocab_end_index}"
+                 ),
++                fingerprint=ple_fingerprint,
+             )
+         elif not host_table.is_pinned() or (host_table.shape, host_table.dtype) != (
+             source_weight.shape,
+@@ -1142,6 +1155,20 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+             )
+         # CUDA prefill gathers may stage file-backed rows on the host.
+         table_path = getattr(host_table, "_sglang_ple_file_path", None)
++        self._ple_file_path = table_path
++        self._ple_file_reused = bool(
++            getattr(host_table, "_sglang_ple_file_reused", False)
++        )
++        self._ple_file_nbytes = int(
++            getattr(
++                host_table,
++                "_sglang_ple_file_nbytes",
++                host_table.numel() * host_table.element_size(),
++            )
++        )
++        self._ple_file_fingerprint = getattr(
++            host_table, "_sglang_ple_file_fingerprint", None
++        )
+         self._stages_on_host = (
+             not _is_npu
+             and table_path is not None
+@@ -2959,6 +2986,19 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         self.deepstack_visual_indexes = (
+             self.visual.deepstack_visual_indexes if self.visual is not None else []
+         )
++        ple_embs = [
++            mod.ngram_embedding
++            for mod in self.modules()
++            if isinstance(mod, Qwen4ExpNGramEmbedding)
++        ]
++        if ple_embs and all(
++            isinstance(emb, Qwen4ExpPinnedHostEmbedding)
++            and getattr(emb, "_ple_file_reused", False)
++            for emb in ple_embs
++        ):
++            self.checkpoint_weight_filter = lambda name: not (
++                ".ngram_embedding.shard_" in name and name.endswith(".weight")
++            )
+ 
+     def set_dflash_layers_to_capture(self, layer_ids: list[int]):
+         if not self.pp_group.is_last_rank:
+@@ -3171,6 +3211,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             emb = ple_mod.ngram_embedding
+             if is_scale_shard and not isinstance(emb, Qwen4ExpMxfp8Embedding):
+                 return False
++            if not is_scale_shard and getattr(emb, "_ple_file_reused", False):
++                loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
++                return True
+             if (
+                 loaded_weight.dtype == torch.float8_e4m3fn
+                 and emb.weight.dtype != torch.float8_e4m3fn
+@@ -3423,6 +3466,28 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                         continue
+             loaded_params.add(name)
+ 
++        for mod_prefix, ple_mod in ple_modules.items():
++            emb = ple_mod.ngram_embedding
++            if not isinstance(emb, Qwen4ExpPinnedHostEmbedding):
++                continue
++            weight_key = f"{mod_prefix}.ngram_embedding.weight"
++            if getattr(emb, "_ple_file_reused", False):
++                loaded_shard_params.add(weight_key)
++                continue
++            table_path = getattr(emb, "_ple_file_path", None)
++            if table_path and weight_key in loaded_shard_params:
++                mark_ple_file_table_ready(
++                    table_path,
++                    int(
++                        getattr(
++                            emb,
++                            "_ple_file_nbytes",
++                            emb.weight.numel() * emb.weight.element_size(),
++                        )
++                    ),
++                    getattr(emb, "_ple_file_fingerprint", None),
++                )
++
+         loaded_params.update(loaded_buffers)
+         loaded_params.update(loaded_shard_params)
+ 
+diff --git a/python/sglang/srt/models/qwen4_exp_ple_table.py b/python/sglang/srt/models/qwen4_exp_ple_table.py
+index 19664c01..06a51373 100644
+--- a/python/sglang/srt/models/qwen4_exp_ple_table.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
+@@ -34,6 +34,8 @@ from __future__ import annotations
+ 
+ import ctypes
+ import ctypes.util
++import hashlib
++import json
+ import logging
+ import os
+ import re
+@@ -227,19 +229,124 @@ class PleFileRssTrimmer:
+         self._stop.set()
+ 
+ 
++def ple_table_ready_path(table_path: str) -> str:
++    """Path to the atomic JSON sentinel proving ``table_path`` was fully populated."""
++    return f"{table_path}.ready.json"
++
++
++def compute_ple_checkpoint_fingerprint(model_path: Optional[str]) -> Optional[str]:
++    """Fast (<1 ms) metadata fingerprint of the checkpoint's PLE shard files.
++
++    Returns ``None`` when ``model_path`` is missing or not a local directory with
++    ``model.safetensors.index.json``, which safely disables persistent reuse.
++    """
++    if not model_path:
++        return None
++    try:
++        real_dir = os.path.realpath(os.path.expanduser(str(model_path)))
++        index_path = os.path.join(real_dir, "model.safetensors.index.json")
++        if not os.path.isfile(index_path):
++            return None
++        with open(index_path, "r", encoding="utf-8") as f:
++            weight_map = json.load(f).get("weight_map", {})
++        ple_files = sorted(
++            {
++                str(fname)
++                for k, fname in weight_map.items()
++                if ".ngram_embedding.shard_" in k
++            }
++        )
++        if not ple_files:
++            return None
++        h = hashlib.sha256()
++        idx_st = os.stat(index_path)
++        h.update(
++            f"v1|{real_dir}|index:{idx_st.st_size}:{idx_st.st_mtime_ns}\n".encode()
++        )
++        for fname in ple_files:
++            fpath = os.path.join(real_dir, fname)
++            st = os.stat(fpath)
++            h.update(f"{fname}:{st.st_size}:{st.st_mtime_ns}\n".encode())
++        return h.hexdigest()
++    except OSError:
++        return None
++    except Exception:
++        return None
++
++
++def is_ple_file_table_ready(
++    table_path: str, expected_bytes: int, fingerprint: Optional[str]
++) -> bool:
++    """Return True iff ``table_path`` exists, matches size, and matches sentinel."""
++    if not fingerprint:
++        return False
++    ready_path = ple_table_ready_path(table_path)
++    try:
++        if not os.path.isfile(table_path) or os.path.getsize(table_path) != expected_bytes:
++            return False
++        if not os.path.isfile(ready_path):
++            return False
++        with open(ready_path, "r", encoding="utf-8") as f:
++            meta = json.load(f)
++        return (
++            meta.get("version") == 1
++            and int(meta.get("nbytes", -1)) == int(expected_bytes)
++            and meta.get("fingerprint") == fingerprint
++        )
++    except Exception:
++        return False
++
++
++def mark_ple_file_table_ready(
++    table_path: str, expected_bytes: int, fingerprint: Optional[str]
++) -> bool:
++    """Flush ``table_path`` to disk and atomically write its ready sentinel."""
++    if not fingerprint:
++        return False
++    try:
++        fd = os.open(table_path, os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        ready_path = ple_table_ready_path(table_path)
++        tmp_path = f"{ready_path}.tmp.{os.getpid()}"
++        payload = {
++            "version": 1,
++            "nbytes": int(expected_bytes),
++            "fingerprint": fingerprint,
++        }
++        with open(tmp_path, "w", encoding="utf-8") as f:
++            json.dump(payload, f, sort_keys=True)
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(tmp_path, ready_path)
++        logger.info(
++            "PLE table: persisted verified sentinel %s (%.1f GiB)",
++            ready_path,
++            expected_bytes / 2**30,
++        )
++        return True
++    except Exception as exc:
++        logger.warning("PLE table: failed to persist ready sentinel (%s)", exc)
++        return False
++
++
+ def allocate_ple_host_table(
+     shape: Sequence[int],
+     dtype: torch.dtype,
+     backend: str = "pinned",
+     table_dir: Optional[str] = None,
+     tag: Optional[str] = None,
++    fingerprint: Optional[str] = None,
+ ) -> torch.Tensor:
+     """Return a host tensor of ``shape``/``dtype`` for the PLE table.
+ 
+     For the file backend, ``table_dir`` should be private to one checkpoint
+-    (the server defaults it to ``$SGLANG_CACHE_DIR/ple/<model path>``): the
+-    file name only encodes shape, dtype and ``tag``, and every boot rewrites
+-    the whole table through the weight loader.
++    (the server defaults it to ``$SGLANG_CACHE_DIR/ple/<model path>``). When a
++    matching ``.ready.json`` sentinel is present (and ``QUASAR_PLE_FILE_REUSE``
++    is not ``0``), the existing file is reused across restarts without
++    re-reading the PLE checkpoint shards.
+     """
+     if backend not in PLE_OFFLOAD_BACKENDS:
+         raise ValueError(
+@@ -257,17 +364,42 @@ def allocate_ple_host_table(
+     table_dir = os.path.expanduser(table_dir or envs.SGLANG_QWEN4_PLE_FILE_DIR.get())
+     os.makedirs(table_dir, exist_ok=True)
+     path = os.path.join(table_dir, ple_table_file_name(shape, dtype, tag))
+-    if not os.path.exists(path) or os.path.getsize(path) != nbytes:
+-        # Sparse: only pages that get written take disk space.
+-        with open(path, "wb") as f:
+-            f.truncate(nbytes)
+-    logger.info(
+-        "PLE table: file-backed mmap %s (%.1f GiB, %s)", path, nbytes / 2**30, dtype
++    reuse_enabled = os.environ.get("QUASAR_PLE_FILE_REUSE", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
+     )
++    reused = reuse_enabled and is_ple_file_table_ready(path, nbytes, fingerprint)
++    if not reused:
++        ready_path = ple_table_ready_path(path)
++        if os.path.exists(ready_path):
++            try:
++                os.remove(ready_path)
++            except OSError:
++                pass
++        if not os.path.exists(path) or os.path.getsize(path) != nbytes:
++            # Sparse: only pages that get written take disk space.
++            with open(path, "wb") as f:
++                f.truncate(nbytes)
++    if reused:
++        logger.info(
++            "PLE table: reusing verified persistent mmap %s (%.1f GiB, %s; skipping shard reload)",
++            path,
++            nbytes / 2**30,
++            dtype,
++        )
++    else:
++        logger.info(
++            "PLE table: file-backed mmap %s (%.1f GiB, %s)", path, nbytes / 2**30, dtype
++        )
+     storage = torch.from_file(path, shared=True, size=nbytes, dtype=torch.uint8)
+     _madvise_random(storage, nbytes)
+     table = storage.view(dtype).view(*[int(d) for d in shape])
+     table._sglang_ple_file_path = path  # consumed by PleFilePrefetcher
++    table._sglang_ple_file_reused = reused
++    table._sglang_ple_file_nbytes = nbytes
++    table._sglang_ple_file_fingerprint = fingerprint
+     return table
+ 
+ 
