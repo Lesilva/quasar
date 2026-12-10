@@ -1,0 +1,226 @@
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 4357c6c..b9bd102 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2717,6 +2717,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 ngram_size=self.ple_ngram_size,
+                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
+             )
++        capture = forward_batch.capture_hidden_mode
++        need_aux_capture = capture is not None and capture.need_capture()
+         aux_hidden_states = AuxHiddenStateList()
+         prepared_norm = None
+         try:
+@@ -2755,13 +2757,18 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                         ple_batch=ple_batch,
+                         captured_last_layer_outputs=(
+                             aux_hidden_states
+-                            if getattr(layer, "_is_layer_to_capture", False)
++                            if (
++                                need_aux_capture
++                                and getattr(layer, "_is_layer_to_capture", False)
++                            )
+                             else None
+                         ),
+                     )
+ 
+                 prepared_norm = norms.output
+-                if i in getattr(self, "_dflash_completed_layer_ids", ()):
++                if need_aux_capture and i in getattr(
++                    self, "_dflash_completed_layer_ids", ()
++                ):
+                     # Qwen3.8 incoai DFlash2 captures completed zero-based layer outputs
+                     # averaged across the four hyper-connection streams.
+                     assert not shards_rows, "DFlash2 completed-layer capture requires TP1/CP1"
+@@ -2769,7 +2776,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                     aux_hidden_states.capture(
+                         hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
+                             dim=-2
+-                        )
++                        ),
++                        owned=True,
+                     )
+         except Exception:
+             # Callers may catch a failed forward and reuse the model.
+@@ -2798,7 +2806,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             forward_batch,
+             _MixStreams(self.hyper_connection_mixer, prepared_norm),
+         )
+-        if self.capture_final_mix:
++        if need_aux_capture and self.capture_final_mix:
+             aux_hidden_states.capture(hidden_states)
+         if shards_rows:
+             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
+@@ -2880,7 +2888,11 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+             if getattr(self, "_dflash_completed_layer_ids", ()) or getattr(
+                 self, "layers_to_capture", None
+             ):
+-                return hidden_states, self.last_aux_hidden_states
++                return hidden_states, (
++                    self.last_aux_hidden_states
++                    if len(self.last_aux_hidden_states) > 0
++                    else None
++                )
+             return hidden_states
+         return model_output
+ 
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 10282bc..ac28aef 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -948,20 +948,28 @@ class DFlashWorkerV2(BaseSpecWorker):
+         # budget.
+         self._runtime = bind_dflash_runtime(self, target_model)
+         # Side stream only where KV frees wait on it (overlap scheduler, no unified
+-        # memory or HiCache), and beside a bound runtime only if it joins the aux.
+-        self._aux_overlap = (
++        # memory, and no HiCache draft plan), and beside a bound runtime only if it
++        # joins the aux. Re-evaluated after `_init_draft_kv_ring()` because a ring
++        # draft has no HiCache draft plan even when target HiCache is enabled.
++        self._aux_overlap = self._can_overlap_aux()
++        self._aux_stream: Optional[torch.cuda.Stream] = None
++        self._aux_done: Optional[torch.cuda.Event] = None
++        if self._aux_overlap:
++            logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
++        self._init_verify_planner()
++
++    def _can_overlap_aux(self) -> bool:
++        return (
+             self._use_aux_graph
+             and (self._runtime is None or "join_aux" in self._runtime.bindings)
+             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
+             and get_schedule().launches_before_result
+             and not get_memory().enable_unified_memory
+-            and not get_memory().enable_hierarchical_cache
++            and (
++                not get_memory().enable_hierarchical_cache
++                or self.draft_kv_ring is not None
++            )
+         )
+-        self._aux_stream: Optional[torch.cuda.Stream] = None
+-        self._aux_done: Optional[torch.cuda.Event] = None
+-        if self._aux_overlap:
+-            logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
+-        self._init_verify_planner()
+ 
+     def _init_verify_planner(self) -> None:
+         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
+@@ -1212,6 +1220,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 req_to_token_rows,
+                 pool.size,
+             )
++        if not self._aux_overlap and self._can_overlap_aux():
++            self._aux_overlap = True
++            logger.info(
++                "DFLASH aux graph runs on a side stream beside the draft prep "
++                "(draft KV ring active)"
++            )
+ 
+     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
+         # A ring holds no prefix: a cached prefix brings no draft KV back.
+@@ -3565,6 +3579,44 @@ class DFlashWorkerV2(BaseSpecWorker):
+     ) -> DFlashDraftInputV2:
+         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
+ 
++    def _should_skip_prefill_draft_kv(self, batch: ScheduleBatch) -> bool:
++        """Return True when every request in this extend chunk still has at least
++        `draft_kv_ring.span` prompt tokens remaining after this chunk.
++
++        Later prefill chunks will completely overwrite every ring slot before
++        decode begins, so skipping aux hidden capture and 5-layer draft KV
++        materialization here keeps the draft KV at decode start bitwise identical.
++        """
++        ring = self.draft_kv_ring
++        if (
++            ring is None
++            or self.lilicorr is not None
++            or self.corrector is not None
++            or type(self)._after_target_prefill is not DFlashWorkerV2._after_target_prefill
++            or batch.forward_mode.is_idle()
++            or batch.forward_mode.is_mixed()
++            or bool(batch.decoding_reqs)
++            or bool(getattr(batch, "return_hidden_states", False))
++            or getattr(batch, "contains_last_prefill_chunk", True)
++            or not batch.reqs
++            or batch.prefix_lens is None
++            or batch.extend_lens is None
++            or len(batch.reqs) != len(batch.prefix_lens)
++            or len(batch.reqs) != len(batch.extend_lens)
++        ):
++            return False
++        span = int(ring.span)
++        for req, prefix_len, extend_len in zip(
++            batch.reqs, batch.prefix_lens, batch.extend_lens
++        ):
++            full_ids = getattr(req, "full_untruncated_fill_ids", None)
++            if full_ids is None:
++                return False
++            chunk_end = int(prefix_len) + int(extend_len)
++            if len(full_ids) - chunk_end < span:
++                return False
++        return True
++
+     def forward_batch_generation(
+         self,
+         batch: ScheduleBatch,
+@@ -3594,15 +3646,33 @@ class DFlashWorkerV2(BaseSpecWorker):
+         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+             self._note_non_decode_step()
+             if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
+-                self.draft_model.update_hot_vocab_from_reqs(
+-                    batch.reqs, is_extend=True
+-                )
++                if batch.decoding_reqs:
++                    decode_ids = {id(r) for r in batch.decoding_reqs}
++                    prefill_reqs = [r for r in batch.reqs if id(r) not in decode_ids]
++                    if prefill_reqs:
++                        self.draft_model.update_hot_vocab_from_reqs(
++                            prefill_reqs, is_extend=True
++                        )
++                    self.draft_model.update_hot_vocab_from_reqs(
++                        batch.decoding_reqs, is_extend=False
++                    )
++                else:
++                    self.draft_model.update_hot_vocab_from_reqs(
++                        batch.reqs, is_extend=True
++                    )
+             self._wait_for_fused_hicache_load(batch)
+-            # Target prefill: capture DFlash aux hidden states for prompt tokens.
++            skip_draft_kv = self._should_skip_prefill_draft_kv(batch)
++            # Target prefill: capture DFlash aux hidden states for prompt tokens
++            # unless every request in this intermediate chunk lies strictly outside
++            # the draft KV ring tail window.
+             batch_output = self.target_worker.forward_batch_generation(
+                 batch,
+                 pp_proxy_tensors=pp_proxy_tensors,
+-                capture_hidden_mode=CaptureHiddenMode.FULL,
++                capture_hidden_mode=(
++                    CaptureHiddenMode.NULL
++                    if skip_draft_kv
++                    else CaptureHiddenMode.FULL
++                ),
+                 return_iteration_ids=True,
+             )
+             iteration_ids, batch_output.iteration_ids = batch_output.iteration_ids, None
+@@ -3626,6 +3696,21 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 )
+                 return batch_output
+ 
++            if skip_draft_kv:
++                # Still record the slot's true prefix-cache floor on the first
++                # chunk so later tail chunks map to the exact same ring slots.
++                self.draft_kv_ring.record_floors(
++                    batch.reqs,
++                    batch.prefix_lens,
++                    self.model_runner.req_to_token_pool.req_generation,
++                )
++                logits_output.hidden_states = None
++                batch_output.next_draft_input = self._make_next_draft_input_prefill(
++                    bonus_tokens=next_token_ids,
++                    seq_lens=new_seq_lens,
++                )
++                return batch_output
++
+             if logits_output.hidden_states is None:
+                 raise RuntimeError(
+                     "DFLASH requires target aux hidden capture for prefill, but got None. "

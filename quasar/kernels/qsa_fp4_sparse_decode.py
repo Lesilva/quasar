@@ -13,6 +13,9 @@ with Quasar additions:
 
 from __future__ import annotations
 
+import logging
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -208,6 +211,98 @@ def _qsa_fp4_merge_kernel(
     pdl_trigger(USE_PDL)
 
 
+_PTX_PREALLOC_CAP: tuple[int, int, int, int] | None = None
+_PTX_LOGGED = False
+
+
+def _ptx_verify_enabled() -> bool:
+    return os.environ.get("QUASAR_QSA_PTX_VERIFY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _try_sm120_ptx_verify(
+    q: torch.Tensor,
+    k_codes: torch.Tensor,
+    v_codes: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+    k_global_scale: torch.Tensor,
+    v_global_scale: torch.Tensor,
+    req_to_token: torch.Tensor,
+    row_requests: torch.Tensor,
+    topk_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+    output_gate: torch.Tensor | None,
+    batch_invariant: bool,
+) -> torch.Tensor | None:
+    global _PTX_PREALLOC_CAP, _PTX_LOGGED
+    if batch_invariant or not _ptx_verify_enabled() or not q.is_cuda or q.dtype != torch.bfloat16:
+        return None
+    rows, heads_q, dim = q.shape
+    heads_kv = int(k_codes.shape[1])
+    if dim != 256 or heads_kv <= 0 or (heads_q % heads_kv) != 0:
+        return None
+    group = heads_q // heads_kv
+    if group <= 0 or group > 16:
+        return None
+    if output_gate is not None and (not output_gate.is_cuda or output_gate.dtype != torch.bfloat16):
+        return None
+    from quasar.runtime.moe import _is_sm12x, _load_ext
+
+    if not _is_sm12x(q.device):
+        return None
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "qsa_sm120_fp4_verify"):
+        return None
+    dev_idx = q.device.index if q.device.index is not None else 0
+    need_prealloc = (
+        _PTX_PREALLOC_CAP is None
+        or _PTX_PREALLOC_CAP[0] != dev_idx
+        or _PTX_PREALLOC_CAP[1] < rows
+        or _PTX_PREALLOC_CAP[2] < heads_q
+    )
+    if need_prealloc:
+        if not torch.cuda.is_current_stream_capturing():
+            req_rows = max(rows, 256, _PTX_PREALLOC_CAP[1] if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx) else 0)
+            req_hq = max(heads_q, 24, _PTX_PREALLOC_CAP[2] if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx) else 0)
+            ext.qsa_sm120_fp4_verify_prealloc(q, req_rows, req_hq, 32)
+            _PTX_PREALLOC_CAP = (dev_idx, req_rows, req_hq, 32)
+        else:
+            return None
+    if not _PTX_LOGGED:
+        _PTX_LOGGED = True
+        import logging
+
+        logging.getLogger(__name__).info(
+            "Quasar: SM120 PTX NVFP4 Tensor-Core QSA verify attention active (G=%d, fused_gate=%s)",
+            group,
+            output_gate is not None,
+        )
+    return ext.qsa_sm120_fp4_verify(
+        q,
+        k_codes.view(torch.uint8),
+        v_codes.view(torch.uint8),
+        k_scales.view(torch.uint8),
+        v_scales.view(torch.uint8),
+        k_global_scale,
+        v_global_scale,
+        req_to_token,
+        row_requests,
+        topk_indices,
+        seq_lens,
+        float(scale),
+        output_gate,
+        0,
+        False,
+        PDL,
+    )
+
+
 def qsa_fp4_sparse_decode(
     q: torch.Tensor,
     k_codes: torch.Tensor,
@@ -223,6 +318,8 @@ def qsa_fp4_sparse_decode(
     scale: float,
     batch_invariant: bool = False,
     workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    output_gate: torch.Tensor | None = None,
+    gate_applied: list[bool] | None = None,
 ) -> torch.Tensor:
     """In-place NVFP4 QSA sparse decode/verify attention (zero KV scratch copy).
 
@@ -232,19 +329,44 @@ def qsa_fp4_sparse_decode(
     k_global_scale/v_global_scale: 1-element float32 device tensors
     topk_indices: [rows, topk] int32 logical positions
     workspace: optional preallocated ``(m_buf, l_buf, acc_buf)`` for CUDA graph reuse.
+    output_gate: optional BF16 gate tensor (2D `[rows, heads_q*D]` or 3D `[rows, heads_q, D]`)
+        fused directly inside the SM120 PTX merge kernel when supported; sets ``gate_applied[0]=True``.
     Returns: [rows, heads_q, D] BF16.
     """
     if q.dtype != torch.bfloat16:
         raise ValueError(f"qsa_fp4_sparse_decode needs BF16 queries, got {q.dtype}")
     rows, heads_q, dim = q.shape
+    if rows == 0:
+        if gate_applied is not None and output_gate is not None:
+            gate_applied[0] = True
+        return torch.empty_like(q)
+    ptx_out = _try_sm120_ptx_verify(
+        q,
+        k_codes,
+        v_codes,
+        k_scales,
+        v_scales,
+        k_global_scale,
+        v_global_scale,
+        req_to_token,
+        row_requests,
+        topk_indices,
+        seq_lens,
+        scale,
+        output_gate,
+        batch_invariant,
+    )
+    if ptx_out is not None:
+        if gate_applied is not None and output_gate is not None:
+            gate_applied[0] = True
+        return ptx_out
+    q = q.contiguous()
     heads_kv = k_codes.shape[1]
     group = heads_q // heads_kv
     topk = topk_indices.shape[1]
     chunk, block_n = _tiling(rows, batch_invariant)
     num_splits = triton.cdiv(topk, chunk)
     out = torch.empty_like(q)
-    if rows == 0:
-        return out
     partials = rows * heads_q * num_splits
     if workspace is not None and workspace[0].numel() >= partials:
         m_buf, l_buf, acc_buf = workspace

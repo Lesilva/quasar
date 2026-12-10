@@ -1,0 +1,342 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 80098e5..ec8406b 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -2501,8 +2501,9 @@ def _execute_server_warmup(server_args: ServerArgs):
+ 
+     # Wait until the server is launched
+     success = False
+-    for _ in range(120):
+-        time.sleep(1)
++    deadline = time.monotonic() + 120.0
++    last_traceback = ""
++    while True:
+         try:
+             res = requests.get(
+                 url + "/model_info", timeout=5, headers=headers, verify=ssl_verify
+@@ -2512,7 +2513,9 @@ def _execute_server_warmup(server_args: ServerArgs):
+             break
+         except (AssertionError, requests.exceptions.RequestException):
+             last_traceback = traceback.format_exc()
+-            pass
++        if time.monotonic() >= deadline:
++            break
++        time.sleep(0.05)
+ 
+     if not success:
+         logger.error(f"Initialization failed. warmup error: {last_traceback}")
+@@ -2666,16 +2669,27 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
+     freeze_headers = {}
+     if freeze_key:
+         freeze_headers["Authorization"] = f"Bearer {freeze_key}"
+-    try:
+-        res = requests.post(
+-            server_args.url() + "/freeze_gc",
+-            headers=freeze_headers,
+-            timeout=10,
+-            verify=ssl_verify_of(server_args),
+-        )
+-        res.raise_for_status()
+-    except requests.exceptions.RequestException:
+-        logger.warning("post-warmup freeze_gc failed", exc_info=True)
++    url = server_args.url() + "/freeze_gc"
++    ssl_verify = ssl_verify_of(server_args)
++    deadline = time.monotonic() + 15.0
++    while True:
++        try:
++            res = requests.post(
++                url,
++                headers=freeze_headers,
++                timeout=10,
++                verify=ssl_verify,
++            )
++            res.raise_for_status()
++            return
++        except requests.exceptions.ConnectionError:
++            if time.monotonic() >= deadline:
++                logger.warning("post-warmup freeze_gc failed", exc_info=True)
++                return
++            time.sleep(0.1)
++        except requests.exceptions.RequestException:
++            logger.warning("post-warmup freeze_gc failed", exc_info=True)
++            return
+ 
+ 
+ def _wait_and_warmup(
+@@ -2703,7 +2717,13 @@ def _wait_and_warmup(
+ 
+     if post_warmup_callback is not None:
+         post_warmup_callback()
+-    _freeze_gc_after_server_warmup(server_args)
++    if not get_observability().debug_tensor_dump_input_file:
++        threading.Thread(
++            target=_freeze_gc_after_server_warmup,
++            args=(server_args,),
++            name="post-warmup-freeze-gc",
++            daemon=True,
++        ).start()
+ 
+     # The server is ready for requests
+     logger.info("The server is fired up and ready to roll!")
+diff --git a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+index 71c3cc2..451d54c 100644
+--- a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
++++ b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+@@ -100,10 +100,54 @@ def should_run_flashinfer_autotune(
+     )
+ 
+ 
++def _model_has_moe_layers(model_runner: ModelRunner) -> bool:
++    model = getattr(model_runner, "model", None)
++    if model is None:
++        return True
++    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++
++    for module in model.modules():
++        if isinstance(module, FusedMoE):
++            return True
++    return False
++
++
++def _is_dense_dflash_draft(model_runner: ModelRunner) -> bool:
++    model = getattr(model_runner, "model", None)
++    if model is None:
++        return False
++    return any(
++        cls.__name__ == "DFlashDraftModel" for cls in type(model).__mro__
++    ) and not _model_has_moe_layers(model_runner)
++
++
++def _model_shape_key_parts(model_runner: Optional[ModelRunner]) -> list[str]:
++    if model_runner is None:
++        return []
++    mc = getattr(model_runner, "model_config", None)
++    if mc is None:
++        return []
++    cfg = getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
++    if cfg is None:
++        return []
++    hidden_size = getattr(mc, "hidden_size", None)
++    if hidden_size is None:
++        hidden_size = getattr(cfg, "hidden_size", None)
++    num_experts = (
++        getattr(cfg, "num_experts", None)
++        or getattr(cfg, "num_local_experts", None)
++        or getattr(cfg, "n_routed_experts", None)
++        or 0
++    )
++    return [f"hidden_size={hidden_size}", f"num_experts={num_experts}"]
++
++
+ def _kernels_take_flashinfer_tactics(
+     model_runner: ModelRunner, *, for_speculative_draft: bool
+ ) -> bool:
+     mr = model_runner
++    if for_speculative_draft and _is_dense_dflash_draft(mr):
++        return False
+     if for_speculative_draft:
+         from sglang.srt.configs.model_execution import draft_moe_backend_names
+ 
+@@ -128,7 +172,7 @@ def _kernels_take_flashinfer_tactics(
+         "flashinfer_cutedsl",
+         "flashinfer_cutlass",
+         "flashinfer_megamoe",
+-    ]
++    ] and _model_has_moe_layers(mr)
+ 
+     from sglang.srt.layers.quantization.fp4_utils import (
+         get_fp4_gemm_runner_backend,
+@@ -210,6 +254,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
+         str(get_parallel().attn_dp_size),
+         str(get_parallel().moe_ep_size),
+         str(mr.model_config.hf_config.__class__.__name__),
++        *_model_shape_key_parts(mr),
+     ]
+     # Retune caches created before FlashInfer's default tactic joined the race.
+     model_key_parts.append("candidate_selection=v2_default")
+@@ -253,8 +298,8 @@ def _rank_key() -> str:
+ 
+ 
+ # FlashInfer's managed store is selected only where its lifecycle was validated
+-# end to end: SM90 and SM100-family GPUs.
+-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
++# end to end: SM90, SM100-family, and SM120-family GPUs.
++_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 12)
+ 
+ 
+ def uses_flashinfer_managed_autotune_cache() -> bool:
+@@ -289,7 +334,9 @@ def _managed_cache_covers_multi_rank() -> bool:
+     )
+ 
+ 
+-def flashinfer_managed_autotune_cache_root() -> Path:
++def flashinfer_managed_autotune_cache_root(
++    model_runner: Optional[ModelRunner] = None,
++) -> Path:
+     """Process-wide config only, so the target and draft resolve one store."""
+     skip_ops = get_flashinfer_autotune_skip_ops()
+     model_key = "|".join(
+@@ -305,6 +352,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
+             str(get_parallel().pp_size),
+             str(get_parallel().attn_dp_size),
+             str(get_parallel().moe_ep_size),
++            *_model_shape_key_parts(model_runner),
+             "candidate_selection=v2_default",
+             "dummy_tokens=varied",
+             "skip_ops=" + ",".join(sorted(skip_ops)),
+@@ -338,7 +386,7 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
+         return
+     from flashinfer import autotune_v2
+ 
+-    root = flashinfer_managed_autotune_cache_root()
++    root = flashinfer_managed_autotune_cache_root(mr)
+     # Replay mode tunes nothing; the process scope leaves the store attached,
+     # and attaching the root a process already has is a no-op.
+     with autotune_v2(mode="replay", cache_root=root):
+@@ -385,7 +433,7 @@ def capture_with_flashinfer_replay(
+ 
+     # The process's own store, selected for these contexts only.
+     store = dict(
+-        cache_root=flashinfer_managed_autotune_cache_root(),
++        cache_root=flashinfer_managed_autotune_cache_root(runner.model_runner),
+         cache_scope="context",
+         skip_ops=get_flashinfer_autotune_skip_ops(),
+     )
+@@ -465,7 +513,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
+ 
+     mr = model_runner
+     if uses_flashinfer_managed_autotune_cache():
+-        tuning = _managed_cache_autotune()
++        tuning = _managed_cache_autotune(mr)
+     else:
+         tuning = _json_cache_autotune(mr)
+ 
+@@ -480,7 +528,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
+ 
+ 
+ @contextlib.contextmanager
+-def _managed_cache_autotune():
++def _managed_cache_autotune(model_runner: Optional[ModelRunner] = None):
+     """Tune into this rank's managed store, agreeing on winners across TP.
+ 
+     Over the sync group FlashInfer reduces the timings and checks every cache
+@@ -491,7 +539,7 @@ def _managed_cache_autotune():
+     """
+     from flashinfer import autotune_v2
+ 
+-    root = flashinfer_managed_autotune_cache_root()
++    root = flashinfer_managed_autotune_cache_root(model_runner)
+     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
+     logger.info("Running FlashInfer autotune with managed cache: %s", root)
+     with (
+diff --git a/python/sglang/srt/utils/checkpoint_warmup.py b/python/sglang/srt/utils/checkpoint_warmup.py
+index 7a9cd99..8cfaf79 100644
+--- a/python/sglang/srt/utils/checkpoint_warmup.py
++++ b/python/sglang/srt/utils/checkpoint_warmup.py
+@@ -22,8 +22,10 @@ logger = logging.getLogger(__name__)
+ 
+ _BLOCK_BYTES = 16 * 1024 * 1024
+ _NUM_READERS = 8
+-# Leave the page cache room for everything else the start needs; arbitrary.
+-_MAX_FRACTION_OF_AVAILABLE_MEMORY = 0.5
++# Warm up to 70% of available host memory headroom in shard order so large
++# checkpoints (e.g. 44 GiB / 126 GiB) still overlap NVMe reads with imports
++# instead of skipping warmup altogether.
++_MAX_FRACTION_OF_AVAILABLE_MEMORY = 0.70
+ # Shared storage is left to --weight-loader-prefetch-checkpoints, which splits
+ # the reads across ranks; a whole-checkpoint read per node is unmeasured there.
+ _SHARED_FILESYSTEMS = frozenset(
+@@ -106,7 +108,9 @@ def _checkpoint_shards(model_dir: str) -> list[str]:
+     return sorted(path for path in on_disk if stat.S_ISREG(os.stat(path).st_mode))
+ 
+ 
+-def _read_through(path: str, cancel: threading.Event) -> None:
++def _read_through(
++    path: str, cancel: threading.Event, max_bytes: int | None = None
++) -> None:
+     # O_NONBLOCK keeps a shard swapped for a FIFO after the listing from
+     # blocking the open; the fstat check then refuses anything but a regular file.
+     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+@@ -114,18 +118,28 @@ def _read_through(path: str, cancel: threading.Event) -> None:
+         if not stat.S_ISREG(os.fstat(fd).st_mode):
+             return
+         buffer = bytearray(_BLOCK_BYTES)
+-        while not cancel.is_set() and f.readinto(buffer):
+-            pass
++        remaining = max_bytes
++        while not cancel.is_set():
++            if remaining is not None:
++                if remaining <= 0:
++                    break
++                n = f.readinto(memoryview(buffer)[: min(_BLOCK_BYTES, remaining)])
++            else:
++                n = f.readinto(buffer)
++            if not n:
++                break
++            if remaining is not None:
++                remaining -= n
+ 
+ 
+ def _reader(shards: queue.SimpleQueue, cancel: threading.Event) -> None:
+     while not cancel.is_set():
+         try:
+-            path = shards.get_nowait()
++            path, max_bytes = shards.get_nowait()
+         except queue.Empty:
+             return
+         try:
+-            _read_through(path, cancel)
++            _read_through(path, cancel, max_bytes=max_bytes)
+         except OSError as error:
+             logger.debug("Checkpoint warmup read of %s failed: %s", path, error)
+ 
+@@ -134,9 +148,10 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
+     """Start reading ``model_path``'s safetensors shards in daemon threads.
+ 
+     Skipped for a non-local path or any shard on shared storage (symlinked
+-    shards are checked where they resolve), or when the shards exceed half of
+-    the memory the container may still use, so the warmup cannot evict itself
+-    before the loader runs.
++    shards are checked where they resolve). Warms the first
++    ``min(total, 0.70 * headroom)`` bytes in shard order so checkpoints larger
++    than host RAM headroom still get page-cache hits for their initial shards
++    without evicting themselves before the loader runs.
+     """
+     from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+ 
+@@ -148,18 +163,31 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
+     mounts = _mount_table()
+     if any(_is_shared_filesystem(_filesystem_type(p, mounts)) for p in shards):
+         return False
+-    total = sum(os.path.getsize(path) for path in shards)
+-    if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
++    budget = int(host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY)
++    if budget <= 0:
+         return False
+ 
+     pending: queue.SimpleQueue = queue.SimpleQueue()
++    queued_shards = 0
++    remaining_budget = budget
+     for path in shards:
+-        pending.put(path)
++        if remaining_budget <= 0:
++            break
++        size = os.path.getsize(path)
++        if size <= remaining_budget:
++            pending.put((path, None))
++            remaining_budget -= size
++        else:
++            pending.put((path, remaining_budget))
++            remaining_budget = 0
++        queued_shards += 1
++    if queued_shards == 0:
++        return False
+     # Daemon threads and a cancel flag set at exit: a launcher that fails while
+     # the disk is still being read exits without waiting for the remaining shards.
+     cancel = threading.Event()
+     atexit.register(cancel.set)
+-    for i in range(min(_NUM_READERS, len(shards))):
++    for i in range(min(_NUM_READERS, queued_shards)):
+         threading.Thread(
+             target=_reader,
+             args=(pending, cancel),

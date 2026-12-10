@@ -31,10 +31,18 @@ def test_python_compile():
 
 def test_csrc_present():
     csrc = os.path.join(REPO, "quasar", "csrc")
-    for fn in ("qf_moe.cu", "qf_moe_tc.cu", "qf_moe_zen_prefill.cu", "mc_topk.cuh", "bind.cpp", "build.py"):
+    for fn in (
+        "qf_moe.cu",
+        "qf_moe_tc.cu",
+        "qf_moe_zen_prefill.cu",
+        "qsa_sm120_fp4_verify.cu",
+        "mc_topk.cuh",
+        "bind.cpp",
+        "build.py",
+    ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 6 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 7 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -584,10 +592,12 @@ def test_v016_ux_tools():
                 os.environ.pop(ck, None)
             env_120_opt = _build_native_runtime_env(detect_hardware("96g"))
             for req_k in (
+                "SGLANG_OPT_DFLASH_AUX_OVERLAP",
                 "SGLANG_OPT_DFLASH_COMMIT_METADATA",
                 "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
                 "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
                 "SGLANG_OPT_FREEZE_ENV_READS",
+                "QUASAR_QSA_PTX_VERIFY",
             ):
                 assert env_120_opt.get(req_k) == "1", (req_k, env_120_opt.get(req_k))
             assert env_120_opt.get("SGLANG_CACHE_DIR") == "/tmp/quasar-xdg-test/sglang"
@@ -595,6 +605,8 @@ def test_v016_ux_tools():
             assert env_120_opt.get("TILELANG_CACHE_DIR") == "/tmp/quasar-xdg-test/tilelang"
             assert env_120_opt.get("FLASHINFER_WORKSPACE_BASE") == "/tmp/quasar-xdg-test/flashinfer"
             assert env_120_opt.get("TORCH_EXTENSIONS_DIR") == "/tmp/quasar-xdg-test/torch_extensions"
+            assert env_120_opt.get("TORCHINDUCTOR_CACHE_DIR") == "/tmp/quasar-xdg-test/inductor"
+            assert env_120_opt.get("CUDA_CACHE_PATH") == "/tmp/quasar-xdg-test/nv_compute"
         finally:
             if old_xdg is None:
                 os.environ.pop("XDG_CACHE_HOME", None)

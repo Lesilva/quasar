@@ -252,6 +252,12 @@ def _has_nvcc_ge_128() -> bool:
     return False
 
 
+def _has_aot_qfuse_ext() -> bool:
+    """Return True if the SM12x AOT MoE extension (`qfuse_ext*.so`) is built."""
+    build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "build"))
+    return bool(glob.glob(os.path.join(build_dir, "qfuse_ext*.so")))
+
+
 def _build_native_runtime_env(hw) -> dict[str, str]:
     """Populate hardware-safe Quasar runtime defaults for Docker and native launches.
 
@@ -286,6 +292,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_FUSED_DRAFT_SAMPLE": "0",
         "QUASAR_QSA_NVFP4_KV": "1",
         "QUASAR_QSA_INPLACE_FP4_DECODE": "1" if is_sm12x else "0",
+        "QUASAR_QSA_PTX_VERIFY": "1" if is_sm12x else "0",
         "QUASAR_SM120_SPARSE_PREFILL": jit_ok,
         "QUASAR_TINY_ROUTER": "1" if is_sm120 else "0",
         "SGLANG_QSA_NVFP4_KV": "1",
@@ -301,6 +308,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_GDN_VERIFY_CONV_CUDA": jit_ok,
         "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
         "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
+        "SGLANG_OPT_DFLASH_AUX_OVERLAP": "1",
         "SGLANG_OPT_DFLASH_COMMIT_METADATA": "1",
         "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH": "1",
         "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY": "1",
@@ -309,6 +317,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if is_sm12x else "0",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "CUDA_CACHE_MAXSIZE": "2147483648",
     }
     for k, v in defaults.items():
         cur = env.get(k, "")
@@ -316,7 +325,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
             env[k] = v
 
     # Auto-wire persistent JIT / autotune cache directories under XDG_CACHE_HOME when set
-    # so warm container restarts reuse Triton, FlashInfer autotune, TileLang, and Torch C++ caches.
+    # so warm container restarts reuse Triton, FlashInfer autotune, TileLang, TorchInductor, and CUDA PTX caches.
     xdg_cache = env.get("XDG_CACHE_HOME", "").strip()
     if xdg_cache:
         cache_defaults = {
@@ -325,6 +334,8 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
             "TILELANG_CACHE_DIR": os.path.join(xdg_cache, "tilelang"),
             "FLASHINFER_WORKSPACE_BASE": os.path.join(xdg_cache, "flashinfer"),
             "TORCH_EXTENSIONS_DIR": os.path.join(xdg_cache, "torch_extensions"),
+            "TORCHINDUCTOR_CACHE_DIR": os.path.join(xdg_cache, "inductor"),
+            "CUDA_CACHE_PATH": os.path.join(xdg_cache, "nv_compute"),
         }
         for ck, cv in cache_defaults.items():
             if not env.get(ck):
@@ -503,6 +514,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
     decode_bs = [str(b) for b in (1, 2, 4, 6, 8, 12, 16) if b <= max_running_requests]
     if str(max_running_requests) not in decode_bs:
         decode_bs.append(str(max_running_requests))
+    runtime_env = _build_native_runtime_env(hw)
+    auto_disable_fi_autotune = (
+        hw.is_sm120
+        and profile in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m")
+        and resolved_quant == "modelopt_fp4"
+        and runtime_env.get("QUASAR_MOE", "0") != "0"
+        and _has_aot_qfuse_ext()
+        and runtime_env.get("QUASAR_ENABLE_FLASHINFER_AUTOTUNE", "0") != "1"
+        and "--disable-flashinfer-autotune" not in extra
+    )
+    auto_drop_cache = (
+        profile == "qwen38-512k" and "--weight-loader-drop-cache-after-load" not in extra
+    )
     cmd = [
         sys.executable,
         "-m",
@@ -565,6 +589,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "flashinfer",
                 *(["--ple-offload-embedding"] if ple_offload else []),
                 *(["--ple-offload-token-embedding"] if ple_offload_token_embedding else []),
+                *(["--weight-loader-drop-cache-after-load"] if auto_drop_cache else []),
+                *(["--disable-flashinfer-autotune"] if auto_disable_fi_autotune else []),
             ]
             if not is_generic
             else []
@@ -596,7 +622,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         *(["--enable-metrics"] if "--enable-metrics" not in extra and "--disable-metrics" not in extra else []),
         *extra,
     ]
-    runtime_env = _build_native_runtime_env(hw)
     if getattr(args, "adaptive_verify_widths", None):
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
     if getattr(args, "b12x_moe_min_tokens", None) is not None:

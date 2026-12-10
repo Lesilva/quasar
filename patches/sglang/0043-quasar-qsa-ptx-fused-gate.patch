@@ -1,0 +1,144 @@
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -1782,10 +1782,20 @@
+         output_gate: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> torch.Tensor:
++        gate_applied = [False]
+         output = self._forward_extend(
+-            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
++            q,
++            k,
++            v,
++            layer,
++            forward_batch,
++            save_kv_cache,
++            topk_indices,
++            output_gate=output_gate,
++            gate_applied=gate_applied,
++            **kwargs,
+         )
+-        return self._finish_output(output, q.dtype, output_gate)
++        return self._finish_output(output, q.dtype, None if gate_applied[0] else output_gate)
+ 
+     def _forward_extend(
+         self,
+@@ -1796,6 +1806,8 @@
+         forward_batch,
+         save_kv_cache: bool = True,
+         topk_indices: Optional[torch.Tensor] = None,
++        output_gate: Optional[torch.Tensor] = None,
++        gate_applied: Optional[list] = None,
+         **kwargs,
+     ) -> torch.Tensor:
+         if topk_indices is None:
+@@ -1825,7 +1837,13 @@
+         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+         if selected_rows is not None and kv_cached:
+             return self._forward_paged_attention(
+-                q, layer, forward_batch, topk_indices, rows=selected_rows
++                q,
++                layer,
++                forward_batch,
++                topk_indices,
++                rows=selected_rows,
++                output_gate=output_gate,
++                gate_applied=gate_applied,
+             )
+         if selected_rows is not None:
+             output = q.new_zeros((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+@@ -1865,8 +1883,18 @@
+         if layout is None and self._is_speculative_paged_mode(
+             forward_batch.forward_mode
+         ):
++            _og = (
++                output_gate[:num_valid_rows]
++                if output_gate is not None and num_valid_rows < num_output_rows
++                else output_gate
++            )
+             output = self._forward_paged_attention(
+-                q, layer, forward_batch, topk_indices
++                q,
++                layer,
++                forward_batch,
++                topk_indices,
++                output_gate=_og,
++                gate_applied=gate_applied,
+             )
+             return self._pad_extend_output(output, num_output_rows)
+         if _is_npu or not q.is_cuda:
+@@ -2594,10 +2622,20 @@
+         output_gate: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> torch.Tensor:
++        gate_applied = [False]
+         output = self._forward_decode(
+-            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
++            q,
++            k,
++            v,
++            layer,
++            forward_batch,
++            save_kv_cache,
++            topk_indices,
++            output_gate=output_gate,
++            gate_applied=gate_applied,
++            **kwargs,
+         )
+-        return self._finish_output(output, q.dtype, output_gate)
++        return self._finish_output(output, q.dtype, None if gate_applied[0] else output_gate)
+ 
+     def _forward_decode(
+         self,
+@@ -2608,6 +2646,8 @@
+         forward_batch,
+         save_kv_cache: bool = True,
+         topk_indices: Optional[torch.Tensor] = None,
++        output_gate: Optional[torch.Tensor] = None,
++        gate_applied: Optional[list] = None,
+         **kwargs,
+     ) -> torch.Tensor:
+         if topk_indices is None:
+@@ -2622,7 +2662,14 @@
+                 layer, forward_batch.out_cache_loc, k, v
+             )
+         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+-        return self._forward_paged_attention(q, layer, forward_batch, topk_indices)
++        return self._forward_paged_attention(
++            q,
++            layer,
++            forward_batch,
++            topk_indices,
++            output_gate=output_gate,
++            gate_applied=gate_applied,
++        )
+ 
+     def _forward_paged_attention(
+         self,
+@@ -2631,6 +2678,8 @@
+         forward_batch,
+         topk_indices: torch.Tensor,
+         rows: Optional[torch.Tensor] = None,
++        output_gate: Optional[torch.Tensor] = None,
++        gate_applied: Optional[list] = None,
+     ) -> torch.Tensor:
+         pool = self.token_to_kv_pool
+         k_buffer = pool.layer_router.read(layer.layer_id).key()
+@@ -2678,7 +2727,7 @@
+                     q.shape[0], q.shape[1], q.shape[2], topk_indices.shape[1], q.device
+                 )
+                 output = qsa_fp4_sparse_decode(
+-                    q.contiguous(),
++                    q,
+                     _k_fp4,
+                     _v_fp4,
+                     _k_sf,
+@@ -2691,6 +2740,8 @@
+                     _seq_lens,
+                     layer.scaling,
+                     workspace=_ws,
++                    output_gate=output_gate,
++                    gate_applied=gate_applied,
+                 )
+                 return output.reshape(q.shape[0], -1)
+         trtllm_decode = _resolve_trtllm_sparse_decode()

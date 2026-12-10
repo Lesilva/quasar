@@ -24,7 +24,13 @@ os.makedirs(bd, exist_ok=True)
 t = time.time()
 load(
     name="qfuse_ext",
-    sources=[d + "/bind.cpp", d + "/qf_moe.cu", d + "/qf_moe_tc.cu", d + "/qf_moe_zen_prefill.cu"],
+    sources=[
+        d + "/bind.cpp",
+        d + "/qf_moe.cu",
+        d + "/qf_moe_tc.cu",
+        d + "/qf_moe_zen_prefill.cu",
+        d + "/qsa_sm120_fp4_verify.cu",
+    ],
     build_directory=bd,
     verbose=True,
     extra_cflags=["-O3"],

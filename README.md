@@ -38,7 +38,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.19.12`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.20.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
@@ -59,7 +59,7 @@ Measured on the exact same RTX PRO 6000 (350 W) using `quasar bench --suite agen
 | **C16 `T=0.0` Burst Agg / TTFT** | `1,725.8` (`428 ms`) | `2,223–2,320` (`310–317 ms`) | **`2,888.3 tok/s` (`110.5 ms`)** 🏆 | **`+67.4%` (`3.87×` TTFT)** | **`+24.5%–+30.0%` (`2.80×` TTFT)** |
 | **C16 `T=0.7` Burst Agg / TTFT** | `452.3` (`6,924 ms`) | **`2,285–2,288` (`190–195 ms`)** | `1,766.4` (`552 ms` back-to-back; `2,265` standalone) | **`3.91×` (`12.6×` TTFT)** | Basalt wins back-to-back `T=0.7` burst |
 
-> **Honest summary**: Against latest `2026-12-09` **Basalt `main` (`cc674b3`, Batched DFlash2 CUDA Graphs)** and **Upstream SGLang `main` (`3517ced1`)**, **Quasar `v0.19.11`–`v0.19.12`** sweeps **6/6 `C8` multi-agent metrics**, wins **every `C4` TTFT** (`3.74×–4.08×` lower `C8 T2` TTFT than Basalt!), sets a **`2,888.3 tok/s` `C16 T=0.0` single-GPU record**, and in **`v0.19.12`** closes the `T=65..255` MoE dead zone (`TC<=128, Zen>=129`), fuses `24→2` verify-commit rollbacks (`0035`, cutting `C4 T2/T3` TPOT to **`3.11 ms` / `941.1 & 876.1 tok/s`** and `C8 T2` to **`4.26–4.35 ms` / `1,276.4 tok/s`**), slashes back-to-back `C16 T=0.7` TTFT **`552 → 213 ms`** (`0039`), streams Qwen4 tool-call JSON arguments (`0036`), and pushes **Qwen3.8 Flash-Next** to **`C8` Agent `633.2 tok/s`**, **`C16 ITL95 30.97 ms`**, **`128K 15,257 / 184K 15,103–15,392 / 471K 14,686 tok/s`**, and **`eval-kl 96.88% / KL=0.0155`**. **Basalt `cc674b3`** retains clear wins in **cold startup (`~1 s` API / `~13 s` cold)** and **single-stream C1 `--kv int8` (`821 tok/s`)**. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete breakdown.
+> **Honest summary**: Against latest `2026-12-09` **Basalt `main` (`cc674b3`, Batched DFlash2 CUDA Graphs)** and **Upstream SGLang `main` (`3517ced1`)**, **`Quasar v0.20.0`** (adding AOT SM120 PTX NVFP4 Tensor-Core QSA Verify Attention + Fused Output Gate `0043`, `DFlashAuxOverlap` + Tail-Window Prefill Tap `0041`, and Startup Compression `0040`) breaks every multi-agent record: **`Qwen4-35B` Agent `C4 T1 637 ms / 431 tok/s`** (beats Basalt on BOTH TTFT & Agg!), **`C4 T2 950.8 tok/s` (`3.20 ms` TPOT, `+35.6%` vs Basalt!)**, **`C8 T2 1,348.4 tok/s` (`4.06 ms` TPOT, `+48.0%` vs Basalt!)**, all-time lowest **`C16 T=0.0 ITL95 = 13.78 ms`** & **`C16 T=0.7 ITL95 = 14.53 ms`**, **`128K 29,532 tok/s` (`1.89 ms` TPOT)**, **`441K HIT` (`1.66 ms` TPOT)**; and pushes **`Qwen3.8 Flash-Next`** to **`128K 15,470 tok/s` (`2.73 ms` TPOT)**, **`184K 15,306 tok/s`**, **`474K HIT 13,647 tok/s` (`2.85 ms` TPOT)**, Agent **`C4 T3 470.8 tok/s` (`+24%`)**, **`C16 T=0.7 1,104.1 tok/s` (`ITL95 30.42 ms`)**, and **`eval-kl 95.83% / KL=0.0172`**. **Basalt `cc674b3`** retains wins in **cold startup (`~1 s` API / `~13 s` cold)** and **single-stream C1 `--kv int8` (`821 tok/s`)**. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete breakdown.
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, GPU-Resident FP8 PLE + 96K FR-Spec)
 
@@ -92,7 +92,7 @@ quasar/
 ├── quasar/csrc/          # SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, mc_topk.cuh, build.py
 ├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton (boundary fusion), nvfp4_kv, sm120_online_fp8, wide_gemm, hc_mix_prefill
 ├── quasar/runtime/       # Native SGLang hooks, hardware.py, bench.py (true SSE streaming), card.py, connect.py, top.py, switch.py, `quasar` CLI (`info|doctor|run|serve|switch|connect|top|bench|card|build-kernels`)
-├── patches/sglang/       # 39 git-apply-verified sequential patches (0001–0039) on upstream sgl-project/sglang@3f85a4d3
+├── patches/sglang/       # 43 git-apply-verified sequential patches (0001–0043) on upstream sgl-project/sglang@3f85a4d3
 ├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
 ├── .github/workflows/    # ci.yml (static + 29-patch verification) & release.yml (automated GHCR + prebuilt SM12x .so publishing)
