@@ -1,0 +1,155 @@
+diff --git a/python/sglang/srt/speculative/dflash_adaptive_verify.py b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+index 11111111..22222222 100644
+--- a/python/sglang/srt/speculative/dflash_adaptive_verify.py
++++ b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+@@ -26,6 +26,8 @@ from __future__ import annotations
+ 
+ import logging
+ import math
++import os
++import time
+ from dataclasses import dataclass, field
+ from typing import Dict, List, Optional, Sequence, Tuple
+ 
+@@ -183,6 +185,80 @@ class AdaptiveVerifyCostModel:
+         )
+ 
+ 
++class _EmpiricalAdaptiveCostModel:
++    """Online empirical step-time calibrated wrapper over AdaptiveVerifyCostModel.
++
++    Tracks CPU-side inter-step wall-clock deltas per ``(batch_size, width)`` with
++    zero GPU synchronization, same-batch-size gating, and outlier clamping so
++    DFLASH adaptive verify automatically learns the true hardware+model latency
++    curve without injecting probe ITL spikes.
++    """
++
++    def __init__(
++        self,
++        prior: AdaptiveVerifyCostModel,
++        *,
++        ema_alpha: float = 0.20,
++        min_obs: int = 4,
++        min_step_ms: float = 0.5,
++        max_step_ms: float = 80.0,
++    ) -> None:
++        self.prior = prior
++        self.ema_alpha = float(ema_alpha)
++        self.min_obs = int(min_obs)
++        self.min_step_ms = float(min_step_ms)
++        self.max_step_ms = float(max_step_ms)
++        self.obs_ms: Dict[Tuple[int, int], float] = {}
++        self.obs_count: Dict[Tuple[int, int], int] = {}
++
++    def observe(self, batch_size: int, width: int, dt_ms: float) -> None:
++        if not (self.min_step_ms <= dt_ms <= self.max_step_ms):
++            return
++        if math.isnan(dt_ms) or math.isinf(dt_ms):
++            return
++        key = (int(batch_size), int(width))
++        cnt = self.obs_count.get(key, 0)
++        if cnt == 0:
++            self.obs_ms[key] = float(dt_ms)
++            self.obs_count[key] = 1
++            return
++        cur = self.obs_ms[key]
++        # Reject sudden prefill / GC stalls from corrupting the decode step EMA.
++        clamped = min(cur * 2.0, max(cur * 0.5, float(dt_ms))) if cnt >= 3 else float(dt_ms)
++        alpha = self.ema_alpha if cnt >= self.min_obs else (1.0 / (cnt + 1))
++        self.obs_ms[key] = (1.0 - alpha) * cur + alpha * clamped
++        self.obs_count[key] = cnt + 1
++
++    def predict_step_ms(
++        self,
++        *,
++        batch_size: int,
++        total_verify_tokens: int,
++    ) -> float:
++        bs = max(1, int(batch_size))
++        width = max(1, int(round(max(bs, int(total_verify_tokens)) / bs)))
++        key = (bs, width)
++        if self.obs_count.get(key, 0) >= self.min_obs:
++            return self.obs_ms[key]
++        prior_ms = self.prior.predict_step_ms(
++            batch_size=bs, total_verify_tokens=total_verify_tokens
++        )
++        # Transfer observed GPU+model scale factor from the nearest calibrated width at this bs.
++        best_scale = None
++        best_dist = 1 << 30
++        for (obs_bs, obs_w), obs_cnt in self.obs_count.items():
++            if obs_bs == bs and obs_cnt >= self.min_obs:
++                dist = abs(obs_w - width)
++                if dist < best_dist:
++                    ref_prior = self.prior.predict_step_ms(
++                        batch_size=bs, total_verify_tokens=bs * obs_w
++                    )
++                    if ref_prior > 0.0:
++                        best_scale = self.obs_ms[(obs_bs, obs_w)] / ref_prior
++                        best_dist = dist
++        return prior_ms * best_scale if best_scale is not None else prior_ms
++
++
+ @dataclass(frozen=True)
+ class AdaptiveVerifyConfig:
+     """Configuration for DFLASH uniform adaptive verify widths."""
+@@ -391,6 +465,16 @@ class DFlashAdaptiveVerifyController:
+         )
+         self.cost_model = cost_model or AdaptiveVerifyCostModel()
+         self._log_rank = bool(log_rank)
++        self._online_cal_enabled = os.environ.get(
++            "QUASAR_ADAPTIVE_VERIFY_ONLINE_CAL", "1"
++        ).strip().lower() not in ("0", "false", "no", "off")
++        self._empirical_cost_model: Optional[_EmpiricalAdaptiveCostModel] = (
++            _EmpiricalAdaptiveCostModel(self.cost_model)
++            if self._online_cal_enabled
++            else None
++        )
++        self._last_step_ts: Optional[float] = None
++        self._last_step_key: Optional[Tuple[int, int]] = None
+ 
+         self._ema_survival: List[float] = _build_prior_survival(self.gamma)
+         self._last_width_by_bs: Dict[int, int] = {}
+@@ -523,12 +607,24 @@ class DFlashAdaptiveVerifyController:
+                 candidate_tps={},
+             )
+ 
++        now_ts = time.perf_counter()
++        if (
++            self._empirical_cost_model is not None
++            and self._last_step_ts is not None
++            and self._last_step_key is not None
++            and self._last_step_key[0] == batch_size
++        ):
++            dt_ms = (now_ts - self._last_step_ts) * 1000.0
++            self._empirical_cost_model.observe(
++                self._last_step_key[0], self._last_step_key[1], dt_ms
++            )
++        active_cost_model = self._empirical_cost_model or self.cost_model
+         prev_width = self._last_width_by_bs.get(batch_size)
+         if self.config.sync_mode == "sync" and confidence is not None:
+             plan = select_uniform_verify_width(
+                 confidence=confidence,
+                 candidate_widths=widths,
+-                cost_model=self.cost_model,
++                cost_model=active_cost_model,
+                 block_size=self.block_size,
+                 max_verify_tokens=self.config.max_verify_tokens,
+                 min_batch_size=self.config.min_batch_size,
+@@ -541,7 +639,7 @@ class DFlashAdaptiveVerifyController:
+             plan = select_uniform_verify_width(
+                 confidence=None,
+                 candidate_widths=widths,
+-                cost_model=self.cost_model,
++                cost_model=active_cost_model,
+                 batch_size=batch_size,
+                 block_size=self.block_size,
+                 max_verify_tokens=self.config.max_verify_tokens,
+@@ -553,6 +651,8 @@ class DFlashAdaptiveVerifyController:
+             if confidence is not None:
+                 self.stage_confidence_async(confidence)
+ 
++        self._last_step_ts = now_ts
++        self._last_step_key = (batch_size, plan.width)
+         self._last_width_by_bs[batch_size] = plan.width
+         self._record_step(batch_size=batch_size, width=plan.width)
+         return plan

@@ -28,6 +28,41 @@ _PREALLOC_ZEN_CAP: tuple[int, int, int, int, int, int, bool] | None = None
 _ZEN_LOGGED_SHAPES: set[tuple[int, int, int, int]] = set()
 _SM12X_CACHE: dict[int, bool] = {}
 _ZEN_SUPPORTED_SHAPES = frozenset(((256, 8, 2048, 512), (512, 10, 2560, 640)))
+_STAGED_SHARED_GATE: tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Event]] | None = None
+_STAGED_SHARED_CONSUMED: bool = False
+_EXT_HAS_SHARED_FUSE: bool | None = None
+
+
+def fused_shared_gate_enabled() -> bool:
+    return os.environ.get("QUASAR_MOE_FUSED_SHARED_GATE", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def stage_shared_gate_add(
+    shared_out: torch.Tensor,
+    gate_weight: torch.Tensor,
+    event: Optional[torch.cuda.Event] = None,
+) -> None:
+    """Stage (shared_out, gate_weight, event) for fusion into qf_moe_tc combine_topk."""
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED
+    _STAGED_SHARED_CONSUMED = False
+    if not fused_shared_gate_enabled():
+        _STAGED_SHARED_GATE = None
+        return
+    _STAGED_SHARED_GATE = (shared_out, gate_weight, event)
+
+
+def consume_staged_shared_gate_add() -> bool:
+    """Clear staged shared-expert add state and return True iff qf_moe_tc fused it."""
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED
+    consumed = _STAGED_SHARED_CONSUMED
+    _STAGED_SHARED_GATE = None
+    _STAGED_SHARED_CONSUMED = False
+    return consumed
 
 
 def _is_sm12x(device: torch.device) -> bool:
@@ -357,6 +392,42 @@ def try_quasar_gated_fp4_moe(
             quant_info.w2_weight, qs[4], qs[5], qs[3],
         )
     if use_tc:
+        global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE
+        staged = _STAGED_SHARED_GATE
+        if staged is not None and _EXT_HAS_SHARED_FUSE is not False:
+            so, sgw, sev = staged
+            if (
+                so is not None
+                and sgw is not None
+                and so.is_cuda
+                and sgw.is_cuda
+                and so.device == x.device
+                and sgw.device == x.device
+                and so.dtype == torch.bfloat16
+                and sgw.dtype == torch.bfloat16
+                and so.dim() == 2
+                and so.shape[0] == T
+                and so.shape[1] == H
+                and sgw.numel() == H
+            ):
+                so_c = so.contiguous()
+                sgw_c = sgw.contiguous()
+                if sev is not None:
+                    so_c.record_stream(torch.cuda.current_stream())
+                ev_handle = int(sev.cuda_event) if sev is not None else 0
+                try:
+                    out_t = ext.nvfp4_moe_tc_decode(
+                        x_c, ids_i32, w_f32,
+                        quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],
+                        quant_info.w2_weight, qs[4].view(torch.uint8), qs[5], qs[3],
+                        True, so_c, sgw_c, ev_handle,
+                    )
+                    _EXT_HAS_SHARED_FUSE = True
+                    _STAGED_SHARED_CONSUMED = True
+                    _STAGED_SHARED_GATE = None
+                    return out_t
+                except TypeError:
+                    _EXT_HAS_SHARED_FUSE = False
         return ext.nvfp4_moe_tc_decode(
             x_c, ids_i32, w_f32,
             quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],

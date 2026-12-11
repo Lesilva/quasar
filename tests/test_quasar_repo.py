@@ -1700,6 +1700,30 @@ def test_v021_kernel_wave_hc_and_gdn_ba():
     print("[PASS] Verified v0.21.0 Kernel Wave: Zero-Dead-Zone HC MIX2 (M=1..255) & GDN in_proj_ba BF16 GEMV (0049)")
 
 
+def test_v022_wave1_fp8tc_shared_gate_and_online_cal():
+    wg_src = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    assert "def _launch_fp8tc(" in wg_src
+    assert 'QUASAR_WIDE_FP8TC' in wg_src
+    assert '(99328, 2560, 128): ("fp8tc",)' in wg_src
+    assert '(99328, 2048, 128): ("fp8tc",)' in wg_src
+    assert '(16384, 2560, 96): ("fp8tc",)' in wg_src
+    assert '(12288, 2048, 128): ("fp8tc",)' in wg_src
+
+    tc_src = open(os.path.join(REPO, "quasar/csrc/qf_moe_tc.cu"), encoding="utf-8").read()
+    assert "shared_gate_w" in tc_src and "cudaStreamWaitEvent" in tc_src
+    bind_src = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'py::arg("shared_out") = c10::nullopt' in bind_src
+    moe_src = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    assert "def stage_shared_gate_add(" in moe_src and "def consume_staged_shared_gate_add(" in moe_src
+
+    p50 = open(os.path.join(REPO, "patches/sglang/0050-quasar-moe-fused-shared-gate-add.patch"), encoding="utf-8").read()
+    assert "stage_shared_gate_add(" in p50 and "consume_staged_shared_gate_add()" in p50
+
+    p51 = open(os.path.join(REPO, "patches/sglang/0051-quasar-adaptive-verify-online-calibration.patch"), encoding="utf-8").read()
+    assert "class _EmpiricalAdaptiveCostModel:" in p51 and "QUASAR_ADAPTIVE_VERIFY_ONLINE_CAL" in p51
+    print("[PASS] Verified v0.22.0 Wave 1: wide_gemm FP8TC + Qwen4/Q38 M=96/128, qf_moe_tc fused shared-gate-add (0050) & online adaptive-verify calibration (0051)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1712,5 +1736,6 @@ if __name__ == "__main__":
     test_v021_ple_reuse_and_nvfp4_draft_head()
     test_v021_wave2_day0_matrix_and_regress()
     test_v021_kernel_wave_hc_and_gdn_ba()
+    test_v022_wave1_fp8tc_shared_gate_and_online_cal()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

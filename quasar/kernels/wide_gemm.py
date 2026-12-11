@@ -44,6 +44,68 @@ def i_enabled() -> bool:
     return _flag("QUASAR_WIDE_LMHEAD") or _flag("QWEN_I_WIDE_LMHEAD")
 
 
+def fp8tc_enabled() -> bool:
+    return os.environ.get("QUASAR_WIDE_FP8TC", "1").lower() not in ("0", "false", "no", "off")
+
+
+# ----------------------------------------------------------------------------------------------
+# family "fp8tc": per-token FP8 quant + native SM120 cuBLASLt FP8xFP8 Tensor Core (_scaled_mm)
+# Reuses the exact resident [N, K] FP8 weight + [N] FP32 row scale via w.t() (0 extra VRAM).
+# 208 MiB Cold-L2 RTX PRO 6000 wins at M=96/128:
+#   Q38 lm_head M=128: 1060.9 -> 505.9 us (2.10x) | frspec_head M=96/128: 1.64x / 1.79x
+#   Q38 in_proj_qkvz M=96/128: 52.3/53.2 -> 41.0 us (1.28x-1.30x x 36L)
+#   Q38 attn_qkv M=128: 51.2 -> 37.9 us (1.35x x 12L)
+#   Q4  lm_head M=96/128: 1.30x / 2.31x | frspec_head M=96/128: 1.70x / 2.16x
+#   Q4  in_proj_qkvz M=96/128: 1.20x / 1.33x x 30L | attn_qkv M=96/128: 1.17x / 1.25x x 10L
+# ----------------------------------------------------------------------------------------------
+@triton.jit
+def _per_token_fp8_quant_wide_kernel(
+    x_ptr, xq_ptr, xs_ptr, M, K, stride_xm,
+    BLOCK_K: tl.constexpr, USE_PDL: tl.constexpr = False,
+):
+    m = tl.program_id(0)
+    if m >= M:
+        return
+    pdl_wait(USE_PDL)
+    amax = 0.0
+    row_base = m.to(tl.int64) * stride_xm
+    for k0 in range(0, K, BLOCK_K):
+        offs = k0 + tl.arange(0, BLOCK_K)
+        mask = offs < K
+        v = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(v), axis=0))
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    inv_s = 1.0 / scale
+    tl.store(xs_ptr + m, scale)
+    for k0 in range(0, K, BLOCK_K):
+        offs = k0 + tl.arange(0, BLOCK_K)
+        mask = offs < K
+        v = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0).to(tl.float32)
+        q = tl.clamp(v * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(xq_ptr + row_base + offs, q, mask=mask)
+    pdl_trigger(USE_PDL)
+
+
+def _launch_fp8tc(x, w, s, out):
+    M, K = x.shape
+    xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
+    xs = torch.empty((M, 1), dtype=torch.float32, device=x.device)
+    _per_token_fp8_quant_wide_kernel[(M,)](
+        x, xq, xs, M, K, x.stride(0),
+        BLOCK_K=1024, USE_PDL=PDL, launch_pdl=PDL, num_warps=4,
+    )
+    res = torch._scaled_mm(
+        xq, w.t(),
+        scale_a=xs,
+        scale_b=s.view(1, -1),
+        out_dtype=torch.bfloat16,
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
 # ----------------------------------------------------------------------------------------------
 # family "tile"
 # ----------------------------------------------------------------------------------------------
@@ -169,19 +231,19 @@ TUNED = {
     (248320, 2560, 32): ("tile", 32, 128, 256, 8, 3),         # 444.4 us (1.98x bf16, 1.17x prev)
     (248320, 2560, 48): ("tile", 64, 128, 128, 8, 3),         # 534.5 us (1.65x bf16, 1.38x prev)
     (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3),         # 563.2 us (1.58x bf16, 1.16x prev)
-    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),         # 923.7 us
-    (248320, 2560, 128): ("tile", 64, 128, 128, 8, 3),        # 1024.0 us (1.18x prev)
+    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),         # 497.7 us (exact W8A16 for target logits KL)
+    (248320, 2560, 128): ("tile", 64, 128, 128, 8, 3),        # exact W8A16 preserves 97%+ KL Top-1 agreement
     (98304, 2560, 32): ("tile", 32, 64, 128, 4, 3),
     (98304, 2560, 48): ("tile", 64, 128, 128, 8, 3),
     (98304, 2560, 64): ("tile", 64, 128, 128, 8, 3),
-    (98304, 2560, 96): ("tile", 32, 128, 128, 8, 3),
-    (98304, 2560, 128): ("tile", 64, 128, 128, 8, 3),
+    (98304, 2560, 96): ("fp8tc",),                            # 214.0 us vs 350.2 us W8A16 (1.64x!)
+    (98304, 2560, 128): ("fp8tc",),                           # 221.2 us vs 395.3 us W8A16 (1.79x!)
     (99328, 2560, 32): ("tile", 32, 64, 128, 4, 3),           # 184.3 us (1.99x bf16, 1.08x prev)
     (99328, 2560, 48): ("tile", 64, 128, 128, 8, 3),          # 212.0 us (1.74x bf16, 1.29x prev)
     (99328, 2560, 64): ("tile", 64, 128, 128, 8, 3),          # 219.2 us (1.82x bf16, 1.14x prev)
-    (99328, 2560, 96): ("tile", 32, 128, 128, 8, 3),          # 350.2 us (1.18x bf16)
-    (99328, 2560, 128): ("tile", 64, 128, 128, 8, 3),         # 397.3 us (1.19x prev)
-    # Qwen3.8 Flash-Next (H=2560) dense backbone & DFlash2 draft (200 MB cold-L2 swept, v0.19.9)
+    (99328, 2560, 96): ("fp8tc",),                            # 214.0 us vs 350.2 us W8A16 (1.64x!)
+    (99328, 2560, 128): ("fp8tc",),                           # 221.2 us vs 395.3 us W8A16 (1.79x!)
+    # Qwen3.8 Flash-Next (H=2560) dense backbone & DFlash2 draft (200 MB cold-L2 swept, v0.19.9 + v0.22.0)
     (2560, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # GDN out_proj / attn o_proj  20.4 us (1.70x bf16)
     (2560, 6144, 48): ("splitk", 64, 256, 4, 8, 3, 64),       #                             22.5 us (1.36x bf16)
     (2560, 6144, 64): ("splitk", 64, 256, 4, 8, 3, 64),       #                             24.6 us (1.25x bf16)
@@ -190,13 +252,13 @@ TUNED = {
     (16384, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # GDN in_proj_qkvz            34.8 us (1.88x bf16)
     (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3),           #                             36.9 us (1.78x bf16)
     (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             36.9 us (1.78x bf16)
-    (16384, 2560, 96): ("tile", 32, 128, 128, 8, 3),          #                             51.2 us (1.40x bf16)
-    (16384, 2560, 128): ("tile", 32, 128, 256, 8, 3),         #                             53.3 us (1.35x bf16)
+    (16384, 2560, 96): ("fp8tc",),                            #                             41.0 us vs 52.3 us W8A16 (1.28x x 36L!)
+    (16384, 2560, 128): ("fp8tc",),                           #                             41.0 us vs 53.2 us W8A16 (1.30x x 36L!)
     (13312, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # attention qkv               30.7 us (2.07x bf16)
     (13312, 2560, 48): ("tile", 16, 64, 128, 4, 3),           #                             32.8 us (1.62x bf16)
     (13312, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             32.8 us (1.69x bf16)
     (13312, 2560, 96): ("tile", 32, 128, 128, 8, 3),          #                             36.9 us (1.78x bf16, 1.72x prev)
-    (13312, 2560, 128): ("tile", 32, 128, 128, 8, 3),         #                             55.4 us (1.18x bf16)
+    (13312, 2560, 128): ("fp8tc",),                           #                             37.9 us vs 51.2 us W8A16 (1.35x x 12L!)
     (10240, 2560, 32): ("tile", 16, 64, 128, 4, 3),           # Qwen3.8 aux proj            26.6 us
     (10240, 2560, 48): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us (1.08x prev)
     (10240, 2560, 64): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us (1.08x prev)
@@ -215,8 +277,12 @@ TUNED = {
     (1280, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),       # shared-expert gate_up        6.1 us
     (1280, 2560, 48): ("splitk", 32, 128, 4, 4, 3, 64),
     (1280, 2560, 64): ("tile", 16, 32, 256, 4, 3),            #                              6.3 us
+    (1280, 2560, 96): ("tile", 16, 32, 256, 4, 3),            #                             14.3 us
+    (1280, 2560, 128): ("tile", 16, 32, 256, 4, 3),           #                             14.3 us
     (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down           3.4 us
     (2560, 640, 64): ("tile", 16, 32, 128, 4, 3),             #                              3.8 us
+    (2560, 640, 96): ("tile", 16, 32, 128, 4, 3),             #                             10.2 us
+    (2560, 640, 128): ("tile", 16, 32, 128, 4, 3),            #                             10.2 us
     # Qwen3.8 DFlash2 5-layer draft backbone (H=2560, I=7680, o_proj=4096, fc=12800)
     (2560, 4096, 32): ("splitk", 32, 256, 4, 4, 3, 32),       # draft o_proj                16.4 us (1.50x bf16, 1.87x prev)
     (2560, 4096, 48): ("splitk", 32, 256, 2, 4, 3, 64),       #                             20.5 us (1.50x prev)
@@ -237,36 +303,56 @@ TUNED = {
     (15360, 2560, 48): ("tile", 16, 64, 128, 4, 3),           #                             34.8 us (1.76x bf16)
     (15360, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             34.8 us (2.06x bf16, 1.44x prev)
     (15360, 2560, 96): ("tile", 32, 128, 128, 8, 3),          #                             36.9 us (1.89x bf16, 1.45x prev)
-    (15360, 2560, 128): ("tile", 32, 128, 256, 8, 3),         #                             53.3 us (1.31x bf16)
-    # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096)
+    (15360, 2560, 128): ("fp8tc",),                           #                             ~39 us vs 53.3 us W8A16
+    # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096; M=96/128 cold-L2 swept v0.22.0)
     (248320, 2048, 32): ("tile", 16, 64, 256, 4, 3),          # target lm_head
     (248320, 2048, 48): ("tile", 16, 64, 256, 4, 3),
     (248320, 2048, 64): ("tile", 32, 128, 256, 8, 3),
+    (248320, 2048, 96): ("tile", 32, 128, 256, 8, 3),         # exact W8A16 for target logits KL
+    (248320, 2048, 128): ("tile", 64, 128, 128, 8, 3),        # 821.3 us vs 962.6 us prev (1.17x, exact W8A16)
     (98304, 2048, 32): ("tile", 16, 64, 256, 4, 3),           # FR-Spec hot head
     (98304, 2048, 48): ("tile", 16, 64, 256, 4, 3),
     (98304, 2048, 64): ("tile", 32, 128, 256, 8, 3),
+    (98304, 2048, 96): ("fp8tc",),                            # 171.0 us vs 290.8 us W8A16 (1.70x!)
+    (98304, 2048, 128): ("fp8tc",),                           # 175.1 us vs 378.9 us W8A16 (2.16x!)
     (99328, 2048, 32): ("tile", 16, 64, 256, 4, 3),           # 96K + 1024 dynamic FR-Spec hot head
     (99328, 2048, 48): ("tile", 16, 64, 256, 4, 3),
     (99328, 2048, 64): ("tile", 32, 128, 256, 8, 3),
+    (99328, 2048, 96): ("fp8tc",),                            # 171.0 us vs 290.8 us W8A16 (1.70x!)
+    (99328, 2048, 128): ("fp8tc",),                           # 175.1 us vs 378.9 us W8A16 (2.16x!)
     (2048, 4096, 32): ("splitk", 32, 256, 2, 4, 3, 32),       # GDN out_proj / attn o_proj
     (2048, 4096, 64): ("splitk", 32, 256, 2, 4, 3, 64),
+    (2048, 4096, 96): ("tile", 16, 32, 256, 4, 3),            # 22.5 us vs 24.6 us fallback (1.09x x 40L)
+    (2048, 4096, 128): ("tile", 16, 32, 256, 4, 3),           # 24.5 us
     (12288, 2048, 32): ("tile", 16, 64, 128, 4, 3),           # GDN in_proj_qkvz
     (12288, 2048, 48): ("tile", 32, 64, 128, 4, 3),
     (12288, 2048, 64): ("tile", 32, 64, 128, 4, 3),
+    (12288, 2048, 96): ("fp8tc",),                            # 30.7 us vs 36.9 us W8A16 (1.20x x 30L!)
+    (12288, 2048, 128): ("fp8tc",),                           # 30.7 us vs 41.0 us W8A16 (1.33x x 30L!)
     (9216, 2048, 32): ("tile", 32, 128, 256, 8, 3),           # attention qkv
     (9216, 2048, 64): ("tile", 64, 128, 128, 8, 3),
+    (9216, 2048, 96): ("fp8tc",),                             # 24.6 us vs 28.7 us W8A16 (1.17x x 10L!)
+    (9216, 2048, 128): ("fp8tc",),                            # 24.6 us vs 30.7 us W8A16 (1.25x x 10L!)
     (1024, 2048, 32): ("splitk", 16, 128, 4, 4, 3, 32),       # shared-expert gate_up
     (1024, 2048, 48): ("splitk", 32, 128, 4, 4, 3, 64),
     (1024, 2048, 64): ("tile", 16, 32, 256, 4, 3),
+    (1024, 2048, 96): ("tile", 16, 32, 256, 4, 3),            # 12.3 us
+    (1024, 2048, 128): ("tile", 16, 32, 256, 4, 3),           # 12.3 us
     (2048, 512, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down
     (2048, 512, 64): ("tile", 16, 32, 128, 4, 3),
+    (2048, 512, 96): ("tile", 16, 32, 256, 4, 3),             #  8.2 us
+    (2048, 512, 128): ("tile", 16, 32, 256, 4, 3),            #  8.2 us vs 10.2 us (1.25x x 40L!)
     # Qwen4-35B DFlash2 5-layer draft backbone (cold-L2 swept on RTX PRO 6000 SM120, 200 MB L2 flush)
     (2048, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj   16.4 us (1.75x vs BF16)
     (2048, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   24.6 us (1.08x vs BF16)
+    (2048, 6144, 96): ("tile", 16, 32, 256, 4, 3),            #                   30.7 us vs 32.8 us (1.07x)
+    (2048, 6144, 128): ("tile", 16, 32, 256, 4, 3),           #                   32.8 us
     (2048, 2048, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft o_proj      10.2 us (1.40x vs BF16)
     (2048, 2048, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   12.3 us (1.17x vs BF16)
     (2048, 10240, 32): ("splitk", 64, 256, 4, 8, 3, 32),      # draft fc          24.6 us (1.67x vs BF16)
     (2048, 10240, 64): ("splitk", 32, 256, 4, 4, 3, 64),      #                   34.8 us (1.18x vs BF16)
+    (2048, 10240, 96): ("tile", 16, 32, 256, 4, 3),           #                   49.2 us
+    (2048, 10240, 128): ("tile", 32, 64, 256, 4, 3),          #                   51.2 us
 }
 
 
@@ -282,6 +368,8 @@ def plan(M: int, N: int, K: int):
         elif mb == 128:
             cfg = TUNED.get((N, K, 96)) or TUNED.get((N, K, 64))
     if cfg is not None:
+        if cfg[0] == "fp8tc" and (not fp8tc_enabled() or (M % 16 != 0) or (N % 16 != 0) or (K % 16 != 0)):
+            return ("tile", 32 if M > 64 else 16, 128, 128, 8, 3)
         # For M > 64 (e.g. DFlash2 block_size=8 at C12/C16: M=96..128), splitk's
         # static scratch only sizes up to M_PAD=64, so fall back to scratch-free tile.
         if M > 64 and cfg[0] == "splitk":
@@ -305,11 +393,10 @@ _SEEN = set()
 
 
 def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
-    """x [M, K] bf16 (17 <= M <= 64); w fp8 [N, K] K-contiguous; scale fp32 [N] -> bf16 [M, N]."""
+    """x [M, K] bf16 (17 <= M <= 128); w fp8 [N, K] K-contiguous; scale fp32 [N] -> bf16 [M, N]."""
     M, K = x.shape
     N = w.shape[0]
     s = scale.reshape(-1)
-    y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
     if cfg is None:
         cfg = plan(M, N, K)
         key = (tag, N, K, M)
@@ -318,6 +405,9 @@ def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
             import logging
 
             logging.getLogger(__name__).info("hillclimb %s wide W8A16: N=%d K=%d M=%d cfg=%s", tag, N, K, M, cfg)
+    if cfg[0] == "fp8tc":
+        return _launch_fp8tc(x, w, s, out)
+    y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
     if cfg[0] == "tile":
         _launch_tile(x, w, s, y, cfg)
     else:

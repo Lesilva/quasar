@@ -1,0 +1,79 @@
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index 11111111..22222222 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -857,15 +857,41 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+                 stage_shared_expert_add(shared_output, current_stream)
+                 staged = True
+         # ===== END TO BE REFACTORED ====
++        quasar_staged = False
++        _q_shared_ev = None
++        if (
++            not staged
++            and not defer_finalize
++            and use_fused_gate
++            and shared_output is not None
++            and self.shared_expert_gate is not None
++        ):
++            try:
++                from quasar.runtime.moe import stage_shared_gate_add
++
++                _q_shared_ev = current_stream.record_event()
++                stage_shared_gate_add(
++                    shared_output,
++                    self.shared_expert_gate.weight.squeeze(),
++                    _q_shared_ev,
++                )
++                quasar_staged = True
++            except ImportError:
++                pass
+ 
+         with torch.cuda.stream(self.alt_stream):
+             router_output = self._forward_router_experts(hidden_states)
+ 
+         current_stream.wait_stream(self.alt_stream)
+ 
+         if staged and unstage_shared_expert_add() is None:
+             # The dispatch consumed the staging (add already enqueued); skip the caller's add.
+             shared_output = None
++        elif quasar_staged:
++            from quasar.runtime.moe import consume_staged_shared_gate_add
++
++            if consume_staged_shared_gate_add():
++                shared_output = None
+ 
+         return router_output, shared_output
+ 
+@@ -928,9 +954,32 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+                 shared_output = self._gate_shared_output_out_of_place(
+                     hidden_states, shared_output
+                 )
++            _q_seq_staged = False
++            if (
++                not defer_finalize
++                and use_fused_gate
++                and shared_output is not None
++                and self.shared_expert_gate is not None
++            ):
++                try:
++                    from quasar.runtime.moe import stage_shared_gate_add
++
++                    stage_shared_gate_add(
++                        shared_output,
++                        self.shared_expert_gate.weight.squeeze(),
++                        None,
++                    )
++                    _q_seq_staged = True
++                except ImportError:
++                    pass
+             final_hidden_states = self._forward_router_experts(
+                 hidden_states, defer_finalize=defer_finalize
+             )
++            if _q_seq_staged:
++                from quasar.runtime.moe import consume_staged_shared_gate_add
++
++                if consume_staged_shared_gate_add():
++                    shared_output = None
+ 
+         if defer_finalize:
+             if shared_output is None:

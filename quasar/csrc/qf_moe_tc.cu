@@ -645,12 +645,55 @@ __global__ void __launch_bounds__(256) combine_topk_tc_kernel(
         int32_t const* __restrict__ src2dst,
         float const* __restrict__ topk_w,
         __nv_bfloat16* __restrict__ out,
+        __nv_bfloat16 const* __restrict__ shared_x,
+        __nv_bfloat16 const* __restrict__ shared_gate_w,
+        __nv_bfloat16 const* __restrict__ shared_out,
         int32_t T,
         int32_t H,
         int32_t topk,
         int32_t max_rows) {
     int32_t const t = blockIdx.x;
     if (t >= T) return;
+    int32_t const stride_cols = blockDim.x * 8;
+
+    // Overlap shared_expert_gate dot(x[t], gate_w) with gemm2 tail BEFORE pdl_wait()
+    // since shared_x and shared_gate_w are already ready before gemm2 completes.
+    float shared_g = 0.0f;
+    __shared__ float s_warp_dot[8];
+    bool const fuse_shared = (shared_out != nullptr && shared_gate_w != nullptr && shared_x != nullptr);
+    if (fuse_shared) {
+        float local_dot = 0.0f;
+        for (int32_t col = threadIdx.x * 8; col < H; col += stride_cols) {
+            uint4 const xr = *reinterpret_cast<uint4 const*>(shared_x + static_cast<int64_t>(t) * H + col);
+            uint4 const wr = *reinterpret_cast<uint4 const*>(shared_gate_w + col);
+            __nv_bfloat162 const* xh = reinterpret_cast<__nv_bfloat162 const*>(&xr);
+            __nv_bfloat162 const* wh = reinterpret_cast<__nv_bfloat162 const*>(&wr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 const xf = __bfloat1622float2(xh[i]);
+                float2 const wf = __bfloat1622float2(wh[i]);
+                local_dot = fmaf(xf.x, wf.x, local_dot);
+                local_dot = fmaf(xf.y, wf.y, local_dot);
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            local_dot += __shfl_down_sync(0xffffffffu, local_dot, offset);
+        }
+        int32_t const lane = threadIdx.x & 31;
+        int32_t const warp = threadIdx.x >> 5;
+        int32_t const nwarps = blockDim.x >> 5;
+        if (lane == 0) s_warp_dot[warp] = local_dot;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float total = 0.0f;
+            for (int w = 0; w < nwarps; ++w) total += s_warp_dot[w];
+            s_warp_dot[0] = 1.0f / (1.0f + __expf(-total));
+        }
+        __syncthreads();
+        shared_g = s_warp_dot[0];
+    }
+
     pdl_wait();
     __shared__ int32_t s_dst[MAX_TOPK];
     __shared__ float s_w[MAX_TOPK];
@@ -660,7 +703,6 @@ __global__ void __launch_bounds__(256) combine_topk_tc_kernel(
     }
     __syncthreads();
 
-    int32_t const stride_cols = blockDim.x * 8;
     for (int32_t col = threadIdx.x * 8; col < H; col += stride_cols) {
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (int k = 0; k < topk; ++k) {
@@ -675,6 +717,16 @@ __global__ void __launch_bounds__(256) combine_topk_tc_kernel(
                     acc[2 * i] = fmaf(f.x, w, acc[2 * i]);
                     acc[2 * i + 1] = fmaf(f.y, w, acc[2 * i + 1]);
                 }
+            }
+        }
+        if (fuse_shared) {
+            uint4 const sraw = *reinterpret_cast<uint4 const*>(shared_out + static_cast<int64_t>(t) * H + col);
+            __nv_bfloat162 const* sh2 = reinterpret_cast<__nv_bfloat162 const*>(&sraw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 const sf = __bfloat1622float2(sh2[i]);
+                acc[2 * i] = fmaf(sf.x, shared_g, acc[2 * i]);
+                acc[2 * i + 1] = fmaf(sf.y, shared_g, acc[2 * i + 1]);
             }
         }
         __nv_bfloat162 out2[4];
@@ -761,7 +813,10 @@ at::Tensor nvfp4_moe_tc_decode(
         const at::Tensor& x, const at::Tensor& topk_ids, const at::Tensor& topk_w,
         const at::Tensor& w13, const at::Tensor& w13_sf, const at::Tensor& g1_alpha,
         const at::Tensor& a1_gs, const at::Tensor& w2, const at::Tensor& w2_sf,
-        const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl) {
+        const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl,
+        const c10::optional<at::Tensor>& shared_out,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        int64_t shared_event_handle) {
     int32_t const T = static_cast<int32_t>(x.size(0));
     int32_t const H = static_cast<int32_t>(x.size(1));
     int32_t const TOPK = static_cast<int32_t>(topk_ids.size(1));
@@ -822,10 +877,33 @@ at::Tensor nvfp4_moe_tc_decode(
                reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
                td, tn, g2_alpha.data_ptr<float>(), H, I);
 
+    __nv_bfloat16 const* shared_x_ptr = nullptr;
+    __nv_bfloat16 const* shared_gw_ptr = nullptr;
+    __nv_bfloat16 const* shared_out_ptr = nullptr;
+    if (shared_out.has_value() && shared_gate_w.has_value()) {
+        auto const& so = shared_out.value();
+        auto const& sgw = shared_gate_w.value();
+        TORCH_CHECK(so.scalar_type() == at::kBFloat16 && so.is_contiguous() &&
+                    so.dim() == 2 && so.size(0) == T && so.size(1) == H &&
+                    so.device() == x.device(),
+                    "shared_out must be contiguous BF16 [T, H] on x.device");
+        TORCH_CHECK(sgw.scalar_type() == at::kBFloat16 && sgw.is_contiguous() &&
+                    sgw.numel() == H && sgw.device() == x.device(),
+                    "shared_gate_w must be contiguous BF16 [H] on x.device");
+        shared_x_ptr = reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr());
+        shared_gw_ptr = reinterpret_cast<__nv_bfloat16 const*>(sgw.data_ptr());
+        shared_out_ptr = reinterpret_cast<__nv_bfloat16 const*>(so.data_ptr());
+        if (shared_event_handle != 0) {
+            cudaStreamWaitEvent(s, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0);
+        }
+    }
+
     launch_pdl(s, dim3(T), dim3(comb_blocks), pdl, combine_topk_tc_kernel,
                reinterpret_cast<__nv_bfloat16 const*>(g_tc_ws.down_out.data_ptr()),
                g_tc_ws.src2dst.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
-               reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), T, H, TOPK, n_slots);
+               reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+               shared_x_ptr, shared_gw_ptr, shared_out_ptr,
+               T, H, TOPK, n_slots);
 
     return out;
 }
