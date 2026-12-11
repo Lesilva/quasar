@@ -293,6 +293,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION": "0",
         "SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT": "1",
         "SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS": "1",
+        "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD": "1",
         "SGLANG_OPT_GDN_VERIFY_CONV_CUDA": jit_ok,
         "SGLANG_OPT_SPEC_VERIFY_FUSION": "1",
         "SGLANG_OPT_DFLASH_AUX_GRAPH": "1",
@@ -575,6 +576,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "--mamba-track-interval",
                 "64",
                 "--enable-linear-replayssm-spec",
+                *(
+                    ["--linear-replayssm-cache-len", "32"]
+                    if "--linear-replayssm-cache-len" not in extra
+                    else []
+                ),
                 "--linear-attn-decode-backend",
                 "flashinfer",
                 "--linear-attn-prefill-backend",

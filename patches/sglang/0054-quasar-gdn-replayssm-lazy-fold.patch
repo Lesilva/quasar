@@ -1,0 +1,94 @@
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+index 1111111..2222222 100644
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -1536,6 +1536,41 @@ class HybridLinearAttnBackend(AttentionBackend):
+                 "Breakable prefill CUDA graphs capture the %s extend.",
+                 type(linear_attn_backend).__name__,
+             )
++        # Quasar v0.22.0 Wave 3: enable lazy GDN ReplaySSM folding under
++        # extra_buffer / extra_buffer_lazy when the ring has >= 2*max_spec_len
++        # capacity. RadixCache exclusively donates materialized ping-pong track
++        # slots (never working mamba_pool_idx), while compact_commit already
++        # materializes exact track_len on interval crossings and compensates
++        # BF16 checkpoints via rawv/rawk residuals (~5x fewer 1.8 GB flushes).
++        import os as _os
++
++        _runner = getattr(linear_attn_backend, "_model_runner", None)
++        _sargs = getattr(_runner, "server_args", None)
++        _strategy = getattr(_sargs, "mamba_radix_cache_strategy", None)
++        _max_spec = int(
++            getattr(_sargs, "speculative_dflash_block_size", None)
++            or getattr(_sargs, "speculative_num_draft_tokens", None)
++            or 0
++        )
++        _spool = getattr(linear_attn_backend, "state_pool", None)
++        _ring_len = int(getattr(_spool, "linear_replayssm_cache_len", 0) or 0)
++        _lazy_env = _os.environ.get(
++            "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD", "1"
++        ).lower() not in ("0", "false", "no", "off")
++        self._gdn_replayssm_lazy_fold = bool(
++            _lazy_env
++            and _strategy in ("extra_buffer", "extra_buffer_lazy")
++            and _max_spec > 0
++            and _ring_len >= 2 * _max_spec
++        )
++        self._gdn_replayssm_max_spec_len = _max_spec
++        if self._gdn_replayssm_lazy_fold:
++            logger.info(
++                "Quasar GDN ReplaySSM lazy-fold enabled (ring_len=%d, max_spec=%d, strategy=%s).",
++                _ring_len,
++                _max_spec,
++                _strategy,
++            )
+ 
+     @property
+     def data_type(self):
+@@ -1917,7 +1941,12 @@ class HybridLinearAttnBackend(AttentionBackend):
+                 replay_indices=state_slots.ring[:request_number],
+                 accept_lens=last_correct_step_indices + 1,
+                 last_correct_step_indices=last_correct_step_indices,
+-                fold_every_commit=True,
++                max_spec_len=(
++                    self._gdn_replayssm_max_spec_len
++                    if self._gdn_replayssm_lazy_fold
++                    else None
++                ),
++                fold_every_commit=not self._gdn_replayssm_lazy_fold,
+                 mamba_track_indices=mamba_track_indices,
+                 mamba_steps_to_track=mamba_steps_to_track,
+                 src_indices_raw=src_indices_raw,
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 3333333..4444444 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -1172,6 +1172,18 @@ def commit_mamba_states_after_verify(
+         replay_indices = state_slots.ring[:bs]
+         # Advance the request cursors by the accepted count (incl. the bonus
+         # token), fold capacity rows into `temporal`, and roll back conv.
++        _sargs = getattr(model_runner, "server_args", None)
++        _strategy = getattr(_sargs, "mamba_radix_cache_strategy", None)
++        _ring_len = int(getattr(mamba_pool, "linear_replayssm_cache_len", 0) or 0)
++        _lazy_env = os.environ.get(
++            "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD", "1"
++        ).lower() not in ("0", "false", "no", "off")
++        _allow_bf16_lazy = (
++            _lazy_env
++            and _strategy in ("extra_buffer", "extra_buffer_lazy")
++            and draft_token_num > 0
++            and _ring_len >= 2 * draft_token_num
++        )
+         commit_gdn_replayssm_after_verify(
+             spec_state=spec_state,
+             write_pos=mamba_pool.replayssm_spec_write_pos,
+@@ -1182,7 +1194,9 @@ def commit_mamba_states_after_verify(
+             accept_lens=accept_lens,
+             last_correct_step_indices=last_correct_step_indices,
+             max_spec_len=draft_token_num,
+-            fold_every_commit=spec_state.temporal.dtype != torch.float32,
++            fold_every_commit=(
++                spec_state.temporal.dtype != torch.float32 and not _allow_bf16_lazy
++            ),
+             mamba_track_indices=replay_track_indices,
+             mamba_steps_to_track=mamba_steps_to_track,
+             src_indices_raw=src_indices_raw,

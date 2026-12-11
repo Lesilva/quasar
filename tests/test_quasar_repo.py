@@ -1827,6 +1827,67 @@ def test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget():
     print("[PASS] Verified v0.22.0 Wave 2: DP4A fused shared-gate-add, --adaptive-verify-bs-caps (0052) & --reasoning-effort-kv-budget (0053)")
 
 
+def test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm():
+    # 1. Verify --linear-replayssm-cache-len 32 auto-default and override in CLI dry-run
+    out_q38 = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "quasar.runtime.cli",
+            "serve",
+            "--model",
+            "/tmp/fake-qwen38",
+            "--profile",
+            "qwen38-512k",
+            "--gpu-tier",
+            "96g",
+            "--dry-run",
+        ],
+        cwd=REPO,
+        text=True,
+    )
+    assert "--enable-linear-replayssm-spec" in out_q38, out_q38
+    assert "--linear-replayssm-cache-len 32" in out_q38, out_q38
+    cli_src = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
+    assert '"SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD": "1"' in cli_src
+    df_src = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD=1" in df_src
+
+    out_override = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "quasar.runtime.cli",
+            "serve",
+            "--model",
+            "/tmp/fake-qwen38",
+            "--profile",
+            "qwen38-512k",
+            "--gpu-tier",
+            "96g",
+            "--dry-run",
+            "--",
+            "--linear-replayssm-cache-len",
+            "64",
+        ],
+        cwd=REPO,
+        text=True,
+    )
+    assert "--linear-replayssm-cache-len 64" in out_override and "--linear-replayssm-cache-len 32" not in out_override
+
+    # 2. Verify patch 0054 & wide_gemm Wave 3 tuned upgrades
+    p54 = open(os.path.join(REPO, "patches/sglang/0054-quasar-gdn-replayssm-lazy-fold.patch"), encoding="utf-8").read()
+    assert "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD" in p54
+    assert "_gdn_replayssm_lazy_fold" in p54
+    assert 'extra_buffer_lazy' in p54
+
+    wg_src = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    assert '(248320, 2048, 96): ("tile", 32, 128, 128, 8, 3)' in wg_src
+    assert '(248320, 2048, 128): ("tile", 64, 128, 64, 4, 3)' in wg_src
+    assert '(10240, 2560, 128): ("fp8tc",)' in wg_src
+    print("[PASS] Verified v0.22.0 Wave 3: GDN ReplaySSM lazy-fold (0054, MCL=32) & wide_gemm Q4 lm_head / Q38 aux_proj upgrades")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1841,5 +1902,6 @@ if __name__ == "__main__":
     test_v021_kernel_wave_hc_and_gdn_ba()
     test_v022_wave1_fp8tc_shared_gate_and_online_cal()
     test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget()
+    test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
