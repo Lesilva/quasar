@@ -4,6 +4,21 @@ Real, reproducible, gate-verified throughput and long-context needle benchmarks 
 
 Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5` functional/VL/Anthropic gates + needle HITs).
 
+## Community Baseline — RTX PRO 5000 Blackwell 72GB, v0.19.6 (2026-12-09)
+
+[Full report, raw SSE responses, and recomputation scripts](bench-results/2026-12-09-pro5000-72gb/README.md).
+Native-install baseline, **not latest/optimal config**: actual FlashInfer `0.7.5.post1` (dependency-resolution downgrade from the recommended version), no AOT `qfuse_ext` or prebuilt jit-cache. Single GPU, `qwen4-35b-1m`, DFlash2 fixed block 8 + draft KV ring, 3M NVFP4 KV tokens; configured 1M context.
+
+| Built-in long suite metric | 72GB baseline |
+|---|---:|
+| Functional / VL / Anthropic | 5/5 PASS |
+| C1 T=0 aggregate / client decode | 327.8 / 356.4 tok/s |
+| C16 T=0 / T=0.7 aggregate | 1,170.4 / 1,327.6 tok/s |
+| 128,095-token / 388,464-token needles | HIT / HIT; TTFT 6.069 / 19.250 s |
+
+The linked report separately includes a three-round, 120-request paired deployment comparison with Strata (different quantization, slots and fixed GPU index; **not** an isolated engine or quality-equivalence claim). All 36 paired-suite retrieval requests matched exactly; short speed probes were deliberately truncated at 512 tokens.
+
+
 ---
 
 ## Verified Four-Way Multi-Agent Coding Benchmark (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `2026-12-09`)
