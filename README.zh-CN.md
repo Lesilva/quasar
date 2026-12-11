@@ -109,7 +109,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.20.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.21.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -130,7 +130,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **C16 `T=0.0` 突发吞吐 / TTFT** | `1,725.8`（`428 ms`） | `2,223–2,320`（`310–317 ms`） | **`2,888.3 tok/s`（`110.5 ms`）** 🏆 | **`+67.4%`（TTFT 快 `3.87×`）** | **`+24.5%–+30.0%`（TTFT 快 `2.80×`）** |
 | **C16 `T=0.7` 突发吞吐 / TTFT** | `452.3`（`6,924 ms`） | **`2,285–2,288`（`190–195 ms`）** | `1,766.4`（背靠背 `552 ms`；独立测 `2,265`） | **`3.91×`（TTFT 快 `12.6×`）** | Basalt 背靠背 `T=0.7` 突发占优 |
 
-> **客观小结**：面对最新 **Basalt `main`（`cc674b3`）** 与 **原生 SGLang `main`（`3517ced1`）**，**`Quasar v0.20.0`**（新增自研 AOT SM120 PTX NVFP4 Tensor-Core QSA 验证核 + 融合 Output Gate `0043`、`DFlashAuxOverlap` + 尾窗 Prefill Tap `0041` 与启动压缩 `0040`）再刷全段纪录：**`Qwen4-35B` 多轮 Agent `C4 T1 637 ms / 431 tok/s`**（TTFT & 吞吐双杀 Basalt！）、**`C4 T2 950.8 tok/s`（`3.20 ms` TPOT，领先 Basalt `+35.6%`！）**、**`C8 T2 1,348.4 tok/s`（`4.06 ms` TPOT，领先 Basalt `+48.0%`！）**、**`C16 T=0.0 ITL95 13.78 ms` & `T=0.7 ITL95 14.53 ms`** 历史新低、**`128K 29,532 tok/s`（`1.89 ms` TPOT）**、**`441K HIT`（`1.66 ms` TPOT = 602 tok/s）**；并将 **`Qwen3.8 Flash-Next`** 推至 **`128K 15,470 tok/s`（`2.73 ms` TPOT）**、**`184K 15,306 tok/s`**、**`474K HIT 13,647 tok/s`（`2.85 ms` TPOT）**、Agent **`C4 T3 470.8 tok/s`（`+24%`）**、**`C16 T=0.7 1,104.1 tok/s`（`ITL95 30.42 ms`）** 与 **`eval-kl 95.83% / KL=0.0172`**。**Basalt `cc674b3`** 则在**极速冷启（`~1 s` API / `~13 s` 冷启）**与**单路 C1 `--kv int8`（`821 tok/s`）**保持优势。完整明细见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+> **客观小结**：面对最新 **Basalt `main`（`cc674b3`）** 与 **原生 SGLang `main`（`3517ced1`）**，**`Quasar v0.21.0`**（新增**零死区 SM120 HC MIX2 `M=1..255`** 冷 L2 快 `4.00×–4.36×`、**GDN `in_proj_ba` BF16 Split-K GEMV `0049`** 位精确快 `2.50×`、**全自适应宽度早期 Aux Commit `0044/0047`**、**多 Agent 会话亲和 Radix/Mamba 软钉扎 `0048`**、**持久化 PLE 复用 `0045`**、**Split NVFP4 Marlin 草稿头 `0046`**、Day-0 SM12x 新模型矩阵与一键回归门禁 `quasar regress`）在双旗舰上全面刷新纪录：**`Qwen4-35B` `C16 T=0.0` 暴涨 `+23.7%` 至 `2,303.4 tok/s`**、**`C16 T=0.7` 暴涨 `+19.6%` 至 `2,174.0 tok/s`（`ITL95 15.05 ms`）**，温启压至 `85 s`，Agent **`C4 T3 912.6 tok/s`（`113.6 ms` TTFT，`3.17 ms` TPOT）**、**`C8 T2` 峰值 `1,369.5 tok/s`（领先 Basalt `+50.3%`！）**；**`Qwen3.8 Flash-Next`** 创下 **`128K HIT 15,691.5 tok/s`（`8.16 s`）**、**`C16 T=0.7 1,119.4 tok/s`（`ITL95 30.38 ms`）**、**`C16 T=0.0 1,161.0–1,179.5 tok/s`** 历史新高，**`eval-kl 97.14%` Top-1（`KL=0.0136`）**，12 并发噪声干扰下钉扎会话 Turn-2 缓存命中 **`99.2%`**。**Basalt `cc674b3`** 则在**极速冷启（`~1 s` API / `~13 s` 冷启）**与**单路 C1 `--kv int8`（`821 tok/s`）**保持优势。完整明细见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 

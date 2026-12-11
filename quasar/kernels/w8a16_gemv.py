@@ -927,3 +927,58 @@ def bf16_gemv(
         cfg = _plan(M, N, K, w.stride(0) == 1, w.element_size(), _num_sms(x.device))
     _launch(x, w, one, y, M, N, K, False, cfg, y2, split_n)
     return y if y2 is None else (y, y2)
+
+
+@functools.lru_cache(maxsize=None)
+def _is_sm12x_device(device) -> bool:
+    try:
+        maj, mn = torch.cuda.get_device_capability(device)
+        return maj == 12 and mn in (0, 1)
+    except Exception:
+        return False
+
+
+def gdn_ba_bf16_gemv(
+    x: torch.Tensor,
+    linear,
+    slot: int = 0,
+) -> Optional[torch.Tensor]:
+    """Fast SM12x BF16 split-K GEMV for narrow GDN `in_proj_ba` (`2 <= M <= 15`).
+
+    On RTX PRO 6000 (SM120), cuBLAS dispatches `cutlass_80_wmma_16x16_128x2`
+    with grid=[8,1,1] (8 warps on 188 SMs) for `[4..8, 2560] x [2560, 96]` BF16,
+    costing 20.5-33.9 us vs 8.2 us (2.50x, bit-exact maxdiff=0.0) via `bf16_gemv`.
+    Uses caller-specified `slot` (slot=1 on `alt_stream`) so concurrent `in_proj_qkvz`
+    (`slot=0` on default stream) never shares split-K scratch.
+    """
+    if os.environ.get("QUASAR_GDN_BA_GEMV", "1").lower() in ("0", "false", "no", "off"):
+        return None
+    if (
+        not x.is_cuda
+        or x.dim() != 2
+        or x.dtype is not torch.bfloat16
+        or not x.is_contiguous()
+    ):
+        return None
+    M, K = x.shape
+    if M < 2 or M > 15 or not _is_sm12x_device(x.device):
+        return None
+    if getattr(linear, "bias", None) is not None or getattr(linear, "gather_output", False):
+        return None
+    w = getattr(linear, "weight", None)
+    if (
+        w is None
+        or not w.is_cuda
+        or w.dim() != 2
+        or w.dtype is not torch.bfloat16
+        or not w.is_contiguous()
+        or w.shape[1] != K
+        or w.shape[0] > 256
+    ):
+        return None
+    if (x.device, slot) not in _WS or x.device not in _ONES:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        prealloc(x.device)
+    with scratch_slot(slot):
+        return bf16_gemv(x, w)

@@ -85,7 +85,7 @@ def _hillclimb_hc_wide() -> bool:
 
 
 def _mix2_max_rows() -> int:
-    return 64 if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS
+    return 255 if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS
 
 # Donor FP8 geometry: bench_hc_mix2_fp8.py medians on the HC shapes. K1's wide
 # n block is what fp8 buys -- the same 2 KB tile spans 64 lowrank columns

@@ -1,0 +1,30 @@
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 11111111..22222222 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -941,7 +941,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+             self.alt_stream.wait_stream(current_stream)
+             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+             with torch.cuda.stream(self.alt_stream):
+-                projected_states_ba, _ = self.in_proj_ba(hidden_states)
++                from quasar.kernels.w8a16_gemv import gdn_ba_bf16_gemv
++
++                projected_states_ba = gdn_ba_bf16_gemv(hidden_states, self.in_proj_ba, slot=1)
++                if projected_states_ba is None:
++                    projected_states_ba, _ = self.in_proj_ba(hidden_states)
+             current_stream.wait_stream(self.alt_stream)
+         elif self._fused_input_proj_cpu_enabled.value:
+             projected_states_qkvz, projected_states_ba = (
+@@ -954,7 +958,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+             )
+         else:
+             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+-            projected_states_ba, _ = self.in_proj_ba(hidden_states)
++            from quasar.kernels.w8a16_gemv import gdn_ba_bf16_gemv
++
++            projected_states_ba = gdn_ba_bf16_gemv(hidden_states, self.in_proj_ba, slot=0)
++            if projected_states_ba is None:
++                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+         return projected_states_qkvz, projected_states_ba
+ 
+     def _forward_input_proj_fused_quant_amd(self, hidden_states):

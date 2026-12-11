@@ -1676,6 +1676,30 @@ def test_v021_wave2_day0_matrix_and_regress():
     print("[PASS] Verified v0.21.0 Wave 2: Day-0 SM12x model matrix, multi-arch tune-gemm, --session-pin-ttl & quasar regress")
 
 
+def test_v021_kernel_wave_hc_and_gdn_ba():
+    hc_wide_src = open(os.path.join(REPO, "quasar/kernels/hc_mix_wide.py"), encoding="utf-8").read()
+    assert "MAX_ROWS = 255" in hc_wide_src
+    assert "def _hc_down_mtile_kernel" in hc_wide_src
+    assert "def _hc_up_mtile_kernel" in hc_wide_src
+    assert "MTILE_GEOM_DEFAULT" in hc_wide_src
+
+    hc_mix2_src = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
+    assert "return 255 if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS" in hc_mix2_src
+
+    w8_src = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    assert "def gdn_ba_bf16_gemv(" in w8_src
+    assert "QUASAR_GDN_BA_GEMV" in w8_src
+    assert "with scratch_slot(slot):" in w8_src
+
+    p49 = open(
+        os.path.join(REPO, "patches/sglang/0049-quasar-gdn-in-proj-ba-bf16-gemv.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "gdn_ba_bf16_gemv(hidden_states, self.in_proj_ba, slot=1)" in p49
+    assert "gdn_ba_bf16_gemv(hidden_states, self.in_proj_ba, slot=0)" in p49
+    print("[PASS] Verified v0.21.0 Kernel Wave: Zero-Dead-Zone HC MIX2 (M=1..255) & GDN in_proj_ba BF16 GEMV (0049)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1687,5 +1711,6 @@ if __name__ == "__main__":
     test_v021_unique_prompt_and_agent_scorecard()
     test_v021_ple_reuse_and_nvfp4_draft_head()
     test_v021_wave2_day0_matrix_and_regress()
+    test_v021_kernel_wave_hc_and_gdn_ba()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quasar-llm"
-version = "0.20.0"
+version = "0.21.0"
 description = "Quasar: Independent Blackwell SM12x LLM inference stack (RTX PRO 6000/6000D/5000, RTX 5090 & multi-GPU) with NVFP4 KV, FP4 Tensor-Core MoE, DFlash2, QSA 524K-1M, and Host-RAM HiCache built directly on upstream SGLang."
 readme = "README.md"
 license = {text = "Apache-2.0"}
