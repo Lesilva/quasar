@@ -1,0 +1,149 @@
+diff --git a/python/sglang/srt/entrypoints/anthropic/serving.py b/python/sglang/srt/entrypoints/anthropic/serving.py
+index 0906034..4a12bc9 100644
+--- a/python/sglang/srt/entrypoints/anthropic/serving.py
++++ b/python/sglang/srt/entrypoints/anthropic/serving.py
+@@ -820,6 +820,16 @@ class AnthropicServing:
+                     "equivalent hard-cap knob — the budget is not enforced",
+                     anthropic_request.thinking.budget_tokens,
+                 )
++                if getattr(chat_request, "reasoning_effort", None) is None:
++                    bt = int(anthropic_request.thinking.budget_tokens)
++                    if bt == 0:
++                        chat_request.reasoning_effort = "none"
++                    elif bt >= 8192:
++                        chat_request.reasoning_effort = "high"
++                    elif bt >= 2048:
++                        chat_request.reasoning_effort = "medium"
++                    elif bt > 0:
++                        chat_request.reasoning_effort = "low"
+             # The backend has no adaptive throttle, so ``adaptive`` runs as ``enabled``.
+             enabled = anthropic_request.thinking.type != "disabled"
+             display = anthropic_request.thinking.display
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 6be9dfb..9c21aa3 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1399,6 +1399,22 @@ class OpenAIServingChat(OpenAIServingBase):
+             rid=request.rid,
+             session_id=request.session_id,
+             affinity_session_id=self.extract_affinity_session_id(raw_request, request),
++            reasoning_effort_tier=(
++                __import__("quasar.runtime.kv_budget", fromlist=["classify_reasoning_effort"]).classify_reasoning_effort(
++                    reasoning_effort=getattr(request, "reasoning_effort", None),
++                    chat_template_kwargs=getattr(request, "chat_template_kwargs", None),
++                    require_reasoning=processed_messages.require_reasoning,
++                )
++                if (
++                    getattr(request, "reasoning_effort", None) is not None
++                    or (
++                        isinstance(getattr(request, "chat_template_kwargs", None), dict)
++                        and "reasoning_effort" in request.chat_template_kwargs
++                    )
++                    or processed_messages.require_reasoning is False
++                )
++                else None
++            ),
+             extra_key=request.extra_key,
+             cache_salt=request.cache_salt,
+             require_reasoning=processed_messages.require_reasoning,
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index d43023c..e8b1291 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -230,6 +230,8 @@ class GenerateReqInput:
+     # Lightweight session-affinity key for TTL-bounded radix/Mamba soft pinning.
+     # Does not interact with stateful session_params or session_id.
+     affinity_session_id: Optional[str] = field(default=None, kw_only=True)
++    # Canonical reasoning effort tier ('none'|'low'|'medium'|'high') for KV quota protection.
++    reasoning_effort_tier: Optional[str] = field(default=None, kw_only=True)
+     # The input prompt. It can be a single prompt or a batch of prompts.
+     text: Optional[Union[List[str], str]] = None
+     # The token ids for text.
+@@ -1123,6 +1125,7 @@ class GenerateReqInput:
+             rid=self.rid[i],
+             session_id=self.session_id,
+             affinity_session_id=self.affinity_session_id,
++            reasoning_effort_tier=self.reasoning_effort_tier,
+             text=self.text[i] if self.text is not None else None,
+             input_ids=self.input_ids[i] if self.input_ids is not None else None,
+             input_embeds=(
+@@ -1268,6 +1271,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
+     session_id: Optional[str] = None
+     session_params: Optional[SessionParams] = None
+     affinity_session_id: Optional[str] = None
++    reasoning_effort_tier: Optional[str] = None
+ 
+     # LoRA related
+     lora_id: Optional[str] = None  # None means just use the base model
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index c35a7e4..f81ab12 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -360,6 +360,7 @@ class Req(ReqDllmMixin):
+         decision_layout: Optional[List[int]] = None,
+         session_id: Optional[str] = None,
+         affinity_session_id: Optional[str] = None,
++        reasoning_effort_tier: Optional[str] = None,
+         cache_salt: Optional[str] = None,
+         filler_seed: Optional[int] = None,
+     ):
+@@ -390,6 +391,7 @@ class Req(ReqDllmMixin):
+         self._session_mm_items: List[MultimodalDataItem] = []
+         self.session_id = session_id
+         self.affinity_session_id = affinity_session_id
++        self.reasoning_effort_tier = reasoning_effort_tier
+         # Used by the session radix cache to reject registration after a close/reopen.
+         self.session_generation: Optional[int] = None
+         self.input_embeds = input_embeds
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index aef8523..c49da22 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -3640,6 +3640,7 @@ class Scheduler(
+     ) -> Req:
+         """Extension point for request-local state, including session requests."""
+         kwargs.setdefault("affinity_session_id", recv_req.affinity_session_id)
++        kwargs.setdefault("reasoning_effort_tier", recv_req.reasoning_effort_tier)
+         return Req(*args, **kwargs)
+ 
+     def handle_generate_request(
+@@ -5299,6 +5300,27 @@ class Scheduler(
+                 if bounded_active:
+                     self.policy.mark_admission_skipped(req)
+                 continue
++            if getattr(req, "reasoning_effort_tier", None):
++                try:
++                    from quasar.runtime.kv_budget import (
++                        get_reasoning_effort_kv_budget,
++                        should_defer_for_reasoning_budget,
++                    )
++
++                    _q_kv_budgets = get_reasoning_effort_kv_budget()
++                    if _q_kv_budgets and should_defer_for_reasoning_budget(
++                        req,
++                        running_reqs=running_batch.reqs,
++                        admitted_reqs=adder.can_run_list,
++                        waiting_reqs=self.waiting_queue,
++                        total_kv_tokens=int(self.max_total_num_tokens),
++                        budgets=_q_kv_budgets,
++                    ):
++                        if bounded_active:
++                            self.policy.mark_admission_skipped(req)
++                        continue
++                except ImportError:
++                    pass
+ 
+             running_bs = len(running_batch.reqs)
+             candidate_beam_width = (
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4ac8e9d..d91bc44 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2153,6 +2153,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 session_id=obj.session_id,
+                 session_params=session_params,
+                 affinity_session_id=obj.affinity_session_id,
++                reasoning_effort_tier=obj.reasoning_effort_tier,
+                 custom_logit_processor=obj.custom_logit_processor,
+                 require_reasoning=obj.require_reasoning,
+                 return_hidden_states=obj.return_hidden_states,

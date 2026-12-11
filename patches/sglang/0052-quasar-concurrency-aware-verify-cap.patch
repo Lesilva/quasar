@@ -1,0 +1,119 @@
+diff --git a/python/sglang/srt/speculative/dflash_adaptive_verify.py b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+index 22222222..33333333 100644
+--- a/python/sglang/srt/speculative/dflash_adaptive_verify.py
++++ b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+@@ -100,4 +100,48 @@ def parse_adaptive_verify_widths(
+     return tuple(sorted(parsed))
+ 
+ 
++def parse_adaptive_verify_bs_caps(
++    raw: Optional[str],
++    *,
++    max_width: int,
++    min_width: int = 2,
++) -> Tuple[Tuple[int, int], ...]:
++    """Parse per-concurrency max verify width caps like ``'1:12,2:8,8:6'``.
++
++    Returns sorted ``((bs_threshold, max_k), ...)``. For a batch size ``bs``,
++    the largest ``bs_threshold <= bs`` caps candidate verify widths to
++    ``width <= max_k``.
++    """
++    text = (raw or "").strip()
++    if not text:
++        return ()
++    caps: Dict[int, int] = {}
++    for entry in text.split(","):
++        item = entry.strip()
++        if not item:
++            continue
++        if ":" not in item and "=" not in item:
++            raise ValueError(
++                f"Invalid SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS entry {item!r}; expected bs:width"
++            )
++        sep = ":" if ":" in item else "="
++        bs_s, w_s = item.split(sep, 1)
++        bs_t = int(bs_s.strip())
++        w_cap = int(w_s.strip())
++        if bs_t < 1 or w_cap < int(min_width) or w_cap > int(max_width):
++            raise ValueError(
++                f"Out-of-range bs cap {item!r} for block_size={max_width}"
++            )
++        caps[bs_t] = w_cap
++    return tuple(sorted(caps.items()))
++
++
++def resolve_bs_width_cap(bs: int, bs_caps: Sequence[Tuple[int, int]]) -> Optional[int]:
++    cap: Optional[int] = None
++    for bs_thresh, max_k in bs_caps:
++        if bs >= bs_thresh:
++            cap = max_k
++    return cap
++
++
+ def _to_2d_clamped_rows(confidence: object) -> List[List[float]]:
+@@ -264,6 +305,7 @@ class AdaptiveVerifyConfig:
+     candidate_widths: Tuple[int, ...] = ()
+     max_verify_tokens: int = 0
+     min_batch_size: int = 2
++    bs_caps: Tuple[Tuple[int, int], ...] = ()
+     sync_mode: str = "lagged"  # "lagged" (0 GPU stall) | "sync"
+     ema_alpha: float = 0.25
+     switch_hysteresis: float = 0.02
+@@ -284,14 +326,21 @@ class AdaptiveVerifyConfig:
+                 f"got {max_tokens}."
+             )
+         min_bs = int(envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS.get())
++        raw_caps = os.environ.get("SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS", "").strip()
++        bs_caps = parse_adaptive_verify_bs_caps(raw_caps, max_width=int(block_size))
++        if bs_caps and any(bs_t <= 1 for bs_t, _ in bs_caps):
++            # Explicit bs=1 cap (e.g. '1:12,2:8,8:6') enables adaptive selection at C1
++            # so high-predictability code/JSON gets K=12 while open reasoning adapts down.
++            min_bs = 1
+         if min_bs < 1:
+             raise ValueError(
+                 f"SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS must be >= 1, got {min_bs}."
+             )
+         return cls(
+             candidate_widths=widths,
+             max_verify_tokens=max_tokens,
+             min_batch_size=min_bs,
++            bs_caps=bs_caps,
+         )
+ 
+ 
+@@ -316,6 +366,7 @@ def select_uniform_verify_width(
+     block_size: int = 8,
+     max_verify_tokens: int = 0,
+     min_batch_size: int = 1,
++    bs_caps: Sequence[Tuple[int, int]] = (),
+     per_pos_survival: Optional[Sequence[float]] = None,
+     current_width: Optional[int] = None,
+     switch_hysteresis: float = 0.0,
+@@ -395,6 +446,11 @@ def select_uniform_verify_width(
+     if max_verify_tokens > 0:
+         budget_ok = [w for w in feasible if bs * w <= max_verify_tokens]
+         feasible = budget_ok if budget_ok else [feasible[0]]
++    if bs_caps:
++        bs_cap = resolve_bs_width_cap(bs, bs_caps)
++        if bs_cap is not None:
++            cap_ok = [w for w in feasible if w <= bs_cap]
++            feasible = cap_ok if cap_ok else [feasible[0]]
+ 
+     candidate_tps: Dict[int, float] = {}
+     plans: Dict[int, UniformVerifyPlan] = {}
+@@ -625,6 +680,7 @@ class DFlashAdaptiveVerifyController:
+                 block_size=self.block_size,
+                 max_verify_tokens=self.config.max_verify_tokens,
+                 min_batch_size=self.config.min_batch_size,
++                bs_caps=self.config.bs_caps,
+                 current_width=prev_width,
+                 switch_hysteresis=self.config.switch_hysteresis,
+             )
+@@ -639,6 +695,7 @@ class DFlashAdaptiveVerifyController:
+                 block_size=self.block_size,
+                 max_verify_tokens=self.config.max_verify_tokens,
+                 min_batch_size=self.config.min_batch_size,
++                bs_caps=self.config.bs_caps,
+                 per_pos_survival=self._ema_survival,
+                 current_width=prev_width,
+                 switch_hysteresis=self.config.switch_hysteresis,

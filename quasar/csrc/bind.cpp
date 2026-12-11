@@ -4,7 +4,10 @@
 at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
                             const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
                             const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
-                            const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl);
+                            const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl,
+                            const c10::optional<at::Tensor> & shared_out,
+                            const c10::optional<at::Tensor> & shared_gate_w,
+                            int64_t shared_event_handle);
 bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t);
 
 at::Tensor nvfp4_moe_tc_decode(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
@@ -44,9 +47,10 @@ at::Tensor qsa_sm120_fp4_verify(
     bool pdl);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, top-10)",
+    m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
-          py::arg("a1_gs"), py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gs"), py::arg("pdl") = true);
+          py::arg("a1_gs"), py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gs"), py::arg("pdl") = true,
+          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt, py::arg("shared_event") = 0);
     m.def("nvfp4_moe_prealloc", &nvfp4_moe_prealloc, "allocate persistent qf_moe scratch on like.device",
           py::arg("like"), py::arg("max_t") = 8);
     m.def("nvfp4_moe_tc_decode", &nvfp4_moe_tc_decode, "SM120 TC NVFP4 W4A4 MoE (1..128 tokens, generic H%128==0, I%64==0, topk<=32, E<=1024, optional fused shared-expert gate-add)",

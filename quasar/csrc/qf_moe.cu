@@ -95,7 +95,8 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         const __nv_bfloat16 * __restrict__ x, int T, const int * __restrict__ ids,
         const uint8_t * __restrict__ w13, const uint8_t * __restrict__ w13_sf, const float * __restrict__ g1_alpha,
         const float * __restrict__ a1_gs_p, const float * __restrict__ a2_gs_p, int n_experts, int a1_stride, int a2_stride,
-        uint32_t * __restrict__ hq, float * __restrict__ hsf) {
+        uint32_t * __restrict__ hq, float * __restrict__ hsf,
+        const __nv_bfloat16 * __restrict__ shared_gate_w, float * __restrict__ shared_gate_out) {
     constexpr int HB = H / 16, IB = I / 16;
     constexpr int HQ = HB / 4, Q_ITERS = HQ / 4;
     constexpr int W13_ROWS = 2 * I;
@@ -108,6 +109,34 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int n = T * TOPK, pos = blockIdx.x / (I / 16), jt = blockIdx.x % (I / 16);
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (shared_gate_w != nullptr && blockIdx.x < (unsigned) T) {
+        const int gt = (int) blockIdx.x;
+        float gdot = 0.f;
+        for (int col = tid * 8; col < H; col += G1_THREADS * 8) {
+            const uint4 xr = __ldg(reinterpret_cast<const uint4 *>(x + (size_t) gt * H + col));
+            const uint4 wr = __ldg(reinterpret_cast<const uint4 *>(shared_gate_w + col));
+            const __nv_bfloat162 * xh = reinterpret_cast<const __nv_bfloat162 *>(&xr);
+            const __nv_bfloat162 * wh = reinterpret_cast<const __nv_bfloat162 *>(&wr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xf = __bfloat1622float2(xh[i]);
+                const float2 wf = __bfloat1622float2(wh[i]);
+                gdot = fmaf(xf.x, wf.x, gdot);
+                gdot = fmaf(xf.y, wf.y, gdot);
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) gdot += __shfl_down_sync(0xffffffffu, gdot, off);
+        __shared__ float s_gdot[4];
+        if (lane == 0) s_gdot[warp] = gdot;
+        __syncthreads();
+        if (tid == 0) {
+            const float tot = s_gdot[0] + s_gdot[1] + s_gdot[2] + s_gdot[3];
+            shared_gate_out[gt] = 1.f / (1.f + __expf(-tot));
+            __threadfence();
+        }
+        __syncthreads();
+    }
     for (int idx = tid; idx < n; idx += G1_THREADS) s_ids[idx] = ids[idx];
     if (tid == 0) s_mask = 0;
     __syncthreads();
@@ -221,7 +250,8 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         int T, const int * __restrict__ ids, const float * __restrict__ tw,
         const uint32_t * __restrict__ hq, const float * __restrict__ hsf,
         const uint8_t * __restrict__ w2, const uint8_t * __restrict__ w2_sf, const float * __restrict__ g2_alpha,
-        float * __restrict__ part_out, unsigned * __restrict__ done, __nv_bfloat16 * __restrict__ out, int n_experts) {
+        float * __restrict__ part_out, unsigned * __restrict__ done, __nv_bfloat16 * __restrict__ out, int n_experts,
+        const __nv_bfloat16 * __restrict__ shared_out, const float * __restrict__ shared_gate_in) {
     constexpr int IB = I / 16, IQ = IB / 4, IQ_ITERS = IQ / 2;
     constexpr int G2_TILES = H / G2_ROWS;
     constexpr int MAXSLOT = MAXT * TOPK;
@@ -344,6 +374,17 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
                 const float4 a = __ldcg(reinterpret_cast<const float4 *>(part_out + ((size_t) p * MAXT + t) * H + tile * G2_ROWS + r4));
                 v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
             }
+            if (shared_out != nullptr && shared_gate_in != nullptr) {
+                const float sg = __ldcg(shared_gate_in + t);
+                const uint2 sr = *reinterpret_cast<const uint2 *>(shared_out + (size_t) t * H + tile * G2_ROWS + r4);
+                const __nv_bfloat162 * sh2 = reinterpret_cast<const __nv_bfloat162 *>(&sr);
+                const float2 s0 = __bfloat1622float2(sh2[0]);
+                const float2 s1 = __bfloat1622float2(sh2[1]);
+                v.x = fmaf(s0.x, sg, v.x);
+                v.y = fmaf(s0.y, sg, v.y);
+                v.z = fmaf(s1.x, sg, v.z);
+                v.w = fmaf(s1.y, sg, v.w);
+            }
             __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
             uint2 packed;
             packed.x = *reinterpret_cast<uint32_t *>(&lo);
@@ -360,7 +401,9 @@ void launch_moe_impl(
         const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
         const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
         const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl,
-        at::Tensor & part_out, at::Tensor & done, at::Tensor & out, cudaStream_t s) {
+        at::Tensor & part_out, at::Tensor & done, at::Tensor & out, cudaStream_t s,
+        const __nv_bfloat16 * shared_out_ptr, const __nv_bfloat16 * shared_gw_ptr,
+        float * shared_gate_buf, int64_t shared_event_handle) {
     constexpr int HB = H / 16, IB = I / 16, G2_TILES = H / G2_ROWS;
     auto opts = x.options();
     auto hq = at::empty({(int64_t)T * TOPK * MAXT * (I / 8)}, opts.dtype(at::kInt));
@@ -388,7 +431,11 @@ void launch_moe_impl(
                                           (const uint8_t *) w13_sf.data_ptr(), (const float *) g1_alpha.data_ptr<float>(),
                                           (const float *) a1_gs.data_ptr<float>(), (const float *) a2_gs.data_ptr<float>(),
                                           (int) w13.size(0), a1_gs.numel() == 1 ? 0 : 1, a2_gs.numel() == 1 ? 0 : 1,
-                                          reinterpret_cast<uint32_t *>(hq.data_ptr<int>()), hsf.data_ptr<float>()));
+                                          reinterpret_cast<uint32_t *>(hq.data_ptr<int>()), hsf.data_ptr<float>(),
+                                          shared_gw_ptr, shared_gate_buf));
+    }
+    if (shared_out_ptr != nullptr && shared_event_handle != 0) {
+        cudaStreamWaitEvent(s, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0);
     }
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(T * TOPK * G2_TILES);
@@ -402,20 +449,22 @@ void launch_moe_impl(
                                       (const uint8_t *) w2.data_ptr(), (const uint8_t *) w2_sf.data_ptr(),
                                       (const float *) g2_alpha.data_ptr<float>(), part_out.data_ptr<float>(),
                                       reinterpret_cast<unsigned *>(done.data_ptr<int>()),
-                                      (__nv_bfloat16 *) out.data_ptr(), (int) w13.size(0)));
+                                      (__nv_bfloat16 *) out.data_ptr(), (int) w13.size(0),
+                                      shared_out_ptr, shared_gate_buf));
 }
 
 }  // namespace
 
-static at::Tensor g_part_out, g_done;
+static at::Tensor g_part_out, g_done, g_shared_gate;
 static int g_maxt_alloc = 0;
 
 bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t) {
     max_t = (max_t <= 8) ? 8 : MAXT_CAP;
-    if (g_part_out.defined() && g_part_out.device() == like.device() && g_maxt_alloc >= max_t) return false;
+    if (g_part_out.defined() && g_part_out.device() == like.device() && g_maxt_alloc >= max_t && g_shared_gate.defined()) return false;
     auto opts = like.options();
     g_part_out = at::empty({(int64_t) max_t * MAX_TOPK * max_t * MAX_H}, opts.dtype(at::kFloat));
     g_done = at::zeros({MAX_G2_TILES}, opts.dtype(at::kInt));
+    g_shared_gate = at::empty({MAXT_CAP}, opts.dtype(at::kFloat));
     g_maxt_alloc = max_t;
     return true;
 }
@@ -423,7 +472,10 @@ bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t) {
 at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
                             const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
                             const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
-                            const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl) {
+                            const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl,
+                            const c10::optional<at::Tensor> & shared_out,
+                            const c10::optional<at::Tensor> & shared_gate_w,
+                            int64_t shared_event_handle) {
     const int T = x.size(0);
     const int H = x.size(1);
     const int TOPK = topk_ids.size(1);
@@ -444,17 +496,35 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
     const c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t s = at::cuda::getCurrentCUDAStream();
     auto out = at::empty({T, H}, x.options());
+    const __nv_bfloat16 * shared_out_ptr = nullptr;
+    const __nv_bfloat16 * shared_gw_ptr = nullptr;
+    float * shared_gate_buf = nullptr;
+    if (shared_out.has_value() && shared_gate_w.has_value()) {
+        const auto & so = shared_out.value();
+        const auto & sgw = shared_gate_w.value();
+        TORCH_CHECK(so.scalar_type() == at::kBFloat16 && so.is_contiguous() && so.dim() == 2 &&
+                    so.size(0) == T && so.size(1) == H && so.device() == x.device(),
+                    "shared_out must be contiguous BF16 [T, H] on x.device");
+        TORCH_CHECK(sgw.scalar_type() == at::kBFloat16 && sgw.is_contiguous() &&
+                    sgw.numel() == H && sgw.device() == x.device(),
+                    "shared_gate_w must be contiguous BF16 [H] on x.device");
+        TORCH_CHECK(g_shared_gate.defined() && g_shared_gate.device() == x.device(),
+                    "nvfp4_moe_prealloc() shared_gate scratch not allocated");
+        shared_out_ptr = reinterpret_cast<const __nv_bfloat16 *>(so.data_ptr());
+        shared_gw_ptr = reinterpret_cast<const __nv_bfloat16 *>(sgw.data_ptr());
+        shared_gate_buf = g_shared_gate.data_ptr<float>();
+    }
     if (shape_qwen38) {
         if (T <= 8) {
-            launch_moe_impl<8, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+            launch_moe_impl<8, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         } else {
-            launch_moe_impl<16, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+            launch_moe_impl<16, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         }
     } else {
         if (T <= 8) {
-            launch_moe_impl<8, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+            launch_moe_impl<8, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         } else {
-            launch_moe_impl<16, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+            launch_moe_impl<16, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         }
     }
     return out;

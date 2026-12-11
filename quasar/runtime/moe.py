@@ -253,6 +253,7 @@ def try_quasar_gated_fp4_moe(
 ) -> Optional[torch.Tensor]:
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
     global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_ZEN_CAP
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE
     if (
         not enabled()
         or output is not None
@@ -386,13 +387,47 @@ def try_quasar_gated_fp4_moe(
     w_f32 = topk_weights.to(torch.float32).contiguous()
 
     if use_dp4a:
+        staged = _STAGED_SHARED_GATE
+        if staged is not None and _EXT_HAS_SHARED_FUSE is not False:
+            so, sgw, sev = staged
+            if (
+                so is not None
+                and sgw is not None
+                and so.is_cuda
+                and sgw.is_cuda
+                and so.device == x.device
+                and sgw.device == x.device
+                and so.dtype == torch.bfloat16
+                and sgw.dtype == torch.bfloat16
+                and so.dim() == 2
+                and so.shape[0] == T
+                and so.shape[1] == H
+                and sgw.numel() == H
+            ):
+                so_c = so.contiguous()
+                sgw_c = sgw.contiguous()
+                if sev is not None:
+                    so_c.record_stream(torch.cuda.current_stream())
+                ev_handle = int(sev.cuda_event) if sev is not None else 0
+                try:
+                    out_t = ext.nvfp4_moe_decode(
+                        x_c, ids_i32, w_f32,
+                        quant_info.w13_weight, qs[1], qs[2], qs[0],
+                        quant_info.w2_weight, qs[4], qs[5], qs[3],
+                        True, so_c, sgw_c, ev_handle,
+                    )
+                    _EXT_HAS_SHARED_FUSE = True
+                    _STAGED_SHARED_CONSUMED = True
+                    _STAGED_SHARED_GATE = None
+                    return out_t
+                except TypeError:
+                    _EXT_HAS_SHARED_FUSE = False
         return ext.nvfp4_moe_decode(
             x_c, ids_i32, w_f32,
             quant_info.w13_weight, qs[1], qs[2], qs[0],
             quant_info.w2_weight, qs[4], qs[5], qs[3],
         )
     if use_tc:
-        global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE
         staged = _STAGED_SHARED_GATE
         if staged is not None and _EXT_HAS_SHARED_FUSE is not False:
             so, sgw, sev = staged

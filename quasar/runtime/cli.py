@@ -639,6 +639,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ]
     if getattr(args, "adaptive_verify_widths", None):
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
+    if getattr(args, "adaptive_verify_bs_caps", None):
+        runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS"] = str(args.adaptive_verify_bs_caps)
+    if getattr(args, "reasoning_effort_kv_budget", None):
+        from quasar.runtime.kv_budget import parse_reasoning_effort_kv_budget
+
+        parse_reasoning_effort_kv_budget(str(args.reasoning_effort_kv_budget))
+        runtime_env["QUASAR_REASONING_EFFORT_KV_BUDGET"] = str(args.reasoning_effort_kv_budget)
     if getattr(args, "draft_lm_head_dtype", None):
         runtime_env["QUASAR_DRAFT_LM_HEAD_DTYPE"] = str(args.draft_lm_head_dtype)
     if getattr(args, "session_pin_ttl", None) is not None:
@@ -1062,6 +1069,16 @@ def main(argv: list[str] | None = None) -> int:
         "--adaptive-verify-widths",
         default=None,
         help="Optional opt-in DFlash2 uniform adaptive verify widths (D-cut), e.g. '4,6,8' (sets SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS).",
+    )
+    p_serve.add_argument(
+        "--adaptive-verify-bs-caps",
+        default=None,
+        help="Optional per-concurrency max verify width caps, e.g. '1:12,2:8,4:8,8:6,16:6' (sets SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS; enables B=12 C1 turbo without C4-C16 regression).",
+    )
+    p_serve.add_argument(
+        "--reasoning-effort-kv-budget",
+        default=None,
+        help="Optional opt-in per-tier KV quota caps for multi-agent fairness, e.g. 'high=0.35,medium=0.65' (sets QUASAR_REASONING_EFFORT_KV_BUDGET; anti-starvation guaranteed).",
     )
     p_serve.add_argument(
         "--b12x-moe-min-tokens",

@@ -1724,6 +1724,109 @@ def test_v022_wave1_fp8tc_shared_gate_and_online_cal():
     print("[PASS] Verified v0.22.0 Wave 1: wide_gemm FP8TC + Qwen4/Q38 M=96/128, qf_moe_tc fused shared-gate-add (0050) & online adaptive-verify calibration (0051)")
 
 
+def test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget():
+    env = dict(os.environ, PYTHONPATH=REPO)
+
+    # 1. Verify DP4A qf_moe.cu fused shared-expert gate-add wiring
+    dp4a_src = open(os.path.join(REPO, "quasar/csrc/qf_moe.cu"), encoding="utf-8").read()
+    assert "g_shared_gate" in dp4a_src and "shared_gate_out" in dp4a_src and "cudaStreamWaitEvent" in dp4a_src
+    bind_src = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert bind_src.count('py::arg("shared_out") = c10::nullopt') >= 2
+
+    # 2. Verify CLI dry-run for --adaptive-verify-bs-caps and --reasoning-effort-kv-budget
+    out_cli = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen38-512k", "--gpu-tier", "96g",
+            "--model-path", "/models/q38", "--spec-algo", "dflash",
+            "--draft-model-path", "/models/draft",
+            "--dflash-block-size", "12",
+            "--adaptive-verify-widths", "4,6,8,12",
+            "--adaptive-verify-bs-caps", "1:12,2:8,4:8,8:6,16:6",
+            "--reasoning-effort-kv-budget", "high=0.35,medium=0.65",
+            "--dry-run",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "Launching:" in out_cli
+
+    # 3. Verify kv_budget.py parsing, classification, quota deferral & anti-starvation
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.kv_budget import (
+            classify_reasoning_effort,
+            parse_reasoning_effort_kv_budget,
+            should_defer_for_reasoning_budget,
+        )
+
+        budgets = parse_reasoning_effort_kv_budget("high=0.35,medium=0.65")
+        assert budgets == {"high": 0.35, "medium": 0.65}, budgets
+        assert classify_reasoning_effort(reasoning_effort="high") == "high"
+        assert classify_reasoning_effort(chat_template_kwargs={"reasoning_effort": "medium"}) == "medium"
+        assert classify_reasoning_effort(thinking_budget_tokens=16384) == "high"
+        assert classify_reasoning_effort(thinking_budget_tokens=4096) == "medium"
+        assert classify_reasoning_effort(thinking_budget_tokens=512) == "low"
+        assert classify_reasoning_effort(thinking_budget_tokens=0) == "none"
+
+        class _MockReq:
+            def __init__(self, tier, n_tok):
+                self.reasoning_effort_tier = tier
+                self.origin_input_ids = [0] * n_tok
+                self.output_ids = []
+                self.fill_ids = []
+
+        r_high_run = _MockReq("high", 3000)
+        r_high_cand = _MockReq("high", 1000)
+        r_low_wait = _MockReq("low", 1000)
+        # 3000 + 1000 = 4000 > 3500 (35% of 10000) -> MUST defer high candidate while another request is running
+        assert should_defer_for_reasoning_budget(
+            r_high_cand,
+            running_reqs=[r_high_run],
+            admitted_reqs=[],
+            waiting_reqs=[r_high_cand, r_low_wait],
+            total_kv_tokens=10000,
+            budgets=budgets,
+        ) is True
+        # Low-tier request is unaffected
+        assert should_defer_for_reasoning_budget(
+            r_low_wait,
+            running_reqs=[r_high_run],
+            admitted_reqs=[],
+            waiting_reqs=[r_high_cand, r_low_wait],
+            total_kv_tokens=10000,
+            budgets=budgets,
+        ) is False
+        # Anti-starvation: idle GPU + no lower-effort request waiting -> huge high request MUST NOT starve
+        r_huge_high = _MockReq("high", 5000)
+        assert should_defer_for_reasoning_budget(
+            r_huge_high,
+            running_reqs=[],
+            admitted_reqs=[],
+            waiting_reqs=[r_huge_high],
+            total_kv_tokens=10000,
+            budgets=budgets,
+        ) is False
+        # Idle GPU + lower-effort request waiting behind huge high -> defer high so low goes first
+        assert should_defer_for_reasoning_budget(
+            r_huge_high,
+            running_reqs=[],
+            admitted_reqs=[],
+            waiting_reqs=[r_huge_high, r_low_wait],
+            total_kv_tokens=10000,
+            budgets=budgets,
+        ) is True
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    p52 = open(os.path.join(REPO, "patches/sglang/0052-quasar-concurrency-aware-verify-cap.patch"), encoding="utf-8").read()
+    assert "parse_adaptive_verify_bs_caps" in p52 and "SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS" in p52
+    p53 = open(os.path.join(REPO, "patches/sglang/0053-quasar-reasoning-effort-kv-budget.patch"), encoding="utf-8").read()
+    assert "should_defer_for_reasoning_budget" in p53 and "reasoning_effort_tier" in p53
+    print("[PASS] Verified v0.22.0 Wave 2: DP4A fused shared-gate-add, --adaptive-verify-bs-caps (0052) & --reasoning-effort-kv-budget (0053)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1737,5 +1840,6 @@ if __name__ == "__main__":
     test_v021_wave2_day0_matrix_and_regress()
     test_v021_kernel_wave_hc_and_gdn_ba()
     test_v022_wave1_fp8tc_shared_gate_and_online_cal()
+    test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
