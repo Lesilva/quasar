@@ -1,0 +1,25 @@
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+index 1111111..2222222 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+@@ -1464,7 +1464,19 @@ def _advance_gdn_spec_cursors_kernel(
+     if FOLD_EVERY_COMMIT:
+         next_is_flush = (new_wp > 0).to(tl.int8)
+     else:
+-        next_is_flush = ((new_wp + 2 * MAX_SPEC_LEN) > MAX_CACHE_LEN).to(tl.int8)
++        # Quasar v0.23.0: one-time Cycle-0 phase stagger across 4 slot groups
++        # (blk & 3) when new_base == 0 and usable >= 8. Breaks 16-way lockstep
++        # flush storms under homogeneous T=0.0 bursts (flushing <=4/16 slots per
++        # step) while keeping full steady-state flush period once new_base != 0.
++        usable = MAX_CACHE_LEN - 2 * MAX_SPEC_LEN
++        phase_off = tl.where(
++            (new_base == 0) & (usable >= 8),
++            (blk.to(tl.int32) & 3) * (usable >> 2),
++            0,
++        )
++        next_is_flush = (
++            (new_wp + 2 * MAX_SPEC_LEN + phase_off) > MAX_CACHE_LEN
++        ).to(tl.int8)
+ 
+     tl.store(write_pos_ptr + blk * STRIDE_WP, new_wp, mask=valid)
+     tl.store(cache_base_ptr + blk * STRIDE_CB, new_base, mask=valid)

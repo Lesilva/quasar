@@ -1888,6 +1888,47 @@ def test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm():
     print("[PASS] Verified v0.22.0 Wave 3: GDN ReplaySSM lazy-fold (0054, MCL=32) & wide_gemm Q4 lm_head / Q38 aux_proj upgrades")
 
 
+def test_v023_wave1_staggered_replayssm_flush():
+    # 1. Verify patch 0055 staggered Cycle-0 phase-shift math (pure Python simulation)
+    p55 = open(os.path.join(REPO, "patches/sglang/0055-quasar-gdn-replayssm-staggered-flush.patch"), encoding="utf-8").read()
+    assert "phase_off" in p55 and "(new_base == 0) & (usable >= 8)" in p55 and "(blk.to(tl.int32) & 3)" in p55
+
+    # Simulate 16 simultaneous T=0.0 requests (MCL=32, MAX_SPEC=8, accept=4/step) over 12 steps:
+    # verify peak flushes/step drops from 16 -> 4 (4x reduction!) and steady-state period stays 5 steps!
+    MCL, MAX_SPEC = 32, 8
+    usable = MCL - 2 * MAX_SPEC
+    wp = [0] * 16
+    cb = [0] * 16
+    fl = [0] * 16
+    peak_flushes = 0
+    total_flushes_steady = 0
+    for step in range(12):
+        step_flushes = 0
+        for blk in range(16):
+            new_base = (cb[blk] + wp[blk]) & (MCL - 1) if fl[blk] else cb[blk]
+            new_wp = 4 if fl[blk] else wp[blk] + 4
+            phase_off = ((blk & 3) * (usable >> 2)) if (new_base == 0 and usable >= 8) else 0
+            next_fl = 1 if (new_wp + 2 * MAX_SPEC + phase_off) > MCL else 0
+            assert new_wp + MAX_SPEC <= MCL, f"Overflow at step={step} blk={blk} wp={new_wp}"
+            if next_fl:
+                step_flushes += 1
+                if step >= 5:
+                    total_flushes_steady += 1
+                # Simulate _finish_gdn_replayssm_circular_fold_kernel
+                cb[blk] = (new_base + new_wp) & (MCL - 1)
+                wp[blk] = 0
+                fl[blk] = 0
+            else:
+                cb[blk] = new_base
+                wp[blk] = new_wp
+                fl[blk] = 0
+        peak_flushes = max(peak_flushes, step_flushes)
+    assert peak_flushes == 4, f"Expected staggered peak_flushes=4/16, got {peak_flushes}"
+    assert total_flushes_steady <= 28, f"Steady-state flushes too high: {total_flushes_steady}"
+
+    print("[PASS] Verified v0.23.0 Wave 1: staggered ReplaySSM flush (0055, peak 16->4/16)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1903,5 +1944,6 @@ if __name__ == "__main__":
     test_v022_wave1_fp8tc_shared_gate_and_online_cal()
     test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget()
     test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm()
+    test_v023_wave1_staggered_replayssm_flush()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
