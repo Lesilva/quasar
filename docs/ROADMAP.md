@@ -228,9 +228,25 @@ Decoupled from upstream rebase so Quasar ships continuous SM12x breakthroughs on
   - **`Qwen4-35B-A3B` (`8.0M` KV, `19.5 GiB` free)**: **`C16 T=0.0 = 2,303.4 tok/s`** (**`+23.7%` / `+441.4 tok/s`** vs `1,862.0` pre-HC-mtile!), **`C16 T=0.7 = 2,174.0 tok/s`** (**`+19.6%` / `+356.1 tok/s`**, `TPOT 6.07 ms`, `ITL95 15.05 ms`!), `C1` up to `617.7 tok/s` (`ITL95 5.85 ms`), `128K HIT 29,354–29,505 tok/s`, Agent `C4 T3 912.6 tok/s` (`113.6 ms` TTFT, `3.17 ms` TPOT), `C8 T2 1,262–1,370 tok/s` (`+50.3%` peak vs Basalt `cc674b3`), `C8 T3 1,347.8 tok/s` (`119.2 ms` TTFT, `5.97×` cache speedup), `5/5` PASS.
   - **`Qwen3.8 Flash-Next` (`1.70M` KV, `mamba=64`, `C16`, `chunk=4096`)**: Direct `v0.20.0` vs `v0.21.0` **`quasar eval-kl` 6/6 PASS (`97.14%` Top-1 `373/384`, `Mean Sym-KL = 0.01359`)**, `5/5` PASS, **`C16 T=0.7 = 1,119.4 tok/s` (`ITL95 = 30.38 ms`, new all-time record!)**, **`C16 T=0.0` `1,161.0–1,179.5 tok/s`**, Agent **`C4 T3 = 474.6 tok/s`** (`366.4 ms` TTFT, `4.83×` speedup), **`128K HIT = 15,691.5 tok/s` (`8.164 s`, new all-time record!)**, `1,519 MiB` free VRAM, `0` errors.
 
-### `v0.22` – `v0.25` — Speculative Decoding 3.0 & Day-0 Flagship SM120 Models *(Planned)*
-- **Concurrency-Aware Speculative Router**: Low concurrency (`C1–C4`) runs DFlash2/DMTP + CLOCK-2 FR-Spec + NVFP4 Marlin draft head; high concurrency (`C12–C32`) adapts verify widths / NEXTN dynamically.
-- **Async Batched HiCache Write-Through (`#40363`), Zero-Forward Cached Prefill (`#56430`) & `--reasoning-effort-kv-budget` (`#50699`)**.
+### `v0.22.0` — GDN ReplaySSM Lazy-Fold (`+15%` C1 & `97.14%` KL), Hybrid SM120 `fp8tc`, Dual-Path Fused Shared-Expert MoE, Online `T_step` Calibration & Agent KV Budget *(Released)*
+- **1. GDN ReplaySSM Lazy-Fold (`0054`, auto `--linear-replayssm-cache-len 32`)**:
+  - Live post-Wave-2 `C16` GPU profiling exposed `gdn_replayssm_compact_commit_kernel` burning `1.33 ms/step` (`5.5%` of `C16`, `1.81 GB` HBM RW every step) due to hardcoded `fold_every_commit=True` and `MCL=16`.
+  - Under `extra_buffer`/`extra_buffer_lazy` (where RadixCache exclusively donates materialized ping-pong track slots), enables lazy folding (`SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD=1`) with auto `MCL=32` (`+300 MB` VRAM, `~5×` fewer flushes, `-0.89 ms/step` net Cold-L2, `cos=0.999996` vs FP32), cutting BF16 rounding folds `5×` and raising `Qwen3.8` `eval-kl` Top-1 from `96.09% → 97.14%` (`6/6 PASS`) while lifting `C1` decode `+14.5%–+15.0%` on both flagships!
+- **2. Hybrid SM120 `fp8tc` (`torch._scaled_mm`) + `M=96/128` `wide_gemm.py` Upgrades**:
+  - Native SM120 FP8 Tensor Core dispatch on `frspec_head` (`1.64×–2.16×`), `in_proj_qkvz` (`1.20×–1.33×`), `attn_qkv` (`1.17×–1.35×`), `aux_proj` (`1.13×`), while retaining exact W8A16 on target `lm_head` (upgraded `Qwen4` `M=96/128` to `1.20×`/`1.15×` Cold-L2) to protect KL agreement.
+- **3. Dual-Path Fused Shared-Expert `gate-sigmoid-mul-add` (`qf_moe_tc.cu`, `qf_moe.cu`, `0050`)**:
+  - Fuses shared-expert gating directly into BOTH the TC `combine_topk_tc_kernel` (`-15.4 to -17.4 µs/L`) and DP4A `moe_gemm1`/`moe_gemm2` (`1.19×–1.95×` Cold-L2, `-16.7 to -26.6 µs/L`, `cos=0.999999`, dual-stream CUDA Graph `maxdiff=0.0`).
+- **4. Speculative & Multi-Agent Scheduling (`0051`, `0052`, `0053`, `kv_budget.py`)**:
+  - **`0051`**: Zero-GPU-sync same-`bs` outlier-clamped EMA latency calibration for `DFlashAdaptiveVerifyController`.
+  - **`0052` (`--adaptive-verify-bs-caps`)**: Per-batch-size verify width ceilings (e.g. `1:12,2:8,4:8,8:6,16:6`) for opt-in `B=12/16` workflows while keeping `B=8` default.
+  - **`0053` (`--reasoning-effort-kv-budget`)**: OpenAI `reasoning_effort` + Anthropic `thinking`/`output_config.effort` KV admission quotas with anti-starvation guarantee.
+- **5. Live End-to-End Verification (`1× RTX PRO 6000 · 350 W · 54/54 Sequential Patches`)**:
+  - **`Qwen3.8 Flash-Next`**: **`eval-kl` 6/6 PASS (`97.14%` Top-1)**, **`C1 Decode 260.6 tok/s` (`+14.5%`, `TPOT 3.84 ms`)**, `C4 T=0.7 509.2` (`+5.1%`), `C8 T=0.0 790.2`, **`C16 T=0.0 1,160.1` (`ITL95 29.81 ms` sub-30 ms)**, **`C16 T=0.7 1,156.5`**, Agent **`C4 T3 521.2` / `C8 T3 671.2 tok/s`**, `128K HIT 15,481 tok/s`.
+  - **`Qwen4-35B-A3B`**: **`C1 Decode 600.4 tok/s` (`+15.0%`, `TPOT 1.67 ms`, first `>600` C1!)**, `C8 T=0.0 1,504.0` (`+6.2%`), `C8 T=0.7 1,386.6` (`+6.6%`), **`C16 T=0.7 2,209.1` (`ITL95 15.87 ms`)**, `C16 T=0.0 2,301.6`, Agent **`C8 T3 1,349.3` (`6.12×` cache)**, `128K HIT`.
+
+### `v0.23` – `v0.25` — FlashInfer `0.7.7/0.7.8` Harvest, Async HiCache & Day-0 Flagship SM120 Models *(Next)*
+- **FlashInfer `0.7.7+` SM120 Evaluation & Harvest**: Evaluate FlashInfer `v0.7.7` (GA) / `v0.7.8` (currently `rc3`) for SM120 GDN/B12x/NVFP4 wins, plus zero-copy DFlash2 draft/verify micro-fusions.
+- **Async Batched HiCache Write-Through (`#40363` backport)** & **Multi-Agent Mixed-Effort Load Tests** (stress-testing `--session-pin-ttl` + `--reasoning-effort-kv-budget` under heavy 16-agent coding workloads).
 - **Day-0 `Qwen4 Flash-Next` (Top Priority — Preempts Any Milestone On Release)** + live SM12x verification across **Gemma-4-26B-A4B**, **GLM-5.3-Flash**, and **DeepSeek-V4.1-Flash**.
 
 ### `v0.30.0` — Opportunistic Upstream Rebase (`SGLang main` + `FlashInfer 0.7.8+`) & Next-Gen Multi-GPU/PD *(Opportunistic — Non-Blocking)*
