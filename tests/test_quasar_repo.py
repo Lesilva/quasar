@@ -1929,6 +1929,168 @@ def test_v023_wave1_staggered_replayssm_flush():
     print("[PASS] Verified v0.23.0 Wave 1: staggered ReplaySSM flush (0055, peak 16->4/16)")
 
 
+def test_v023_wave2_prefill_guard_and_mixed_effort():
+    import json as _json
+    import threading
+    import time as _time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    env = dict(os.environ, PYTHONPATH=REPO, PYTHONDONTWRITEBYTECODE="1")
+
+    # 1. Auto chunked_prefill_size + prefill CUDA graph resolution per profile
+    p_q4_def = subprocess.run(
+        [
+            sys.executable, "-B", "-m", "quasar.runtime.cli", "serve",
+            "--model", "/tmp/fake-qwen4", "--profile", "qwen4-35b-8m",
+            "--gpu-tier", "96g", "--dry-run",
+        ],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--chunked-prefill-size 2048" in p_q4_def.stdout, p_q4_def.stdout
+    assert "--cuda-graph-bs-prefill 2048" in p_q4_def.stdout, p_q4_def.stdout
+
+    # 2. qwen38-512k auto-resolves chunk=4096 + prefill CUDA graph 4096
+    p_q38 = subprocess.run(
+        [
+            sys.executable, "-B", "-m", "quasar.runtime.cli", "serve",
+            "--model", "/tmp/fake-qwen38", "--profile", "qwen38-512k",
+            "--gpu-tier", "96g", "--dry-run",
+        ],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--chunked-prefill-size 4096" in p_q38.stdout, p_q38.stdout
+    assert "--cuda-graph-bs-prefill 4096" in p_q38.stdout, p_q38.stdout
+
+    # 3. switch.py keeps paired --chunked-prefill-size / --prefill-cuda-graph-bs for qwen38-dflash
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.switch import build_switch_docker_cmd
+        cmd_q38, _ = build_switch_docker_cmd(
+            preset="qwen38-dflash", model_dir="/tmp/m", draft_dir="/tmp/d",
+            image="quasar:test", container="q-test", port=30000, cache_dir="/tmp/c",
+        )
+        assert "--chunked-prefill-size" in cmd_q38 and "--prefill-cuda-graph-bs" in cmd_q38, cmd_q38
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    # 4. CLI dry-run + Mock-HTTP end-to-end test for `quasar bench --suite agent --mixed-effort`
+    out_me_dry = subprocess.check_output(
+        [
+            sys.executable, "-B", "-m", "quasar.runtime.cli", "bench",
+            "--suite", "agent", "--mixed-effort", "--dry-run",
+        ],
+        cwd=REPO,
+        env=env,
+        text=True,
+    )
+    assert "mixed_effort=True" in out_me_dry, out_me_dry
+
+    seen_efforts: list[tuple[str, bool, str]] = []
+    me_lock = threading.Lock()
+
+    class _MockMixedEffortServer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = _json.dumps({"data": [{"id": "qwen38-flash-next"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+            if self.path == "/flush_cache":
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            req_json = _json.loads(raw.decode("utf-8"))
+            msgs = req_json.get("messages") or []
+            if len(msgs) >= 2:
+                eff = str(req_json.get("reasoning_effort", ""))
+                ctk = req_json.get("chat_template_kwargs") or {}
+                sid = str(self.headers.get("x-session-id", ""))
+                with me_lock:
+                    seen_efforts.append((eff, bool(ctk.get("enable_thinking")), sid))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for tok in ("Fair ", "budget ", "works."):
+                chunk = _json.dumps({"choices": [{"delta": {"content": tok}}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                _time.sleep(0.001)
+            usage = _json.dumps({"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 3}})
+            self.wfile.write(f"data: {usage}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    me_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockMixedEffortServer)
+    me_port = me_srv.server_address[1]
+    me_thr = threading.Thread(target=me_srv.serve_forever, daemon=True)
+    me_thr.start()
+    try:
+        with tempfile.TemporaryDirectory() as td_me:
+            rep_path = os.path.join(td_me, "mixed_effort.json")
+            out_me = subprocess.check_output(
+                [
+                    sys.executable, "-B", "-m", "quasar.runtime.cli", "bench",
+                    "--url", f"http://127.0.0.1:{me_port}",
+                    "--suite", "agent", "--mixed-effort",
+                    "--agent-prefix-tokens", "600", "--max-tokens", "16",
+                    "--out", rep_path,
+                ],
+                cwd=REPO,
+                env=env,
+                text=True,
+            )
+            assert "mixed-effort:" in out_me and "high(" in out_me and "low(" in out_me, out_me
+            rep = _json.load(open(rep_path, encoding="utf-8"))
+            assert rep["passed"] is True and rep["mixed_effort"] is True, rep
+            for sw in rep["agent_sweeps"]:
+                for t in sw["turns"]:
+                    eb = t.get("effort_breakdown")
+                    assert eb and "high" in eb and "low" in eb, t
+                    half = t["concurrency"] // 2
+                    assert eb["high"]["ok"] == half and eb["low"]["ok"] == half, eb
+            highs = [x for x in seen_efforts if x[0] == "xhigh"]
+            lows = [x for x in seen_efforts if x[0] == "low"]
+            assert len(highs) == len(lows) and len(highs) > 0, seen_efforts
+            assert all(x[1] is True and x[2].startswith("quasar-agent-") for x in highs), highs
+            assert all(x[1] is True and x[2].startswith("quasar-agent-") for x in lows), lows
+    finally:
+        me_srv.shutdown()
+        me_srv.server_close()
+        me_thr.join(timeout=2)
+
+    # 5. Track 2 C1 kernel wins: Qwen3.8 DP4A threshold T<=6 + w8a16_gemv M=8..16 draft_gateup & Q4 lm_head
+    moe_src = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    assert 'elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):\n        default_max_t = 6' in moe_src
+    w8_src = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    assert "(1, False, 15360, 2560): (32, 256, 1, True, None, 4, 3)" in w8_src
+    assert "(1, False, 248320, 2048): (128, 128, 1, True, None, 4, 2)" in w8_src
+
+    print("[PASS] Verified v0.23.0 Wave 2: auto chunked-prefill, --mixed-effort (xhigh/low) & C1 DP4A/W8A16 wins")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -1945,5 +2107,6 @@ if __name__ == "__main__":
     test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget()
     test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm()
     test_v023_wave1_staggered_replayssm_flush()
+    test_v023_wave2_prefill_guard_and_mixed_effort()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

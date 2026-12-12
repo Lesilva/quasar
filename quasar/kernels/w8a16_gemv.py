@@ -497,11 +497,16 @@ _BY_SHAPE_M16 = {
     # attention qkv at M=16: both the wide (128,256,8w) tile and the (64,128) qkvz tile
     # measured 27.5us in the server vs 25.6us for the narrow single-split tile; pin it.
     (1, False, 13312, 2560): (32, 128, 1, True, None, 4, 3),
+    # Qwen3.8 DFlash2 draft MLP gate_up (15360x2560): fallback BN=128 yields only 120 CTAs
+    # on 188 SMs; BN=32 yields 480 CTAs (+6.3% Cold-L2 at M=8 & M=16).
+    (1, False, 15360, 2560): (32, 256, 1, True, None, 4, 3),
     # Qwen4-35B-A3B M=16 tiles
     (1, False, 1024, 2048): (16, 64, 8, True, None, 4, 3),
     (1, False, 12288, 2048): (64, 128, 1, True, None, 4, 3),
     (1, False, 2048, 512): (32, 128, 1, True, None, 4, 4),
     (1, False, 9216, 2048): (32, 128, 1, True, None, 4, 3),
+    # Qwen4-35B lm_head at M=8..16: (128,128,4w,2s) improves occupancy (+2.4% Cold-L2 vs 8w,3s).
+    (1, False, 248320, 2048): (128, 128, 1, True, None, 4, 2),
 }
 _BY_SHAPE_M1 = {
     # USE_DOT False (the broadcast path, M_PAD 1) is only legal at M == 1.

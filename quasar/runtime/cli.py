@@ -520,6 +520,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     auto_drop_cache = (
         profile == "qwen38-512k" and "--weight-loader-drop-cache-after-load" not in extra
     )
+    resolved_chunked_prefill = (
+        int(args.chunked_prefill_size)
+        if getattr(args, "chunked_prefill_size", None) is not None
+        else (4096 if profile in ("qwen38-512k", "qwen4-flash-next") else 2048)
+    )
+    explicit_prefill_graph = getattr(args, "prefill_cuda_graph_bs", None)
+    resolved_prefill_graph_bs = (
+        [resolved_chunked_prefill]
+        if explicit_prefill_graph is None
+        else list(explicit_prefill_graph)
+    )
+
     cmd = [
         sys.executable,
         "-m",
@@ -546,7 +558,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--max-running-requests",
         str(max_running_requests),
         "--chunked-prefill-size",
-        str(args.chunked_prefill_size),
+        str(resolved_chunked_prefill),
         *(
             [
                 "--schedule-policy",
@@ -622,8 +634,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--cuda-graph-bs-decode",
         *decode_bs,
         *(
-            ["--cuda-graph-bs-prefill", *[str(b) for b in args.prefill_cuda_graph_bs]]
-            if (not is_generic and args.prefill_cuda_graph_bs)
+            ["--cuda-graph-bs-prefill", *[str(b) for b in resolved_prefill_graph_bs]]
+            if (not is_generic and resolved_prefill_graph_bs)
             else (["--disable-prefill-cuda-graph"] if not is_generic else [])
         ),
         *(
@@ -772,8 +784,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         dflash_block_size=dflash_block_size,
         adaptive_verify_widths=adaptive_verify_widths,
         max_running_requests=None,
-        chunked_prefill_size=2048,
-        prefill_cuda_graph_bs=[2048],
+        chunked_prefill_size=None,
+        prefill_cuda_graph_bs=None,
         served_model_name=served_name,
         api_key=args.api_key,
         token_map=args.token_map,
@@ -923,6 +935,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         agent_prefix_tokens=args.agent_prefix_tokens,
         unique_prompt=args.unique_prompt,
         unique_prompt_tokens=args.unique_prompt_tokens,
+        mixed_effort=args.mixed_effort,
     )
 
 
@@ -1105,13 +1118,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Use hybrid-cache checkpoint level 2 + prompt-end checkpoint (SGLang PR #55555 backport) to prevent intermediate prefill chunks from thrashing Mamba slots while keeping exact multi-turn prompt-end reuse.",
     )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
-    p_serve.add_argument("--chunked-prefill-size", type=int, default=2048)
+    p_serve.add_argument("--chunked-prefill-size", type=int, default=None, help="Chunked prefill size (default: auto per profile — 4096 for qwen38/qwen4-flash-next, 2048 otherwise)")
     p_serve.add_argument(
         "--prefill-cuda-graph-bs",
         type=int,
         nargs="+",
-        default=[2048],
-        help="Prefill CUDA graph batch sizes (default: [2048]); pass empty / --disable-prefill-cuda-graph in extra to disable.",
+        default=None,
+        help="Prefill CUDA graph batch sizes (default: [chunked_prefill_size]); pass --disable-prefill-cuda-graph in extra to disable.",
     )
     p_serve.add_argument("--served-model-name", default=None, help="Exposed OpenAI/Anthropic model ID (e.g. qwen4-35b-a3b or qwen38-flash-next)")
     p_serve.add_argument("--api-key", default=None, help="Optional Bearer API key required for HTTP endpoints (recommended for Colab tunnels)")
@@ -1231,6 +1244,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Target unique context tokens per slot when --unique-prompt is enabled (default: 256)",
     )
     p_bench.add_argument("--agent-prefix-tokens", type=int, default=16000, help="Target shared synthetic repo prefix tokens for --suite agent (default: 16000)")
+    p_bench.add_argument(
+        "--mixed-effort",
+        action="store_true",
+        default=False,
+        help="In --suite agent, alternate reasoning_effort='high' and 'low' across concurrent slots (with per-slot x-session-id) to test --reasoning-effort-kv-budget fairness",
+    )
     p_bench.add_argument("--needle-tokens", type=int, default=None, help="Optional extra long-context needle length (e.g. 845000)")
     p_bench.add_argument("--out", default=None, help="Optional output JSON report path")
     p_bench.add_argument("--card", default=None, help="Optional output shareable SVG scorecard path (e.g. bench.svg)")

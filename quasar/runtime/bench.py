@@ -139,6 +139,7 @@ def _chat_stream(
     max_tokens: int = 256,
     temperature: float = 0.0,
     extra: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
     """Execute a true SSE streaming `/v1/chat/completions` call and measure exact TTFT/ITL/TPOT."""
@@ -153,10 +154,13 @@ def _chat_stream(
     if extra:
         payload.update(extra)
     data = json.dumps(payload).encode("utf-8")
+    hdrs = {"Accept": "text/event-stream"}
+    if extra_headers:
+        hdrs.update(extra_headers)
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
         data=data,
-        headers=_auth_headers({"Accept": "text/event-stream"}),
+        headers=_auth_headers(hdrs),
         method="POST",
     )
     t0 = time.perf_counter()
@@ -750,7 +754,7 @@ def _summarize_agent_turn(
     else:
         speedup = t1_ttft_p50_ms / ttft_p50
 
-    return {
+    row_out = {
         "turn": turn_num,
         "label": label,
         "concurrency": conc,
@@ -769,6 +773,22 @@ def _summarize_agent_turn(
         "itl_p99_ms": round(_percentile(all_itls, 99.0), 2),
         "ttft_speedup_vs_t1": round(speedup, 2),
     }
+    tiers = sorted({o["reasoning_effort"] for o in outs if o.get("reasoning_effort")})
+    if tiers:
+        breakdown: dict[str, dict[str, Any]] = {}
+        for tier in tiers:
+            t_outs = [o for o in outs if o.get("reasoning_effort") == tier]
+            t_valid = [o for o in t_outs if o["status"] == 200 and o["completion_tokens"] > 0]
+            t_ttft = [o["ttft_s"] * 1000.0 for o in t_valid]
+            t_tpot = [o["tpot_ms"] for o in t_valid if o["tpot_ms"] > 0.0]
+            breakdown[tier] = {
+                "ok": len(t_valid),
+                "total": len(t_outs),
+                "ttft_p50_ms": round(_percentile(t_ttft, 50.0), 1),
+                "tpot_p50_ms": round(_percentile(t_tpot, 50.0), 2),
+            }
+        row_out["effort_breakdown"] = breakdown
+    return row_out
 
 
 def _run_agent_suite(
@@ -779,6 +799,7 @@ def _run_agent_suite(
     prefix_tokens: int = 16000,
     max_tokens: int = 128,
     flush_cache: bool = True,
+    mixed_effort: bool = False,
 ) -> list[dict[str, Any]]:
     """Run multi-turn shared-prefix coding agent sessions at C4 and C8."""
     # Warm up streaming decode path once before timed sweeps.
@@ -821,15 +842,35 @@ def _run_agent_suite(
             t0 = time.perf_counter()
 
             def _one(idx: int) -> dict[str, Any]:
-                return _chat_stream(
+                if mixed_effort:
+                    # Use 'xhigh' / 'low' with enable_thinking=True: accepted by both
+                    # Qwen3.8 ('xhigh','medium','low') and Qwen4 ('xhigh','high','low','off')
+                    # Jinja templates while mapping to canonical 'high' / 'low' KV budget tiers.
+                    is_high = idx % 2 == 0
+                    tier = "high" if is_high else "low"
+                    wire_effort = "xhigh" if is_high else "low"
+                    extra_body: dict[str, Any] = {
+                        "reasoning_effort": wire_effort,
+                        "chat_template_kwargs": {"enable_thinking": True},
+                    }
+                    hdrs = {"x-session-id": f"quasar-agent-{run_tag}-c{conc}-s{idx}"}
+                else:
+                    tier = None
+                    extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+                    hdrs = None
+                res = _chat_stream(
                     base_url,
                     model,
                     wave_msgs[idx],
                     max_tokens=max_tokens,
                     temperature=0.0,
-                    extra={"chat_template_kwargs": {"enable_thinking": False}},
+                    extra=extra_body,
+                    extra_headers=hdrs,
                     timeout=600.0,
                 )
+                if tier is not None:
+                    res["reasoning_effort"] = tier
+                return res
 
             with ThreadPoolExecutor(max_workers=conc) as ex:
                 outs = list(ex.map(_one, range(conc)))
@@ -900,6 +941,14 @@ def _print_agent_table(sweeps: list[dict[str, Any]]) -> None:
             f"  C{sw['concurrency']} prefix-reuse TTFT speedup (T1 / T2+3 mean): "
             f"p50={sw['cache_speedup_p50_x']:.2f}x | p95={sw['cache_speedup_p95_x']:.2f}x"
         )
+        for t in sw["turns"]:
+            eb = t.get("effort_breakdown")
+            if eb:
+                parts = [
+                    f"{k}({v['ok']}/{v['total']} TTFT={v['ttft_p50_ms']:.1f}ms TPOT={v['tpot_p50_ms']:.2f}ms)"
+                    for k, v in eb.items()
+                ]
+                print(f"    C{t['concurrency']} T{t['turn']} mixed-effort: " + " | ".join(parts))
 
 
 def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
@@ -1367,6 +1416,7 @@ def run_bench_suite(
     agent_prefix_tokens: int = 16000,
     unique_prompt: bool = False,
     unique_prompt_tokens: int = 256,
+    mixed_effort: bool = False,
 ) -> int:
     global _ACTIVE_API_KEY
     _ACTIVE_API_KEY = api_key or None
@@ -1424,7 +1474,7 @@ def run_bench_suite(
     if dry_run:
         agent_desc = (
             f" agent_concs={list(agent_concs)} agent_prefix_tokens={agent_prefix_tokens} "
-            f"agent_turns=3 agent_max_tokens={agent_max_tokens}"
+            f"agent_turns=3 agent_max_tokens={agent_max_tokens} mixed_effort={bool(mixed_effort)}"
             if agent_concs
             else ""
         )
@@ -1507,12 +1557,15 @@ def run_bench_suite(
             conc_list=agent_concs,
             prefix_tokens=agent_prefix_tokens,
             max_tokens=agent_max_tokens,
+            mixed_effort=mixed_effort,
         )
+        report["mixed_effort"] = bool(mixed_effort)
         report["agent_sweeps"] = agent_rows
         report["agent_suite"] = {
             "prefix_tokens_target": agent_prefix_tokens,
             "max_tokens": agent_max_tokens,
             "turns": 3,
+            "mixed_effort": bool(mixed_effort),
             "sweeps": agent_rows,
         }
         _print_agent_table(agent_rows)
