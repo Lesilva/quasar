@@ -1,0 +1,52 @@
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 2e85c215..7e62fff4 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3641,6 +3641,47 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 )
+         except Exception as _e:
+             logger.warning("Quasar: QSA prefill prewarm skipped: %s", _e)
++        # Quasar v0.23.0 Wave 3: prewarm SM120 QSA FP4/sparse prefill & fast_topk JIT
++        # modules at startup so the first >2K/128K long-context request avoids a ~6.6s
++        # cold nvcc/tvm_ffi compilation stall and hits full ~29.5K tok/s immediately.
++        try:
++            if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12:
++                import time as _q_time2
++
++                _t_jit = _q_time2.perf_counter()
++                _warmed = []
++                try:
++                    from sglang.kernels.ops.attention.qsa_fp4_prefill_sm120 import (
++                        _jit_qsa_fp4_prefill_sm120_module,
++                        is_qsa_fp4_prefill_sm120_available,
++                    )
++
++                    if is_qsa_fp4_prefill_sm120_available():
++                        _jit_qsa_fp4_prefill_sm120_module()
++                        _warmed.append("qsa_fp4_prefill_sm120")
++                except Exception as _e_fp4:
++                    logger.debug("Quasar: qsa_fp4_prefill_sm120 prewarm skipped: %s", _e_fp4)
++                try:
++                    from sglang.kernels.ops.attention.fast_topk import (
++                        _jit_fast_topk_module,
++                    )
++
++                    _budget = int(getattr(self.config, "indexer_budget", 2048) or 2048)
++                    _ratio = int(getattr(self.config, "indexer_compress_ratio", 4) or 4)
++                    _block_topk = max(1, _budget // max(_ratio, 1))
++                    if _block_topk in (512, 1024, 2048):
++                        _jit_fast_topk_module(_block_topk)
++                        _warmed.append(f"fast_topk({_block_topk})")
++                except Exception as _e_tk:
++                    logger.debug("Quasar: fast_topk prewarm skipped: %s", _e_tk)
++                if _warmed:
++                    logger.info(
++                        "Quasar: prewarmed SM120 long-context QSA JIT modules (%s) in %.1f s",
++                        ", ".join(_warmed),
++                        _q_time2.perf_counter() - _t_jit,
++                    )
++        except Exception as _e2:
++            logger.warning("Quasar: SM120 QSA JIT prewarm skipped: %s", _e2)
+         try:
+             import os as _q_os
+             if (

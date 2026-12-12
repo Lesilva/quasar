@@ -488,14 +488,82 @@ def convert_eligible_linears_to_mxfp8(
     return [name for name, _ in candidates]
 
 
+def dflash_fp8_qkv_enabled() -> bool:
+    return _env_bool("QUASAR_DFLASH_FP8_QKV", True)
+
+
+def can_quasar_slice_fp8_qkv(qkv_proj) -> bool:
+    """Return True if ``qkv_proj`` carries SM120 online rowwise-FP8 weight + per-row scale."""
+    w = getattr(qkv_proj, "weight", None)
+    s = getattr(qkv_proj, "weight_scale", None)
+    return (
+        w is not None
+        and s is not None
+        and w.is_cuda
+        and w.dim() == 2
+        and w.dtype == torch.float8_e4m3fn
+        and s.numel() == w.shape[1]
+    )
+
+
+def rowwise_fp8_linear_slice(
+    x: torch.Tensor,
+    w_nk: torch.Tensor,
+    s_n: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Project BF16 ``x [M, K]`` against rowwise-FP8 slice ``w_nk [N, K]`` + FP32 ``s_n [N]``."""
+    M = int(x.shape[0])
+    if (
+        bias is None
+        and w8a16_gemv_enabled()
+        and online_fp8_enabled()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.dim() == 2
+        and w_nk.dtype == torch.float8_e4m3fn
+    ):
+        if 1 <= M <= _W8A16_GEMV_DONOR_MAX_M:
+            from quasar.kernels.w8a16_gemv import w8a16_gemv
+
+            res = w8a16_gemv(x, w_nk, s_n)
+            if out is not None:
+                out.copy_(res)
+                return out
+            return res
+        if _W8A16_GEMV_DONOR_MAX_M < M <= 128:
+            from quasar.kernels import wide_gemm as _hw
+
+            if _hw.j_enabled() and _hw.supported(x, w_nk, s_n):
+                res = _hw.w8a16_gemv_wide(x, w_nk, s_n, tag="DFKV")
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+    # Prefill / large-M fallback (exact BF16 dequant + cuBLAS GEMM).
+    w_bf16 = w_nk.to(x.dtype)
+    if out is not None and bias is None:
+        torch.mm(x, w_bf16.t(), out=out)
+        out.mul_(s_n.to(x.dtype))
+        return out
+    res = torch.mm(x, w_bf16.t()) * s_n.to(x.dtype)
+    if bias is not None:
+        res = res + bias
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
 def install_dflash_sm120_online_fp8(draft_model: torch.nn.Module) -> list[str]:
     """Quantize eligible DFlash2 draft BF16 dense linears to SM120 online rowwise FP8.
 
-    Excludes ``qkv_proj`` so fused context-KV slicing (``can_dflash_slice_qkv_weight`` /
-    ``FusedKVMaterializeHelper``) remains completely intact, while compressing the 5-layer
-    MLP + o_proj + conv projections (~675 MB BF16 -> ~337 MB FP8) for ~1.7-2.2x faster
-    cold-L2 draft steps on SM120. No-op on SM121/SM100/SM90 or when opted out via
-    ``QUASAR_DFLASH_ONLINE_FP8=0``.
+    Also quantizes ``qkv_proj`` when ``QUASAR_DFLASH_FP8_QKV=1`` (default), pairing with
+    patch ``0056`` sliceable FP8 context-KV materialization so all 5 draft layers run
+    end-to-end in rowwise FP8 (~830 MB BF16 -> ~415 MB FP8) for ~1.7-2.2x faster
+    cold-L2 draft & context-KV steps on SM120. No-op on SM121/SM100/SM90 or when opted
+    out via ``QUASAR_DFLASH_ONLINE_FP8=0``.
     """
     if not _env_bool("QUASAR_DFLASH_ONLINE_FP8", True):
         return []
@@ -563,13 +631,14 @@ def install_dflash_sm120_online_fp8(draft_model: torch.nn.Module) -> list[str]:
         )
 
     layers_root = getattr(draft_model, "layers", draft_model)
+    excluded_names = ("gate",) if dflash_fp8_qkv_enabled() else ("gate", "qkv_proj")
     converted = convert_eligible_linears_to_mxfp8(
         layers_root,
         enabled=True,
         method_factory=build_method,
         unquantized_method_type=UnquantizedLinearMethod,
         excluded_module_type=(),
-        excluded_names=("gate", "qkv_proj"),
+        excluded_names=excluded_names,
     )
     if converted:
         logger.info(

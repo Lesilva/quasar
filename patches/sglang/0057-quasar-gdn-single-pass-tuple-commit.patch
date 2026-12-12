@@ -1,0 +1,210 @@
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+index e0d28621..40a2ce66 100644
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -1354,6 +1354,8 @@ def _recon_kernel(
+     dest_ptr,
+     cache_ptr,
+     step_ptr,
++    track_dest_ptr,
++    track_step_ptr,
+     V,
+     K,
+     num_slots,
+@@ -1363,6 +1365,7 @@ def _recon_kernel(
+     BK: tl.constexpr,
+     NVB: tl.constexpr,
+     USE_PTX: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
+     s_l,
+     s_slot,
+     s_hv,
+@@ -1388,24 +1391,33 @@ def _recon_kernel(
+     pid2 = tl.program_id(2)
+     hv = pid2 // NVB
+     vb = pid2 % NVB
+-    step = tl.load(step_ptr + pid_r)
++    step = tl.load(step_ptr + pid_r).to(tl.int32)
+     pool = tl.load(pool_ptr + pid_r).to(tl.int64)
+     dest = tl.load(dest_ptr + pid_r).to(tl.int64)
+     cache = tl.load(cache_ptr + pid_r).to(tl.int64)
+-    # Same validity rule as the upstream fused_mamba_state_scatter_with_mask:
+-    # nothing is read or written for a row whose step is negative or whose
+-    # pool / dest / cache index is out of range (e.g. a -1 pad slot).
+-    valid = (
+-        (step >= 0)
+-        & (pool >= 0)
++    src_valid = (
++        (pool >= 0)
+         & (pool < num_slots)
+-        & (dest >= 0)
+-        & (dest < num_slots)
+         & (cache >= 0)
+         & (cache < num_cache_slots)
+     )
+-    if not valid:
++    # Same validity rule as the upstream fused_mamba_state_scatter_with_mask:
++    # nothing is read or written for a row whose step is negative or whose
++    # pool / dest / cache index is out of range (e.g. a -1 pad slot).
++    main_valid = src_valid & (step >= 0) & (dest >= 0) & (dest < num_slots)
++    if HAS_TRACK:
++        t_step = tl.load(track_step_ptr + pid_r).to(tl.int32)
++        t_dest = tl.load(track_dest_ptr + pid_r).to(tl.int64)
++        track_valid = src_valid & (t_step >= 0) & (t_dest >= 0) & (t_dest < num_slots)
++    else:
++        t_step = -1
++        t_dest = -1
++        track_valid = False
++    if not (main_valid | track_valid):
+         return
++    main_s = tl.where(main_valid, step, -1)
++    track_s = tl.where(track_valid, t_step, -1)
++    max_step = tl.maximum(main_s, track_s)
+     o_v = vb * BV + tl.arange(0, BV)
+     o_k = tl.arange(0, BK)
+     mv = o_v < V
+@@ -1414,27 +1426,37 @@ def _recon_kernel(
+     hv_v_k = hv * s_hv + o_v[:, None] * s_v + o_k[None, :] * s_k
+     s_off = pid_l * s_l + pool * s_slot + hv_v_k
+     d_off = pid_l * s_l + dest * s_slot + hv_v_k
+-    h = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
++    h_cur = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
++    h_main = h_cur
++    if HAS_TRACK:
++        h_track = h_cur
+     for t in range(BLOCK):
+-        active = t <= step
+-        g = tl.load(g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv).to(
+-            tl.float32
+-        )
+-        u = tl.load(
+-            u_ptr + pid_l * cu_l + cache * cu_slot + t * cu_t + hv * cu_hv + o_v * cu_v,
+-            mask=mv,
+-            other=0.0,
+-        ).to(tl.float32)
+-        k = tl.load(
+-            k_ptr + pid_l * ck_l + cache * ck_slot + t * ck_t + hv * ck_hv + o_k * ck_k,
+-            mask=mk,
+-            other=0.0,
+-        ).to(tl.float32)
+-        # A single algebraic expression contracts a different multiply into
+-        # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
+-        updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
+-        h = tl.where(active, updated, h)
+-    tl.store(ssm_ptr + d_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
++        if t <= max_step:
++            g = tl.load(
++                g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv
++            ).to(tl.float32)
++            u = tl.load(
++                u_ptr + pid_l * cu_l + cache * cu_slot + t * cu_t + hv * cu_hv + o_v * cu_v,
++                mask=mv,
++                other=0.0,
++            ).to(tl.float32)
++            k = tl.load(
++                k_ptr + pid_l * ck_l + cache * ck_slot + t * ck_t + hv * ck_hv + o_k * ck_k,
++                mask=mk,
++                other=0.0,
++            ).to(tl.float32)
++            # A single algebraic expression contracts a different multiply into
++            # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
++            h_cur = _decay_rank1_update(h_cur, tl.exp(g), k[None, :], u[:, None], USE_PTX)
++            if HAS_TRACK:
++                h_track = tl.where(t == track_s, h_cur, h_track)
++            h_main = tl.where(t == main_s, h_cur, h_main)
++    if HAS_TRACK:
++        if track_valid:
++            td_off = pid_l * s_l + t_dest * s_slot + hv_v_k
++            tl.store(ssm_ptr + td_off, h_track.to(ssm_ptr.dtype.element_ty), mask=m)
++    if main_valid:
++        tl.store(ssm_ptr + d_off, h_main.to(ssm_ptr.dtype.element_ty), mask=m)
+ 
+ 
+ def _reconstruct_ssm_from_tuples(
+@@ -1446,6 +1468,8 @@ def _reconstruct_ssm_from_tuples(
+     cache_indices,
+     step_indices,
+     dest_indices=None,
++    track_dest_indices=None,
++    track_step_indices=None,
+     use_ptx: Optional[bool] = None,
+ ):
+     """Replay h = exp(g) * h + k outer u from ``ssm_states[pool]`` through the
+@@ -1464,6 +1488,9 @@ def _reconstruct_ssm_from_tuples(
+     grid = (L, R, HV * NVB)
+     if dest_indices is None:
+         dest_indices = pool_indices
++    has_track = track_dest_indices is not None and track_step_indices is not None
++    t_dest_arg = track_dest_indices.contiguous() if has_track else dest_indices.contiguous()
++    t_step_arg = track_step_indices.contiguous() if has_track else step_indices.contiguous()
+     # num_warps only changes how the [BV, BK] tile is spread over lanes; every
+     # output element runs its own independent scalar recurrence, so the result
+     # is bit-identical for any warp count.
+@@ -1472,10 +1499,12 @@ def _reconstruct_ssm_from_tuples(
+         u_cache,
+         k_cache,
+         g_cache,
+-        pool_indices.to(torch.int64),
+-        dest_indices.to(torch.int64),
+-        cache_indices.to(torch.int64),
+-        step_indices.to(torch.int32),
++        pool_indices.contiguous(),
++        dest_indices.contiguous(),
++        cache_indices.contiguous(),
++        step_indices.contiguous(),
++        t_dest_arg,
++        t_step_arg,
+         V,
+         K,
+         ssm_states.shape[1],
+@@ -1485,6 +1514,7 @@ def _reconstruct_ssm_from_tuples(
+         BK,
+         NVB,
+         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
++        has_track,
+         *ssm_states.stride(),
+         *u_cache.stride(),
+         *k_cache.stride(),
+@@ -2014,29 +2044,12 @@ class HybridLinearAttnBackend(AttentionBackend):
+                 ]
+             )
+             ssm_states = mamba_caches.temporal
++            # Quasar v0.23.0 Wave 3 (backport of SGLang #57301): single-pass
++            # lossless tuple commit fusing radix-track snapshot + in-place
++            # accepted-state commit from one ssm_states[pool] register load,
++            # eliminating the 2nd full-state pass & 8 host .to() copy kernels.
+             if mamba_track_indices is not None:
+                 assert mamba_steps_to_track is not None
+-                # ORDER MATTERS. Both replays start from ssm_states[slot], the
+-                # pre-verify state (verify runs with disable_state_update). The
+-                # main replay below overwrites that slot in place, so the track
+-                # replay must run first; otherwise it replays the drafts again
+-                # on top of the accepted state and stores a wrong prefix-cache
+-                # state. The full-state scatter has no such hazard because its
+-                # source is the separate intermediate_ssm buffer.
+-                #
+-                # Launched unconditionally: guarding it with
+-                # `bool((mamba_steps_to_track >= 0).any())` is a D2H sync, and
+-                # the kernel already skips rows whose step is negative.
+-                _reconstruct_ssm_from_tuples(
+-                    ssm_states,
+-                    u_tuple_cache,
+-                    mamba_caches.intermediate_ssm_k,
+-                    mamba_caches.intermediate_ssm_g,
+-                    state_indices_tensor,
+-                    cache_indices_tensor,
+-                    mamba_steps_to_track,
+-                    dest_indices=mamba_track_indices,
+-                )
+             _reconstruct_ssm_from_tuples(
+                 ssm_states,
+                 u_tuple_cache,
+@@ -2045,6 +2058,8 @@ class HybridLinearAttnBackend(AttentionBackend):
+                 state_indices_tensor,
+                 cache_indices_tensor,
+                 last_correct_step_indices,
++                track_dest_indices=mamba_track_indices,
++                track_step_indices=mamba_steps_to_track,
+             )
+ 
+         assert (

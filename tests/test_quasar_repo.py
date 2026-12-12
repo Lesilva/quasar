@@ -2091,6 +2091,33 @@ def test_v023_wave2_prefill_guard_and_mixed_effort():
     print("[PASS] Verified v0.23.0 Wave 2: auto chunked-prefill, --mixed-effort (xhigh/low) & C1 DP4A/W8A16 wins")
 
 
+def test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm():
+    # 1. Verify DFlash2 FP8 qkv_proj helper + patch 0056 sliceable FP8 context-KV
+    ofp8_src = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
+    assert "def dflash_fp8_qkv_enabled()" in ofp8_src
+    assert "def can_quasar_slice_fp8_qkv(" in ofp8_src
+    assert "def rowwise_fp8_linear_slice(" in ofp8_src
+    assert 'excluded_names = ("gate",) if dflash_fp8_qkv_enabled() else ("gate", "qkv_proj")' in ofp8_src
+
+    p56 = open(os.path.join(REPO, "patches/sglang/0056-quasar-dflash-fp8-qkv-slice.patch"), encoding="utf-8").read()
+    assert "self.flat_kv_scale" in p56 and "rowwise_fp8_linear_slice" in p56 and "can_quasar_slice_fp8_qkv" in p56
+
+    # 2. Verify patch 0057 single-pass lossless tuple commit (SGLang #57301 backport)
+    p57 = open(os.path.join(REPO, "patches/sglang/0057-quasar-gdn-single-pass-tuple-commit.patch"), encoding="utf-8").read()
+    assert "HAS_TRACK: tl.constexpr" in p57 and "track_dest_indices" in p57 and "t == track_s" in p57
+
+    # 3. Verify patch 0058 SM120 tuned GDN ReplaySSM circular V-tiles
+    p58 = open(os.path.join(REPO, "patches/sglang/0058-quasar-sm120-gdn-replayssm-vtile.patch"), encoding="utf-8").read()
+    assert "_QUASAR_GDN_REPLAYSSM_SM120_TUNE" in p58 and "block_v, num_warps, num_stages, nk = 128, 1, 1, 2" in p58
+    assert "block_v, num_warps, num_stages, nk = 32, 4, 2, 1" in p58
+
+    # 4. Verify patch 0059 SM120 QSA FP4 prefill + fast_topk startup JIT prewarm
+    p59 = open(os.path.join(REPO, "patches/sglang/0059-quasar-prewarm-qsa-fp4-prefill-jit.patch"), encoding="utf-8").read()
+    assert "_jit_qsa_fp4_prefill_sm120_module" in p59 and "_jit_fast_topk_module" in p59
+
+    print("[PASS] Verified v0.23.0 Wave 3: DFlash FP8 QKV (0056), single-pass tuple commit (0057), SM120 GDN V-tile (0058) & QSA JIT prewarm (0059)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2108,5 +2135,6 @@ if __name__ == "__main__":
     test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm()
     test_v023_wave1_staggered_replayssm_flush()
     test_v023_wave2_prefill_guard_and_mixed_effort()
+    test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
