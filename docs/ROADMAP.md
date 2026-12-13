@@ -244,9 +244,27 @@ Decoupled from upstream rebase so Quasar ships continuous SM12x breakthroughs on
   - **`Qwen3.8 Flash-Next`**: **`eval-kl` 6/6 PASS (`97.14%` Top-1)**, **`C1 Decode 260.6 tok/s` (`+14.5%`, `TPOT 3.84 ms`)**, `C4 T=0.7 509.2` (`+5.1%`), `C8 T=0.0 790.2`, **`C16 T=0.0 1,160.1` (`ITL95 29.81 ms` sub-30 ms)**, **`C16 T=0.7 1,156.5`**, Agent **`C4 T3 521.2` / `C8 T3 671.2 tok/s`**, `128K HIT 15,481 tok/s`.
   - **`Qwen4-35B-A3B`**: **`C1 Decode 600.4 tok/s` (`+15.0%`, `TPOT 1.67 ms`, first `>600` C1!)**, `C8 T=0.0 1,504.0` (`+6.2%`), `C8 T=0.7 1,386.6` (`+6.6%`), **`C16 T=0.7 2,209.1` (`ITL95 15.87 ms`)**, `C16 T=0.0 2,301.6`, Agent **`C8 T3 1,349.3` (`6.12×` cache)**, `128K HIT`.
 
-### `v0.23` – `v0.25` — FlashInfer `0.7.7/0.7.8` Harvest, Async HiCache & Day-0 Flagship SM120 Models *(Next)*
-- **FlashInfer `0.7.7+` SM120 Evaluation & Harvest**: Evaluate FlashInfer `v0.7.7` (GA) / `v0.7.8` (currently `rc3`) for SM120 GDN/B12x/NVFP4 wins, plus zero-copy DFlash2 draft/verify micro-fusions.
-- **Async Batched HiCache Write-Through (`#40363` backport)** & **Multi-Agent Mixed-Effort Load Tests** (stress-testing `--session-pin-ttl` + `--reasoning-effort-kv-budget` under heavy 16-agent coding workloads).
+### `v0.23.0` — Staggered ReplaySSM Flush (`-50%` ITL95), Full-Layer DFlash2 FP8 QKV, SM120 GDN V-Tiles, Single-Pass Tuple Commit, QSA JIT Prewarm & `--mixed-effort` Bench *(Released)*
+- **1. Staggered Cycle-0 GDN ReplaySSM Flush (`0055`)**:
+  - Adds a 4-way Cycle-0 slot phase offset (`phase_off = (blk & 3) * (usable >> 2)` when `new_base == 0`) so concurrent `C16` batches never collide on synchronized 16/16 flush storms (`16/16 → 4/16` peak flushes/step, zero steady-state overhead).
+  - Single-variable RTX PRO 6000 A/B on `Qwen4-35B`: `C16 T=0.0` `2,150.6 → 2,332.1 tok/s (+8.4%)`, **`ITL95 27.31 → 13.54 ms (-50.4%)`**; `C16 T=0.7` `2,060.0 → 2,177.1 tok/s (+5.7%)`, `ITL95 15.87 → 14.13 ms (-11.0%)`.
+- **2. Full-Layer DFlash2 Online Rowwise-FP8 `qkv_proj` + Sliceable `flat_kv` (`0056`, `sm120_online_fp8.py`)**:
+  - Converts all 5 remaining BF16 `qkv_proj` layers (30/30 draft dense linears in FP8) and wires rowwise-FP8 slicing through `FusedKVMaterializeHelper` + `DFlashAttention.forward_context_kv` (`Q38 qkv_proj 1.45×–1.75×`, `Q38 flat_kv 1.52×–1.69×`, `Q4 qkv_proj M=8 2.33×`, `cos=0.99965`, saving `~65–105 MB` GPU VRAM).
+- **3. Single-Pass Lossless GDN Tuple Commit (`0057`, SGLang `#57301` backport) & SM120 GDN Circular V-Tile Tuning (`0058`)**:
+  - **`0057`**: Fuses radix-track snapshot + accepted-state commit into one `_recon_kernel` pass (`HAS_TRACK: tl.constexpr`) with in-kernel casts eliminating 8 host `.to()` copy kernels (`torch.equal = True`, `1.20×` Cold-L2 on 36L `R=8` NEXTN).
+  - **`0058`**: SM120 188-SM Cold-L2 tuned `(block_v, num_warps, num_stages, nk)` dispatch (`cos=1.0000000`, `Q38 B=16 1.31× / -0.369 ms/36L`, `Q4 B=1/4 1.40× / 1.29×`).
+- **4. SM120 Long-Context QSA FP4 Prefill + `fast_topk` Startup Prewarm (`0059`), Q38 DP4A `T<=6`, `w8a16_gemv` `M=8..16` & `--mixed-effort` Bench**:
+  - **`0059`**: Prewarms `qsa_fp4_prefill_sm120` + `fast_topk(512)` at startup, eliminating the `6.64 s` first-128K cold compilation stall (`11.7K → 29,545 tok/s` / `4.336 s` on the very first 128K request!).
+  - **`moe.py` & `w8a16_gemv.py`**: Extends `Qwen3.8` fused DP4A MoE from `T<=2 → T<=6` (`-0.10 to -0.25 ms/48L` Cold-L2) and tunes `Q38` draft `gate_up` (`+6.3%`) & `Q4 lm_head` (`+2.4%`) at `M=8..16`.
+  - **`quasar bench --suite agent --mixed-effort`**: Alternates `xhigh` / `low` reasoning effort + per-slot `x-session-id` with per-tier `effort_breakdown` to stress-test `--reasoning-effort-kv-budget` + `--session-pin-ttl`.
+  - *Honest Pruning*: Audited and transparently pruned `FlashInfer 0.7.7` GA (`-17% to -36%` decode regression on pinned `sglang@3f85a4d3`), `qf_moe_tc kMaxRows=16` (`0.81×–0.90×` as SM120's 128 MB L2 already absorbs hot-expert reuse), and `HC MIX2` tile sweeps (`+0.0%`).
+- **5. Live End-to-End Verification (`1× RTX PRO 6000 · 350 W · 59/59 Sequential Patches`)**:
+  - **`Qwen3.8 Flash-Next`**: **`C16 T=0.0 1,200.6 tok/s`** (first `>1,200`!), **`C1 Decode 272.7 tok/s` (`3.67 ms`)**, **`C4 T=0.0 568.3` (`5.97 ms`)**, **`C8 T=0.0 794.5` (`ITL95 25.96 ms`)**, **`128K HIT 15,771.5 tok/s` (`8.122 s`)**, `3.41 GB` free VRAM, **`eval-kl` 6/6 PASS (`96.61%` Top-1)**, **`--mixed-effort` 6/6 PASS (`C8` `3.22×` p50 / `4.43×` p95 cache)**.
+  - **`Qwen4-35B-A3B`**: **`C16 T=0.0 2,428.4 tok/s` (`ITL95 13.54–13.67 ms`)**, **`C16 T=0.7 2,311.4 tok/s` (`ITL95 13.91–14.07 ms`)**, **`C4 T=0.0 1,048.5` (`ITL95 8.69 ms`)**, **`C8 T=0.7 1,459.3` (`ITL95 11.92 ms`)**, **first-request `128K HIT 29,545.0 tok/s` (`4.336 s`)**.
+
+### `v0.24` – `v0.25` — FlashInfer `0.7.8` Harvest, Async HiCache & Day-0 Flagship SM120 Models *(Next)*
+- **FlashInfer `0.7.8` GA SM120 Evaluation & Harvest**: Re-evaluate FlashInfer `v0.7.8` GA (currently `rc3`) for SM120 GDN/B12x/NVFP4/QSA wins once GA wheels drop.
+- **Async Batched HiCache Write-Through (`#40363` backport)** & **Direct MHA Draft Context-KV Store (`#57462`)**.
 - **Day-0 `Qwen4 Flash-Next` (Top Priority — Preempts Any Milestone On Release)** + live SM12x verification across **Gemma-4-26B-A4B**, **GLM-5.3-Flash**, and **DeepSeek-V4.1-Flash**.
 
 ### `v0.30.0` — Opportunistic Upstream Rebase (`SGLang main` + `FlashInfer 0.7.8+`) & Next-Gen Multi-GPU/PD *(Opportunistic — Non-Blocking)*
