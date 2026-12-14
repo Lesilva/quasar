@@ -2285,6 +2285,63 @@ def test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park():
     print("[PASS] Verified v0.25.0 Wave 1: PLE norm-gate-norm (0066), PLE short-conv (0067), SM120 QSA grouped MQA (0068), early embed share (0069), Mamba slot park (0070) & memlock refusal latch")
 
 
+def test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media():
+    # 1) 0071: EAGLE post-verify CUDA graph key bound + pool presizing (#51057)
+    p0071 = open(
+        os.path.join(REPO, "patches/sglang/0071-quasar-eagle-post-verify-graph-bounds.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "SGLANG_POST_VERIFY_MAX_GRAPH_KEYS = EnvInt(64)" in p0071
+    assert "def pool_presize_bytes(" in p0071
+    assert "def allocator_keeps_presize_unsplit(" in p0071
+    assert "self._graphs.presize = self._pool_presize_bytes" in p0071
+    assert "self._max_states = envs.SGLANG_POST_VERIFY_MAX_GRAPH_KEYS.get()" in p0071
+    assert "num_buffers=(3 if slot.vocab_shard is not None else 2)" in p0071
+    assert "logits_output.next_token_logits_vocab_shard is not None" in p0071
+
+    # 2) 0072: SM120 MTP private NVFP4 Marlin draft lm_head (#58047 + 0005/0069 rowwise-FP8)
+    p0072 = open(
+        os.path.join(REPO, "patches/sglang/0072-quasar-sm120-mtp-nvfp4-draft-lm-head.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)" in p0072
+    assert "def quantize_nvfp4(" in p0072
+    assert "def make_nvfp4_draft_lm_head(" in p0072
+    assert "def refresh_nvfp4_draft_lm_head(" in p0072
+    assert "def is_supported_nvfp4_draft_lm_head_source(" in p0072
+    assert "def _extract_rowwise_fp8_scale(" in p0072
+    assert '"_sm120_rowwise_scale"' in p0072 and '"weight_scale"' in p0072
+    assert "torch.float8_e4m3fn" in p0072 and "torch.bfloat16" in p0072
+    assert "prepare_nvfp4_layer_for_marlin" in p0072
+    assert "ModelOptNvFp4A16LinearMethod(quant_config=None)" in p0072
+    assert "torch.cuda.get_device_capability() != (12, 0)" in p0072
+    assert "self.hot_token_id is not None" in p0072
+    assert "weight.shape[1] % _BLOCK != 0" in p0072
+    assert "def refresh_weight_copies(" in p0072
+
+    # 3) 0073: Native Qwen4 parallel tool-result multimodal media alignment (#55562)
+    p0073 = open(
+        os.path.join(REPO, "patches/sglang/0073-quasar-qwen4-native-tool-media-order.patch"),
+        encoding="utf-8",
+    ).read()
+    for expected_path in (
+        "python/sglang/srt/entrypoints/openai/serving_chat.py",
+        "python/sglang/srt/multimodal/processors/base_processor.py",
+        "python/sglang/srt/multimodal/processors/qwen_vl.py",
+        "python/sglang/srt/multimodal/qwen_vl_media_processing.py",
+        "python/sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py",
+        "python/sglang/srt/multimodal/token_space_mm_process/serving_processor.py",
+        "python/sglang/srt/multimodal/token_space_mm_process/serving_spec.py",
+    ):
+        assert expected_path in p0073, f"Missing {expected_path} in 0073"
+    assert "def is_qwen4_vl_processor(" in p0073
+    assert "def normalize_qwen_chat_messages(" in p0073
+    assert "def normalize_chat_messages(" in p0073
+    assert 'preserve_thinking=template_kwargs.get("preserve_thinking", True)' in p0073
+
+    print("[PASS] Verified v0.25.0 Wave 2: EAGLE post-verify graph bounds/presize (0071), SM120 MTP NVFP4 draft lm_head (0072) & Qwen4 native tool media order (0073)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2307,5 +2364,6 @@ if __name__ == "__main__":
     test_v024_wave2_mixed_chunk_survival_hicache_and_mlock()
     test_v024_wave3_1pass_fp8tc_and_0056_tiles()
     test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park()
+    test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

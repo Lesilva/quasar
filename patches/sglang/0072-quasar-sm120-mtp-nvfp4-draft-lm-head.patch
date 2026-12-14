@@ -1,0 +1,355 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 834b691..54f827f 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -358,6 +358,8 @@ class Envs:
+     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+     SGLANG_QSA_FP4_KV_SM120_PREFILL = EnvBool(True)
+     SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV = EnvBool(False)
++    # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
++    SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
+     # (deterministic name, reused across restarts), whether prefill-sized
+     # gathers hint the page cache first, and an escape hatch for the device
+diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+new file mode 100644
+index 0000000..9a8ddfd
+--- /dev/null
++++ b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+@@ -0,0 +1,230 @@
++"""A draft-private NVFP4 copy of the lm_head for MTP drafts on SM120.
++
++The draft reads the full lm_head once per draft step. The target keeps its own
++head (BF16 or Quasar SM120 rowwise-FP8) for verification, so only the acceptance
++length can change.
++"""
++
++import copy
++import logging
++from typing import Optional
++
++import torch
++from torch import nn
++
++from sglang.srt.layers.quantization.marlin_utils_fp4 import (
++    prepare_nvfp4_layer_for_marlin,
++)
++from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4A16LinearMethod
++
++logger = logging.getLogger(__name__)
++
++_FP4_MAX = 6.0
++_E4M3_MAX = 448.0
++_BLOCK = 16
++# Midpoints between the E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6.
++_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
++_MARLIN_PARAMS = ("weight", "weight_scale", "weight_global_scale")
++
++
++def _extract_rowwise_fp8_scale(
++    source: nn.Module | torch.Tensor,
++    weight: Optional[torch.Tensor] = None,
++) -> Optional[torch.Tensor]:
++    """Return a [N] or [N, 1] per-row FP8 scale from a Quasar 0005 weight or module."""
++    w = weight if weight is not None else getattr(source, "weight", source)
++    if not isinstance(w, torch.Tensor) or w.dim() != 2:
++        return None
++    rows = w.shape[0]
++    candidates = [
++        getattr(w, "_sm120_rowwise_scale", None),
++        getattr(w.data, "_sm120_rowwise_scale", None),
++    ]
++    if isinstance(source, nn.Module):
++        candidates.append(getattr(source, "weight_scale", None))
++    for candidate in candidates:
++        if (
++            isinstance(candidate, torch.Tensor)
++            and candidate.numel() == rows
++            and (candidate.shape == (rows,) or candidate.shape == (rows, 1))
++        ):
++            return candidate
++    return None
++
++
++def is_supported_nvfp4_draft_lm_head_source(source: nn.Module) -> bool:
++    """Whether `source` can be quantized into a private NVFP4 Marlin draft lm_head."""
++    weight = getattr(source, "weight", None)
++    if (
++        not isinstance(weight, torch.Tensor)
++        or weight.dim() != 2
++        or not weight.is_cuda
++        or weight.shape[0] <= 0
++        or weight.shape[1] <= 0
++        or weight.shape[1] % _BLOCK != 0
++    ):
++        return False
++    if weight.dtype == torch.bfloat16:
++        return True
++    if weight.dtype == torch.float8_e4m3fn:
++        return _extract_rowwise_fp8_scale(source, weight) is not None
++    return False
++
++
++@torch.no_grad()
++def quantize_nvfp4(
++    weight: torch.Tensor,
++    *,
++    chunk_rows: int = 4096,
++    row_scale: Optional[torch.Tensor] = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """[N, K] float or rowwise-FP8 weight -> ModelOpt NVFP4 (packed [N, K/2] uint8, e4m3 [N, K/16], fp32 decode scale)."""
++    if weight.dim() != 2:
++        raise ValueError(f"NVFP4 expects a 2-D weight, got shape {tuple(weight.shape)}.")
++    rows, cols = weight.shape
++    if cols % _BLOCK:
++        raise ValueError(f"NVFP4 needs K % {_BLOCK} == 0, got K={cols}.")
++
++    row_scale_col: Optional[torch.Tensor] = None
++    if weight.dtype == torch.float8_e4m3fn:
++        if row_scale is None:
++            row_scale = _extract_rowwise_fp8_scale(weight)
++        if row_scale is None:
++            raise ValueError(
++                "NVFP4 quantization of float8_e4m3fn weight requires a per-row scale."
++            )
++        if row_scale.numel() != rows:
++            raise ValueError(
++                f"Rowwise FP8 scale length {row_scale.numel()} does not match rows={rows}."
++            )
++        row_scale_col = row_scale.reshape(rows, 1).to(
++            device=weight.device, dtype=torch.float32
++        )
++        amax = torch.zeros((), dtype=torch.float32, device=weight.device)
++        for start in range(0, rows, chunk_rows):
++            stop = min(start + chunk_rows, rows)
++            w_chunk = weight[start:stop].to(torch.float32) * row_scale_col[start:stop]
++            amax = torch.maximum(amax, w_chunk.abs().amax())
++    else:
++        amax = (
++            weight.abs().amax().float()
++            if rows > 0
++            else torch.zeros((), dtype=torch.float32, device=weight.device)
++        )
++
++    global_scale = torch.where(
++        amax > 0, amax / (_E4M3_MAX * _FP4_MAX), torch.ones_like(amax)
++    )
++    midpoints = torch.tensor(
++        _E2M1_MIDPOINTS, dtype=torch.float32, device=weight.device
++    )
++    packed = torch.empty(rows, cols // 2, dtype=torch.uint8, device=weight.device)
++    block_scales = torch.empty(
++        rows, cols // _BLOCK, dtype=torch.float8_e4m3fn, device=weight.device
++    )
++    for start in range(0, rows, chunk_rows):
++        stop = min(start + chunk_rows, rows)
++        w = weight[start:stop].to(torch.float32)
++        if row_scale_col is not None:
++            w = w * row_scale_col[start:stop]
++        w = w.view(-1, cols // _BLOCK, _BLOCK)
++        scale = (w.abs().amax(-1) / _FP4_MAX / global_scale).to(torch.float8_e4m3fn)
++        block_scales[start:stop] = scale
++        step = (scale.float() * global_scale).unsqueeze(-1)
++        q = torch.where(step > 0, w / step, torch.zeros_like(w))
++        code = torch.bucketize(q.abs().clamp_max(_FP4_MAX), midpoints).to(torch.uint8)
++        code |= ((q < 0) & (code > 0)).to(torch.uint8) << 3
++        code = code.view(code.shape[0], cols)
++        # ModelOpt packing: the even element sits in the low nibble.
++        packed[start:stop] = code[:, 0::2] | (code[:, 1::2] << 4)
++    return packed, block_scales, global_scale
++
++
++def _marlin_nvfp4(
++    weight: torch.Tensor,
++    *,
++    params_dtype: Optional[torch.dtype] = None,
++    row_scale: Optional[torch.Tensor] = None,
++) -> nn.Module:
++    """Quantize `weight` and repack it into the NVFP4 Marlin layout."""
++    if params_dtype is None:
++        params_dtype = (
++            torch.bfloat16 if weight.dtype == torch.float8_e4m3fn else weight.dtype
++        )
++    packed, block_scales, global_scale = quantize_nvfp4(weight, row_scale=row_scale)
++    layer = nn.Module()
++    layer.weight = nn.Parameter(packed, requires_grad=False)
++    layer.weight_scale = nn.Parameter(block_scales, requires_grad=False)
++    layer.weight_global_scale = nn.Parameter(global_scale, requires_grad=False)
++    layer.params_dtype = params_dtype
++    layer.output_size_per_partition, layer.input_size_per_partition = weight.shape
++    prepare_nvfp4_layer_for_marlin(layer)
++    return layer
++
++
++def make_nvfp4_draft_lm_head(source: nn.Module) -> nn.Module:
++    """A copy of `source` (BF16 or rowwise-FP8 ParallelLMHead) whose GEMM runs NVFP4 Marlin."""
++    weight_param = source.weight
++    row_scale = (
++        _extract_rowwise_fp8_scale(source, weight_param)
++        if weight_param.dtype == torch.float8_e4m3fn
++        else None
++    )
++    weight = weight_param.data
++    params_dtype = (
++        torch.bfloat16 if weight.dtype == torch.float8_e4m3fn else weight.dtype
++    )
++    head = copy.copy(source)
++    # Fresh registries so the copy never writes into the (possibly shared) source.
++    head._parameters = {}
++    head._buffers = {
++        k: v for k, v in source._buffers.items() if k not in _MARLIN_PARAMS
++    }
++    head._modules = {}
++    # The target's quant config (e.g. FP8) does not describe this NVFP4 copy.
++    head.quant_config = None
++    marlin = _marlin_nvfp4(weight, params_dtype=params_dtype, row_scale=row_scale)
++    for name in _MARLIN_PARAMS:
++        setattr(head, name, getattr(marlin, name))
++    head.workspace = marlin.workspace
++    head.params_dtype = params_dtype
++    head.output_size_per_partition, head.input_size_per_partition = weight.shape
++    head.quant_method = ModelOptNvFp4A16LinearMethod(quant_config=None)
++    logger.info(
++        "Draft lm_head quantized to NVFP4 for the draft: %s rows, %.2f GB -> %.2f GB.",
++        weight.shape[0],
++        weight.numel() * weight.element_size() / 1e9,
++        (
++            head.weight.numel() * head.weight.element_size()
++            + head.weight_scale.numel() * head.weight_scale.element_size()
++        )
++        / 1e9,
++    )
++    return head
++
++
++@torch.no_grad()
++def refresh_nvfp4_draft_lm_head(
++    head: nn.Module,
++    weight: torch.Tensor,
++    *,
++    row_scale: Optional[torch.Tensor] = None,
++) -> None:
++    """Re-quantize `weight` into `head`'s buffers in place; captured graphs keep their pointers."""
++    if tuple(weight.shape) != (
++        head.output_size_per_partition,
++        head.input_size_per_partition,
++    ):
++        raise ValueError(
++            f"Draft lm_head refresh got shape {tuple(weight.shape)}, expected "
++            f"{(head.output_size_per_partition, head.input_size_per_partition)}."
++        )
++    if weight.dtype == torch.float8_e4m3fn and row_scale is None:
++        row_scale = _extract_rowwise_fp8_scale(weight)
++    marlin = _marlin_nvfp4(
++        weight,
++        params_dtype=getattr(head, "params_dtype", torch.bfloat16),
++        row_scale=row_scale,
++    )
++    for name in _MARLIN_PARAMS:
++        getattr(head, name).data.copy_(getattr(marlin, name).data)
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index d982d12..9cfab91 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -260,6 +260,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+ 
+         self.target_embed_and_head_shared = False
++        self.draft_lm_head_nvfp4 = False
+         self._maybe_share_embed_before_pool_sizing()
+ 
+     @staticmethod
+@@ -568,6 +569,82 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+                         embed_ok,
+                         head_ok,
+                     )
++            self._maybe_quantize_draft_lm_head()
++
++    def _is_sm120_qwen_draft(self) -> bool:
++        if not torch.cuda.is_available():
++            return False
++        if torch.cuda.get_device_capability() != (12, 0):
++            return False
++        draft_model = getattr(self.draft_runner, "model", None)
++        hf_config = getattr(
++            getattr(self.draft_runner, "model_config", None), "hf_config", None
++        )
++        model_type = str(getattr(hf_config, "model_type", "") or "").lower()
++        text_cfg = getattr(hf_config, "text_config", None)
++        text_model_type = str(getattr(text_cfg, "model_type", "") or "").lower()
++        cls_name = type(draft_model).__name__.lower() if draft_model is not None else ""
++        return (
++            "qwen" in model_type
++            or "qwen" in text_model_type
++            or "qwen" in cls_name
++        )
++
++    def _maybe_quantize_draft_lm_head(self) -> None:
++        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target keeps its own head."""
++        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
++        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
++            is_supported_nvfp4_draft_lm_head_source,
++            make_nvfp4_draft_lm_head,
++        )
++
++        draft_model = getattr(self.draft_runner, "model", None)
++        head = getattr(draft_model, "lm_head", None)
++        if (
++            envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
++            or not self._is_sm120_qwen_draft()
++            or self.hot_token_id is not None
++            or getattr(draft_model, "hot_token_id", None) is not None
++            or not isinstance(head, ParallelLMHead)
++            or not is_supported_nvfp4_draft_lm_head_source(head)
++        ):
++            return
++
++        draft_model.lm_head = make_nvfp4_draft_lm_head(head)
++        self.draft_lm_head_nvfp4 = True
++
++    def refresh_weight_copies(self) -> None:
++        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
++        if not self.draft_lm_head_nvfp4:
++            return
++        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
++            refresh_nvfp4_draft_lm_head,
++        )
++
++        _, head = self._resolve_shared_embed_and_head()
++        if head is None:
++            return
++        target_lm_head = getattr(
++            self.target_worker.model_runner.model, "lm_head", None
++        )
++        row_scale = None
++        if head.dtype == torch.float8_e4m3fn:
++            row_scale = getattr(head, "_sm120_rowwise_scale", None)
++            if row_scale is None and target_lm_head is not None:
++                row_scale = getattr(target_lm_head, "weight_scale", None)
++        if self.hot_token_id is not None:
++            if head.dtype == torch.float8_e4m3fn:
++                from quasar.kernels.sm120_online_fp8 import (
++                    select_rowwise_weight_rows,
++                )
++
++                head = select_rowwise_weight_rows(head, self.hot_token_id)
++                row_scale = getattr(head, "_sm120_rowwise_scale", row_scale)
++            else:
++                head = head[self.hot_token_id]
++        refresh_nvfp4_draft_lm_head(
++            self.draft_runner.model.lm_head, head, row_scale=row_scale
++        )
+ 
+     def _resolve_shared_embed_and_head(self):
+         target_runner = self.target_worker.model_runner
+@@ -1853,6 +1930,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
+             or self._draft_worker.draft_runner.attn_backend,
+         )
+ 
++    def refresh_weight_copies(self) -> None:
++        if self._draft_worker is not None:
++            self._draft_worker.refresh_weight_copies()
++
+     def init_attention_backends(self):
+         super().init_attention_backends()
+         # Resolve once before any eager or captured post-verify path runs.
