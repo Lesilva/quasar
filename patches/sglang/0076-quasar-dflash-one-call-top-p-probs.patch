@@ -1,0 +1,1108 @@
+diff --git a/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh b/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh
+new file mode 100644
+index 0000000..001f8ef
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh
+@@ -0,0 +1,440 @@
++#pragma once
++
++#include <sgl_kernel/once.h>
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <dlpack/dlpack.h>
++#include <flashinfer/air_top_p.cuh>
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/optional.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <tuple>
++
++namespace sglang {
++
++/**
++ * Top-p target probabilities of a speculative verify, from logits, in one host call:
++ * temperature softmax, the top-p threshold, and the renormalized kept set.
++ *
++ * The threshold comes from FlashInfer's deterministic AIR radix kernels, launched here
++ * unchanged, so the kept set is the one `top_p_renorm_probs(is_deterministic=True)` keeps
++ * on the same probabilities.
++ *
++ * The softmax normalizes a row with one maximum and one sum, `p = exp(l / T - M) / Z`, so
++ * equal logits get equal bits and the threshold keeps or drops a group of tied tokens as a
++ * whole. Every float operation that a compiler could fuse or reorder is written with a
++ * round-to-nearest intrinsic, and every sum adds its terms in a fixed order (strided per
++ * thread, a shuffle tree per warp, warps then slices in index order): the same logits give
++ * the same bits on every call and every device of one architecture. The slicing of a row
++ * depends on the vocabulary size only, never on the batch or the device.
++ */
++namespace dspark_top_p {
++
++namespace air = flashinfer::sampling::air_top_p;
++
++inline constexpr uint32_t kThreads = 256;
++inline constexpr uint32_t kNumWarps = kThreads / device::kWarpSize;
++inline constexpr uint32_t kSliceLen = 4096;
++inline constexpr uint32_t kMaxSlices = 64;
++static_assert(kMaxSlices <= kThreads);
++// Elements of a slice each thread holds in registers: all of them when the slice is at most
++// kSliceLen long (vocabularies up to kSliceLen * kMaxSlices). Longer slices loop over the rest.
++inline constexpr uint32_t kCached = kSliceLen / kThreads;
++static_assert(kSliceLen % kThreads == 0);
++
++struct SliceStats {
++  float max;  // of the scaled logits in the slice; -inf if none is finite
++  float sum;  // of exp(scaled - max) over the slice
++};
++
++struct Params {
++  const float* logits;        // [rows][logits_stride]
++  const float* temperatures;  // one per `rows_per_request` rows
++  const float* top_ps;        // one per `rows_per_request` rows; nullptr for the softmax alone
++  float* probs;               // [rows][vocab]: softmax, then the renormalized kept set
++  SliceStats* stats;          // [rows][num_slices]
++  float* kept;                // [rows][num_slices]
++  float* row_top_p;           // [rows]
++  const air::Counter<float>* counters;
++  int64_t logits_stride;
++  uint32_t vocab;
++  uint32_t slice_len;
++  uint32_t num_slices;
++  uint32_t rows_per_request;
++};
++
++/// \brief Sum of one value per thread, in an order fixed by the block shape. Every thread
++///        gets the result.
++SGL_DEVICE float block_sum(float value, float* s_warp, float* s_block) {
++  for (uint32_t offset = device::kWarpSize / 2; offset > 0; offset /= 2) {
++    value = __fadd_rn(value, __shfl_xor_sync(0xffffffffu, value, offset));
++  }
++  if (threadIdx.x % device::kWarpSize == 0) s_warp[threadIdx.x / device::kWarpSize] = value;
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    float total = 0.0f;
++    for (uint32_t w = 0; w < kNumWarps; ++w)
++      total = __fadd_rn(total, s_warp[w]);
++    *s_block = total;
++  }
++  __syncthreads();
++  return *s_block;
++}
++
++SGL_DEVICE float block_max(float value, float* s_warp, float* s_block) {
++  for (uint32_t offset = device::kWarpSize / 2; offset > 0; offset /= 2) {
++    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
++  }
++  if (threadIdx.x % device::kWarpSize == 0) s_warp[threadIdx.x / device::kWarpSize] = value;
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    float total = s_warp[0];
++    for (uint32_t w = 1; w < kNumWarps; ++w)
++      total = fmaxf(total, s_warp[w]);
++    *s_block = total;
++  }
++  __syncthreads();
++  return *s_block;
++}
++
++SGL_DEVICE float scaled_exp(float logit, float temperature, float max) {
++  return expf(__fsub_rn(__fdiv_rn(logit, temperature), max));
++}
++
++/// \brief One block per (slice, row): the slice's maximum and its sum of exponentials.
++__global__ __launch_bounds__(kThreads) void slice_stats_kernel(const __grid_constant__ Params p) {
++  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
++  __shared__ float s_warp[kNumWarps];
++  __shared__ float s_block;
++  const uint32_t row = blockIdx.y;
++  const uint32_t part = blockIdx.x;
++  const float temperature = p.temperatures[row / p.rows_per_request];
++  const float* logits = p.logits + row * p.logits_stride;
++  const uint32_t begin = part * p.slice_len;
++  const uint32_t end = min(begin + p.slice_len, p.vocab);
++
++  // Every thread visits its elements in the order `begin + threadIdx.x + k * kThreads`, the
++  // first kCached of them from registers, so each slice is read once.
++  // All loads go out before the first division.
++  float scaled[kCached];
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    const uint32_t i = begin + threadIdx.x + k * kThreads;
++    scaled[k] = i < end ? logits[i] : kNegInf;
++  }
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    if (begin + threadIdx.x + k * kThreads < end) scaled[k] = __fdiv_rn(scaled[k], temperature);
++  }
++  float thread_max = kNegInf;
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k)
++    thread_max = fmaxf(thread_max, scaled[k]);
++  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
++    thread_max = fmaxf(thread_max, __fdiv_rn(logits[i], temperature));
++  }
++  const float slice_max = block_max(thread_max, s_warp, &s_block);
++
++  float thread_sum = 0.0f;
++  // A slice with nothing finite contributes nothing (exp(-inf - -inf) is NaN).
++  if (slice_max != kNegInf) {
++#pragma unroll
++    for (uint32_t k = 0; k < kCached; ++k) {
++      if (begin + threadIdx.x + k * kThreads < end)
++        thread_sum = __fadd_rn(thread_sum, expf(__fsub_rn(scaled[k], slice_max)));
++    }
++    for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
++      thread_sum = __fadd_rn(thread_sum, scaled_exp(logits[i], temperature, slice_max));
++    }
++  }
++  const float slice_sum = block_sum(thread_sum, s_warp, &s_block);
++
++  if (threadIdx.x == 0) {
++    p.stats[row * p.num_slices + part] = {slice_max, slice_sum};
++    if (part == 0 && p.top_ps != nullptr) p.row_top_p[row] = p.top_ps[row / p.rows_per_request];
++  }
++}
++
++/// \brief One block per (slice, row): the row's probabilities for the slice. Each block
++///        combines the row's slices the same way, so the row has one maximum and one sum.
++__global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant__ Params p) {
++  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
++  __shared__ SliceStats s_stats[kMaxSlices];
++  __shared__ float s_terms[kMaxSlices];
++  __shared__ float s_row[2];
++  const uint32_t row = blockIdx.y;
++  const uint32_t part = blockIdx.x;
++  const float temperature = p.temperatures[row / p.rows_per_request];
++
++  // Load the row's slice stats in parallel; thread 0 then folds them in index order.
++  if (threadIdx.x < p.num_slices) s_stats[threadIdx.x] = p.stats[row * p.num_slices + threadIdx.x];
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    float row_max = kNegInf;
++    for (uint32_t s = 0; s < p.num_slices; ++s)
++      row_max = fmaxf(row_max, s_stats[s].max);
++    s_row[0] = row_max;
++  }
++  __syncthreads();
++  const float row_max = s_row[0];
++  if (threadIdx.x < p.num_slices) {
++    const SliceStats slice = s_stats[threadIdx.x];
++    s_terms[threadIdx.x] = slice.max == kNegInf ? 0.0f : __fmul_rn(slice.sum, expf(__fsub_rn(slice.max, row_max)));
++  }
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    float row_sum = 0.0f;
++    for (uint32_t s = 0; s < p.num_slices; ++s)
++      row_sum = __fadd_rn(row_sum, s_terms[s]);
++    s_row[1] = row_sum;
++  }
++  __syncthreads();
++  const float row_sum = s_row[1];
++
++  const float* logits = p.logits + row * p.logits_stride;
++  float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
++  const uint32_t begin = part * p.slice_len;
++  const uint32_t end = min(begin + p.slice_len, p.vocab);
++  float values[kCached];
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    const uint32_t i = begin + threadIdx.x + k * kThreads;
++    values[k] = i < end ? logits[i] : 0.0f;
++  }
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    const uint32_t i = begin + threadIdx.x + k * kThreads;
++    if (i < end) probs[i] = __fdiv_rn(scaled_exp(values[k], temperature, row_max), row_sum);
++  }
++  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
++    probs[i] = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
++  }
++}
++
++SGL_DEVICE float row_threshold(const Params& p, uint32_t row) {
++  return air::twiddleOut<float>(p.counters[row].kthValueBits, false);
++}
++
++/// \brief One block per (slice, row): the slice's probability mass at or above the threshold.
++__global__ __launch_bounds__(kThreads) void kept_sum_kernel(const __grid_constant__ Params p) {
++  __shared__ float s_warp[kNumWarps];
++  __shared__ float s_block;
++  const uint32_t row = blockIdx.y;
++  const uint32_t part = blockIdx.x;
++  const float threshold = row_threshold(p, row);
++  const float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
++  const uint32_t begin = part * p.slice_len;
++  const uint32_t end = min(begin + p.slice_len, p.vocab);
++
++  float values[kCached];
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    const uint32_t i = begin + threadIdx.x + k * kThreads;
++    values[k] = i < end ? probs[i] : 0.0f;
++  }
++  float thread_sum = 0.0f;
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    if (begin + threadIdx.x + k * kThreads < end && values[k] >= threshold)
++      thread_sum = __fadd_rn(thread_sum, values[k]);
++  }
++  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
++    const float value = probs[i];
++    if (value >= threshold) thread_sum = __fadd_rn(thread_sum, value);
++  }
++  const float slice_sum = block_sum(thread_sum, s_warp, &s_block);
++  if (threadIdx.x == 0) p.kept[row * p.num_slices + part] = slice_sum;
++}
++
++/// \brief One block per (slice, row): rescale what the threshold keeps, zero the rest, in place.
++__global__ __launch_bounds__(kThreads) void renorm_kernel(const __grid_constant__ Params p) {
++  __shared__ float s_kept[kMaxSlices];
++  __shared__ float s_norm;
++  const uint32_t row = blockIdx.y;
++  const uint32_t part = blockIdx.x;
++  if (threadIdx.x < p.num_slices) s_kept[threadIdx.x] = p.kept[row * p.num_slices + threadIdx.x];
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    float total = 0.0f;
++    for (uint32_t s = 0; s < p.num_slices; ++s)
++      total = __fadd_rn(total, s_kept[s]);
++    // The guard FlashInfer's own renorm applies.
++    s_norm = total > 1e-8f ? __fdiv_rn(1.0f, total) : 1.0f;
++  }
++  __syncthreads();
++  const float norm = s_norm;
++  const float threshold = row_threshold(p, row);
++  float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
++  const uint32_t begin = part * p.slice_len;
++  const uint32_t end = min(begin + p.slice_len, p.vocab);
++  float values[kCached];
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    const uint32_t i = begin + threadIdx.x + k * kThreads;
++    values[k] = i < end ? probs[i] : 0.0f;
++  }
++#pragma unroll
++  for (uint32_t k = 0; k < kCached; ++k) {
++    const uint32_t i = begin + threadIdx.x + k * kThreads;
++    if (i < end) probs[i] = values[k] >= threshold ? __fmul_rn(values[k], norm) : 0.0f;
++  }
++  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
++    const float value = probs[i];
++    probs[i] = value >= threshold ? __fmul_rn(value, norm) : 0.0f;
++  }
++}
++
++inline uint32_t num_slices(uint32_t vocab) {
++  return std::clamp(host::div_ceil(vocab, kSliceLen), 1u, kMaxSlices);
++}
++
++/// \brief Byte offsets of the workspace regions, each aligned for its type.
++struct Layout {
++  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, row_top_p, total;
++
++  Layout(uint32_t rows, uint32_t vocab) {
++    using HistT = air::HisT<true, float>;
++    auto take = [offset = size_t{0}](size_t bytes) mutable {
++      const auto begin = offset;
++      offset += (bytes + 255) / 256 * 256;
++      return begin;
++    };
++    const size_t buf_bytes = sizeof(float) * air::calcBufLen<float>(static_cast<air::IdxT>(vocab)) * rows;
++    counters = take(sizeof(air::Counter<float>) * rows);
++    histograms = take(sizeof(HistT) * air::NUM_BUCKETS * rows);
++    count_histograms = take(sizeof(air::IdxT) * air::NUM_BUCKETS * rows);
++    buf1 = take(buf_bytes);
++    buf2 = take(buf_bytes);
++    stats = take(sizeof(SliceStats) * num_slices(vocab) * rows);
++    kept = take(sizeof(float) * num_slices(vocab) * rows);
++    row_top_p = take(sizeof(float) * rows);
++    total = take(0);
++  }
++};
++
++}  // namespace dspark_top_p
++
++struct DSparkTopPProbsKernel {
++  static int64_t workspace_bytes(int64_t rows, int64_t vocab) {
++    return static_cast<int64_t>(dspark_top_p::Layout(static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab)).total);
++  }
++
++  /**
++   * \brief `probs` gets the renormalized kept set. With `top_ps` absent, stop after the
++   *        softmax (what the threshold is then taken on).
++   */
++  static void
++  run(tvm::ffi::TensorView logits,
++      tvm::ffi::TensorView temperatures,
++      tvm::ffi::Optional<tvm::ffi::TensorView> top_ps,
++      tvm::ffi::TensorView probs,
++      tvm::ffi::TensorView workspace,
++      int64_t rows_per_request) {
++    using namespace host;
++    using namespace dspark_top_p;
++    auto R = SymbolicSize{"rows"};
++    auto V = SymbolicSize{"vocab"};
++    auto B = SymbolicSize{"requests"};
++    auto W = SymbolicSize{"workspace_bytes"};
++    auto device_ = SymbolicDevice{};
++    TensorMatcher({R, V})  //
++        .with_strides({-1, 1})
++        .with_device<kDLCUDA>(device_)
++        .with_dtype<float>()
++        .verify(logits);
++    TensorMatcher({R, V})  //
++        .with_device<kDLCUDA>(device_)
++        .with_dtype<float>()
++        .verify(probs);
++    TensorMatcher({B})  //
++        .with_device<kDLCUDA>(device_)
++        .with_dtype<float>()
++        .verify(temperatures);
++    if (top_ps.has_value()) {
++      TensorMatcher({B})  //
++          .with_device<kDLCUDA>(device_)
++          .with_dtype<float>()
++          .verify(top_ps.value());
++    }
++    TensorMatcher({W})  //
++        .with_device<kDLCUDA>(device_)
++        .with_dtype<uint8_t>()
++        .verify(workspace);
++
++    constexpr uint32_t kMaxGridDimY = 65535;  // CUDA limit
++    const auto rows = static_cast<uint32_t>(R.unwrap());
++    const auto vocab = static_cast<uint32_t>(V.unwrap());
++    if (rows == 0) return;
++    CHECK_HOST(rows <= kMaxGridDimY) << "dspark_top_p_probs: " << rows << " rows exceed one grid";
++    CHECK_HOST(vocab > 0 && V.unwrap() <= std::numeric_limits<int32_t>::max());
++    CHECK_HOST(rows_per_request > 0 && B.unwrap() * rows_per_request == rows)
++        << "dspark_top_p_probs: " << rows << " rows are not " << B.unwrap() << " requests of " << rows_per_request;
++    const auto layout = Layout(rows, vocab);
++    CHECK_HOST(static_cast<size_t>(W.unwrap()) >= layout.total)
++        << "dspark_top_p_probs: workspace holds " << W.unwrap() << " bytes, need " << layout.total;
++    auto* const ws = static_cast<uint8_t*>(workspace.data_ptr());
++    CHECK_HOST(reinterpret_cast<uintptr_t>(ws) % alignof(air::Counter<float>) == 0);
++
++    using HistT = air::HisT<true, float>;
++    auto* const counters = reinterpret_cast<air::Counter<float>*>(ws + layout.counters);
++    auto* const histograms = reinterpret_cast<HistT*>(ws + layout.histograms);
++    auto* const count_histograms = reinterpret_cast<air::IdxT*>(ws + layout.count_histograms);
++    auto* const buf1 = reinterpret_cast<float*>(ws + layout.buf1);
++    auto* const buf2 = reinterpret_cast<float*>(ws + layout.buf2);
++    const auto slices = num_slices(vocab);
++    const auto params = Params{
++        .logits = static_cast<const float*>(logits.data_ptr()),
++        .temperatures = static_cast<const float*>(temperatures.data_ptr()),
++        .top_ps = top_ps.has_value() ? static_cast<const float*>(top_ps.value().data_ptr()) : nullptr,
++        .probs = static_cast<float*>(probs.data_ptr()),
++        .stats = reinterpret_cast<SliceStats*>(ws + layout.stats),
++        .kept = reinterpret_cast<float*>(ws + layout.kept),
++        .row_top_p = reinterpret_cast<float*>(ws + layout.row_top_p),
++        .counters = counters,
++        .logits_stride = logits.stride(0),
++        .vocab = vocab,
++        .slice_len = div_ceil(vocab, slices),
++        .num_slices = slices,
++        .rows_per_request = static_cast<uint32_t>(rows_per_request),
++    };
++
++    const auto device = device_.unwrap();
++    const auto stream = LaunchKernel::resolve_device(device);
++    const auto grid = dim3{slices, rows};
++    LaunchKernel(grid, kThreads, stream)(slice_stats_kernel, params);
++    LaunchKernel(grid, kThreads, stream)(softmax_kernel, params);
++    if (!top_ps.has_value()) return;
++
++    // FlashInfer's deterministic AIR top-p, as its own launcher runs it, up to the threshold.
++    const auto radix_blocks = init_once(std::make_tuple(rows, vocab, device.device_id), [&] {
++      return air::CalcAirTopPBlockNum<true, float>(
++          static_cast<int>(rows), static_cast<int>(vocab), static_cast<int>(runtime::get_sm_count(device.device_id)));
++    });
++    LaunchKernel(rows, 256, stream)(
++        air::AirTopPRenormInitKernel<float, HistT>,
++        counters,
++        static_cast<int>(vocab),
++        static_cast<const float*>(params.probs),
++        params.row_top_p,
++        0.0f,
++        histograms,
++        count_histograms);
++    for (int pass = 0; pass < air::NUM_PASSES<float>; ++pass) {
++      LaunchKernel(dim3{radix_blocks, rows}, air::BLOCK_SIZE, stream)(
++          air::AirTopPRenormRadixKernel<true, float>, counters, histograms, count_histograms, pass, buf1, buf2);
++    }
++
++    LaunchKernel(grid, kThreads, stream)(kept_sum_kernel, params);
++    LaunchKernel(grid, kThreads, stream)(renorm_kernel, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+index ce8f1b2..d74e2c5 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+@@ -1,6 +1,9 @@
+ from __future__ import annotations
+ 
+-from functools import partial
++import logging
++import os
++import time
++from functools import cache, partial
+ from typing import Optional
+ 
+ import msgspec
+@@ -20,6 +23,7 @@ from sglang.srt.speculative.dflash_utils import (
+     build_speculative_verify_target_probs,
+ )
+ from sglang.srt.utils import is_hip, is_npu
++from sglang.srt.utils.device import is_cuda
+ 
+ try:
+     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
+@@ -107,6 +111,74 @@ class AcceptSampling:
+         )
+ 
+ 
++logger = logging.getLogger(__name__)
++
++_TOP_P_ONE_CALL_FAILED = False
++
++
++def disable_top_p_one_call() -> None:
++    """Disable the one-call top-p kernel for this process after a JIT/runtime error."""
++    global _TOP_P_ONE_CALL_FAILED
++    _TOP_P_ONE_CALL_FAILED = True
++    top_p_one_call.cache_clear()
++
++
++@cache
++def top_p_one_call() -> bool:
++    """Whether a top-p accept row takes softmax, threshold and renorm from the one-call
++    kernel (``top_p_probs``). The kernel is built against FlashInfer's CUDA sources, so
++    this is the NVIDIA platform with a FlashInfer that ships the AIR top-p header (unless
++    opted out via ``QUASAR_DISABLE_DFLASH_ONE_CALL_TOP_P=1``); the per-batch checks
++    (top-p only rows, FP32 contiguous logits) stay with the caller. Resolved once per
++    process."""
++    if _TOP_P_ONE_CALL_FAILED:
++        return False
++    if os.environ.get("QUASAR_DISABLE_DFLASH_ONE_CALL_TOP_P", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    ):
++        return False
++    if not is_cuda():
++        return False
++    from sglang.kernels.ops.speculative.dspark.top_p_probs import (
++        air_top_p_headers_available,
++    )
++
++    if not air_top_p_headers_available():
++        logger.info(
++            "DSpark top-p accept: FlashInfer's AIR top-p header is not installed; "
++            "top-p rows use the separate softmax and renorm."
++        )
++        return False
++    return True
++
++
++def _one_call_takes(logits: torch.Tensor) -> bool:
++    """Whether a top-p-only batch with these logits runs on the one-call kernel."""
++    if not top_p_one_call():
++        return False
++    from sglang.kernels.ops.speculative.dspark.top_p_probs import can_top_p_probs
++
++    return can_top_p_probs(logits)
++
++
++def prewarm_top_p_accept() -> None:
++    """At startup: build or load the kernel module the top-p accept would otherwise
++    build at its first step. Nothing to do where the one-call accept never runs."""
++    if not top_p_one_call():
++        return
++    from sglang.kernels.ops.speculative.dspark.top_p_probs import prewarm_top_p_probs
++
++    tic = time.perf_counter()
++    prewarm_top_p_probs()
++    logger.info(
++        "DSpark top-p accept: one-call kernel module ready in %.1f s.",
++        time.perf_counter() - tic,
++    )
++
++
+ def _accept_sampling_core(
+     *,
+     candidates: torch.Tensor,
+@@ -179,6 +251,7 @@ def _accept_sampling_core(
+             bs=bs,
+             max_top_k=draft_input.max_top_k,
+             uniform_top_k_value=draft_input.uniform_top_k_value,
++            one_call_top_p=top_p_one_call(),
+         )
+     (
+         retrieve_index,
+diff --git a/python/sglang/kernels/ops/speculative/dspark/softmax_ties.py b/python/sglang/kernels/ops/speculative/dspark/softmax_ties.py
+new file mode 100644
+index 0000000..0198298
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/dspark/softmax_ties.py
+@@ -0,0 +1,173 @@
++"""Temperature softmax over whole rows that gives equal logits equal probabilities.
++
++Each row is normalized with one maximum and one sum: ``p = exp(l / T - M) / Z``. Tokens
++with the same logit therefore get the same bits, which a thresholding consumer (top-p)
++needs: a cut on the probabilities keeps or drops a group of tied tokens as a whole.
++
++Two launches. The first reduces each row slice to (max, sum of exp against that max),
++adding its tiles in a fixed order. The second combines a row's slices in slice order,
++identically in every program, and writes the probabilities. No float atomics, so the
++same logits give the same bits on every call and device.
++
++Both kernels are built without floating-point contraction. With it, the compiler fuses
++multiply-adds in some unrolled copies of the element code and not in others, and two
++tokens with one logit then differ in the last bit depending on where they sit.
++
++No serving path calls this module: the one-call top-p kernel (``top_p_probs``) runs the
++same arithmetic, and the tests hold it to this reference.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++# Tile of one reduction, the most slices a row is split into, warps per program.
++_BLOCK = 2048
++_MAX_SLICES = 64
++_NUM_WARPS = 8
++
++
++@triton.jit
++def _row_softmax_stats_kernel(
++    logits_ptr,
++    temp_ptr,
++    stats_ptr,
++    row_stride,
++    VOCAB: tl.constexpr,
++    SLICE: tl.constexpr,
++    S: tl.constexpr,
++    TILES: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    part = tl.program_id(1).to(tl.int64)
++    temp = tl.load(temp_ptr + row)
++    base = logits_ptr + row * row_stride
++    start = part * SLICE
++    stop = tl.minimum(start + SLICE, VOCAB)
++
++    slice_max = float("-inf")
++    for tile in range(TILES):
++        offs = start + tile * BLOCK + tl.arange(0, BLOCK)
++        x = tl.load(base + offs, mask=offs < stop, other=float("-inf")).to(tl.float32)
++        slice_max = tl.maximum(slice_max, tl.max(tl.div_rn(x, temp), 0))
++
++    slice_sum = 0.0
++    for tile in range(TILES):
++        offs = start + tile * BLOCK + tl.arange(0, BLOCK)
++        mask = offs < stop
++        x = tl.load(base + offs, mask=mask, other=float("-inf")).to(tl.float32)
++        e = tl.exp(tl.div_rn(x, temp) - slice_max)
++        slice_sum += tl.sum(tl.where(mask, e, 0.0), 0)
++    # A slice with nothing finite contributes nothing (exp(-inf - -inf) is NaN).
++    if slice_max == float("-inf"):
++        slice_sum = 0.0
++
++    out = stats_ptr + (row * S + part) * 2
++    tl.store(out, slice_max)
++    tl.store(out + 1, slice_sum)
++
++
++@triton.jit
++def _row_softmax_apply_kernel(
++    logits_ptr,
++    temp_ptr,
++    stats_ptr,
++    out_ptr,
++    row_stride,
++    VOCAB: tl.constexpr,
++    SLICE: tl.constexpr,
++    S: tl.constexpr,
++    S_P2: tl.constexpr,
++    TILES: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    part = tl.program_id(1).to(tl.int64)
++    temp = tl.load(temp_ptr + row)
++
++    # The row's maximum and sum, combined the same way by each of its programs.
++    parts = tl.arange(0, S_P2)
++    live = parts < S
++    stats = stats_ptr + (row * S + parts) * 2
++    maxes = tl.load(stats, mask=live, other=float("-inf"))
++    sums = tl.load(stats + 1, mask=live, other=0.0)
++    row_max = tl.max(maxes, 0)
++    scale = tl.where(maxes == float("-inf"), 0.0, tl.exp(maxes - row_max))
++    row_sum = tl.sum(sums * scale, 0)
++
++    base = logits_ptr + row * row_stride
++    out = out_ptr + row * VOCAB
++    start = part * SLICE
++    stop = tl.minimum(start + SLICE, VOCAB)
++    for tile in range(TILES):
++        offs = start + tile * BLOCK + tl.arange(0, BLOCK)
++        mask = offs < stop
++        x = tl.load(base + offs, mask=mask, other=float("-inf")).to(tl.float32)
++        e = tl.exp(tl.div_rn(x, temp) - row_max)
++        tl.store(out + offs, tl.div_rn(e, row_sum), mask=mask)
++
++
++def _num_slices(vocab: int) -> int:
++    slices = 1
++    while slices < _MAX_SLICES and vocab // (slices * 2) >= _BLOCK:
++        slices *= 2
++    return slices
++
++
++def softmax_temp_keep_ties(
++    *,
++    logits: torch.Tensor,
++    temperatures: torch.Tensor,
++    rows_per_request: int,
++) -> torch.Tensor:
++    """FP32 ``softmax(logits / temperature)`` per row, ``[rows, vocab]``, with one
++    temperature per request (``rows_per_request`` consecutive rows)."""
++    if logits.ndim != 2 or not logits.is_contiguous():
++        raise ValueError("logits must be a contiguous [rows, vocab] tensor")
++    rows, vocab = logits.shape
++    bs = rows // rows_per_request
++    if bs * rows_per_request != rows:
++        raise ValueError(
++            f"{rows} rows are not a multiple of rows_per_request {rows_per_request}"
++        )
++    temps = torch.repeat_interleave(
++        temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
++    ).contiguous()
++    slices = _num_slices(vocab)
++    slice_len = triton.cdiv(vocab, slices)
++    tiles = triton.cdiv(slice_len, _BLOCK)
++    stats = torch.empty(rows * slices * 2, dtype=torch.float32, device=logits.device)
++    out = torch.empty(rows, vocab, dtype=torch.float32, device=logits.device)
++    grid = (rows, slices)
++    _row_softmax_stats_kernel[grid](
++        logits,
++        temps,
++        stats,
++        logits.stride(0),
++        VOCAB=vocab,
++        SLICE=slice_len,
++        S=slices,
++        TILES=tiles,
++        BLOCK=_BLOCK,
++        num_warps=_NUM_WARPS,
++        enable_fp_fusion=False,
++    )
++    _row_softmax_apply_kernel[grid](
++        logits,
++        temps,
++        stats,
++        out,
++        logits.stride(0),
++        VOCAB=vocab,
++        SLICE=slice_len,
++        S=slices,
++        S_P2=triton.next_power_of_2(slices),
++        TILES=tiles,
++        BLOCK=_BLOCK,
++        num_warps=_NUM_WARPS,
++        enable_fp_fusion=False,
++    )
++    return out
+diff --git a/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py b/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py
+new file mode 100644
+index 0000000..05ea9aa
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py
+@@ -0,0 +1,172 @@
++"""Top-p target probabilities of a verify step, from logits, in one kernel call.
++
++``softmax(logits / T)`` followed by the deterministic top-p renorm, as one host call
++that launches every device kernel of the chain. The softmax gives equal logits equal
++bits (see ``softmax_ties``, the reference implementation of the same arithmetic), and
++the threshold is FlashInfer's deterministic AIR top-p, run unchanged.
++
++DSpark/DFlash sampling accept takes it on NVIDIA GPUs for batches whose rows truncate
++with top-p only, on row-contiguous FP32 logits (``dspark_accept.top_p_one_call`` and
++``can_top_p_probs``); every other batch keeps the separate softmax and renorm.
++"""
++
++from __future__ import annotations
++
++import os
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++from sglang.srt.utils.device import is_cuda
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++@cache_once
++def _jit_module() -> Module:
++    return load_jit(
++        "dspark_top_p_probs",
++        cuda_files=["speculative/dspark_top_p_probs.cuh"],
++        cuda_wrappers=[
++            ("run", "DSparkTopPProbsKernel::run"),
++            ("workspace_bytes", "DSparkTopPProbsKernel::workspace_bytes"),
++        ],
++        extra_dependencies=["flashinfer"],
++    )
++
++
++_AIR_TOP_P_HEADER = "flashinfer/air_top_p.cuh"
++
++
++def air_top_p_headers_available() -> bool:
++    """Whether the installed FlashInfer ships the AIR top-p header the kernel module
++    includes, looked up on the include paths the JIT build would use. Some FlashInfer
++    installs carry no CUDA sources; there the module cannot be built."""
++    from sglang.kernels.jit.utils.deps import get_flashinfer_include_paths
++
++    try:
++        include_paths = get_flashinfer_include_paths()
++    except RuntimeError:
++        return False
++    return any(
++        os.path.isfile(os.path.join(path, _AIR_TOP_P_HEADER)) for path in include_paths
++    )
++
++
++def prewarm_top_p_probs() -> None:
++    """Build or load the kernel module now. Without this the first call does it, and
++    with an empty JIT cache that call waits for the compile."""
++    _jit_module()
++
++
++# The chain's scratch memory, one grow-only buffer per device. One buffer serves every
++# call: the kernels of a call run in order on the caller's stream and nothing outlives
++# them. Top-p runs eagerly, never inside a CUDA graph, so nothing captured holds the old
++# buffer when it is replaced and it can go straight back to the caching allocator.
++_WORKSPACES: dict[torch.device, torch.Tensor] = {}
++
++
++def _in_graph_pool_borrow() -> bool:
++    """Whether allocations on this thread currently route into a borrowed graph pool."""
++    try:
++        from sglang.srt.model_executor.runner_utils.pool import (
++            _get_graph_pool_borrow_state,
++        )
++
++        return _get_graph_pool_borrow_state().active_user is not None
++    except Exception:
++        return False
++
++
++def _workspace(device: torch.device, nbytes: int) -> torch.Tensor:
++    """A buffer of at least ``nbytes`` on ``device``. It grows to at least twice its
++    size when it is too small, so a batch size climbing one step at a time reallocates
++    O(log) times, and it never shrinks.
++
++    Inside a graph-pool borrow scope (such as DFlash2 verify probabilities), a cached
++    buffer that is already large enough is reused; otherwise an ephemeral buffer is
++    allocated from the active pool and NOT retained in ``_WORKSPACES`` so it is freed
++    before the next CUDA graph replay."""
++    workspace = _WORKSPACES.get(device)
++    if workspace is not None and workspace.numel() >= nbytes:
++        return workspace
++    if _in_graph_pool_borrow():
++        return torch.empty(nbytes, dtype=torch.uint8, device=device)
++    grown = nbytes if workspace is None else max(nbytes, 2 * workspace.numel())
++    # Drop the old buffer first so the allocator may reuse it for the new one.
++    _WORKSPACES.pop(device, None)
++    del workspace
++    workspace = torch.empty(grown, dtype=torch.uint8, device=device)
++    _WORKSPACES[device] = workspace
++    return workspace
++
++
++def can_top_p_probs(logits: torch.Tensor) -> bool:
++    # The kernel is built against FlashInfer's CUDA sources: NVIDIA only, not ROCm.
++    return (
++        is_cuda()
++        and logits.is_cuda
++        and logits.dtype == torch.float32
++        and logits.ndim == 2
++        and logits.stride(1) == 1
++        and logits.shape[0] <= 65535
++    )
++
++
++def _run(
++    logits,
++    temperatures,
++    top_ps,
++    rows_per_request,
++) -> torch.Tensor:
++    rows, vocab = logits.shape
++    module = _jit_module()
++    # The kernel takes any buffer of at least the bytes it asks for, aligned at its start.
++    workspace = _workspace(logits.device, module.workspace_bytes(rows, vocab))
++    probs = torch.empty(rows, vocab, dtype=torch.float32, device=logits.device)
++    temps_1d = temperatures.reshape(-1)
++    if not temps_1d.is_contiguous():
++        temps_1d = temps_1d.contiguous()
++    if temps_1d.dtype != torch.float32:
++        temps_1d = temps_1d.to(dtype=torch.float32)
++    top_ps_1d = None
++    if top_ps is not None:
++        top_ps_1d = top_ps.reshape(-1)
++        if not top_ps_1d.is_contiguous():
++            top_ps_1d = top_ps_1d.contiguous()
++        if top_ps_1d.dtype != torch.float32:
++            top_ps_1d = top_ps_1d.to(dtype=torch.float32)
++    module.run(
++        logits,
++        temps_1d,
++        top_ps_1d,
++        probs,
++        workspace,
++        rows_per_request,
++    )
++    return probs
++
++
++def top_p_probs(
++    *,
++    logits: torch.Tensor,
++    temperatures: torch.Tensor,
++    top_ps: torch.Tensor,
++    rows_per_request: int,
++) -> torch.Tensor:
++    """FP32 ``[rows, vocab]``: ``softmax(logits / T)`` cut at top-p and renormalized.
++    ``temperatures`` and ``top_ps`` hold one value per request, a request being
++    ``rows_per_request`` consecutive rows."""
++    return _run(logits, temperatures, top_ps, rows_per_request)
++
++
++def top_p_probs_softmax(
++    *,
++    logits: torch.Tensor,
++    temperatures: torch.Tensor,
++    rows_per_request: int,
++) -> torch.Tensor:
++    """The probabilities `top_p_probs` takes its threshold on, for tests."""
++    return _run(logits, temperatures, None, rows_per_request)
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index c1e0f8b..888e39d 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -1094,6 +1094,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
+     uniform_samples: Optional[torch.Tensor] = None,
+     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
+     use_sparse_topk: bool = True,
++    one_call_top_p: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
+ 
+@@ -1194,6 +1195,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
+             max_top_k=max_top_k,
+             uniform_top_k_value=uniform_top_k_value,
+             use_sparse_topk=use_sparse_topk,
++            one_call_top_p=one_call_top_p,
+         )
+         draft_probs = torch.zeros_like(target_probs)
+         candidates_i64 = (
+@@ -1255,9 +1257,37 @@ def build_speculative_verify_target_probs(
+     max_top_k: Optional[int] = None,
+     uniform_top_k_value: Optional[int] = None,
+     use_sparse_topk: bool = True,
++    one_call_top_p: bool = False,
+ ) -> torch.Tensor:
++    """``one_call_top_p``: for top-p rows without top-k or min-p, on row-contiguous
++    FP32 logits on an NVIDIA GPU, take softmax, threshold and renorm from
++    ``top_p_probs``, one kernel call for the whole chain. Its softmax normalizes a row
++    with one maximum and one sum, so tied logits stay tied and the top-p cut keeps or
++    drops a tie group as a whole. Any other batch takes the path below unchanged."""
+     from sglang.srt.utils import is_cuda
+ 
++    facts = sampling_info.facts
++    # The one-call chain applies top-p only, so top-k and min-p rows step aside.
++    if (
++        one_call_top_p
++        and facts.need_top_p
++        and not facts.need_top_k
++        and not facts.need_min_p
++    ):
++        from sglang.kernels.ops.speculative.dspark.top_p_probs import (
++            can_top_p_probs,
++            top_p_probs,
++        )
++
++        if can_top_p_probs(next_token_logits):
++            target_probs = top_p_probs(
++                logits=next_token_logits,
++                temperatures=sampling_info.temperatures,
++                top_ps=sampling_info.top_ps,
++                rows_per_request=draft_token_num,
++            )
++            return target_probs.view(bs, draft_token_num, -1)
++
+     device = next_token_logits.device
+     need_top_k = sampling_info.facts.need_top_k
+     need_top_p = sampling_info.facts.need_top_p
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index e27d3d0..672f7bf 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -23,6 +23,8 @@ from sglang.kernels.ops.speculative.dflash import (
+ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+     AcceptGreedy,
+     accept_sampling,
++    disable_top_p_one_call,
++    top_p_one_call,
+ )
+ from sglang.srt.configs.hybrid_arch import mambaish_config
+ from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
+@@ -1491,6 +1493,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             sampling_info=sampling_info,
+             max_top_k=None,
+             uniform_top_k_value=None,
++            one_call_top_p=top_p_one_call(),
+         )
+         torch.cuda.synchronize()
+         return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
+@@ -1498,6 +1501,43 @@ class DFlashWorkerV2(BaseSpecWorker):
+     def prewarm_sampling(self) -> SamplingPrewarmResult:
+         """Rehearse the non-greedy verify path so an undersized graph-pool
+         borrow surfaces at startup rather than under traffic."""
++        # Quasar: prewarm the one-call CUDA JIT top-p kernel on a tiny dummy
++        # [1, 256] FP32 CUDA tensor so the first live T>0 top-p request never
++        # pays a JIT compile stall.
++        if self._hosts_draft and top_p_one_call():
++            try:
++                import time
++
++                from sglang.kernels.ops.speculative.dspark.top_p_probs import (
++                    top_p_probs,
++                )
++
++                tic = time.perf_counter()
++                dummy_logits = torch.zeros(
++                    (1, 256), dtype=torch.float32, device=self.device
++                )
++                dummy_temps = torch.ones((1, 1), dtype=torch.float32, device=self.device)
++                dummy_top_ps = torch.full(
++                    (1,), 0.95, dtype=torch.float32, device=self.device
++                )
++                top_p_probs(
++                    logits=dummy_logits,
++                    temperatures=dummy_temps,
++                    top_ps=dummy_top_ps,
++                    rows_per_request=1,
++                )
++                torch.cuda.synchronize()
++                logger.info(
++                    "Quasar DFlash one-call top-p kernel ready in %.1f s.",
++                    time.perf_counter() - tic,
++                )
++            except Exception as exc:
++                disable_top_p_one_call()
++                logger.warning(
++                    "Quasar DFlash one-call top-p prewarm failed; falling back to "
++                    "separate softmax + top-p renorm: %s",
++                    exc,
++                )
+         # gfx950 prewarms the sampler without graph-pool borrowing; KV is sized before capture.
+         if (
+             not self._hosts_draft
+@@ -3606,6 +3646,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     sampling_info=sampling_info,
+                     max_top_k=draft_input.max_top_k,
+                     uniform_top_k_value=draft_input.uniform_top_k_value,
++                    one_call_top_p=top_p_one_call(),
+                 )
+             )
+             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, num_correct_drafts)
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_verify.py b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+index c40f2ea..277c3d0 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_verify.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+     FinalizeAcceptLens,
+     SelectMixedAccept,
+     SoftmaxTemp,
++    top_p_one_call,
+ )
+ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+     BuildCommitInjectLayout,
+@@ -1230,7 +1231,8 @@ def sample_simulated_bonus(
+     seed: int,
+ ) -> torch.Tensor:
+     """The bonus token at the (simulated) correct_len row, drawn from the target
+-    distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
++    distribution the sampling accept uses: temperature, then top-k / top-p / min-p,
++    with the accept's own target-probability options."""
+     if sampling_info.facts.truncates:
+         probs = build_speculative_verify_target_probs(
+             next_token_logits=target_logits.index_select(
+@@ -1239,6 +1241,7 @@ def sample_simulated_bonus(
+             sampling_info=sampling_info,
+             draft_token_num=1,
+             bs=bs,
++            one_call_top_p=top_p_one_call(),
+         ).view(bs, -1)
+         bonus = torch.multinomial(probs, num_samples=1)
+     else:
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index b227d55..c46b1a9 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -7,6 +7,7 @@ import torch
+ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+     make_rejection_noise,
+ )
++from sglang.kernels.ops.speculative.dspark.dspark_accept import prewarm_top_p_accept
+ from sglang.srt.configs.hybrid_arch import mambaish_config
+ from sglang.srt.configs.model_execution import draft_model_scope
+ from sglang.srt.environ import envs
+@@ -112,7 +113,10 @@ from sglang.srt.utils.device import async_h2d
+ from sglang.srt.utils.log_utils import log_info_on_rank0
+ 
+ if TYPE_CHECKING:
+-    from sglang.srt.model_executor.model_runner import ModelRunner
++    from sglang.srt.model_executor.model_runner import (
++        ModelRunner,
++        SamplingPrewarmResult,
++    )
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -728,6 +732,13 @@ class DSparkWorkerV2(BaseSpecWorker):
+             "update_mamba_state_after_mtp_verify",
+         )
+ 
++    def prewarm_sampling(self) -> "SamplingPrewarmResult":
++        # The startup warmup requests are greedy and never reach the sampling accept:
++        # load the one-call top-p kernel module now, not at the first top-p request.
++        if self._hosts_draft and is_cuda():
++            prewarm_top_p_accept()
++        return super().prewarm_sampling()
++
+     def init_cuda_graphs(self):
+         if not self._hosts_draft:
+             return

@@ -2342,6 +2342,43 @@ def test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media():
     print("[PASS] Verified v0.25.0 Wave 2: EAGLE post-verify graph bounds/presize (0071), SM120 MTP NVFP4 draft lm_head (0072) & Qwen4 native tool media order (0073)")
 
 
+def test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p():
+    # 1) 0074: Codex CLI /v1/responses namespace tool flattening + inline developer prefix cache (#57107)
+    p0074 = open(
+        os.path.join(REPO, "patches/sglang/0074-quasar-responses-codex-namespaces.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "def namespace_call_name(" in p0074
+    assert "def label_instruction_content(" in p0074
+    assert "_replayed_call_collision" in p0074
+    assert "_can_emit_tool_calls" in p0074
+
+    # 2) 0075: Qwen-VL dedicated 1-worker video preprocess thread off event loop (#57928)
+    p0075 = open(
+        os.path.join(REPO, "patches/sglang/0075-quasar-qwen-vl-video-thread-offload.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "self.video_preprocess_executor = MediaThreadPool(" in p0075
+    assert "def preprocess_videos_sync(" in p0075
+    assert "async def _preprocess_videos(" in p0075
+
+    # 3) 0076: Single-call CUDA JIT tie-preserving softmax + top-p probs for DFlash2/DMTP/DSpark (#56150)
+    p0076 = open(
+        os.path.join(REPO, "patches/sglang/0076-quasar-dflash-one-call-top-p-probs.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "dspark_top_p_probs.cuh" in p0076
+    assert "DSparkTopPProbsKernel" in p0076
+    assert "def top_p_probs(" in p0076
+    assert "def _in_graph_pool_borrow(" in p0076
+    assert "QUASAR_DISABLE_DFLASH_ONE_CALL_TOP_P" in p0076
+    assert "one_call_top_p: bool = False" in p0076
+    assert "one_call_top_p=top_p_one_call()" in p0076
+    assert "prewarm_top_p_probs" in p0076
+
+    print("[PASS] Verified v0.26.0 Wave 1: Codex /v1/responses namespaces (0074), Qwen-VL video thread offload (0075) & DFlash2 one-call top-p probs (0076)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2365,5 +2402,6 @@ if __name__ == "__main__":
     test_v024_wave3_1pass_fp8tc_and_0056_tiles()
     test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park()
     test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media()
+    test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
