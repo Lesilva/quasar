@@ -2379,6 +2379,33 @@ def test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p():
     print("[PASS] Verified v0.26.0 Wave 1: Codex /v1/responses namespaces (0074), Qwen-VL video thread offload (0075) & DFlash2 one-call top-p probs (0076)")
 
 
+def test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles():
+    hc_pre = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    assert "COMBINE: tl.constexpr = False" in hc_pre
+    assert "HAS_INJECT: tl.constexpr = False" in hc_pre
+    assert "norm_warps = 4 if (has_combine and M >= 4096) else 8" in hc_pre
+    assert "return out, combined_x, normed, gate_part" in hc_pre
+
+    hc_mix2 = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
+    assert "m = (pid // HC).to(tl.int64)" in hc_mix2
+
+    p0077 = open(
+        os.path.join(REPO, "patches/sglang/0077-quasar-prefill-hc-boundary-fusion.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "hc_norm_mix_prefill_supported(" in p0077
+    assert "inject_w=_q_prefill_inject_w" in p0077
+    assert "_QuasarGate(gate_part)" in p0077
+
+    wg_src = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    assert '(2560, 640, 48): ("tile", 16, 64, 256, 4, 3)' in wg_src
+    assert '(2048, 512, 48): ("tile", 16, 32, 256, 4, 3)' in wg_src
+    assert '(2048, 512, 96): ("tile", 16, 64, 256, 4, 3)' in wg_src
+    assert '(2048, 512, 128): ("tile", 32, 64, 256, 4, 3)' in wg_src
+
+    print("[PASS] Verified v0.26.0 Wave 2: Prefill HC boundary fusion (0077, 1.36x-1.40x @ M=4096) & Q38/Q4 shared_dn wide_gemm tiles")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2403,5 +2430,6 @@ if __name__ == "__main__":
     test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park()
     test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media()
     test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p()
+    test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

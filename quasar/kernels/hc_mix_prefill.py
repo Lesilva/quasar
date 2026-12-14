@@ -37,11 +37,14 @@ def prefill_hc_fp8_enabled() -> bool:
 @triton.jit
 def _fused_gemma_rmsnorm_fp8_kernel(
     x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, scale_ptr,
+    y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
     M, K, HS, eps,
-    stride_xm, stride_bm, stride_fm,
+    stride_xm, stride_bm, stride_fm, stride_ym, stride_xom,
     HC: tl.constexpr,
     BLOCK_HS: tl.constexpr,
-    USE_PDL: tl.constexpr,
+    COMBINE: tl.constexpr = False,
+    HAS_INJECT: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     m = tl.program_id(0)
     if m >= M:
@@ -51,18 +54,45 @@ def _fused_gemma_rmsnorm_fp8_kernel(
     x_base = x_ptr + m.to(tl.int64) * stride_xm
     b_base = out_bf16_ptr + m.to(tl.int64) * stride_bm
     f_base = out_fp8_ptr + m.to(tl.int64) * stride_fm
+    xo_base = x_out_ptr + m.to(tl.int64) * stride_xom
 
     pdl_wait(USE_PDL)
+    if COMBINE:
+        y = tl.load(y_ptr + m.to(tl.int64) * stride_ym + offs, mask=mask, other=0.0).to(tl.float32)
+
     row_amax = 0.0
     for c in tl.static_range(HC):
         c_off = c * HS + offs
         xv = tl.load(x_base + c_off, mask=mask, other=0.0).to(tl.float32)
         wv = tl.load(w_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+        if COMBINE:
+            g_base = m.to(tl.int64) * (HC * HC) + c
+            g_dot = (
+                tl.load(gate_in_ptr + g_base)
+                + tl.load(gate_in_ptr + g_base + HC)
+                + tl.load(gate_in_ptr + g_base + 2 * HC)
+                + tl.load(gate_in_ptr + g_base + 3 * HC)
+            )
+            a = 2.0 * tl.sigmoid(g_dot / HC)
+            x_bf = (xv + a * y).to(x_out_ptr.dtype.element_ty)
+            tl.store(xo_base + c_off, x_bf, mask=mask)
+            xv = x_bf.to(tl.float32)
         var = tl.sum(xv * xv, axis=0) / HS
         rstd = tl.rsqrt(var + eps)
         yv = (xv * rstd * (1.0 + wv)).to(tl.bfloat16)
         tl.store(b_base + c_off, yv, mask=mask)
-        row_amax = tl.maximum(row_amax, tl.max(tl.abs(yv.to(tl.float32)), axis=0))
+        yv_f = yv.to(tl.float32)
+        row_amax = tl.maximum(row_amax, tl.max(tl.abs(yv_f), axis=0))
+        if HAS_INJECT:
+            gp_base = (m.to(tl.int64) * HC + c) * HC
+            w0 = tl.load(w_inject_ptr + 0 * K + c_off, mask=mask, other=0.0).to(tl.float32)
+            w1 = tl.load(w_inject_ptr + 1 * K + c_off, mask=mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_inject_ptr + 2 * K + c_off, mask=mask, other=0.0).to(tl.float32)
+            w3 = tl.load(w_inject_ptr + 3 * K + c_off, mask=mask, other=0.0).to(tl.float32)
+            tl.store(gate_part_ptr + gp_base + 0, tl.sum(yv_f * w0, axis=0))
+            tl.store(gate_part_ptr + gp_base + 1, tl.sum(yv_f * w1, axis=0))
+            tl.store(gate_part_ptr + gp_base + 2, tl.sum(yv_f * w2, axis=0))
+            tl.store(gate_part_ptr + gp_base + 3, tl.sum(yv_f * w3, axis=0))
 
     scale = tl.maximum(row_amax / 448.0, 1e-12)
     inv_scale = 1.0 / scale
@@ -204,11 +234,36 @@ def hc_norm_mix_prefill(
     s_up: torch.Tensor,
     hc: int = 4,
     hs: int = 2560,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    inject_w: torch.Tensor | None = None,
+    combine: tuple[torch.Tensor, torch.Tensor] | None = None,
+    x_out: torch.Tensor | None = None,
+):
     M, K = hyper_input.shape
     R = w_down.shape[0]
     dev = hyper_input.device
     inv_hc = 1.0 / hc
+
+    has_combine = combine is not None
+    has_inject = inject_w is not None
+    if has_combine:
+        block_out, gate_in = combine
+        y_comb = block_out.contiguous()
+        combined_x = x_out if x_out is not None else torch.empty_like(hyper_input)
+        stride_ym = y_comb.stride(0)
+        stride_xom = combined_x.stride(0)
+    else:
+        y_comb = hyper_input
+        gate_in = hyper_input
+        combined_x = hyper_input
+        stride_ym = 0
+        stride_xom = 0
+
+    if has_inject:
+        gate_part = torch.empty((M, hc, hc), dtype=torch.float32, device=dev)
+        w_inj = inject_w
+    else:
+        gate_part = None
+        w_inj = hyper_input
 
     normed = torch.empty_like(hyper_input)
     xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
@@ -220,10 +275,16 @@ def hc_norm_mix_prefill(
 
     block_hs = 2048 if hs <= 2048 else 4096
     block_r = 256 if R <= 256 else 512
+    # 200 MB Cold-L2 swept on SM120: num_warps=4 wins at M>=4096 (1.36x-1.40x), 8 wins at M<=2048.
+    norm_warps = 4 if (has_combine and M >= 4096) else 8
     _fused_gemma_rmsnorm_fp8_kernel[(M,)](
-        hyper_input, norm_w, normed, xq, xs, M, K, hs, eps,
-        hyper_input.stride(0), normed.stride(0), xq.stride(0),
-        HC=hc, BLOCK_HS=block_hs, USE_PDL=PDL, launch_pdl=PDL, num_warps=8,
+        hyper_input, norm_w, normed, xq, xs,
+        y_comb, gate_in, combined_x, w_inj,
+        gate_part if gate_part is not None else xs,
+        M, K, hs, eps,
+        hyper_input.stride(0), normed.stride(0), xq.stride(0), stride_ym, stride_xom,
+        HC=hc, BLOCK_HS=block_hs, COMBINE=has_combine, HAS_INJECT=has_inject,
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=norm_warps,
     )
     bm_d, bk_d = (128, 128) if M >= 4096 else (64, 256)
     bm_u = 128 if M >= 4096 else 64
@@ -240,4 +301,6 @@ def hc_norm_mix_prefill(
         tq.stride(0), w_up.stride(0), normed.stride(0), out.stride(0), inv_hc,
         HC=hc, BLOCK_M=bm_u, BLOCK_J=32, BLOCK_R=64, USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
     )
+    if has_combine or has_inject:
+        return out, combined_x, normed, gate_part
     return out, normed

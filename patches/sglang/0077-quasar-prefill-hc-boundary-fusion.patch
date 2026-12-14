@@ -1,0 +1,95 @@
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 1812fd4..f4318db 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -419,18 +419,6 @@ class GatedResidual(nn.Module):
+                     None,
+                 )
+ 
+-            if _q_pending is not None:
+-                hc_boundary_apply(
+-                    _q_pending.block_output,
+-                    _q_pending.residual,
+-                    _q_pending.gate.parts,
+-                    self.hc_count,
+-                    self.hidden_size,
+-                    out=hyper_input,
+-                )
+-                prepared_norm = None
+-                _q_pending = None
+-
+             from quasar.kernels.hc_mix_prefill import (
+                 hc_norm_mix_prefill,
+                 hc_norm_mix_prefill_supported,
+@@ -441,7 +429,7 @@ class GatedResidual(nn.Module):
+             )
+ 
+             if hc_norm_mix_prefill_supported(
+-                hyper_input,
++                _q_src,
+                 self.hc_norm.weight,
+                 self.input_mix_weight_down.weight,
+                 self.input_mix_weight_up.weight,
+@@ -451,6 +439,43 @@ class GatedResidual(nn.Module):
+                 s_down = rowwise_scale_of(self.input_mix_weight_down.weight)
+                 s_up = rowwise_scale_of(self.input_mix_weight_up.weight)
+                 if s_down is not None and s_up is not None:
++                    _q_prefill_inject_w = None
++                    if hc_boundary_enabled():
++                        _inj_mod = getattr(self, "block_inject_weight", None)
++                        if (
++                            _inj_mod is not None
++                            and _inj_mod.weight.dtype == torch.bfloat16
++                            and _inj_mod.weight.is_contiguous()
++                            and tuple(_inj_mod.weight.shape)
++                            == (self.hc_count, self.hc_count * self.hidden_size)
++                        ):
++                            _q_prefill_inject_w = _inj_mod.weight
++                    if _q_pending is not None or _q_prefill_inject_w is not None:
++                        mixed_input, combined_x, hyper_input_normed, gate_part = (
++                            hc_norm_mix_prefill(
++                                _q_src,
++                                self.hc_norm.weight,
++                                self.hc_norm.variance_epsilon,
++                                self.input_mix_weight_down.weight,
++                                s_down,
++                                self.input_mix_weight_up.weight,
++                                s_up,
++                                self.hc_count,
++                                self.hidden_size,
++                                inject_w=_q_prefill_inject_w,
++                                combine=(
++                                    (_q_pending.block_output, _q_pending.gate.parts)
++                                    if _q_pending is not None
++                                    else None
++                                ),
++                                x_out=hyper_input if _q_pending is not None else None,
++                            )
++                        )
++                        return mixed_input.to(self.params_dtype), (
++                            combined_x,
++                            hyper_input_normed,
++                            _QuasarGate(gate_part) if gate_part is not None else None,
++                        )
+                     mixed_input, hyper_input_normed = hc_norm_mix_prefill(
+                         hyper_input,
+                         self.hc_norm.weight,
+@@ -468,6 +493,18 @@ class GatedResidual(nn.Module):
+                         None,
+                     )
+ 
++            if _q_pending is not None:
++                hc_boundary_apply(
++                    _q_pending.block_output,
++                    _q_pending.residual,
++                    _q_pending.gate.parts,
++                    self.hc_count,
++                    self.hidden_size,
++                    out=hyper_input,
++                )
++                prepared_norm = None
++                _q_pending = None
++
+             hyper_input_normed = self.hc_norm(hyper_input)
+             w_down_bf = dequantize_rowwise_weight(
+                 self.input_mix_weight_down.weight, hyper_input_normed.dtype

@@ -217,7 +217,7 @@ def _hc_boundary_apply_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
-    m = pid // HC
+    m = (pid // HC).to(tl.int64)
     c = pid % HC
     base = m * K + c * HS
     offs = tl.arange(0, BLOCK_S)
