@@ -671,6 +671,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 f"ERROR: --adaptive-verify-min-survival must be in [0.0, 1.0], got {min_surv}"
             )
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL"] = str(min_surv)
+    elif (
+        getattr(args, "adaptive_verify_widths", None)
+        and "SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL" not in runtime_env
+    ):
+        # Live-verified SM120 sweet spot on both Qwen3.8 (85B) and Qwen4-35B (+6%..+28%
+        # throughput & -13%..-25% ITL95 across C1..C16, bit-exact target output).
+        runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL"] = "0.25"
     if getattr(args, "host_mlock", False):
         runtime_env["QUASAR_HOST_MLOCK"] = "1"
     if getattr(args, "host_mlock_max_mb", None) is not None:

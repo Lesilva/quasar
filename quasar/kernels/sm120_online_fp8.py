@@ -541,7 +541,36 @@ def rowwise_fp8_linear_slice(
                     out.copy_(res)
                     return out
                 return res
-    # Prefill / large-M fallback (exact BF16 dequant + cuBLAS GEMM).
+    # Prefill / large-M fast path (M > 128): native SM120 cuBLASLt FP8TC (_scaled_mm)
+    # eliminates 50 MB BF16 weight dequantization + 80 MB post-scale multiply (1.76x-3.29x Cold-L2).
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and w_nk.stride(1) == 1
+        and (w_nk.shape[0] % 16 == 0)
+        and (w_nk.shape[1] % 16 == 0)
+        and m > 128
+    ):
+        from quasar.kernels import wide_gemm as _hw
+
+        if _hw.fp8tc_enabled():
+            pad = (-m) % 16
+            if pad == 0:
+                res = _hw.launch_fp8tc(x, w_nk, s_n, out=out if bias is None else None)
+            else:
+                x_pad = torch.nn.functional.pad(x, (0, 0, 0, pad))
+                res = _hw.launch_fp8tc(x_pad, w_nk, s_n)[:m]
+                if out is not None and bias is None:
+                    out.copy_(res)
+                    return out
+            if bias is not None:
+                res = res + bias
+                if out is not None:
+                    out.copy_(res)
+                    return out
+            return res
+    # Exact BF16 dequant + cuBLAS GEMM fallback (non-SM120 / unaligned N,K).
     w_bf16 = w_nk.to(x.dtype)
     if out is not None and bias is None:
         torch.mm(x, w_bf16.t(), out=out)

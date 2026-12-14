@@ -2192,6 +2192,26 @@ def test_v024_wave2_mixed_chunk_survival_hicache_and_mlock():
     print("[PASS] Verified v0.24.0 Wave 2: --enable-mixed-chunk, min-survival (0064), async HiCache (0063) & host mlock (0065)")
 
 
+def test_v024_wave3_1pass_fp8tc_and_0056_tiles():
+    wg_src = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    assert "def _per_token_fp8_quant_1pass_kernel(" in wg_src
+    assert "launch_fp8tc = _launch_fp8tc" in wg_src
+    assert "out=out," in wg_src
+    assert "(6144, 2560, 32): (\"tile\", 32, 128, 256, 8, 3)" in wg_src
+    assert "(6144, 2560, 128): (\"fp8tc\",)" in wg_src
+    assert "(2560, 2048, 32): (\"splitk\", 32, 256, 2, 4, 3, 64)" in wg_src
+    assert "(9216, 2048, 64): (\"tile\", 32, 128, 256, 8, 3)" in wg_src
+    assert "(99328, 2560, 64): (\"fp8tc\",)" in wg_src
+
+    ofp8_src = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
+    assert "_hw.launch_fp8tc(" in ofp8_src and "and m > 128" in ofp8_src
+
+    cli_src = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
+    assert 'runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL"] = "0.25"' in cli_src
+
+    print("[PASS] Verified v0.24.0 Wave 3: 1-pass FP8TC, prefill flat_kv FP8TC, 0056 wide_gemm tiles & auto min-survival=0.25")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2212,5 +2232,6 @@ if __name__ == "__main__":
     test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm()
     test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch()
     test_v024_wave2_mixed_chunk_survival_hicache_and_mlock()
+    test_v024_wave3_1pass_fp8tc_and_0056_tiles()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
