@@ -550,17 +550,17 @@ def rowwise_fp8_linear_slice(
         and w_nk.stride(1) == 1
         and (w_nk.shape[0] % 16 == 0)
         and (w_nk.shape[1] % 16 == 0)
-        and m > 128
+        and M > 128
     ):
         from quasar.kernels import wide_gemm as _hw
 
         if _hw.fp8tc_enabled():
-            pad = (-m) % 16
+            pad = (-M) % 16
             if pad == 0:
                 res = _hw.launch_fp8tc(x, w_nk, s_n, out=out if bias is None else None)
             else:
                 x_pad = torch.nn.functional.pad(x, (0, 0, 0, pad))
-                res = _hw.launch_fp8tc(x_pad, w_nk, s_n)[:m]
+                res = _hw.launch_fp8tc(x_pad, w_nk, s_n)[:M]
                 if out is not None and bias is None:
                     out.copy_(res)
                     return out

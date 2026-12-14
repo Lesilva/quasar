@@ -2204,7 +2204,7 @@ def test_v024_wave3_1pass_fp8tc_and_0056_tiles():
     assert "(99328, 2560, 64): (\"fp8tc\",)" in wg_src
 
     ofp8_src = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
-    assert "_hw.launch_fp8tc(" in ofp8_src and "and m > 128" in ofp8_src
+    assert "_hw.launch_fp8tc(" in ofp8_src and "and M > 128" in ofp8_src
 
     cli_src = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
     assert 'runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL"] = "0.25"' in cli_src

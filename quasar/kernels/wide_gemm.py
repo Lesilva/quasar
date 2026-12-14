@@ -68,15 +68,16 @@ def _per_token_fp8_quant_1pass_kernel(
     if m >= M:
         return
     pdl_wait(USE_PDL)
-    row_base = m.to(tl.int64) * stride_xm
+    row_x = m.to(tl.int64) * stride_xm
+    row_q = m.to(tl.int64) * K
     offs = tl.arange(0, BLOCK_K)
     mask = offs < K
-    v = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0).to(tl.float32)
+    v = tl.load(x_ptr + row_x + offs, mask=mask, other=0.0).to(tl.float32)
     amax = tl.max(tl.abs(v), axis=0)
     scale = tl.maximum(amax / 448.0, 1e-12)
     tl.store(xs_ptr + m, scale)
     q = tl.clamp(v * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(xq_ptr + row_base + offs, q, mask=mask)
+    tl.store(xq_ptr + row_q + offs, q, mask=mask)
     pdl_trigger(USE_PDL)
 
 
