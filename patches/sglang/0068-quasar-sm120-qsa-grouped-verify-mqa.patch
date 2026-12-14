@@ -1,0 +1,208 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 8c8d46e..db46324 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -8,6 +8,7 @@ from typing import Optional
+ import torch
+ 
+ from sglang.srt.utils.device import (
++    is_cuda,
+     is_gfx95_supported,
+     is_gfx942_supported,
+     is_hip,
+@@ -597,7 +598,7 @@ _PREFILL_KEY_SPLIT_LEVELS = (1, 2, 4, 8, 16, 32, 64)
+ 
+ def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> int:
+     """Enough key splits for about two CTAs per SM, never more than the tiles."""
+-    wanted = -(-2 * _num_sms(device.index or 0) // max(row_blocks, 1))
++    wanted = -(-2 * _num_sms(_device_index(device)) // max(row_blocks, 1))
+     max_useful = max(1, -(-width // block_n))
+     for level in _PREFILL_KEY_SPLIT_LEVELS:
+         if level >= wanted or level >= max_useful:
+@@ -695,20 +696,71 @@ def tilelang_qsa_mqa_prefill_relative(
+ # a grid of about four waves (at least one CTA per row).
+ _DECODE_CTAS_PER_ROW_LEVELS = (1, 16, 256)
+ 
++# Grouped 4-row verify CTAs per request group and validated compute capabilities.
++# Few discrete levels bound TileLang JIT specializations while covering c=1 through high batch.
++_GROUPED_DECODE_ROWS_PER_REQUEST = 4
++_GROUPED_DECODE_CTAS_PER_ROW_LEVELS = (16, 32, 128, 256)
++_GROUPED_DECODE_CAPABILITIES = frozenset(
++    {
++        (8, 9),
++        (9, 0),
++        (10, 0),
++        (10, 3),
++        (10, 7),
++        (12, 0),
++        (12, 1),
++    }
++)
++
++
++def _device_index(device: torch.device) -> int:
++    if device.index is not None:
++        return device.index
++    return torch.cuda.current_device() if device.type == "cuda" else 0
++
+ 
+ @functools.lru_cache(maxsize=None)
+ def _num_sms(device_index: int) -> int:
+     return torch.cuda.get_device_properties(device_index).multi_processor_count
+ 
+ 
++@functools.lru_cache(maxsize=None)
++def _device_capability(device_index: int) -> tuple[int, int]:
++    return torch.cuda.get_device_capability(device_index)
++
++
++# Ada/Hopper/Blackwell GPUs with validated bf16/fp8 TileLang MMA support.
++def _supports_grouped_decode_arch(capability: tuple[int, int]) -> bool:
++    return capability in _GROUPED_DECODE_CAPABILITIES
++
++
+ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
+-    wanted = -(-4 * _num_sms(device.index or 0) // max(rows, 1))
++    wanted = -(-4 * _num_sms(_device_index(device)) // max(rows, 1))
+     for level in _DECODE_CTAS_PER_ROW_LEVELS:
+         if level >= wanted:
+             return level
+     return _DECODE_CTAS_PER_ROW_LEVELS[-1]
+ 
+ 
++# Split each 4-row request group so total CTAs target ~12 waves per SM.
++def _grouped_decode_ctas_per_row(rows: int, device: torch.device) -> int:
++    num_requests = max(rows // _GROUPED_DECODE_ROWS_PER_REQUEST, 1)
++    wanted = -(-12 * _num_sms(_device_index(device)) // num_requests)
++    for level in _GROUPED_DECODE_CTAS_PER_ROW_LEVELS:
++        if level >= wanted:
++            return level
++    return _GROUPED_DECODE_CTAS_PER_ROW_LEVELS[-1]
++
++
++# Measured faster with 256 threads on SM120/SM121 bf16; preserve 128 elsewhere.
++def _grouped_decode_threads(
++    scoring_dtype: torch.dtype, capability: tuple[int, int]
++) -> int:
++    if scoring_dtype == torch.bfloat16 and capability in {(12, 0), (12, 1)}:
++        return 256
++    return 128
++
++
+ def tilelang_qsa_mqa_decode(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -782,18 +834,27 @@ def tilelang_qsa_mqa_decode(
+             ],
+             dim=1,
+         )
+-    use_grouped = (
+-        rows_per_request == 4
+-        and 16 <= q.shape[0] <= 380
+-        and q.shape[0] % 4 == 0
++    # Quasar extension over SGLang #58030: any rows_per_request divisible by 4
++    # (e.g. DFlash2 B=4/8/12/16) keeps every 4-row CTA chunk inside a single
++    # request sharing one PageTable prefix with monotonically increasing lengths,
++    # while adaptive width 6 cleanly falls back to the per-row kernel.
++    can_use_grouped_shape = (
++        rows_per_request >= _GROUPED_DECODE_ROWS_PER_REQUEST
++        and rows_per_request % _GROUPED_DECODE_ROWS_PER_REQUEST == 0
++        and q.shape[0] >= _GROUPED_DECODE_ROWS_PER_REQUEST
++        and q.shape[0] % _GROUPED_DECODE_ROWS_PER_REQUEST == 0
+         and (query_heads if num_query_heads is None else num_query_heads) == 4
+         and kernel_heads == 8
+         and head_dim == 128
+         and page_size == 16
++        and is_cuda()
+         and not is_hip()
+         and q.is_cuda
+-        and torch.cuda.get_device_capability(q.device) in ((10, 7), (12, 0))
+     )
++    capability = (
++        _device_capability(_device_index(q.device)) if can_use_grouped_shape else None
++    )
++    use_grouped = capability is not None and _supports_grouped_decode_arch(capability)
+     kernel = (
+         _tilelang_qsa_mqa_decode_grouped_kernel
+         if use_grouped
+@@ -802,10 +863,15 @@ def tilelang_qsa_mqa_decode(
+     # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
+     # does not multiply the kernel specializations.
+     ctas = (
+-        32
++        _grouped_decode_ctas_per_row(q.shape[0], q.device)
+         if use_grouped
+         else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
+     )
++    launch_kwargs = (
++        {"threads": _grouped_decode_threads(scoring_dtype, capability)}
++        if use_grouped
++        else gfx95_launch
++    )
+     kernel(
+         heads=kernel_heads,
+         head_dim=head_dim,
+@@ -813,7 +879,7 @@ def tilelang_qsa_mqa_decode(
+         ctas_per_row=ctas,
+         min_scored_len=min_scored_len,
+         dtype=_TILELANG_DTYPES[scoring_dtype],
+-        **gfx95_launch,
++        **launch_kwargs,
+     )(
+         q_kernel.unsqueeze(1).contiguous(),
+         k_cache.to(scoring_dtype).contiguous(),
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index dacba91..2ccc6f2 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -59,6 +59,37 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
+     return min(rows, max_padded_rows)
+ 
+ 
++# Grouped verify requires >=2 contiguous chain rows per request sharing a page-table
++# prefix with topk=1, tree_topk=1, and no ragged/extend layout.
++def _verify_rows_per_request(
++    forward_batch, indexer_metadata, num_valid_tokens: int
++) -> int:
++    spec_info = getattr(forward_batch, "spec_info", None)
++    draft_token_num = int(getattr(spec_info, "draft_token_num", 1) or 1)
++    if draft_token_num <= 1:
++        return 1
++    if getattr(forward_batch, "extend_seq_lens", None) is not None:
++        return 1
++    if (
++        getattr(forward_batch, "ragged_verify_layout", None) is not None
++        or getattr(spec_info, "ragged_verify_layout", None) is not None
++    ):
++        return 1
++    if int(getattr(spec_info, "topk", 1) or 1) != 1:
++        return 1
++    if int(getattr(spec_info, "tree_topk", 1) or 1) != 1:
++        return 1
++    if indexer_metadata.is_cuda_graph:
++        return draft_token_num
++    req_pool_indices = getattr(forward_batch, "req_pool_indices", None)
++    if (
++        req_pool_indices is None
++        or num_valid_tokens != int(req_pool_indices.numel()) * draft_token_num
++    ):
++        return 1
++    return draft_token_num
++
++
+ class QSAIndexer(MultiPlatformOp):
+     """Config-driven fused-QK, weight-free sparse-attention indexer."""
+ 
+@@ -994,8 +1025,10 @@ class QSAIndexer(MultiPlatformOp):
+                 sequence_lengths,
+                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                 rows_per_request=(
+-                    int(forward_batch.spec_info.draft_token_num)
+-                    if is_target_verify and indexer_metadata.is_cuda_graph
++                    _verify_rows_per_request(
++                        forward_batch, indexer_metadata, int(q.shape[0])
++                    )
++                    if is_target_verify and selected_rows is None
+                     else 1
+                 ),
+             )

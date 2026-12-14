@@ -13,7 +13,11 @@ strictly honoring:
 
 If the container lacks ``CAP_IPC_LOCK`` or ``ulimit -l`` is below the requested
 range, locking degrades gracefully (partial lock or clean no-op with a single warning)
-and NEVER crashes startup. Locked ranges are automatically unlocked on process exit.
+and NEVER crashes startup. Following Basalt #2641, a zero-byte kernel refusal
+(``ENOMEM`` / ``EPERM`` / ``EAGAIN`` on a non-empty ``mlock`` attempt) latches a
+process-wide ``_REFUSED`` circuit breaker so subsequent ``mlock_tensor()`` /
+``mlock_range()`` calls short-circuit immediately with ``reason="refused"`` without
+spamming failed syscalls. Locked ranges are automatically unlocked on process exit.
 """
 
 from __future__ import annotations
@@ -39,6 +43,8 @@ _LIBC_INITIALIZED: bool = False
 _LIBC: Optional[ctypes.CDLL] = None
 _ATEXIT_REGISTERED: bool = False
 _WARNED_ONCE: bool = False
+_REFUSED: bool = False
+_REFUSAL_ERRNOS = frozenset({errno.ENOMEM, errno.EPERM, errno.EAGAIN})
 
 
 @dataclass(frozen=True)
@@ -121,19 +127,24 @@ def compute_mlock_budget_bytes(already_locked: int = 0) -> int:
 
 def mlock_range(addr: int, nbytes: int, *, label: str = "host_buffer") -> MlockResult:
     """Page-lock up to ``nbytes`` starting at ``addr`` within safe RAM/rlimit ceilings."""
-    global _TOTAL_LOCKED_BYTES, _ATEXIT_REGISTERED, _WARNED_ONCE
+    global _TOTAL_LOCKED_BYTES, _ATEXIT_REGISTERED, _WARNED_ONCE, _REFUSED
 
     req_bytes = max(0, int(nbytes))
     if req_bytes == 0 or addr <= 0:
         return MlockResult(0, req_bytes, "empty")
     if not host_mlock_enabled():
         return MlockResult(0, req_bytes, "disabled")
+    if _REFUSED:
+        return MlockResult(0, req_bytes, "refused")
 
     libc = _get_libc()
     if libc is None:
         return MlockResult(0, req_bytes, "unsupported_platform")
 
     with _LOCK:
+        if _REFUSED:
+            return MlockResult(0, req_bytes, "refused")
+
         budget = compute_mlock_budget_bytes(_TOTAL_LOCKED_BYTES)
         if budget < _PAGE_SIZE:
             if not _WARNED_ONCE:
@@ -160,6 +171,8 @@ def mlock_range(addr: int, nbytes: int, *, label: str = "host_buffer") -> MlockR
         if rc != 0:
             err = ctypes.get_errno()
             err_name = errno.errorcode.get(err, str(err))
+            if err in _REFUSAL_ERRNOS:
+                _REFUSED = True
             if not _WARNED_ONCE:
                 _WARNED_ONCE = True
                 logger.warning(
@@ -191,6 +204,8 @@ def mlock_tensor(tensor, *, label: str = "host_tensor") -> MlockResult:
     """Page-lock a CPU PyTorch tensor if host mlock is enabled and not CUDA-pinned."""
     if tensor is None or not host_mlock_enabled():
         return MlockResult(0, 0, "disabled")
+    if _REFUSED:
+        return MlockResult(0, 0, "refused")
     try:
         if getattr(tensor, "is_cuda", False):
             return MlockResult(0, 0, "not_cpu")
@@ -228,3 +243,20 @@ def munlock_all() -> int:
 def total_locked_bytes() -> int:
     with _LOCK:
         return _TOTAL_LOCKED_BYTES
+
+
+def is_mlock_refused() -> bool:
+    with _LOCK:
+        return _REFUSED
+
+
+def _reset_state_for_tests() -> None:
+    """Reset module-level mlock tracking and refusal circuit-breaker for unit tests."""
+    global _TOTAL_LOCKED_BYTES, _WARNED_ONCE, _REFUSED, _LIBC_INITIALIZED, _LIBC
+    with _LOCK:
+        _LOCKED_RANGES.clear()
+        _TOTAL_LOCKED_BYTES = 0
+        _WARNED_ONCE = False
+        _REFUSED = False
+        _LIBC_INITIALIZED = False
+        _LIBC = None

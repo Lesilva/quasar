@@ -1,0 +1,637 @@
+diff --git a/python/sglang/kernels/numerics.py b/python/sglang/kernels/numerics.py
+index 52683dd..66d1db0 100644
+--- a/python/sglang/kernels/numerics.py
++++ b/python/sglang/kernels/numerics.py
+@@ -86,11 +86,54 @@ def silu_approx_f32(x):
+     )
+ 
+ 
++@triton.jit
++def _asm_f32(asm, constraints, args):
++    return tl.inline_asm_elementwise(
++        asm=asm,
++        constraints=constraints,
++        args=args,
++        dtype=tl.float32,
++        is_pure=True,
++        pack=1,
++    )
++
++
++@triton.jit
++def cuda_expf(x):
++    """Match CUDA ``expf`` (libdevice ``__nv_expf``) bit for bit.
++
++    ``tl.exp`` lowers fp32 to ``ex2.approx(x * log2(e))``; aten's CUDA kernels
++    call ``expf``, which splits ``x * log2(e)`` into an integer ``n`` in
++    ``[-126, 126]`` and a remainder ``z`` with two fused multiply-adds and
++    returns ``ex2.approx(z) * 2**n``.
++    """
++    # n + 126 = floor(252 * saturate(x * log2(e) / 252 + 0.5)), kept in the low
++    # mantissa bits of r = 1.5 * 2**23 + 1 + (n + 126).
++    t = _asm_f32("fma.rn.f32 $0, $1, 0f3BBB989D, 0f3F000000;", "=f,f", [x])
++    t = _asm_f32("cvt.sat.f32.f32 $0, $1;", "=f,f", [t])
++    r = _asm_f32("fma.rm.f32 $0, $1, 0f437C0000, 0f4B400001;", "=f,f", [t])
++    neg_n = -(r - 12583039.0)
++    # z = x * log2(e) - n, with log2(e) split into a high and a low word.
++    z = _asm_f32("fma.rn.f32 $0, $1, 0f3FB8AA3B, $2;", "=f,f,f", [x, neg_n])
++    z = _asm_f32("fma.rn.f32 $0, $1, 0f32A57060, $2;", "=f,f,f", [x, z])
++    # r's low mantissa bits shifted into the exponent field are 2**n.
++    scale = (r.to(tl.int32, bitcast=True) << 23).to(tl.float32, bitcast=True)
++    return _asm_f32("ex2.approx.ftz.f32 $0, $1;", "=f,f", [z]) * scale
++
++
++@triton.jit
++def silu_f32(x):
++    """Match aten's CUDA SiLU ``x / (1 + expf(-x))`` on fp32 bit for bit."""
++    return tl.div_rn(x, 1.0 + cuda_expf(-x))
++
++
+ __all__ = [
++    "cuda_expf",
+     "cuda_rsqrtf",
+     "div_rn_f32",
+     "mul_rn_f32",
+     "round_bf16_to_fp32",
+     "rsqrt_approx_f32",
+     "silu_approx_f32",
++    "silu_f32",
+ ]
+diff --git a/python/sglang/kernels/ops/elementwise/__init__.py b/python/sglang/kernels/ops/elementwise/__init__.py
+index c355898..39b34fd 100644
+--- a/python/sglang/kernels/ops/elementwise/__init__.py
++++ b/python/sglang/kernels/ops/elementwise/__init__.py
+@@ -36,7 +36,9 @@ register_kernel(
+         op="elementwise.fused_qwen4_gate_value",
+         backend=KernelBackend.TRITON,
+         target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_gate_value",
+-        capabilities=CUDA_ONLY,
++        capabilities=frozenset(
++            {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
++        ),
+     )
+ )
+ register_kernel(
+@@ -44,6 +46,16 @@ register_kernel(
+         op="elementwise.fused_qwen4_gate_reduce",
+         backend=KernelBackend.TRITON,
+         target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_gate_reduce",
++        capabilities=frozenset(
++            {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
++        ),
++    )
++)
++register_kernel(
++    KernelSpec(
++        op="elementwise.fused_qwen4_norm_gate_norm",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.elementwise.qwen4_gate:fused_qwen4_norm_gate_norm",
+         capabilities=CUDA_ONLY,
+     )
+ )
+diff --git a/python/sglang/kernels/ops/elementwise/qwen4_gate.py b/python/sglang/kernels/ops/elementwise/qwen4_gate.py
+index 362a121..c1291e8 100644
+--- a/python/sglang/kernels/ops/elementwise/qwen4_gate.py
++++ b/python/sglang/kernels/ops/elementwise/qwen4_gate.py
+@@ -1,13 +1,38 @@
+ from __future__ import annotations
+ 
++import math
++
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-from sglang.kernels.numerics import round_bf16_to_fp32
++from sglang.kernels.numerics import (
++    cuda_expf,
++    cuda_rsqrtf,
++    div_rn_f32,
++    round_bf16_to_fp32,
++)
+ 
++# PTX primitives from sglang.kernels.numerics (cuda_rsqrtf, cuda_expf,
++# div_rn_f32) are NVIDIA CUDA-only. Portable Triton paths remain enabled on HIP.
++_IS_NVIDIA_CUDA = torch.version.cuda is not None and torch.version.hip is None
+ _QWEN4_HC_COUNT = 4
+ _QWEN4_HIDDEN_SIZE = 2560
++_QWEN4_MAX_HIDDEN_SIZE = 8192
++
++
++@triton.jit
++def _round_bf16(x):
++    """Hardware RNE round fp32 -> bf16 -> fp32 (preserves NaN, including 0x7FFFFFFF)."""
++    return x.to(tl.bfloat16).to(tl.float32)
++
++
++def _gate_num_warps(block_size: int) -> int:
++    if block_size <= 1024:
++        return 4
++    if block_size <= 4096:
++        return 8
++    return 16
+ 
+ 
+ @triton.jit
+@@ -52,16 +77,13 @@ def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
+         and gate.is_contiguous()
+         and value.is_cuda
+         and value.dtype == gate.dtype
++        and value.device == gate.device
+         and value.shape == (gate.shape[0], _QWEN4_HIDDEN_SIZE)
+         and value.is_contiguous()
+     )
+ 
+ 
+-def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+-    """Apply Qwen4's post-reduction gate and value broadcast in one kernel."""
+-
+-    if not can_fuse_qwen4_gate_value(gate, value):
+-        raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
++def _launch_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+     output = torch.empty(
+         (gate.shape[0], _QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE),
+         dtype=value.dtype,
+@@ -81,6 +103,45 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
+     return output
+ 
+ 
++def fused_qwen4_gate_value(
++    gate: torch.Tensor,
++    value: torch.Tensor,
++    *,
++    validate: bool = True,
++) -> torch.Tensor:
++    """Apply Qwen4's post-reduction gate and value broadcast in one kernel."""
++
++    if validate and not can_fuse_qwen4_gate_value(gate, value):
++        raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
++    return _launch_qwen4_gate_value(gate, value)
++
++
++@triton.jit
++def _qwen4_gate_activate(
++    gate,
++    SQRT_HIDDEN_SIZE: tl.constexpr,
++    USE_CUDA_PTX: tl.constexpr,
++):
++    if USE_CUDA_PTX:
++        gate = _round_bf16(div_rn_f32(gate, SQRT_HIDDEN_SIZE))
++        magnitude = _round_bf16(tl.maximum(tl.abs(gate), 1.0e-6))
++        root = _round_bf16(tl.sqrt_rn(magnitude))
++        sign = tl.where(
++            gate != gate,
++            gate,
++            tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)),
++        )
++        signed_root = _round_bf16(root * sign)
++        activated = _round_bf16(div_rn_f32(1.0, 1.0 + cuda_expf(-signed_root)))
++        # cuda_expf uses cvt.sat.f32.f32 which clamps NaN to 0; preserve NaN explicitly.
++        return tl.where(gate != gate, gate, activated)
++    gate = round_bf16_to_fp32(gate * (1.0 / SQRT_HIDDEN_SIZE))
++    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
++    root = round_bf16_to_fp32(tl.sqrt(magnitude))
++    sign = tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0))
++    return round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
++
++
+ @triton.jit
+ def _qwen4_gate_reduce_kernel(
+     key_ptr,
+@@ -88,60 +149,278 @@ def _qwen4_gate_reduce_kernel(
+     value_ptr,
+     output_ptr,
+     HIDDEN_SIZE: tl.constexpr,
++    SQRT_HIDDEN_SIZE: tl.constexpr,
+     HC_COUNT: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
++    USE_CUDA_PTX: tl.constexpr,
+ ):
+-    group = tl.program_id(0)
++    group = tl.program_id(0).to(tl.int64)
++    group_base = group * HIDDEN_SIZE
++    token_base = (group // HC_COUNT) * HIDDEN_SIZE
+     hidden = tl.arange(0, BLOCK_SIZE)
+     mask = hidden < HIDDEN_SIZE
+-    key = tl.load(key_ptr + group * HIDDEN_SIZE + hidden, mask, other=0).to(tl.float32)
+-    query = tl.load(query_ptr + group * HIDDEN_SIZE + hidden, mask, other=0).to(
+-        tl.float32
+-    )
+-    product = round_bf16_to_fp32(key * query)
+-    gate = round_bf16_to_fp32(tl.sum(product, 0))
+-    gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
+-    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
+-    root = round_bf16_to_fp32(tl.sqrt(magnitude))
+-    sign = tl.where(gate > 0, 1.0, tl.where(gate < 0, -1.0, 0.0))
+-    activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
+-    value = tl.load(
+-        value_ptr + (group // HC_COUNT) * HIDDEN_SIZE + hidden, mask, other=0
+-    ).to(tl.float32)
+-    tl.store(output_ptr + group * HIDDEN_SIZE + hidden, activated * value, mask)
++    key = tl.load(key_ptr + group_base + hidden, mask, other=0.0).to(tl.float32)
++    query = tl.load(query_ptr + group_base + hidden, mask, other=0.0).to(tl.float32)
++    if USE_CUDA_PTX:
++        product = _round_bf16(key * query)
++        gate = _round_bf16(tl.sum(product, 0))
++    else:
++        product = round_bf16_to_fp32(key * query)
++        gate = round_bf16_to_fp32(tl.sum(product, 0))
++    activated = _qwen4_gate_activate(gate, SQRT_HIDDEN_SIZE, USE_CUDA_PTX)
++    value = tl.load(value_ptr + token_base + hidden, mask, other=0.0).to(tl.float32)
++    tl.store(output_ptr + group_base + hidden, activated * value, mask)
+ 
+ 
+-def can_fuse_qwen4_gate_reduce(key, query, value):
++def can_fuse_qwen4_gate_reduce(
++    key: torch.Tensor,
++    query: torch.Tensor,
++    value: torch.Tensor,
++) -> bool:
++    """Return whether ``gate_reduce + value`` can run in one Triton kernel."""
+     return (
+         key.is_cuda
+         and key.dtype == torch.bfloat16
+         and key.ndim == 3
+-        and key.shape[1:] == (_QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE)
++        and key.shape[1] > 0
++        and 0 < key.shape[2] <= _QWEN4_MAX_HIDDEN_SIZE
+         and key.is_contiguous()
+         and query.shape == key.shape
+         and query.dtype == key.dtype
+         and query.device == key.device
+         and query.is_contiguous()
+-        and value.shape == (key.shape[0], _QWEN4_HIDDEN_SIZE)
++        and value.shape == (key.shape[0], key.shape[2])
+         and value.dtype == key.dtype
+         and value.device == key.device
+         and value.is_contiguous()
+     )
+ 
+ 
+-def fused_qwen4_gate_reduce(key, query, value):
+-    if not can_fuse_qwen4_gate_reduce(key, query, value):
+-        raise ValueError("unsupported input for Qwen4 PLE gate reduction")
++def _launch_qwen4_gate_reduce(
++    key: torch.Tensor,
++    query: torch.Tensor,
++    value: torch.Tensor,
++) -> torch.Tensor:
+     output = torch.empty_like(key)
+     if key.shape[0]:
+-        _qwen4_gate_reduce_kernel[(key.shape[0] * _QWEN4_HC_COUNT,)](
++        hc_count, hidden_size = key.shape[1], key.shape[2]
++        block_size = triton.next_power_of_2(hidden_size)
++        _qwen4_gate_reduce_kernel[(key.shape[0] * hc_count,)](
+             key,
+             query,
+             value,
+             output,
+-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
+-            HC_COUNT=_QWEN4_HC_COUNT,
+-            BLOCK_SIZE=triton.next_power_of_2(_QWEN4_HIDDEN_SIZE),
++            HIDDEN_SIZE=hidden_size,
++            SQRT_HIDDEN_SIZE=math.sqrt(hidden_size),
++            HC_COUNT=hc_count,
++            BLOCK_SIZE=block_size,
++            USE_CUDA_PTX=_IS_NVIDIA_CUDA,
++            num_warps=_gate_num_warps(block_size),
+             enable_fp_fusion=False,
+         )
+     return output
++
++
++def fused_qwen4_gate_reduce(
++    key: torch.Tensor,
++    query: torch.Tensor,
++    value: torch.Tensor,
++    *,
++    validate: bool = True,
++) -> torch.Tensor:
++    """Fuse Qwen4 PLE gate dot-product, activation, and value scaling.
++
++    On NVIDIA CUDA, matches PyTorch eager unary/division ops via
++    ``sglang.kernels.numerics`` (at most 1 bf16 ULP from fp32 reduction
++    summation tree order). On ROCm/HIP, uses portable Triton math.
++    """
++    if validate and not can_fuse_qwen4_gate_reduce(key, query, value):
++        raise ValueError("unsupported input for Qwen4 PLE gate reduction")
++    return _launch_qwen4_gate_reduce(key, query, value)
++
++
++@triton.jit
++def _qwen4_norm_gate_norm_kernel(
++    key_ptr,
++    query_ptr,
++    value_ptr,
++    key_weight_ptr,
++    query_weight_ptr,
++    conv_weight_ptr,
++    gated_value_ptr,
++    gated_value_normed_ptr,
++    KEY_EPS: tl.constexpr,
++    QUERY_EPS: tl.constexpr,
++    CONV_EPS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    SQRT_HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    group = tl.program_id(0).to(tl.int64)
++    token = group // HC_COUNT
++    hc = group % HC_COUNT
++    group_base = group * HIDDEN_SIZE
++    token_base = token * HIDDEN_SIZE
++    weight_base = hc * HIDDEN_SIZE
++    hidden = tl.arange(0, BLOCK_SIZE)
++    mask = hidden < HIDDEN_SIZE
++
++    # Load and consume each norm's inputs before moving to the next phase so
++    # w_key / key can be retired before loading query / w_query, and
++    # key_normed / query_normed before loading value / w_conv.
++    key = tl.load(key_ptr + group_base + hidden, mask=mask, other=0.0).to(tl.float32)
++    w_key = tl.load(key_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
++        tl.float32
++    )
++    key_var = div_rn_f32(tl.sum(key * key, axis=0), float(HIDDEN_SIZE))
++    key_normed = _round_bf16(key * cuda_rsqrtf(key_var + KEY_EPS) * (w_key + 1.0))
++
++    query = tl.load(query_ptr + group_base + hidden, mask=mask, other=0.0).to(
++        tl.float32
++    )
++    w_query = tl.load(query_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
++        tl.float32
++    )
++    query_var = div_rn_f32(tl.sum(query * query, axis=0), float(HIDDEN_SIZE))
++    query_normed = _round_bf16(
++        query * cuda_rsqrtf(query_var + QUERY_EPS) * (w_query + 1.0)
++    )
++
++    product = _round_bf16(key_normed * query_normed)
++    gate = _round_bf16(tl.sum(product, axis=0))
++    activated = _qwen4_gate_activate(gate, SQRT_HIDDEN_SIZE, True)
++
++    value = tl.load(value_ptr + token_base + hidden, mask=mask, other=0.0).to(
++        tl.float32
++    )
++    gated_value = _round_bf16(activated * value)
++    tl.store(gated_value_ptr + group_base + hidden, gated_value, mask=mask)
++
++    w_conv = tl.load(conv_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
++        tl.float32
++    )
++    conv_var = div_rn_f32(tl.sum(gated_value * gated_value, axis=0), float(HIDDEN_SIZE))
++    gated_value_normed = gated_value * cuda_rsqrtf(conv_var + CONV_EPS) * (w_conv + 1.0)
++    tl.store(
++        gated_value_normed_ptr + group_base + hidden, gated_value_normed, mask=mask
++    )
++
++
++def can_fuse_qwen4_norm_gate_norm(
++    key: torch.Tensor,
++    query: torch.Tensor,
++    value: torch.Tensor,
++    key_weight: torch.Tensor,
++    query_weight: torch.Tensor,
++    conv_weight: torch.Tensor,
++) -> bool:
++    """Return whether ``norm_key + norm_query + gate_reduce + norm_conv`` can fuse."""
++
++    if not (
++        _IS_NVIDIA_CUDA
++        and key.is_cuda
++        and key.dtype == torch.bfloat16
++        and key.ndim == 3
++        and key.shape[1] > 0
++        and 0 < key.shape[2] <= _QWEN4_MAX_HIDDEN_SIZE
++        and key.is_contiguous()
++        and query.shape == key.shape
++        and query.dtype == key.dtype
++        and query.device == key.device
++        and query.is_contiguous()
++        and value.shape == (key.shape[0], key.shape[2])
++        and value.dtype == key.dtype
++        and value.device == key.device
++        and value.is_contiguous()
++    ):
++        return False
++    weight_len = key.shape[1] * key.shape[2]
++    for weight in (key_weight, query_weight, conv_weight):
++        if not (
++            weight.is_cuda
++            and weight.device == key.device
++            and weight.dtype in (torch.bfloat16, torch.float32)
++            and weight.ndim == 1
++            and weight.shape == (weight_len,)
++            and weight.is_contiguous()
++        ):
++            return False
++    return True
++
++
++def _launch_qwen4_norm_gate_norm(
++    key: torch.Tensor,
++    query: torch.Tensor,
++    value: torch.Tensor,
++    key_weight: torch.Tensor,
++    query_weight: torch.Tensor,
++    conv_weight: torch.Tensor,
++    *,
++    key_eps: float = 1e-6,
++    query_eps: float = 1e-6,
++    conv_eps: float = 1e-6,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    gated_value = torch.empty_like(key)
++    gated_value_normed = torch.empty_like(key)
++    if key.shape[0]:
++        hc_count, hidden_size = key.shape[1], key.shape[2]
++        block_size = triton.next_power_of_2(hidden_size)
++        _qwen4_norm_gate_norm_kernel[(key.shape[0] * hc_count,)](
++            key,
++            query,
++            value,
++            key_weight,
++            query_weight,
++            conv_weight,
++            gated_value,
++            gated_value_normed,
++            KEY_EPS=key_eps,
++            QUERY_EPS=query_eps,
++            CONV_EPS=conv_eps,
++            HIDDEN_SIZE=hidden_size,
++            SQRT_HIDDEN_SIZE=math.sqrt(hidden_size),
++            HC_COUNT=hc_count,
++            BLOCK_SIZE=block_size,
++            num_warps=_gate_num_warps(block_size),
++            enable_fp_fusion=False,
++        )
++    return gated_value, gated_value_normed
++
++
++def fused_qwen4_norm_gate_norm(
++    key: torch.Tensor,
++    query: torch.Tensor,
++    value: torch.Tensor,
++    key_weight: torch.Tensor,
++    query_weight: torch.Tensor,
++    conv_weight: torch.Tensor,
++    *,
++    key_eps: float = 1e-6,
++    query_eps: float = 1e-6,
++    conv_eps: float = 1e-6,
++    validate: bool = True,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Fuse Qwen4 PLE ``norm_key``, ``norm_query``, ``gate_reduce``, and ``norm_conv``.
++
++    Matches the unfused CUDA eager / ``grouped_gemma_rmsnorm`` chain to within
++    2 bf16 ULP (from fp32 reduction summation tree order amplified through
++    ``sqrt(|gate|)``; unary/division ops match CUDA libdevice via
++    ``sglang.kernels.numerics``).
++    """
++
++    if validate and not can_fuse_qwen4_norm_gate_norm(
++        key, query, value, key_weight, query_weight, conv_weight
++    ):
++        raise ValueError("unsupported input for Qwen4 PLE norm_gate_norm")
++    return _launch_qwen4_norm_gate_norm(
++        key,
++        query,
++        value,
++        key_weight,
++        query_weight,
++        conv_weight,
++        key_eps=key_eps,
++        query_eps=query_eps,
++        conv_eps=conv_eps,
++    )
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 7e62fff..e637dc0 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -18,6 +18,14 @@ from compressed_tensors.quantization import QuantizationType
+ from torch import nn
+ 
+ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
++from sglang.kernels.ops.elementwise.qwen4_gate import (
++    can_fuse_qwen4_gate_reduce,
++    can_fuse_qwen4_gate_value,
++    can_fuse_qwen4_norm_gate_norm,
++    fused_qwen4_gate_reduce,
++    fused_qwen4_gate_value,
++    fused_qwen4_norm_gate_norm,
++)
+ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+ from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+@@ -661,6 +669,24 @@ def _use_qwen4_varlen_prefill(
+     )
+ 
+ 
++def _is_standard_ple_norm(
++    norm: Optional[nn.Module], hidden_size: int, hc_count: int
++) -> bool:
++    """Return whether ``norm`` computes per-``hidden_size`` Gemma RMSNorm.
++
++    Matches both the JIT (``group_size % 512 == 0``) and pure-PyTorch branches
++    of :class:`Qwen4ExpPLEGroupedNorm`, which implement the same formula.
++    """
++    return (
++        isinstance(norm, Qwen4ExpPLEGroupedNorm)
++        and norm.weight is not None
++        and (
++            norm.group_size == hidden_size
++            or (norm.group_size is None and hc_count == 1)
++        )
++    )
++
++
+ def _use_attn_tp_ngram() -> bool:
+     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
+ 
+@@ -1704,38 +1730,58 @@ class Qwen4ExpPLELayer(nn.Module):
+             )
+         key = key.reshape(token_count, hc_count, hidden_size)
+         query = hidden_states.reshape(token_count, hc_count, hidden_size)
+-        key_normed = self._apply_ple_norm(self.norm_key, key)
+-        query_normed = self._apply_ple_norm(self.norm_query, query)
+-        from sglang.kernels.ops.elementwise.qwen4_gate import (
+-            can_fuse_qwen4_gate_reduce,
+-            fused_qwen4_gate_reduce,
+-        )
+-
+-        fused_gate_reduce = (
+-            self.ple_embedding.enable_ple_fusion
+-            and batch.mode.is_target_verify()
+-            and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+-        )
+-        if fused_gate_reduce:
+-            gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
++        if (
++            _is_cuda
++            and self.ple_embedding.enable_ple_fusion
++            and _is_standard_ple_norm(self.norm_key, hidden_size, hc_count)
++            and _is_standard_ple_norm(self.norm_query, hidden_size, hc_count)
++            and _is_standard_ple_norm(self.norm_conv, hidden_size, hc_count)
++            and can_fuse_qwen4_norm_gate_norm(
++                key,
++                query,
++                value,
++                self.norm_key.weight,
++                self.norm_query.weight,
++                self.norm_conv.weight,
++            )
++        ):
++            gated_value, gated_value_normed = fused_qwen4_norm_gate_norm(
++                key,
++                query,
++                value,
++                self.norm_key.weight,
++                self.norm_query.weight,
++                self.norm_conv.weight,
++                key_eps=self.norm_key.eps,
++                query_eps=self.norm_query.eps,
++                conv_eps=self.norm_conv.eps,
++                validate=False,
++            )
+         else:
+-            gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+-            gate = gate / math.sqrt(hidden_size)
+-            fused_gate_value = False
+-            if batch.use_decode_fast_path:
+-                from sglang.kernels.ops.elementwise.qwen4_gate import (
+-                    can_fuse_qwen4_gate_value,
+-                    fused_qwen4_gate_value,
++            key_normed = self._apply_ple_norm(self.norm_key, key)
++            query_normed = self._apply_ple_norm(self.norm_query, query)
++            if (
++                self.ple_embedding.enable_ple_fusion
++                and (_is_cuda or batch.mode.is_target_verify())
++                and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
++            ):
++                gated_value = fused_qwen4_gate_reduce(
++                    key_normed, query_normed, value, validate=False
+                 )
+-
+-                fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
+-            if fused_gate_value:
+-                gated_value = fused_qwen4_gate_value(gate, value)
+             else:
+-                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+-                gate = torch.sigmoid(gate)
+-                gated_value = gate * value.unsqueeze(-2)
+-        gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
++                gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
++                gate = gate / math.sqrt(hidden_size)
++                if (
++                    self.ple_embedding.enable_ple_fusion
++                    and batch.use_decode_fast_path
++                    and can_fuse_qwen4_gate_value(gate, value)
++                ):
++                    gated_value = fused_qwen4_gate_value(gate, value, validate=False)
++                else:
++                    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++                    gate = torch.sigmoid(gate)
++                    gated_value = gate * value.unsqueeze(-2)
++            gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
+         gated_value = gated_value.flatten(-2)
+         gated_value_normed = gated_value_normed.flatten(-2)
+         if (

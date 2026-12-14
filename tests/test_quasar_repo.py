@@ -2212,6 +2212,79 @@ def test_v024_wave3_1pass_fp8tc_and_0056_tiles():
     print("[PASS] Verified v0.24.0 Wave 3: 1-pass FP8TC, prefill flat_kv FP8TC, 0056 wide_gemm tiles & auto min-survival=0.25")
 
 
+def test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park():
+    # 1) 0066: Qwen4/Qwen3.8 PLE norm-gate-norm 4->1 Triton fusion (#57318)
+    p0066 = open(os.path.join(REPO, "patches/sglang/0066-quasar-ple-norm-gate-norm-fusion.patch"), encoding="utf-8").read()
+    assert "def cuda_expf(" in p0066
+    assert "def silu_f32(" in p0066
+    assert "def _qwen4_norm_gate_norm_kernel(" in p0066
+    assert "def fused_qwen4_norm_gate_norm(" in p0066
+    assert "elementwise.fused_qwen4_norm_gate_norm" in p0066
+    assert "_is_standard_ple_norm" in p0066
+
+    # 2) 0067: Qwen4/Qwen3.8 PLE decode/varlen/target-verify short-conv fusion (#57988 + #57993)
+    p0067 = open(os.path.join(REPO, "patches/sglang/0067-quasar-ple-short-conv-fusion.patch"), encoding="utf-8").read()
+    assert "mamba.fused_qwen4_decode_conv" in p0067
+    assert "def _qwen4_decode_conv_kernel(" in p0067
+    assert "def fused_qwen4_decode_conv(" in p0067
+    assert "def _qwen4_verify_conv_kernel(" in p0067
+    assert "_try_fused_decode_or_varlen_conv_residual" in p0067
+    assert "_compute_ple_track_targets" in p0067
+
+    # 3) 0068: SM120/SM121 QSA 4-row grouped verify MQA scoring (#58030 + DFlash2 % 4 == 0)
+    p0068 = open(os.path.join(REPO, "patches/sglang/0068-quasar-sm120-qsa-grouped-verify-mqa.patch"), encoding="utf-8").read()
+    assert "_GROUPED_DECODE_CAPABILITIES" in p0068
+    assert "(12, 0)" in p0068 and "(12, 1)" in p0068
+    assert "def _grouped_decode_threads(" in p0068
+    assert "rows_per_request % _GROUPED_DECODE_ROWS_PER_REQUEST == 0" in p0068
+    assert "def _verify_rows_per_request(" in p0068
+
+    # 4) 0069: Early draft embed_tokens & lm_head sharing before KV pool sizing (#58053)
+    p0069 = open(os.path.join(REPO, "patches/sglang/0069-quasar-spec-early-share-embed.patch"), encoding="utf-8").read()
+    assert "def _can_share_embed_before_pool_sizing(" in p0069
+    assert "def _is_compatible_shared_tensor(" in p0069
+    assert "allow_fp8_target" in p0069 and "allow_cpu_target" in p0069
+
+    # 5) 0070: HiCache non-blocking Mamba host-checkpoint slot parking (#51060)
+    p0070 = open(os.path.join(REPO, "patches/sglang/0070-quasar-hicache-mamba-slot-parking.patch"), encoding="utf-8").read()
+    assert "write_fence_stream" in p0070
+    assert "_backup_mamba_slot" in p0070
+
+    # 6) Basalt #2641 memlock refusal circuit-breaker
+    import ctypes
+    import errno
+    from unittest import mock
+    from quasar.runtime import memlock
+
+    memlock._reset_state_for_tests()
+    assert not memlock.is_mlock_refused()
+    calls = {"n": 0}
+
+    class _FakeLibc:
+        def mlock(self, addr, length):
+            calls["n"] += 1
+            ctypes.set_errno(errno.ENOMEM)
+            return -1
+
+        def munlock(self, addr, length):
+            return 0
+
+    try:
+        with mock.patch.dict(os.environ, {"QUASAR_HOST_MLOCK": "1", "QUASAR_HOST_MLOCK_MAX_MB": "64"}):
+            with mock.patch.object(memlock, "_get_libc", return_value=_FakeLibc()):
+                with mock.patch.object(memlock, "compute_mlock_budget_bytes", return_value=64 * 1024 * 1024):
+                    r1 = memlock.mlock_range(4096, 8192, label="test-refuse-1")
+                    r2 = memlock.mlock_range(16384, 8192, label="test-refuse-2")
+                    assert r1.locked_bytes == 0 and r1.reason == "mlock_failed:ENOMEM"
+                    assert memlock.is_mlock_refused()
+                    assert r2.locked_bytes == 0 and r2.reason == "refused"
+                    assert calls["n"] == 1, f"expected 1 syscall after refusal latch, got {calls['n']}"
+    finally:
+        memlock._reset_state_for_tests()
+
+    print("[PASS] Verified v0.25.0 Wave 1: PLE norm-gate-norm (0066), PLE short-conv (0067), SM120 QSA grouped MQA (0068), early embed share (0069), Mamba slot park (0070) & memlock refusal latch")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2233,5 +2306,6 @@ if __name__ == "__main__":
     test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch()
     test_v024_wave2_mixed_chunk_survival_hicache_and_mlock()
     test_v024_wave3_1pass_fp8tc_and_0056_tiles()
+    test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
