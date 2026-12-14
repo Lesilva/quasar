@@ -2144,6 +2144,54 @@ def test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch():
     print("[PASS] Verified v0.24.0 Wave 1: DFlash direct KV write (0060), QSA straddled extend (0061) & Mamba branch-tail checkpoint (0062)")
 
 
+def test_v024_wave2_mixed_chunk_survival_hicache_and_mlock():
+    # 1. Patch 0063: Async batched HiCache write-through (SGLang #40363)
+    p63 = open(os.path.join(REPO, "patches/sglang/0063-quasar-hicache-async-batched-writethrough.patch"), encoding="utf-8").read()
+    assert "transfers_in_flight()" in p63
+    assert "node_ids: Optional[list[int]] = None" in p63
+    assert "if need_size == 0:" in p63
+
+    # 2. Patch 0064: Adaptive verify min-survival threshold pruning (Basalt #1692f0b pattern)
+    p64 = open(os.path.join(REPO, "patches/sglang/0064-quasar-adaptive-verify-min-survival.patch"), encoding="utf-8").read()
+    assert "min_survival_threshold: float = 0.0" in p64
+    assert "SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL" in p64
+
+    # 3. Patch 0065 & quasar.runtime.memlock: Graceful Linux mlock for host KV / Mamba / file-PLE
+    p65 = open(os.path.join(REPO, "patches/sglang/0065-quasar-host-kv-ple-mlock.patch"), encoding="utf-8").read()
+    assert "from quasar.runtime.memlock import mlock_tensor" in p65
+    assert "hicache_fp4_kv" in p65 and "hicache_mamba" in p65 and "ple_file:" in p65
+
+    from quasar.runtime import memlock
+
+    os.environ["QUASAR_HOST_MLOCK"] = "0"
+    assert not memlock.host_mlock_enabled()
+    res = memlock.mlock_range(4096, 4096, label="test_disabled")
+    assert res.locked_bytes == 0 and res.reason == "disabled"
+    os.environ["QUASAR_HOST_MLOCK"] = "1"
+    os.environ["QUASAR_HOST_MLOCK_MAX_MB"] = "64"
+    assert memlock.host_mlock_enabled()
+    assert memlock.compute_mlock_budget_bytes(0) <= 64 * 1024 * 1024
+    os.environ.pop("QUASAR_HOST_MLOCK", None)
+    os.environ.pop("QUASAR_HOST_MLOCK_MAX_MB", None)
+
+    # 4. CLI dry-run verification for --enable-mixed-chunk, --adaptive-verify-min-survival & --host-mlock
+    out = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen38-512k", "--gpu-tier", "96g",
+            "--model-path", "/models/nvfp4", "--draft-model-path", "/models/draft",
+            "--spec-algo", "dflash", "--adaptive-verify-widths", "4,6,8",
+            "--adaptive-verify-min-survival", "0.25",
+            "--enable-mixed-chunk", "--host-mlock", "--host-mlock-max-mb", "4096",
+            "--dry-run",
+        ],
+        cwd=REPO, text=True, stderr=subprocess.STDOUT,
+    )
+    assert "--enable-mixed-chunk" in out
+
+    print("[PASS] Verified v0.24.0 Wave 2: --enable-mixed-chunk, min-survival (0064), async HiCache (0063) & host mlock (0065)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2163,5 +2211,6 @@ if __name__ == "__main__":
     test_v023_wave2_prefill_guard_and_mixed_effort()
     test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm()
     test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch()
+    test_v024_wave2_mixed_chunk_survival_hicache_and_mlock()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

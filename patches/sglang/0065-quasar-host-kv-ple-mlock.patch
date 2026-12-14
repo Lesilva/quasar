@@ -1,0 +1,61 @@
+diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
+index 1294cdbe..a97f82d6 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mamba.py
++++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
+@@ -217,6 +217,20 @@ class MambaPoolHost(HostKVCache):
+         ]
+ 
+         self.kv_buffer = self.init_kv_buffer()
++        try:
++            from quasar.runtime.memlock import mlock_tensor
++
++            if isinstance(self.kv_buffer, (list, tuple)):
++                for i, buf in enumerate(self.kv_buffer):
++                    if isinstance(buf, (list, tuple)):
++                        for j, sub in enumerate(buf):
++                            mlock_tensor(sub, label=f"hicache_mamba_{i}_{j}")
++                    else:
++                        mlock_tensor(buf, label=f"hicache_mamba_{i}")
++            else:
++                mlock_tensor(self.kv_buffer, label="hicache_mamba")
++        except ImportError:
++            pass
+         self._init_write_back_staging_buffers()
+         self.lock = threading.RLock()
+         self.clear()
+diff --git a/python/sglang/srt/mem_cache/pool_host/mha_fp4.py b/python/sglang/srt/mem_cache/pool_host/mha_fp4.py
+index 467da489..cb1fc920 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mha_fp4.py
++++ b/python/sglang/srt/mem_cache/pool_host/mha_fp4.py
+@@ -149,6 +149,14 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
+             host_token_capacity=host_token_capacity,
+         )
+         self._init_scale_buffers(k_scales, v_scales)
++        try:
++            from quasar.runtime.memlock import mlock_tensor
++
++            mlock_tensor(self.kv_buffer, label="hicache_fp4_kv")
++            mlock_tensor(self.k_scale_host, label="hicache_fp4_k_scale")
++            mlock_tensor(self.v_scale_host, label="hicache_fp4_v_scale")
++        except ImportError:
++            pass
+         recipes = tuple(
+             info.scales.recipe if info.scales is not None else None for info in infos
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp_ple_table.py b/python/sglang/srt/models/qwen4_exp_ple_table.py
+index 06a51373..2358fb3f 100644
+--- a/python/sglang/srt/models/qwen4_exp_ple_table.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
+@@ -395,6 +395,12 @@ def allocate_ple_host_table(
+         )
+     storage = torch.from_file(path, shared=True, size=nbytes, dtype=torch.uint8)
+     _madvise_random(storage, nbytes)
++    try:
++        from quasar.runtime.memlock import mlock_tensor
++
++        mlock_tensor(storage, label=f"ple_file:{os.path.basename(path)}")
++    except ImportError:
++        pass
+     table = storage.view(dtype).view(*[int(d) for d in shape])
+     table._sglang_ple_file_path = path  # consumed by PleFilePrefetcher
+     table._sglang_ple_file_reused = reused

@@ -560,6 +560,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--chunked-prefill-size",
         str(resolved_chunked_prefill),
         *(
+            ["--enable-mixed-chunk"]
+            if getattr(args, "enable_mixed_chunk", False) and "--enable-mixed-chunk" not in extra
+            else []
+        ),
+        *(
             [
                 "--schedule-policy",
                 "shortest-prefill-first",
@@ -659,6 +664,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
     if getattr(args, "adaptive_verify_bs_caps", None):
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS"] = str(args.adaptive_verify_bs_caps)
+    if getattr(args, "adaptive_verify_min_survival", None) is not None:
+        min_surv = float(args.adaptive_verify_min_survival)
+        if not (0.0 <= min_surv <= 1.0):
+            raise SystemExit(
+                f"ERROR: --adaptive-verify-min-survival must be in [0.0, 1.0], got {min_surv}"
+            )
+        runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL"] = str(min_surv)
+    if getattr(args, "host_mlock", False):
+        runtime_env["QUASAR_HOST_MLOCK"] = "1"
+    if getattr(args, "host_mlock_max_mb", None) is not None:
+        runtime_env["QUASAR_HOST_MLOCK_MAX_MB"] = str(int(args.host_mlock_max_mb))
+        runtime_env.setdefault("QUASAR_HOST_MLOCK", "1")
     if getattr(args, "reasoning_effort_kv_budget", None):
         from quasar.runtime.kv_budget import parse_reasoning_effort_kv_budget
 
@@ -1059,6 +1076,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Concurrent NVMe read workers for --hicache-nvme fast_file storage (default: 8).",
     )
     p_serve.add_argument(
+        "--host-mlock",
+        action="store_true",
+        default=False,
+        help="Page-lock unpinned host KV/Mamba/file-PLE buffers in physical RAM via Linux mlock (Basalt #2115 pattern; graceful fallback on low ulimit -l).",
+    )
+    p_serve.add_argument(
+        "--host-mlock-max-mb",
+        type=int,
+        default=None,
+        help="Optional explicit MiB ceiling for --host-mlock (sets QUASAR_HOST_MLOCK_MAX_MB and enables --host-mlock).",
+    )
+    p_serve.add_argument(
         "--draft-kv-cache-dtype",
         default=None,
         help="Optional override for speculative draft KV cache dtype (default: fp8_e4m3 for nextn, bf16 for dflash).",
@@ -1095,6 +1124,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional per-concurrency max verify width caps, e.g. '1:12,2:8,4:8,8:6,16:6' (sets SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS; enables B=12 C1 turbo without C4-C16 regression).",
     )
     p_serve.add_argument(
+        "--adaptive-verify-min-survival",
+        type=float,
+        default=None,
+        help="Optional DFlash2 cumulative-survival cutoff in [0.0, 1.0] to prune low-probability tail verify slots (sets SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL).",
+    )
+    p_serve.add_argument(
         "--reasoning-effort-kv-budget",
         default=None,
         help="Optional opt-in per-tier KV quota caps for multi-agent fairness, e.g. 'high=0.35,medium=0.65' (sets QUASAR_REASONING_EFFORT_KV_BUDGET; anti-starvation guaranteed).",
@@ -1119,6 +1154,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_serve.add_argument("--max-running-requests", type=int, default=None)
     p_serve.add_argument("--chunked-prefill-size", type=int, default=None, help="Chunked prefill size (default: auto per profile — 4096 for qwen38/qwen4-flash-next, 2048 otherwise)")
+    p_serve.add_argument(
+        "--enable-mixed-chunk",
+        action="store_true",
+        default=False,
+        help="Fold incoming prefill chunks into active decode steps (safe on QSA via patch 0061 straddled extend compression; lowers mixed-load TTFT).",
+    )
     p_serve.add_argument(
         "--prefill-cuda-graph-bs",
         type=int,

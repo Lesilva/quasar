@@ -1,0 +1,78 @@
+diff --git a/python/sglang/srt/speculative/dflash_adaptive_verify.py b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+index 4d909dd7..18151b1f 100644
+--- a/python/sglang/srt/speculative/dflash_adaptive_verify.py
++++ b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+@@ -311,6 +311,7 @@ class AdaptiveVerifyConfig:
+     max_verify_tokens: int = 0
+     min_batch_size: int = 2
+     bs_caps: Tuple[Tuple[int, int], ...] = ()
++    min_survival_threshold: float = 0.0
+     sync_mode: str = "lagged"  # "lagged" (0 GPU stall) | "sync"
+     ema_alpha: float = 0.25
+     switch_hysteresis: float = 0.02
+@@ -341,11 +342,21 @@ class AdaptiveVerifyConfig:
+             raise ValueError(
+                 f"SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS must be >= 1, got {min_bs}."
+             )
++        raw_min_surv = os.environ.get(
++            "SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL", ""
++        ).strip()
++        min_survival = float(raw_min_surv) if raw_min_surv else 0.0
++        if not (0.0 <= min_survival <= 1.0):
++            raise ValueError(
++                "SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL must be in [0.0, 1.0], "
++                f"got {min_survival}."
++            )
+         return cls(
+             candidate_widths=widths,
+             max_verify_tokens=max_tokens,
+             min_batch_size=min_bs,
+             bs_caps=bs_caps,
++            min_survival_threshold=min_survival,
+         )
+ 
+ 
+@@ -372,6 +383,7 @@ def select_uniform_verify_width(
+     max_verify_tokens: int = 0,
+     min_batch_size: int = 1,
+     bs_caps: Sequence[Tuple[int, int]] = (),
++    min_survival_threshold: float = 0.0,
+     per_pos_survival: Optional[Sequence[float]] = None,
+     current_width: Optional[int] = None,
+     switch_hysteresis: float = 0.0,
+@@ -457,6 +469,19 @@ def select_uniform_verify_width(
+         if bs_cap is not None:
+             cap_ok = [w for w in feasible if w <= bs_cap]
+             feasible = cap_ok if cap_ok else [feasible[0]]
++    if min_survival_threshold > 0.0 and len(feasible) > 1 and per_pos_sum:
++        # Cumulative-survival pruning (Basalt #1692f0b pattern): only keep
++        # candidate widths whose tail draft slot maintains mean survival above
++        # ``min_survival_threshold``, trimming low-probability tail verify FLOPs.
++        surv_ok = [feasible[0]]
++        inv_bs = 1.0 / max(1, bs)
++        for w in feasible[1:]:
++            tail_idx = min(max(0, w - 2), len(per_pos_sum) - 1)
++            if per_pos_sum[tail_idx] * inv_bs >= min_survival_threshold:
++                surv_ok.append(w)
++            else:
++                break
++        feasible = surv_ok
+ 
+     candidate_tps: Dict[int, float] = {}
+     plans: Dict[int, UniformVerifyPlan] = {}
+@@ -689,6 +714,7 @@ class DFlashAdaptiveVerifyController:
+                 max_verify_tokens=self.config.max_verify_tokens,
+                 min_batch_size=self.config.min_batch_size,
+                 bs_caps=self.config.bs_caps,
++                min_survival_threshold=self.config.min_survival_threshold,
+                 current_width=prev_width,
+                 switch_hysteresis=self.config.switch_hysteresis,
+             )
+@@ -704,6 +730,7 @@ class DFlashAdaptiveVerifyController:
+                 max_verify_tokens=self.config.max_verify_tokens,
+                 min_batch_size=self.config.min_batch_size,
+                 bs_caps=self.config.bs_caps,
++                min_survival_threshold=self.config.min_survival_threshold,
+                 per_pos_survival=self._ema_survival,
+                 current_width=prev_width,
+                 switch_hysteresis=self.config.switch_hysteresis,
