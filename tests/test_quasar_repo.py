@@ -2118,6 +2118,32 @@ def test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm():
     print("[PASS] Verified v0.23.0 Wave 3: DFlash FP8 QKV (0056), single-pass tuple commit (0057), SM120 GDN V-tile (0058) & QSA JIT prewarm (0059)")
 
 
+def test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch():
+    # 1. Patch 0060: DFlash2 direct-write context KV (SGLang #57462) + 0056 FP8 composition
+    p60 = open(os.path.join(REPO, "patches/sglang/0060-quasar-dflash-direct-kv-write.patch"), encoding="utf-8").read()
+    assert "class FusedKVCache" in p60
+    assert "def _fused_norm_rope_store_stacked_kernel(" in p60
+    assert "def materialize_into_cache(" in p60
+    assert "self.k_norm_weights.dtype" in p60 and "self.flat_kv_scale is not None" in p60
+    assert "QUASAR_DFLASH_DIRECT_KV" in p60 and "def _direct_fused_kv_cache(" in p60
+
+    # 2. Patch 0061: QSA straddled extend-prefix compression (SGLang #56050)
+    p61 = open(os.path.join(REPO, "patches/sglang/0061-quasar-qsa-straddled-extend-compress.patch"), encoding="utf-8").read()
+    assert "class QSAStraddlePlan" in p61
+    assert "def _compress_straddling_groups(" in p61
+    assert "def _qsa_straddle_plan(" in p61
+    assert "start_blocks=(prefix_lens + ratio - 1) // ratio" in p61
+
+    # 3. Patch 0062: Mamba prompt-tail checkpoint preservation after prefix forks (SGLang #54989)
+    p62 = open(os.path.join(REPO, "patches/sglang/0062-quasar-mamba-branch-tail-checkpoint.patch"), encoding="utf-8").read()
+    assert "def _mamba_branch_cut(" in p62
+    assert "mamba_branch_checkpoint_grid" in p62
+    assert "len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid" in p62
+    assert "adder.add_chunked_req(resumed_req, self.truncation_align_size)" in p62
+
+    print("[PASS] Verified v0.24.0 Wave 1: DFlash direct KV write (0060), QSA straddled extend (0061) & Mamba branch-tail checkpoint (0062)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2136,5 +2162,6 @@ if __name__ == "__main__":
     test_v023_wave1_staggered_replayssm_flush()
     test_v023_wave2_prefill_guard_and_mixed_effort()
     test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm()
+    test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

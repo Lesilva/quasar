@@ -1,0 +1,600 @@
+diff --git a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+index 760fe838..cde246a5 100644
+--- a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
++++ b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+@@ -16,8 +16,9 @@
+ Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
+ """
+ 
+-from typing import Callable, List, Optional
++from typing import Callable, List, Optional, Tuple
+ 
++import msgspec
+ import torch
+ import triton
+ import triton.language as tl
+@@ -31,6 +32,81 @@ from sglang.srt.utils import is_hip
+ _is_hip = is_hip()
+ 
+ 
++class FusedKVCache(msgspec.Struct, frozen=True, kw_only=True):
++    """Every draft layer's K and V cache, in layer order, as int64 device addresses."""
++
++    k_ptrs: torch.Tensor
++    v_ptrs: torch.Tensor
++    # Elements from one slot (page_size 1) or HND page to the next.
++    row_stride: int
++    page_size: int
++
++
++def _is_capturing() -> bool:
++    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
++
++
++@triton.jit
++def _norm_rope_k(
++    k_base,
++    k_norm_weight_row,
++    eps,
++    cos_sin_base,
++    offs,
++    mask_hd,
++    mask_half,
++    head_dim: tl.constexpr,
++    half_rotary_dim: tl.constexpr,
++):
++    """FP32 (normed K, first rotated half, second rotated half) of one K head."""
++    k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
++    inv_rms = tl.rsqrt(tl.sum(k_raw * k_raw) / head_dim + eps)
++    norm_w = tl.load(k_norm_weight_row + offs, mask=mask_hd, other=1.0).to(tl.float32)
++    k_normed = k_raw * inv_rms * norm_w
++
++    cos_v = tl.load(cos_sin_base + offs, mask=mask_half, other=1.0).to(tl.float32)
++    sin_v = tl.load(
++        cos_sin_base + half_rotary_dim + offs, mask=mask_half, other=0.0
++    ).to(tl.float32)
++
++    k_first = tl.where(mask_half, k_normed, 0.0)
++    k_second_raw = tl.load(
++        k_base + half_rotary_dim + offs, mask=mask_half, other=0.0
++    ).to(tl.float32)
++    norm_w_second = tl.load(
++        k_norm_weight_row + half_rotary_dim + offs, mask=mask_half, other=1.0
++    ).to(tl.float32)
++    k_second = k_second_raw * inv_rms * norm_w_second
++
++    k_rot_first = k_first * cos_v - k_second * sin_v
++    k_rot_second = k_second * cos_v + k_first * sin_v
++    return k_normed, k_rot_first, k_rot_second
++
++
++@triton.jit
++def _store_kv_head(
++    k_write,
++    v_write,
++    v_raw,
++    k_normed,
++    k_rot_first,
++    k_rot_second,
++    offs,
++    mask_hd,
++    mask_half,
++    head_dim: tl.constexpr,
++    rotary_dim: tl.constexpr,
++    half_rotary_dim: tl.constexpr,
++):
++    tl.store(v_write + offs, v_raw, mask=mask_hd)
++    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
++    tl.store(
++        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
++    )
++    mask_pass = (offs >= rotary_dim) & (offs < head_dim)
++    tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
++
++
+ @triton.jit
+ def _fused_norm_rope_kernel_stacked(
+     kv_ptr,  # [total_ctx, n_layers, kv_size * 2]
+@@ -88,47 +164,120 @@ def _fused_norm_rope_kernel_stacked(
+     mask_hd = offs < head_dim
+     mask_half = offs < half_rotary_dim
+ 
+-    k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
+     v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
++    k_normed, k_rot_first, k_rot_second = _norm_rope_k(
++        k_base,
++        k_norm_weight_ptr + layer_id * k_norm_weight_stride_layer,
++        eps,
++        cos_sin_cache_ptr + position * cos_sin_stride_pos,
++        offs,
++        mask_hd,
++        mask_half,
++        head_dim,
++        half_rotary_dim,
++    )
++    _store_kv_head(
++        k_write,
++        v_write,
++        v_raw,
++        k_normed,
++        k_rot_first,
++        k_rot_second,
++        offs,
++        mask_hd,
++        mask_half,
++        head_dim,
++        rotary_dim,
++        half_rotary_dim,
++    )
+ 
+-    inv_rms = tl.rsqrt(tl.sum(k_raw * k_raw) / head_dim + eps)
+-    norm_w = tl.load(
+-        k_norm_weight_ptr + layer_id * k_norm_weight_stride_layer + offs,
+-        mask=mask_hd,
+-        other=1.0,
+-    ).to(tl.float32)
+-    k_normed = k_raw * inv_rms * norm_w
+ 
+-    cos_sin_base = cos_sin_cache_ptr + position * cos_sin_stride_pos
+-    cos_v = tl.load(cos_sin_base + offs, mask=mask_half, other=1.0).to(tl.float32)
+-    sin_v = tl.load(
+-        cos_sin_base + half_rotary_dim + offs, mask=mask_half, other=0.0
+-    ).to(tl.float32)
++@triton.jit
++def _fused_norm_rope_store_stacked_kernel(
++    kv_ptr,  # [total_ctx, n_layers, kv_size * 2]
++    k_norm_weight_ptr,  # [n_layers, head_dim]
++    eps_ptr,  # [n_layers]
++    cos_sin_cache_ptr,  # [max_pos, rotary_dim]
++    positions_ptr,  # [total_ctx]
++    k_cache_ptrs,  # [n_layers] int64 device pointers
++    v_cache_ptrs,  # [n_layers] int64 device pointers
++    loc_ptr,  # [total_ctx] slot ids
++    commit_len_ptr,  # [bs] int32 commit lengths (when HAS_COMMIT)
++    kv_stride_ctx,
++    kv_stride_layer,
++    k_norm_weight_stride_layer,
++    cos_sin_stride_pos,
++    cache_row_stride,
++    rows_per_req,
++    total_ctx,
++    n_layers: tl.constexpr,
++    num_kv_heads: tl.constexpr,
++    head_dim: tl.constexpr,
++    kv_size: tl.constexpr,
++    rotary_dim: tl.constexpr,
++    half_rotary_dim: tl.constexpr,
++    BLOCK_HD: tl.constexpr,
++    PAGE: tl.constexpr,
++    HAS_COMMIT: tl.constexpr,
++):
++    """_fused_norm_rope_kernel_stacked storing into each layer's cache at its slot,
++    HND ([pages, heads, PAGE, head_dim]) when PAGE > 1; with HAS_COMMIT only each
++    request's first commit_len rows. Grid: (total_ctx, num_kv_heads, n_layers)."""
++    ctx_id = tl.program_id(0)
++    head_id = tl.program_id(1)
++    layer_id = tl.program_id(2)
++    if ctx_id >= total_ctx or layer_id >= n_layers:
++        return
++    if HAS_COMMIT:
++        commit_len = tl.load(commit_len_ptr + ctx_id // rows_per_req)
++        if ctx_id % rows_per_req >= commit_len:
++            return
+ 
+-    k_first = tl.where(mask_half, k_normed, 0.0)
+-    k_second_raw = tl.load(
+-        k_base + half_rotary_dim + offs, mask=mask_half, other=0.0
+-    ).to(tl.float32)
+-    norm_w_second = tl.load(
+-        k_norm_weight_ptr
+-        + layer_id * k_norm_weight_stride_layer
+-        + half_rotary_dim
+-        + offs,
+-        mask=mask_half,
+-        other=1.0,
+-    ).to(tl.float32)
+-    k_second = k_second_raw * inv_rms * norm_w_second
++    loc = tl.load(loc_ptr + ctx_id).to(tl.int64)
++    position = tl.load(positions_ptr + ctx_id)
++    eps = tl.load(eps_ptr + layer_id).to(tl.float32)
++    kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
++    k_base = kv_base + head_id * head_dim
++    v_base = kv_base + kv_size + head_id * head_dim
++    cache_off = (
++        (loc // PAGE) * cache_row_stride
++        + head_id * (PAGE * head_dim)
++        + (loc % PAGE) * head_dim
++    )
++    cache_ty = tl.pointer_type(kv_ptr.dtype.element_ty)
++    k_write = tl.load(k_cache_ptrs + layer_id).to(cache_ty) + cache_off
++    v_write = tl.load(v_cache_ptrs + layer_id).to(cache_ty) + cache_off
+ 
+-    k_rot_first = k_first * cos_v - k_second * sin_v
+-    k_rot_second = k_second * cos_v + k_first * sin_v
++    offs = tl.arange(0, BLOCK_HD)
++    mask_hd = offs < head_dim
++    mask_half = offs < half_rotary_dim
+ 
+-    tl.store(v_write + offs, v_raw, mask=mask_hd)
+-    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
+-    tl.store(
+-        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
++    v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
++    k_normed, k_rot_first, k_rot_second = _norm_rope_k(
++        k_base,
++        k_norm_weight_ptr + layer_id * k_norm_weight_stride_layer,
++        eps,
++        cos_sin_cache_ptr + position * cos_sin_stride_pos,
++        offs,
++        mask_hd,
++        mask_half,
++        head_dim,
++        half_rotary_dim,
++    )
++    _store_kv_head(
++        k_write,
++        v_write,
++        v_raw,
++        k_normed,
++        k_rot_first,
++        k_rot_second,
++        offs,
++        mask_hd,
++        mask_half,
++        head_dim,
++        rotary_dim,
++        half_rotary_dim,
+     )
+-    mask_pass = (offs >= rotary_dim) & (offs < head_dim)
+-    tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
+ 
+ 
+ def _fused_norm_rope_stacked(
+@@ -276,7 +425,7 @@ class FusedKVMaterializeHelper:
+ 
+         if not self.is_neox_style:
+             raise NotImplementedError("Only neox-style RoPE is supported.")
+-        if self.rotary_dim <= 0 or self.rotary_dim > self.head_dim:
++        if not 0 < self.rotary_dim <= self.head_dim or self.rotary_dim % 2 != 0:
+             raise ValueError(
+                 "Invalid fused KV rotary/head dim pair: "
+                 f"rotary_dim={self.rotary_dim}, head_dim={self.head_dim}."
+@@ -418,17 +567,12 @@ class FusedKVMaterializeHelper:
+         """Pin captured workspace pointers so later eager calls never free them."""
+         self._workspace_frozen = True
+ 
+-    def materialize(
+-        self,
+-        ctx_hidden: torch.Tensor,
+-        positions: torch.Tensor,
+-        write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+-    ) -> None:
+-        """Materialize KV cache for all layers using batched projection."""
++    def _project(
++        self, ctx_hidden: torch.Tensor, positions: torch.Tensor, *, capturing: bool
++    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Stacked K/V projection [total_ctx, n_layers, 2 * kv_size], device int64
++        positions and the RoPE cos/sin table they index."""
+         total_ctx = ctx_hidden.shape[0]
+-        if total_ctx == 0:
+-            return
+-
+         if positions.ndim != 1:
+             positions = positions.reshape(-1)
+         if positions.numel() != total_ctx:
+@@ -441,6 +585,11 @@ class FusedKVMaterializeHelper:
+             ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
+         if self.flat_kv_scale is None and ctx_hidden.dtype != self.flat_kv_weight.dtype:
+             ctx_hidden = ctx_hidden.to(self.flat_kv_weight.dtype)
++        elif (
++            self.flat_kv_scale is not None
++            and ctx_hidden.dtype != self.k_norm_weights.dtype
++        ):
++            ctx_hidden = ctx_hidden.to(self.k_norm_weights.dtype)
+         if positions.device != self.device:
+             positions = positions.to(
+                 device=self.device, dtype=torch.int64, non_blocking=True
+@@ -455,34 +604,25 @@ class FusedKVMaterializeHelper:
+         )
+         cos_sin_cache = self._ensure_rope_cache(max_position)
+ 
+-        if self._workspace_frozen and (
++        # A captured graph keeps writing to the buffers it saw at capture, and a later,
++        # larger eager call reallocates the workspace, so capture uses the graph's pool.
++        if capturing:
++            proj_out_2d = None
++        elif self._workspace_frozen and (
+             self._workspace_capacity < total_ctx
+             or self._workspace_dtype != ctx_hidden.dtype
+             or self._proj_workspace is None
+-            or self._k_workspace is None
+-            or self._v_workspace is None
+         ):
+-            proj_ws = torch.empty(
++            proj_out_2d = torch.empty(
+                 (total_ctx, self.n_layers * self.layer_out_dim),
+                 dtype=ctx_hidden.dtype,
+                 device=self.device,
+             )
+-            k_ws = torch.empty(
+-                (self.n_layers, total_ctx, self.num_kv_heads, self.head_dim),
+-                dtype=ctx_hidden.dtype,
+-                device=self.device,
+-            )
+-            v_ws = torch.empty_like(k_ws)
+         else:
+             self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+             assert self._proj_workspace is not None
+-            assert self._k_workspace is not None
+-            assert self._v_workspace is not None
+-            proj_ws = self._proj_workspace
+-            k_ws = self._k_workspace
+-            v_ws = self._v_workspace
++            proj_out_2d = self._proj_workspace[:total_ctx]
+ 
+-        proj_out_2d = proj_ws[:total_ctx]
+         if self.flat_kv_scale is not None:
+             from quasar.kernels.sm120_online_fp8 import rowwise_fp8_linear_slice
+ 
+@@ -491,7 +631,7 @@ class FusedKVMaterializeHelper:
+             )
+         elif _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
+-        elif self._mm_out_supported:
++        elif proj_out_2d is not None and self._mm_out_supported:
+             try:
+                 torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
+             except Exception:
+@@ -501,8 +641,37 @@ class FusedKVMaterializeHelper:
+             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+ 
+         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+-        tmp_k = k_ws[:, :total_ctx]
+-        tmp_v = v_ws[:, :total_ctx]
++        return proj_out, positions, cos_sin_cache
++
++    def materialize(
++        self,
++        ctx_hidden: torch.Tensor,
++        positions: torch.Tensor,
++        write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
++    ) -> None:
++        """Materialize KV cache for all layers using batched projection."""
++        total_ctx = ctx_hidden.shape[0]
++        if total_ctx == 0:
++            return
++
++        capturing = _is_capturing()
++        proj_out, positions, cos_sin_cache = self._project(
++            ctx_hidden, positions, capturing=capturing
++        )
++        tmp_k = tmp_v = None
++        if not capturing and not (
++            self._workspace_frozen
++            and (
++                self._workspace_capacity < total_ctx
++                or self._workspace_dtype != proj_out.dtype
++                or self._k_workspace is None
++                or self._v_workspace is None
++            )
++        ):
++            assert self._k_workspace is not None
++            assert self._v_workspace is not None
++            tmp_k = self._k_workspace[:, :total_ctx]
++            tmp_v = self._v_workspace[:, :total_ctx]
+         cache_k, cache_v = _fused_norm_rope_stacked(
+             proj_out,
+             self.k_norm_weights,
+@@ -517,3 +686,116 @@ class FusedKVMaterializeHelper:
+         )
+         for layer_idx in range(self.n_layers):
+             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
++
++    def cache_for(
++        self,
++        *,
++        k_buffers: List[torch.Tensor],
++        v_buffers: List[torch.Tensor],
++        page_size: int,
++    ) -> Optional[FusedKVCache]:
++        """Every layer's K/V cache, in layer order, for materialize_into_cache; None
++        unless they are same-shape contiguous buffers of the projection dtype with
++        [rows, num_kv_heads, head_dim] (page_size 1) or HND pages."""
++        if page_size == 1:
++            slot_shape = (self.num_kv_heads, self.head_dim)
++        else:
++            slot_shape = (self.num_kv_heads, page_size, self.head_dim)
++        buffers = list(k_buffers) + list(v_buffers)
++        if len(k_buffers) != self.n_layers or len(v_buffers) != self.n_layers:
++            return None
++        expected_dtype = (
++            self.k_norm_weights.dtype
++            if self.flat_kv_scale is not None
++            else self.flat_kv_weight.dtype
++        )
++        if any(
++            buf.dtype != expected_dtype
++            or buf.device != self.flat_kv_weight.device
++            or not buf.is_contiguous()
++            or buf.shape != buffers[0].shape
++            or tuple(buf.shape[1:]) != slot_shape
++            for buf in buffers
++        ):
++            return None
++        return FusedKVCache(
++            k_ptrs=torch.tensor(
++                [buf.data_ptr() for buf in k_buffers],
++                dtype=torch.int64,
++                device=self.device,
++            ),
++            v_ptrs=torch.tensor(
++                [buf.data_ptr() for buf in v_buffers],
++                dtype=torch.int64,
++                device=self.device,
++            ),
++            row_stride=int(buffers[0].stride(0)),
++            page_size=page_size,
++        )
++
++    def materialize_into_cache(
++        self,
++        *,
++        ctx_hidden: torch.Tensor,
++        positions: torch.Tensor,
++        cache: FusedKVCache,
++        loc: torch.Tensor,
++        commit_lens: Optional[torch.Tensor] = None,
++    ) -> None:
++        """materialize() with the K/V written straight into `cache` at `loc`: all
++        rows, or with commit_lens ([bs]) only each request's first commit_lens rows
++        of a [bs, rows_per_req] loc."""
++        total_ctx = ctx_hidden.shape[0]
++        if total_ctx == 0:
++            return
++        if loc.numel() != total_ctx:
++            raise ValueError(
++                f"loc must hold one slot per context row, got loc={tuple(loc.shape)} "
++                f"for total_ctx={total_ctx}."
++            )
++        loc = loc.contiguous()
++        has_commit = commit_lens is not None
++        if has_commit:
++            if loc.ndim != 2 or loc.shape[0] != commit_lens.numel():
++                raise ValueError(
++                    "commit_lens needs a [bs, rows_per_req] loc, got "
++                    f"loc={tuple(loc.shape)}, commit_lens={tuple(commit_lens.shape)}."
++                )
++            rows_per_req = int(loc.shape[1])
++            commit_lens = commit_lens.to(torch.int32).contiguous()
++        else:
++            rows_per_req = 1
++            # Unread without HAS_COMMIT.
++            commit_lens = loc
++        proj_out, positions, cos_sin_cache = self._project(
++            ctx_hidden, positions, capturing=_is_capturing()
++        )
++        _fused_norm_rope_store_stacked_kernel[
++            (total_ctx, self.num_kv_heads, self.n_layers)
++        ](
++            proj_out,
++            self.k_norm_weights,
++            self.eps_values,
++            cos_sin_cache,
++            positions,
++            cache.k_ptrs,
++            cache.v_ptrs,
++            loc,
++            commit_lens,
++            proj_out.stride(0),
++            proj_out.stride(1),
++            self.k_norm_weights.stride(0),
++            cos_sin_cache.stride(0),
++            cache.row_stride,
++            rows_per_req,
++            total_ctx,
++            n_layers=self.n_layers,
++            num_kv_heads=self.num_kv_heads,
++            head_dim=self.head_dim,
++            kv_size=self.kv_size,
++            rotary_dim=self.rotary_dim,
++            half_rotary_dim=self.rotary_dim // 2,
++            BLOCK_HD=triton.next_power_of_2(self.head_dim),
++            PAGE=cache.page_size,
++            HAS_COMMIT=has_commit,
++        )
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index d9c0bbbe..e27d3d01 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+ from sglang.srt.mem_cache.memory_pool import (
+     KVWriteLoc,
++    MHATokenToKVPool,
+     layer_window_locs,
+ )
+ from sglang.srt.model_executor.cuda_graph_config import Backend
+@@ -191,6 +192,7 @@ _is_npu = is_npu()
+ 
+ 
+ if TYPE_CHECKING:
++    from sglang.kernels.ops.speculative.fused_kv_materialize import FusedKVCache
+     from sglang.srt.model_executor.model_runner import ModelRunner
+     from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
+ 
+@@ -902,6 +904,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+         self._draft_greedy_index_cap: int = 0
+         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
+         self._fused_kv_helper: Optional[object] = None
++        # Set once the draft KV pool exists (alloc_memory_pool).
++        self._fused_kv_cache: Optional[FusedKVCache] = None
+         if self._use_fused_kv_materialize:
+             self._init_fused_kv_helper()
+ 
+@@ -1194,6 +1198,39 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 pool=self.draft_model_runner.token_to_kv_pool,
+                 req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+             )
++        self._fused_kv_cache = self._direct_fused_kv_cache()
++
++    def _direct_fused_kv_cache(self) -> Optional["FusedKVCache"]:
++        """The draft KV cache the fused helper stores into directly: one plain
++        unquantized MHA pool holding every draft layer, else None."""
++        if os.environ.get("QUASAR_DFLASH_DIRECT_KV", "1") == "0":
++            return None
++        pool = self.draft_model_runner.token_to_kv_pool
++        if (
++            self._fused_kv_helper is None
++            or type(pool) is not MHATokenToKVPool
++            or pool.is_quantized_kv_cache
++            or pool.store_dtype != pool.dtype
++            or pool.kv_cache_layout not in ("nhd", "hnd")
++        ):
++            return None
++        idx = [
++            layer.self_attn.attn.layer_id - pool.start_layer
++            for layer in self.draft_model.layers
++        ]
++        cache = self._fused_kv_helper.cache_for(
++            k_buffers=[pool.k_buffer[i] for i in idx],
++            v_buffers=[pool.v_buffer[i] for i in idx],
++            page_size=pool.page_size if pool.use_hnd else 1,
++        )
++        if cache is not None and get_parallel().tp_rank == 0:
++            logger.info(
++                "Quasar: DFLASH fused KV materialization stores into the draft KV cache "
++                "directly (layout=%s, fp8_proj=%s).",
++                pool.kv_cache_layout,
++                self._fused_kv_helper.flat_kv_scale is not None,
++            )
++        return cache
+ 
+     def _init_draft_kv_ring(self) -> None:
+         parallel = get_parallel()
+@@ -3298,6 +3335,17 @@ class DFlashWorkerV2(BaseSpecWorker):
+         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
+         if self._fused_kv_helper is None:
+             raise RuntimeError("DFLASH fused KV helper is not initialized.")
++        prefix_valid = ctx_cache_loc_2d is not None and commit_lens is not None
++        if self._fused_kv_cache is not None and ctx_swa_cache_loc is None:
++            # Plain pool: both store paths below write at these ids untranslated.
++            self._fused_kv_helper.materialize_into_cache(
++                ctx_hidden=ctx_hidden,
++                positions=ctx_positions,
++                cache=self._fused_kv_cache,
++                loc=ctx_cache_loc_2d if prefix_valid else ctx_cache_loc,
++                commit_lens=commit_lens if prefix_valid else None,
++            )
++            return
+ 
+         def _write_layer_kv(
+             layer_idx: int,
+@@ -3305,7 +3353,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             cache_v: torch.Tensor,
+         ) -> None:
+             attn = self.draft_model.layers[layer_idx].self_attn.attn
+-            if ctx_cache_loc_2d is not None and commit_lens is not None:
++            if prefix_valid:
+                 token_to_kv_pool.layer_router.layer(attn.layer_id).store_prefix(
+                     attn,
+                     KVWriteLoc(
