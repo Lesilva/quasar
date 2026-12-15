@@ -22,8 +22,6 @@ jobs:
     steps:
       - name: Checkout Quasar
         uses: actions/checkout@v4
-        with:
-          fetch-tags: true
 
       - name: Resolve release tag
         id: meta
@@ -106,6 +104,7 @@ jobs:
                   with open(out_path, "w", encoding="utf-8") as f:
                       f.write(body + "\n")
           PY
+          git fetch origin --tags --force --quiet || true
           PREV_TAG="$(git tag --sort=-v:refname | awk -v cur="${TAG}" 'found {print; exit} $0 == cur {found=1}')"
           if [ -s "${NOTES_FILE}" ] && [ -n "${PREV_TAG}" ]; then
             printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
