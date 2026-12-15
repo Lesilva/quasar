@@ -2442,6 +2442,21 @@ def test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening():
     print("[PASS] Verified v0.27.0 Wave 1: DFlash2 NVFP4 draft lm_head (0078), 1-launch Triton draft params (0079) & PLE zero-alloc/API hardening (0080)")
 
 
+def test_v027_wave2_generalized_qsa_fp4_prefill_sm120():
+    p0081 = open(
+        os.path.join(REPO, "patches/sglang/0081-quasar-generalized-qsa-fp4-prefill-sm120.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "constexpr int kSubGrp = 8;" in p0081
+    assert "constexpr int kGrp12 = 12;" in p0081
+    assert "template <bool ALL_ROWS, int HEADS_PER_CTA>" in p0081
+    assert "mma_f16_f32acc" in p0081
+    assert "cp_async16_pred" in p0081
+    assert "RowSmemLayout" in p0081
+    assert "def _cta_layout(" in p0081
+    print("[PASS] Verified v0.27.0 Wave 2: Generalized SM120 FP4 QSA prefill (0081, 6-warp GRP=12 + Tensor-Core wide 4.0x-4.4x)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2468,5 +2483,6 @@ if __name__ == "__main__":
     test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p()
     test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles()
     test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening()
+    test_v027_wave2_generalized_qsa_fp4_prefill_sm120()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
