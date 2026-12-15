@@ -2527,6 +2527,49 @@ def test_issue3_pro6000d_auto_profile_8m_and_qsa_int64():
     print("[PASS] Verified Issue #3 fixes: Qwen4-35B PLE auto-profile, 84g 8M KV & SM120 QSA PTX verify int64 guard")
 
 
+def test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba():
+    """Verify v0.28.0 Wave 1: hardened page-cache prefetch (0082), GDN padded-chunk skip + SM120 extend-attn (0083) & HiCache Mamba stream-copy/COW fix (0084)."""
+    p0082 = open(
+        os.path.join(REPO, "patches/sglang/0082-quasar-startup-page-cache-and-qwen4-load-slim.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "maybe_start_weight_page_cache_prefetch" in p0082
+    assert "SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH" in p0082
+    assert "_gpu_has_dedicated_memory" in p0082
+    assert "weight_loader_drop_cache_after_load" in p0082
+
+    p0083 = open(
+        os.path.join(REPO, "patches/sglang/0083-quasar-fla-skip-padded-chunks-and-sm120-extend-attn.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "if i_t * BT >= T:" in p0083
+    assert "class _ExtendAttentionConfig" in p0083
+    assert "_is_small_smem_nvidia" in p0083
+
+    p0084 = open(
+        os.path.join(REPO, "patches/sglang/0084-quasar-hicache-mamba-stream-copy-and-cow-fix.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "req.kv.mamba_needs_clear = req.kv.holds_mamba" in p0084
+    assert "_init_slot_state_device_ptrs" in p0084
+    assert "beside_inflight" in p0084
+
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.cli import _build_native_runtime_env
+        from quasar.runtime.hardware import detect_hardware
+
+        env_96g = _build_native_runtime_env(detect_hardware(gpu_tier="96g"))
+        env_uma = _build_native_runtime_env(detect_hardware(gpu_tier="uma128g"))
+        assert env_96g["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH"] == "1"
+        assert env_uma["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH"] == "0"
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    print("[PASS] Verified v0.28.0 Wave 1: startup prefetch hardening (0082), GDN padded-chunk skip + SM120 extend-attn (0083) & HiCache Mamba stream-copy/COW fix (0084)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2555,5 +2598,6 @@ if __name__ == "__main__":
     test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening()
     test_v027_wave2_generalized_qsa_fp4_prefill_sm120()
     test_issue3_pro6000d_auto_profile_8m_and_qsa_int64()
+    test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

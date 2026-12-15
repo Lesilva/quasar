@@ -255,6 +255,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
     env = dict(os.environ)
     is_sm120 = bool(getattr(hw, "is_sm120", False))
     is_sm12x = bool(getattr(hw, "is_sm12x", False))
+    is_uma = bool(getattr(hw, "is_uma", False))
     existing_sparse = env.get("QUASAR_SM120_SPARSE_PREFILL", "").strip().lower()
     if existing_sparse and existing_sparse != "auto":
         jit_ok = env["QUASAR_SM120_SPARSE_PREFILL"]
@@ -303,6 +304,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY": "1",
         "SGLANG_OPT_FREEZE_ENV_READS": "1",
         "SGLANG_HICACHE_JIT_PREWARM": "1",
+        "SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH": "0" if is_uma else "1",
         "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if is_sm12x else "0",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
