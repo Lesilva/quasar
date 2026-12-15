@@ -2457,6 +2457,76 @@ def test_v027_wave2_generalized_qsa_fp4_prefill_sm120():
     print("[PASS] Verified v0.27.0 Wave 2: Generalized SM120 FP4 QSA prefill (0081, 6-warp GRP=12 + Tensor-Core wide 4.0x-4.4x)")
 
 
+def test_issue3_pro6000d_auto_profile_8m_and_qsa_int64():
+    """Regression guard for GitHub Issue #3 (RTX PRO 6000D 84G auto-profile, 8M KV & QSA int64 verify)."""
+    import json as _json
+    import tempfile
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+
+    # 1) Real Qwen4-35B-A3B-NVFP4 checkpoint (with ple_embed_dim=2048, ple_layer_ids=[2]) MUST resolve to qwen4-35b-1m
+    q4_35b_ple_cfg = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_experts": 256,
+            "moe_intermediate_size": 512,
+            "max_position_embeddings": 1048576,
+            "ple_embed_dim": 2048,
+            "ple_layer_ids": [2],
+            "ple_conv_kernel_size": 4,
+        },
+    }
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.hardware import detect_hardware, detect_model_family, recommend_profile_plan
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump(q4_35b_ple_cfg, fh)
+            assert detect_model_family(td) == "qwen4-35b-1m", detect_model_family(td)
+            out_auto = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "serve",
+                    "--profile", "auto", "--gpu-tier", "84g",
+                    "--model-path", td, "--dry-run",
+                ],
+                env=env,
+                text=True,
+            )
+            assert "Resolved profile: qwen4-35b-1m" in out_auto, out_auto
+            assert "--max-total-tokens 4000000" in out_auto, out_auto
+
+        # 2) RTX PRO 6000D (84g) qwen4-35b-8m MUST deliver full 8,000,000 KV tokens without forced ple_offload
+        hw_84g = detect_hardware(gpu_tier="84g")
+        p8 = recommend_profile_plan("qwen4-35b-8m", hw_84g)
+        assert p8.fits and p8.max_total_tokens == 8_000_000 and not p8.ple_offload, p8
+        p12 = recommend_profile_plan("qwen4-35b-12m", hw_84g)
+        assert (not p12.fits) and p12.max_total_tokens == 8_000_000 and any("96 GiB" in w for w in p12.warnings), p12
+        # H100 80 GB (sm90) stays safely capped at 6M on qwen4-35b-8m
+        hw_sm90 = detect_hardware(gpu_tier="sm90")
+        p8_h100 = recommend_profile_plan("qwen4-35b-8m", hw_sm90)
+        assert p8_h100.fits and p8_h100.max_total_tokens == 6_000_000, p8_h100
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    # 3) QSA SM120 PTX verify path MUST guard against int64 index tensors in BOTH Python wrapper & CUDA host binding
+    py_src = open(os.path.join(REPO, "quasar/kernels/qsa_fp4_sparse_decode.py"), encoding="utf-8").read()
+    for name in ("req_to_token", "row_requests", "topk_indices", "seq_lens"):
+        assert f"if {name}.dtype != torch.int32:" in py_src, f"missing Python int32 cast for {name}"
+    cu_src = open(os.path.join(REPO, "quasar/csrc/qsa_sm120_fp4_verify.cu"), encoding="utf-8").read()
+    assert "req_to_token.scalar_type() == at::kInt" in cu_src
+    assert "row_requests.scalar_type() == at::kInt" in cu_src
+    assert "topk_indices.scalar_type() == at::kInt" in cu_src
+    assert "seq_lens.scalar_type()     == at::kInt" in cu_src
+    assert "rreq_i32.data_ptr<int32_t>()" in cu_src
+    print("[PASS] Verified Issue #3 fixes: Qwen4-35B PLE auto-profile, 84g 8M KV & SM120 QSA PTX verify int64 guard")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2484,5 +2554,6 @@ if __name__ == "__main__":
     test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles()
     test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening()
     test_v027_wave2_generalized_qsa_fp4_prefill_sm120()
+    test_issue3_pro6000d_auto_profile_8m_and_qsa_int64()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

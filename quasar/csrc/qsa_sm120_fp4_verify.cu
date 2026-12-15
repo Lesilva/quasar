@@ -842,6 +842,17 @@ at::Tensor qsa_sm120_fp4_verify(
         acc_ptr = g_ws.acc.data_ptr<float>();
     }
 
+    // Accept int32 directly (zero overhead on steady-state CUDA graph path) and
+    // coerce int64 index tensors passed by eager/autotune dummy forward batches.
+    at::Tensor r2t_i32  = (req_to_token.scalar_type() == at::kInt) ? req_to_token : req_to_token.to(at::kInt);
+    at::Tensor rreq_i32 = (row_requests.scalar_type() == at::kInt) ? row_requests : row_requests.to(at::kInt);
+    at::Tensor idx_i32  = (topk_indices.scalar_type() == at::kInt) ? topk_indices : topk_indices.to(at::kInt);
+    at::Tensor slen_i32 = (seq_lens.scalar_type()     == at::kInt) ? seq_lens     : seq_lens.to(at::kInt);
+    if (!rreq_i32.is_contiguous()) rreq_i32 = rreq_i32.contiguous();
+    if (!slen_i32.is_contiguous()) slen_i32 = slen_i32.contiguous();
+    if (r2t_i32.stride(1) != 1)    r2t_i32  = r2t_i32.contiguous();
+    if (idx_i32.stride(1) != 1)    idx_i32  = idx_i32.contiguous();
+
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const auto* q_p = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     const auto* kc_p = reinterpret_cast<const uint8_t*>(k_codes.data_ptr());
@@ -850,10 +861,10 @@ at::Tensor qsa_sm120_fp4_verify(
     const auto* vs_p = reinterpret_cast<const uint8_t*>(v_scales.data_ptr());
     const auto* kg_p = k_global_scale.data_ptr<float>();
     const auto* vg_p = v_global_scale.data_ptr<float>();
-    const auto* r2t_p = req_to_token.data_ptr<int32_t>();
-    const auto* rreq_p = row_requests.data_ptr<int32_t>();
-    const auto* idx_p = topk_indices.data_ptr<int32_t>();
-    const auto* slen_p = seq_lens.data_ptr<int32_t>();
+    const auto* r2t_p = r2t_i32.data_ptr<int32_t>();
+    const auto* rreq_p = rreq_i32.data_ptr<int32_t>();
+    const auto* idx_p = idx_i32.data_ptr<int32_t>();
+    const auto* slen_p = slen_i32.data_ptr<int32_t>();
     auto* out_p = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
 
     auto dispatch = [&](auto ns_tag, auto single_tag, auto blk_tag) {
@@ -870,7 +881,7 @@ at::Tensor qsa_sm120_fp4_verify(
             gate_ptr, m_ptr, l_ptr, acc_ptr, out_p,
             static_cast<float>(scale),
             q.stride(0), q.stride(1), gate_stride_row, gate_stride_head,
-            req_to_token.stride(0), topk_indices.stride(0),
+            r2t_i32.stride(0), idx_i32.stride(0),
             topk, num_splits, chunk, heads_kv, group);
     };
 

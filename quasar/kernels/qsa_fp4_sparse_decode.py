@@ -283,6 +283,16 @@ def _try_sm120_ptx_verify(
             group,
             output_gate is not None,
         )
+    # FlashInfer autotune / eager dummy batches can pass int64 req_pool_indices;
+    # cast lazily so steady-state int32 CUDA graph paths incur zero kernel overhead.
+    if req_to_token.dtype != torch.int32:
+        req_to_token = req_to_token.to(torch.int32)
+    if row_requests.dtype != torch.int32:
+        row_requests = row_requests.to(torch.int32)
+    if topk_indices.dtype != torch.int32:
+        topk_indices = topk_indices.to(torch.int32)
+    if seq_lens.dtype != torch.int32:
+        seq_lens = seq_lens.to(torch.int32)
     return ext.qsa_sm120_fp4_verify(
         q,
         k_codes.view(torch.uint8),

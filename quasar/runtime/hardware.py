@@ -639,12 +639,18 @@ def detect_model_family(model_path: str) -> str:
             return "qwen4-flash-next"
         return "qwen38-512k"
 
-    # 3. Qwen4 MoE family: Qwen4-35B-A3B (H=2048, E=256, I=512) vs PLE Qwen4 Flash-Next vs qwen4-generic
+    # 3. Qwen4 MoE family: Qwen4-35B-A3B (H=2048, L=40, E=256, I=512 — including PLE checkpoints!)
+    #    vs larger PLE Qwen4 Flash-Next vs qwen4-generic.
     if (
         model_types & {"qwen4_moe", "qwen4_moe_text", "qwen4"}
         or any(a.startswith("qwen4") for a in archs)
     ):
-        if hs == 2048 and (num_exp in (None, 256)) and (moe_i in (None, 512)) and not ple_dim:
+        if (
+            hs == 2048
+            and (num_layers in (None, 40))
+            and (num_exp in (None, 256))
+            and (moe_i in (None, 512))
+        ):
             return "qwen4-35b-1m"
         if ple_dim or ple_layers:
             return "qwen4-flash-next"
@@ -1110,8 +1116,37 @@ def recommend_profile_plan(
                 warnings=tuple(warnings),
                 **q4_meta,
             )
+        if eff_vram >= 82.0:
+            # RTX PRO 6000D 84 GB (1x, 83.6-85.6 GiB usable):
+            # Verified 8M NVFP4 KV + FP8 QSA indexer + 64 Mamba + 0.18 GB DFlash2 Ring + CUDA graphs
+            # uses ~76.3 GiB total (leaving ~7.3-9.1 GiB free runtime headroom).
+            if is_12m:
+                warnings.append(
+                    "qwen4-35b-12m needs >= 96 GiB VRAM for 12M NVFP4 KV; capping at 8M KV on 84 GB tier "
+                    "(use --profile qwen4-35b-8m, or pass --max-total-tokens to override)."
+                )
+            return ProfilePlan(
+                profile=profile,
+                context_length=1048576,
+                max_total_tokens=8000000 if (is_8m or is_12m) else 4000000,
+                mem_fraction_static=0.95 if (is_8m or is_12m) else 0.93,
+                max_mamba_cache_size=64,
+                max_running_requests=16,
+                ple_offload=False,
+                ple_offload_token_embedding=False,
+                dflash_block_size=8,
+                tp_size=tp,
+                fits=not is_12m,
+                estimated_kv_note=(
+                    "8M NVFP4 KV on 84 GB PRO 6000D (~76.3 GiB total, ~7.3–9.1 GiB headroom + 0.18 GB DFlash2 Ring)"
+                    if (is_8m or is_12m)
+                    else "4M NVFP4 KV on 84 GB PRO 6000D (+ 0.18 GB DFlash2 Ring; use qwen4-35b-8m for 8M KV)"
+                ),
+                warnings=tuple(warnings),
+                **q4_meta,
+            )
         if eff_vram >= 78.0:
-            # RTX PRO 6000D 84 GB (1x) or H100 80 GB.
+            # H100 80 GB (79.2-80.0 GiB usable): keep 6M default on qwen4-35b-8m for ~14 GiB headroom.
             return ProfilePlan(
                 profile=profile,
                 context_length=1048576,
@@ -1124,7 +1159,7 @@ def recommend_profile_plan(
                 dflash_block_size=8,
                 tp_size=tp,
                 fits=True,
-                estimated_kv_note="~4M–8M NVFP4 KV (+ 0.18 GB DFlash2 Ring)",
+                estimated_kv_note="~4M–6M NVFP4 KV on 80 GB H100 (+ 0.18 GB DFlash2 Ring)",
                 warnings=tuple(warnings),
                 ple_offload_backend=ple_bk if is_12m else None,
                 **q4_meta,
