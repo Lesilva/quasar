@@ -4,6 +4,53 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.27.0] - 2026-12-15
+
+### Highlights
+- **DFlash2 NVFP4 Marlin Draft `lm_head`**: Added `--speculative-dflash-lm-head-dtype {fp8,nvfp4}` supporting both full-vocabulary (`248K`) DFlash2 and split `96K` NVFP4 Marlin + `1K` FP8 Dynamic FR-Spec Ring while keeping target verification exact (`3.02×–3.26×` faster vs BF16, `1.50×–1.79×` faster vs FP8). Lifts `Qwen4-35B-A3B` single-stream `C1` to **`687.4 tok/s`** 3-prompt avg (`struct_json` **`1,034.0 tok/s`**), `128K` prefill to **`29,867.2 tok/s` (`4.30 s`)**, and 16K Multi-Agent to **`C4 T3 1,045.2 tok/s`** (`2.72 ms` TPOT) and **`C8 T3 1,551.2 tok/s`** (`6.28×` prefix reuse).
+- **Generalized SM120 In-Place FP4-Pool QSA Sparse Prefill**: Generalized SM120 FP4-pool tile-union QSA sparse prefill from hardcoded `16×2` (`GRP=8`) to arbitrary `(HQ, HKV)` geometries with a native single-pass 6-warp `GRP=12` CTA for **`Qwen3.8 Flash-Next` (`24×2`)** and a rewritten SM120 FP16 Tensor-Core (`mma.sync.m16n8k16` + `cp.async`) scattered-row kernel (`2.17×–2.75×` on high-overlap union, `4.05×–4.40×` vs scalar and `1.21×–1.69×` vs `dequant + Triton` on scattered rows, `11/11` parity `cos = 0.999973–1.000000`). Pushes `Qwen3.8 Flash-Next` to **`128K 15,877.5 tok/s` (`8.07 s`)**, **`C16 T=0.0 1,241.0 tok/s`** with all-time lowest **`28.93 ms` `ITL p95`**, and **`eval-kl 96.6%–97.7%` Top-1**.
+- **Single-Launch Triton Draft Sampling Param Resolver**: Replaced 6–8 per-step CUDA graph host/device ops across DFlash2, DMTP, DSpark, Domino, and LiLiCorr with a single bit-exact Triton kernel (`2.17×–2.83×` faster, `13.3–17.4 µs → 6.1 µs`).
+- **Zero-Temp-Alloc PLE Prefill & API Hardening**: Eliminated `200–256 MiB` of temporary PLE prefill padding allocations (`+98 MiB` net free VRAM on `Qwen3.8`), added mint-only `HealthCheckRids` (rejects spoofed `HEALTH_CHECK_*` IDs with HTTP `400`), and enforced `--trust-request-chat-template` uniformly across `/v1/responses`.
+- **RTX PRO 6000D (84 GB) First-Class Support & Fixes (#3)**: Fixed the SM120 QSA PTX verify `int64` index-tensor crash during CUDA graph warmup / FlashInfer autotune, fixed `--profile auto` misclassifying PLE-equipped `Qwen4-35B-A3B` checkpoints as `qwen4-flash-next`, and unlocked the full **`8,000,000` NVFP4 KV pool** on `qwen4-35b-8m` for 84 GB RTX PRO 6000D (`~76.3 GiB` total, `~7.3–9.1 GiB` headroom).
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE) | `v0.26.0` | **`v0.27.0`** |
+|---|---|---:|---:|
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | Deterministic `C1` 3-Prompt Avg (`struct_json`) | `653.1` (`960.6`) | **`687.4 tok/s`** (**`1,034.0`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | 16K Multi-Agent `C4 T3` Patch (`TPOT`) | `964.5 tok/s` (`2.96 ms`) | **`1,045.2 tok/s`** (**`2.72 ms`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | 16K Multi-Agent `C8 T3` Patch (`TTFT`) | `1,409.7 tok/s` (`145.5 ms`) | **`1,551.2 tok/s`** (**`117.8 ms`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT (`TTFT`) | `29,433 tok/s` (`4.35 s`) | **`29,867 tok/s`** (**`4.30 s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C16 T=0.0` Burst (`ITL p95`) | `1,216.4 tok/s` (`29.09 ms`) | **`1,241.0 tok/s`** (**`28.93 ms`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` Diverse Needle HIT (`TTFT`) | `15,788 tok/s` (`8.10 s`) | **`15,878 tok/s`** (**`8.07 s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | Ready Free VRAM / `eval-kl` Top-1 | `1,601 MiB` / `95.8%` | **`1,699 MiB`** / **`96.6%–97.7%`** |
+
+### New Features & Improvements
+- **Speculative Decoding**:
+  - `--speculative-dflash-lm-head-dtype {fp8,nvfp4}` for SM120 NVFP4 Marlin draft `lm_head` across full-vocab and split `96K` NVFP4 + `1K` FP8 Dynamic FR-Spec Ring.
+  - Single-launch Triton draft sampling parameter resolver (`resolve_draft_params_by_slot_triton`) across DFlash2, DMTP, DSpark, Domino, and LiLiCorr.
+- **Blackwell SM12x Kernels**:
+  - Arbitrary `(HQ, HKV)` SM120 in-place FP4-pool QSA sparse prefill with native 6-warp `GRP=12` CTA (unlocks `Qwen3.8 Flash-Next`, `TP > 1`, and future `Qwen4 Flash-Next`) and Tensor-Core `mma.sync.m16n8k16` + `cp.async` scattered-row kernel.
+- **Memory, Hardware Sizing & API Security**:
+  - Zero-temporary-allocation PLE prefill path (`+98 MiB` free VRAM on `Qwen3.8`).
+  - Full `8,000,000` KV pool enabled on `qwen4-35b-8m` for **RTX PRO 6000D (84 GB)** (`eff_vram >= 82 GiB`), with clear VRAM warning on `qwen4-35b-12m`.
+  - Mint-only `HealthCheckRids` and uniform `--trust-request-chat-template` enforcement across `/v1/responses`.
+
+### Bug Fixes
+- **SM120 QSA PTX Verify `int64` Crash (#3)**: Coerced `int64` index tensors (`req_pool_indices` from FlashInfer autotune / eager dummy forward batches) to `int32` in both `quasar/kernels/qsa_fp4_sparse_decode.py` and `quasar/csrc/qsa_sm120_fp4_verify.cu` with zero overhead on steady-state `int32` CUDA graphs. Thanks to `@ditupao` for the detailed root-cause report!
+- **Auto Profile Detection on `Qwen4-35B-A3B` (#3)**: Fixed `detect_model_family()` so PLE-equipped `Qwen4-35B-A3B` checkpoints (`H=2048, L=40, E=256, I=512`) resolve to `qwen4-35b-1m` instead of `qwen4-flash-next`.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.27.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.26.0] - 2026-12-15
 
 ### Highlights
