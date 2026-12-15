@@ -130,34 +130,35 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **C16 `T=0.0` 聚合 / TTFT / TPOT** | `1,479.7`（`295 / 9.37 ms`） | `1,886–1,912`（`473–487 / 5.95 ms`） | **`2,618.7 tok/s`（`139 / 5.29 ms`）** 🏆 | **`+77.0%`（TTFT 快 `2.12×`）** | **`+37.0%`（TTFT 快 `3.39×`）** |
 | **C16 `T=0.7` 聚合 / TTFT / ITL95** | `1,585.5`（`92 / 20.4 ms`） | `1,821–1,854`（`485–489 / 14.7 ms`） | **`2,523.2 tok/s`（`132 / 13.1 ms`）** 🏆 | **`+59.1%`（ITL95 `-36%`）** | **`+36.1%`（TTFT 快 `3.68×` · 最低尾延迟！）** |
 
-> **客观小结**：面对当日最新 **Basalt `main`（`fc94700`）** 与 **原生 SGLang `main`（`20261214-42783e2d`）**，**`Quasar v0.26.0`**（77/77 顺序补丁 — 新增 **Codex CLI `/v1/responses` 命名空间工具扁平化与多轮前缀缓存保留 `0074`**（`#57107`）、**Qwen-VL 独立视频预处理线程卸载 `0075`**（`#57928`）、**单调用 CUDA 严格保序 Softmax + FlashInfer AIR Top-P DFlash2/DMTP Verify `0076`**（`#56150`，比特精确 `cos=1.0000000`，`vocab=248,320` 冷 L2 **`1.47×–3.32×`**）、**Prefill HyperConnection 3→1 边界融合 `0077`**（`combine + inject + rmsnorm_fp8`，**Qwen3.8 `1.40×` `-8.65 ms/96L`、Qwen4 `1.36×` `-6.09 ms/96L`**）与 **`1.25×` `shared_dn` SM120 Tile 升级**）实现 **16K 多轮 Coding Agent `C4+C8` 6/6 全胜**（`C8 T2` 破 **`1,500.7 tok/s`**，`+59.7%` 领先 Basalt）、**`C4–C16` 双温度全线领先**（`T=0.0` `+16.6%–+37.0%`、`T=0.7` `+6.2%–+36.1%`、`C16 T=0.7 2,523.2 tok/s` / `ITL95 13.13 ms`）；同时在 **`Qwen3.8 Flash-Next`** 上刷新全线纪录（**`128K 15,787.9 tok/s`**、**`184K 15,619.5 tok/s`**、**16K Agent `C8 T3 728.4 tok/s`** 85B 首次破 700、**`C16 T=0.0 1,216.4 tok/s` (`ITL95 29.09 ms`)**、**`C16 T=0.7 1,173.9 tok/s`**、`eval-kl 95.83%` Top-1 / `Sym-KL 0.014425`）。**Basalt `fc94700`** 则在**极速冷启（`1.4 s` API / `13–14.5 s` 首请求）**、**单路 C1（`817` `int8` / `764` `nvfp4` vs `653 tok/s`）**与**单路 `128K --kv nvfp4` Prefill（`32,425` vs `29,433 tok/s`）**保持优势。完整明细见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+> **客观小结**：面对当日最新 **Basalt `main`（`fc94700`）** 与 **原生 SGLang `main`（`20261214-42783e2d`）**，**`Quasar v0.26.0`** 实现 **16K 多轮 Coding Agent `C4+C8` 6/6 全胜**（`C8 T2` 突破 **`1,500.7 tok/s`**，领先 Basalt `+59.7%`、TTFT 快 `3.02×`），在 **`C4–C16` 双温度全线领先**（`T=0.0` `+16.6%–+37.0%`、`T=0.7` `+6.2%–+36.1%`、`C16 T=0.7` 达 **`2,523.2 tok/s` / `ITL95 13.13 ms`**）；同时在 **`Qwen3.8 Flash-Next`** 上刷新全线纪录（**`128K 15,787.9 tok/s`**、**`184K 15,619.5 tok/s`**、**16K Agent `C8 T3 728.4 tok/s`** 85B 首次破 700、**`C16 ITL95 29.09 ms`**）。**Basalt `fc94700`** 则在**极速冷启（`1.4 s` API / `13–14.5 s` 首请求）**、**单路 C1（`817` `int8` / `764` `nvfp4` vs `653 tok/s`）**与**单路 `128K --kv nvfp4` Prefill（`32,425` vs `29,433 tok/s`）**保持优势。完整实测与版本日志见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，GPU 常驻 FP8 PLE + 96K FR-Spec）
 
-| 指标 | 实测成绩 | 核心引擎技术 |
+| 指标 | 实测成绩（`v0.26.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **1,028.3 tok/s** 数学（**首破千 token/s！**）/ **649.3 tok/s** 代码 (Adaptive DFlash2 + `0028` CUDA 融合 + Ring) · **556–584 tok/s** (DMTP) · **439.3 tok/s** (NEXTN) | 双形状 SM120 `qf_moe` + FP8 HC 融合 + Adaptive DFlash2 + `0028` CUDA conv-norm/lazy selector (`#55399`) + `0.18 GB` Ring |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **Adaptive DFlash2 Ring C16 `2,888.3 tok/s`**（`v0.19.11` 单卡新纪录，`110.5 ms` TTFT，8M KV!）· **NEXTN `1,246 / 1,719 / 2,646 tok/s`** | AOT `ZenMoE-SM120` + SM120 FP4 TC `qf_moe_tc` + `0032` Mamba 末段检查点 + `0033` Fused QSA Gate + CLOCK-2 FR-Spec |
-| **多模态视觉 & Anthropic 思考** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.103–0.200 s`） | 自动挂载 `tokenizer-compat/chat_template.jinja` + 原生 Anthropic `/v1/messages` |
-| **采样并发 (`T=0.7`, C4 / C8 / C16 / C32)** | **1,139 / 1,712 / 2,339 tok/s** (DFlash2+B12x) · **C32 `2,054 tok/s`** · NEXTN C16 **2,499 tok/s** | 上游 `3f85a4d3` + FlashInfer `0.7.6.post1` + 默认开启 SM12x B12x MoE (`0023`) |
-| **36K / 146K / 246K / 386K / 1.01M 大海捞针** | **31,071**（FP8-PV `31,456`，**`+36%`**）/ **27,809–29,015** / **27,980–28,358** / **29,114** / **18,405 tok/s**（**1.01M 命中**） | SM120 原位 FP4-pool Tile-Union QSA Prefill (`0029`, `#55960`) + 默认 B12x (`0023`) + `0025` UAF 修复 |
-| **L2 内存 & 纯 L3 NVMe `fast_file` 跨重启恢复 (146K)** | **L2 DRAM `0.431 s` (`338.9K tok/s`, `12.1×`)** · **容器完全重启后纯 L3 NVMe `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | `MHATokenToKVPoolFP4Host` (`0017`) + `HiCacheFastFile` Mamba 回退 (`0026`) + `libssl-dev` |
-| **KV 池 & 显存余量 (单卡 96 GB)** | **8.0M GPU NVFP4 KV + DFlash2（仍余 `19.4 GiB`！）**（Draft KV 仅 `0.18 GB`，省 `38 GB`！） | Storage-only NVFP4 KV + 自动 `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` (`trtllm_mha`) |
+| **单路解码 (`T=0`, C1)** | **653.1 tok/s** 三题均值（**960.6–1,028.3 tok/s** JSON/数学）· **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + `0.18 GB` Draft KV Ring + SM120 FP4 MoE + CLOCK-2 FR-Spec |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,198.4` / `1,755.0` / `2,618.7 tok/s`**（`TTFT 68 / 89 / 139 ms`，`8M` KV）· **16K Agent `C8 T2` `1,500.7 tok/s`** | AOT `ZenMoE-SM120` + PLE/HyperConnection 边界融合 + Mamba 分支末段检查点 + Mixed-Chunk |
+| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,033.3` / `1,670.5` / `2,523.2 tok/s`**（`ITL95 7.5 / 10.6 / 13.1 ms`）· `top_p=0.95` **`2,853.9 tok/s`** | 单调用 CUDA 严格保序 Softmax + FlashInfer AIR Top-P Verify（`1.47×–3.32×` 提速） |
+| **多模态视觉 & Anthropic / Codex API** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.13 s`）+ Codex `/v1/responses` | 自动挂载视觉模板、独立视频预处理线程、原生 `/v1/messages` 与 `/v1/responses` |
+| **长上下文大海捞针 (128K – 1.01M)** | **128K `29,433 tok/s`**（`4.35 s`, `TPOT 2.23 ms`）· **438K `25,344 tok/s`** · **1.01M 命中 (`18,405 tok/s`)** | SM120 原位 FP4-pool Tile-Union QSA Prefill + 启动 JIT 预热 + 4-row 分组 Verify MQA |
+| **L2 内存 & 纯 L3 NVMe 跨重启恢复** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **纯 L3 NVMe 重启恢复 `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | 内存 L2 NVFP4 HiCache + 异步批量写回 + `--host-mlock` 优雅锁页 |
+| **KV 池 & 显存余量 (单卡 96 GB)** | **8.0M GPU NVFP4 KV + DFlash2（仍余 `19.5 GiB`！）**（Draft KV 仅 `0.18 GB`） | Storage-only NVFP4 KV + 自动 Draft KV Ring (`trtllm_mha`) + Draft 权重共享 |
 
 ### B. `Qwen3.8 Flash-Next 524K NVFP4`（模型 ID `qwen38-flash-next`，YaRN ×2，PLE 内存卸载）
 
-| 指标 | 实测成绩 | 核心引擎技术 |
+| 指标 | 实测成绩（`v0.26.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **534.9 tok/s** 代码（**`+27.7%`**）/ **671.6 tok/s** JSON（**85B 仅 `1.49 ms` TPOT!**）· **343.1 tok/s** (NEXTN) | 48 层融合 `G1+SwiGLU+Quant2` `qf_moe_tc` + `0030`/`0031` 25 层+`fc` 在线 FP8 + 动态 FR-Spec + 冷 L2 `H=2560` `wide_gemm` |
-| **多 Agent 并发 (`T=0` / `T=0.7`, C4 / C8 / C16)** | **DFlash2 Ring 满血 C16 (`v0.19.9`)：C4 `546.4`（`+15%`）· C8 `778.9`（`T=0.7` `766.9`）· C16 `1,177.4`（`ITL95 31.5 ms`!）/ `1,096.5 tok/s`** · NEXTN C16 **1,770 tok/s**（长输出） | 单卡 96 GB 默认满血 `mamba=64 + C16`（`quasar switch qwen38-dflash`）+ `M=96/128` 调优分桶 + `quasar tune-gemm` |
-| **184K / 471K / 480K 大海捞针** | **`v0.19.11`：184K `15,392 tok/s`（`11.95 s`, `+28.3%`!）/ 471K `14,686 tok/s`（`32.11 s`, `+28.8%`!）** · Agent `C4` T1 `-32.7%`（`1,518 ms`） | AOT `ZenMoE-SM120` 原地 NVFP4 SwiGLU（`E=512, K=10, H=2560, I=640`）+ `chunk=4096` + `0032` + `0033` + 524K YaRN ×2 |
-| **多模态视觉 & Anthropic 思考链** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.114–0.197 s`） | 严格双色 VL 门禁 + 原生 Anthropic Messages API |
-| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`C16` DFlash2 Ring，`mamba=64`，余 **`3.09 GiB`**）· **2,000,000–2,147,200**（`C8` Ring，`mamba=32`，余 **`4.19 GB`**） | `--ple-offload-token-embedding` (`#48252`) + `0.38–0.71 GB` DFlash2 Ring (`0027`) + `0030`/`0031` Draft FP8 |
+| **单路与小并发解码** | **C1 `254–273`（`535` 代码 / `672` JSON）** · **C2 `418.4`** · **C4 `636.7 tok/s`** | 融合 `G1+SwiGLU+Quant2` SM120 FP4 MoE + PLE Triton 融合 (`6.1×–8.3×`) + 动态 FR-Spec |
+| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `937.8` / `895.3`** · **C16 `1,216.4`（`ITL95 29.09 ms`）/ `1,173.9 tok/s`** · **16K Agent `C8 T3` `728.4 tok/s`** | 单卡 96 GB 默认满血 `mamba=64 + C16` + `--enable-mixed-chunk` + 累积存活剪枝 |
+| **长上下文大海捞针 (128K / 184K / 474K)** | **128K `15,787.9 tok/s`（`8.10 s`, `2.61 ms` TPOT）** · **184K `15,619.5 tok/s`（`11.82 s`）** · **474K 命中 (`13,647 tok/s`)** | AOT `ZenMoE-SM120` + Prefill HyperConnection 3→1 边界融合 (`1.40×`) + 524K YaRN ×2 |
+| **精度门禁、多模态 & Anthropic** | **`eval-kl` `95.8%–97.7%` Top-1（`Sym-KL 0.014`）** · **5/5 PASS**（双色 VL + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
+| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`3.25×` 524K，`C16` DFlash2 Ring，`mamba=64`，余 **`1.6 GiB`**） | 锁页 Host Embed/PLE 卸载 + `0.71 GB` Draft KV Ring + 非阻塞 Mamba 槽位停放 |
 
 ---
 
 ## 更多文档
 
+- [版本更新日志 (CHANGELOG.md)](CHANGELOG.md)
 - [英文主文档 (README.md)](README.md)
 - [Google Colab G4 一键部署指南 (docs/COLAB.md)](docs/COLAB.md)
 - [多云一键部署模板：Colab / RunPod / Vast.ai (docs/CLOUD_DEPLOY.md)](docs/CLOUD_DEPLOY.md)
@@ -165,6 +166,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 - [多显卡硬件支持矩阵 (docs/HARDWARE.md)](docs/HARDWARE.md) — PRO 6000 / 6000D / PRO 5000 / 5090 / GB10 / `--tp N`
 - [架构与内核设计 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
 - [版本路线图 (docs/ROADMAP.md)](docs/ROADMAP.md)
+- [发布规范与检查清单 (docs/RELEASING.md)](docs/RELEASING.md)
 - [上游 SGLang 补丁对照表 (docs/PORTING_MATRIX.md)](docs/PORTING_MATRIX.md)
 
 ## 开源协议

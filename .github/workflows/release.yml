@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout Quasar
         uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       - name: Resolve release tag
         id: meta
@@ -85,10 +87,41 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          NOTES_FILE="dist/release-notes.md"
+          python3 - "${TAG}" "${NOTES_FILE}" <<'PY'
+          import re, sys
+          tag, out_path = sys.argv[1], sys.argv[2]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+          except FileNotFoundError:
+              sys.exit(0)
+          pattern = re.compile(
+              rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pattern.search(text)
+          if m:
+              body = re.sub(r"(?:\n---\s*)+\Z", "", m.group(1).strip()).strip()
+              if body:
+                  with open(out_path, "w", encoding="utf-8") as f:
+                      f.write(body + "\n")
+          PY
+          PREV_TAG="$(git tag --sort=-v:refname | awk -v cur="${TAG}" 'found {print; exit} $0 == cur {found=1}')"
+          if [ -s "${NOTES_FILE}" ] && [ -n "${PREV_TAG}" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${TAG}" >> "${NOTES_FILE}"
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber
+            gh release upload "${TAG}" dist/*.so dist/*.sha256 --clobber
+            if [ -s "${NOTES_FILE}" ]; then
+              gh release edit "${TAG}" --title "Quasar ${TAG}" --notes-file "${NOTES_FILE}"
+            fi
+          elif [ -s "${NOTES_FILE}" ]; then
+            gh release create "${TAG}" dist/*.so dist/*.sha256 \
+              --title "Quasar ${TAG}" \
+              --notes-file "${NOTES_FILE}"
           else
-            gh release create "${TAG}" dist/* \
+            gh release create "${TAG}" dist/*.so dist/*.sha256 \
               --title "Quasar ${TAG}" \
               --generate-notes
           fi
