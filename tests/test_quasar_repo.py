@@ -2406,6 +2406,42 @@ def test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles():
     print("[PASS] Verified v0.26.0 Wave 2: Prefill HC boundary fusion (0077, 1.36x-1.40x @ M=4096) & Q38/Q4 shared_dn wide_gemm tiles")
 
 
+def test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening():
+    # 1) 0078: DFlash2 online NVFP4 Marlin & FP8 draft lm_head (#56441 + 0072 + 0031 split ring)
+    p0078 = open(
+        os.path.join(REPO, "patches/sglang/0078-quasar-dflash-nvfp4-draft-lm-head.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "speculative_dflash_lm_head_dtype" in p0078
+    assert "SGLANG_SM120_DFLASH_LM_HEAD_NVFP4" in p0078
+    assert "def build_nvfp4_linear_from_weight(" in p0078
+    assert "dflash_lm_head_quant.py" in p0078
+    assert "split_base_weight=hot_base_nvfp4 is not None" in p0078
+    assert "hot_base_nvfp4_head" in p0078
+
+    # 2) 0079: Single-launch Triton draft sampling param resolver (#56517)
+    p0079 = open(
+        os.path.join(REPO, "patches/sglang/0079-quasar-triton-draft-params-resolver.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "def _resolve_draft_params_by_slot_kernel(" in p0079
+    assert "def resolve_draft_params_by_slot_triton(" in p0079
+    assert "speculative.resolve_draft_params_by_slot_triton" in p0079
+
+    # 3) 0080: PLE zero-temp-alloc prefill (#57519) + HealthCheckRids (#58159) + chat_template guard (#58285)
+    p0080 = open(
+        os.path.join(REPO, "patches/sglang/0080-quasar-ple-zero-alloc-and-api-hardening.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "use_live_rows" in p0080
+    assert "pad_output: bool = True" in p0080
+    assert "output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)" in p0080
+    assert "class HealthCheckRids:" in p0080
+    assert "def request_chat_template_error(" in p0080
+
+    print("[PASS] Verified v0.27.0 Wave 1: DFlash2 NVFP4 draft lm_head (0078), 1-launch Triton draft params (0079) & PLE zero-alloc/API hardening (0080)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2431,5 +2467,6 @@ if __name__ == "__main__":
     test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media()
     test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p()
     test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles()
+    test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

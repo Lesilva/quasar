@@ -1,0 +1,394 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 97f6192..1b4a67b 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -31,7 +31,6 @@ import tempfile
+ import threading
+ import time
+ import traceback
+-import uuid
+ from contextlib import asynccontextmanager
+ from functools import partial
+ from http import HTTPStatus
+@@ -76,7 +75,6 @@ from pydantic import ValidationError
+ from uvicorn.supervisors.multiprocess import Multiprocess
+ 
+ from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
+-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+ from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
+ from sglang.srt.entrypoints.anthropic.protocol import (
+     AnthropicCountTokensRequest,
+@@ -791,9 +789,8 @@ async def health_generate(request: Request) -> Response:
+         return Response(status_code=200)
+ 
+     sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
+-    # uuid keeps rids unique across tokenizer workers (a bare time.time() can
+-    # collide, and colliding rids overwrite each other's detokenize state).
+-    rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
++    # The manager admits the health-check prefix only on a rid it minted.
++    rid = _global_state.tokenizer_manager.create_health_check_rid()
+ 
+     if _global_state.tokenizer_manager.is_generation:
+         gri = GenerateReqInput(
+@@ -822,7 +819,7 @@ async def health_generate(request: Request) -> Response:
+         await asyncio.sleep(1)
+         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+             task.cancel()
+-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
++            _global_state.tokenizer_manager.finish_health_check(rid)
+             _global_state.tokenizer_manager.server_status = ServerStatus.Up
+             return Response(status_code=200)
+ 
+@@ -836,7 +833,7 @@ async def health_generate(request: Request) -> Response:
+         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
+         f"last_heartbeat time: {last_receive_time}"
+     )
+-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
++    _global_state.tokenizer_manager.finish_health_check(rid)
+     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+     return Response(status_code=503)
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/serving_base.py b/python/sglang/srt/entrypoints/openai/serving_base.py
+index 0541edb..a46c83c 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_base.py
++++ b/python/sglang/srt/entrypoints/openai/serving_base.py
+@@ -18,7 +18,7 @@ from sglang.srt.mem_cache.session_affinity import (
+     extract_affinity_session_id as _extract_affinity_session_id,
+ )
+ from sglang.srt.observability.req_time_stats import monotonic_time
+-from sglang.srt.runtime_context import get_observability
++from sglang.srt.runtime_context import get_observability, get_serving
+ from sglang.srt.server_args import ServerArgs
+ 
+ if TYPE_CHECKING:
+@@ -27,6 +27,35 @@ if TYPE_CHECKING:
+ logger = logging.getLogger(__name__)
+ 
+ 
++def request_chat_template_error(
++    chat_template_kwargs: Optional[dict],
++    default_chat_template_kwargs: Optional[dict],
++) -> Optional[str]:
++    """Why a request's ``chat_template_kwargs`` may not be rendered, or None.
++
++    ``apply_chat_template`` compiles a ``chat_template`` kwarg in place of the
++    server's template, so a request may carry the key only when the server runs
++    with --trust-request-chat-template, or with the value
++    --default-chat-template-kwargs sets: the server merges that value into
++    requests itself, and it renders nothing new. Every route that merges
++    request kwargs into render kwargs calls this first.
++    """
++    if not chat_template_kwargs or "chat_template" not in chat_template_kwargs:
++        return None
++    defaults = default_chat_template_kwargs or {}
++    if (
++        "chat_template" in defaults
++        and chat_template_kwargs["chat_template"] == defaults["chat_template"]
++    ):
++        return None
++    if get_serving().trust_request_chat_template:
++        return None
++    return (
++        "Request-supplied chat_template is not allowed. Start the server "
++        "with --trust-request-chat-template to permit it."
++    )
++
++
+ # Base class for specific endpoint handlers
+ class OpenAIServingBase(ABC):
+     """Abstract base class for OpenAI endpoint handlers"""
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 1380e7a..1c366ed 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -83,7 +83,10 @@ from sglang.srt.entrypoints.openai.protocol import (
+     ToolChoice,
+     TopLogprob,
+ )
+-from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
++from sglang.srt.entrypoints.openai.serving_base import (
++    OpenAIServingBase,
++    request_chat_template_error,
++)
+ from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+ from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
+ from sglang.srt.entrypoints.openai.utils import (
+@@ -1087,15 +1090,11 @@ class OpenAIServingChat(OpenAIServingBase):
+         if not request.messages:
+             return "Messages cannot be empty."
+ 
+-        if (
+-            request.chat_template_kwargs
+-            and "chat_template" in request.chat_template_kwargs
+-            and not get_serving().trust_request_chat_template
+-        ):
+-            return (
+-                "Request-supplied chat_template is not allowed. Start the server "
+-                "with --trust-request-chat-template to permit it."
+-            )
++        template_error = request_chat_template_error(
++            request.chat_template_kwargs, self.default_chat_template_kwargs
++        )
++        if template_error is not None:
++            return template_error
+ 
+         if request.return_sampling_mask and not request.return_meta_info:
+             return "return_sampling_mask requires return_meta_info=true."
+@@ -2024,8 +2023,15 @@ class OpenAIServingChat(OpenAIServingBase):
+         return result
+ 
+     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
+-        """Settle the thinking and effort that rendering reads; repeating it
+-        changes nothing."""
++        """Reject a request-supplied chat_template, then settle the thinking and
++        effort that rendering reads; repeating it changes nothing. Every render of
++        a chat-shaped request starts here, including routes that build a
++        ChatCompletionRequest without running _validate_request."""
++        template_error = request_chat_template_error(
++            request.chat_template_kwargs, self.default_chat_template_kwargs
++        )
++        if template_error is not None:
++            raise ValueError(template_error)
+         if self.is_minimax_m3:
+             # Settle the request's own thinking and effort first; server defaults
+             # only fill what it left unset.
+diff --git a/python/sglang/srt/entrypoints/openai/serving_decisions.py b/python/sglang/srt/entrypoints/openai/serving_decisions.py
+index c5275ee..a86cf1a 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_decisions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_decisions.py
+@@ -24,7 +24,10 @@ from sglang.srt.entrypoints.openai.protocol import (
+     UsageInfo,
+     is_blank_decision_text,
+ )
+-from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
++from sglang.srt.entrypoints.openai.serving_base import (
++    OpenAIServingBase,
++    request_chat_template_error,
++)
+ from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
+ from sglang.srt.multimodal.media_io import ImageData
+ from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
+@@ -230,6 +233,12 @@ class OpenAIServingDecisions(OpenAIServingBase):
+ 
+     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+         """Reasoning off, then the server defaults, then the request kwargs."""
++        # Every /v1/decisions and /v1/systemone render takes its kwargs from here.
++        template_error = request_chat_template_error(
++            request_kwargs, self.default_chat_template_kwargs
++        )
++        if template_error is not None:
++            raise ValueError(template_error)
+         kwargs = {}
+         if self.reasoning_toggle is not None:
+             kwargs[self.reasoning_toggle] = False
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index d7869be..6ce3714 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -113,6 +113,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
+     flat_namespace_tool_name,
+ )
+ from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
++from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
+ from sglang.srt.entrypoints.openai.serving_chat import (
+     OpenAIServingChat,
+     _incomplete_tool_call_indices,
+@@ -434,6 +435,13 @@ class OpenAIServingResponses(OpenAIServingChat):
+         # Validate model
+         if not self.tokenizer_manager:
+             return self.create_error_response("Model not loaded")
++        template_error = request_chat_template_error(
++            request.chat_template_kwargs, self.default_chat_template_kwargs
++        )
++        if template_error is not None:
++            return self.create_error_response(
++                template_error, param="chat_template_kwargs"
++            )
+         if not self.enable_response_store and request.previous_response_id is not None:
+             return self._response_store_disabled_error("previous_response_id")
+ 
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 77eaa2c..1090b00 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -29,6 +29,7 @@ import sys
+ import threading
+ import time
+ import traceback
++import uuid
+ from array import array
+ from collections import deque
+ from contextlib import nullcontext
+@@ -67,7 +68,7 @@ from sglang.srt.configs.model_config import (
+     ModelConfig,
+     is_encoderless_language_only_model,
+ )
+-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
++from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
+ from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+ from sglang.srt.disaggregation.mode import DisaggregationMode
+ from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
+@@ -649,6 +650,50 @@ def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:
+     return obj.token_ids_logprob_rows
+ 
+ 
++def has_health_check_rid(rid: Union[str, List[str], None]) -> bool:
++    if isinstance(rid, list):
++        return any(is_health_check_request(one) for one in rid)
++    return is_health_check_request(rid)
++
++
++class HealthCheckRids:
++    """Probe rids minted for ``/health_generate`` and not yet admitted: the only
++    rids a request may carry with the reserved prefix.
++
++    The scheduler reads the prefix as a probe, skips it while busy, acknowledges
++    it instead of answering, and never removes it from ``rid_to_state``; a
++    client rid with the prefix would be handled the same way, so only a rid
++    minted here is admitted with it, and only once.
++    """
++
++    def __init__(self) -> None:
++        self._minted: Set[str] = set()
++
++    def mint(self) -> str:
++        rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
++        self._minted.add(rid)
++        return rid
++
++    def admit(self, rid: Union[str, List[str], None]) -> None:
++        for one in rid if isinstance(rid, list) else [rid]:
++            if not is_health_check_request(one):
++                continue
++            if one in self._minted:
++                self._minted.discard(one)
++                continue
++            raise ValueError(
++                f"The rid must not start with the reserved prefix "
++                f"{HEALTH_CHECK_RID_PREFIX!r}."
++            )
++
++    def finish(self, rid: str) -> None:
++        # A probe cancelled before admission is still minted; forget it too.
++        self._minted.discard(rid)
++
++    def __len__(self) -> int:
++        return len(self._minted)
++
++
+ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+     """TokenizerManager is a process that tokenizes the text."""
+ 
+@@ -903,6 +948,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+     def init_running_status(self):
+         # Request states
+         self.rid_to_state: Dict[str, ReqState] = {}
++        self._health_check_rids = HealthCheckRids()
+         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
+         self.event_loop = None
+         self.asyncio_tasks = set()
+@@ -1142,6 +1188,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         request: Optional[fastapi.Request] = None,
+     ):
+         self.auto_create_handle_loop()
++        if has_health_check_rid(obj.rid):
++            # Before any state is created for the request.
++            self._health_check_rids.admit(obj.rid)
+ 
+         # Normalize the request
+         obj.normalize_batch_and_arguments()
+@@ -1222,6 +1271,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             self._release_req_states_on_failure(request_states)
+             raise
+ 
++    def create_health_check_rid(self) -> str:
++        return self._health_check_rids.mint()
++
++    def finish_health_check(self, rid: str) -> None:
++        self._health_check_rids.finish(rid)
++        self.rid_to_state.pop(rid, None)
++
+     def _detect_input_format(
+         self, texts: Union[str, List[str]], is_cross_encoder: bool
+     ) -> InputFormat:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 555ee5c..eceaba3 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -345,16 +345,29 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
+         ple.forward_idle(forward_batch)
+         output.copy_(hidden_states)
+         return
+-    # PLE pads its output to the token bucket after applying the live layout.
+-    torch.add(
+-        hidden_states,
+-        ple(
+-            hidden_states=hidden_states,
+-            forward_batch=forward_batch,
+-            batch=batch.batch,
+-        ),
+-        out=output,
++    layout = batch.batch
++    use_live_rows = (
++        0 < layout.processed_tokens < layout.physical_tokens
++        and hidden_states.shape[0] == layout.physical_tokens
++        and layout.mode.is_extend()
++        and not layout.mode.is_target_verify()
++        and not layout.use_decode_fast_path
++        and getattr(forward_batch, "attn_cp_metadata", None) is None
++        and not layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++    )
++    rows = ple(
++        hidden_states=hidden_states,
++        forward_batch=forward_batch,
++        batch=layout,
++        pad_output=not use_live_rows,
+     )
++    if use_live_rows:
++        # Match residual + zero on the tail, including signed zeros.
++        n = layout.processed_tokens
++        torch.add(hidden_states[:n], rows, out=output[:n])
++        torch.add(hidden_states[n:], 0, out=output[n:])
++    else:
++        torch.add(hidden_states, rows, out=output)
+ 
+ 
+ @eager_on_graph(True)
+@@ -1848,6 +1861,8 @@ class Qwen4ExpPLELayer(nn.Module):
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+         batch: _PLEBatch,
++        *,
++        pad_output: bool = True,
+     ) -> torch.Tensor:
+         sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
+@@ -1983,20 +1998,23 @@ class Qwen4ExpPLELayer(nn.Module):
+                     *conv_args,
+                     intermediate_state_indices=batch.intermediate_state_indices,
+                 )
++                if not pad_output:
++                    return output
+                 return _pad_token_rows(output, batch.physical_tokens)
+         fused_output = self._try_fused_decode_or_varlen_conv_residual(
+             gated_value_normed, gated_value, forward_batch, batch
+         )
+         if fused_output is not None:
++            if not pad_output:
++                return fused_output
+             return _pad_token_rows(fused_output, batch.physical_tokens)
+         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
+         output = gated_value + conv_output
+         if not batch.use_decode_fast_path:
+-            output = torch.where(
+-                batch.valid_tokens.unsqueeze(-1),
+-                output,
+-                torch.zeros_like(output),
+-            )
++            # Multiplication would leave NaNs in invalid rows containing NaN or Inf.
++            output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
++        if not pad_output:
++            return output
+         return _pad_token_rows(output, batch.physical_tokens)
+ 
+ 
