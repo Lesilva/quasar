@@ -2562,6 +2562,7 @@ def test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba():
     assert "_normalize_qwen4_request" in p0085
     assert "_InlineThinkSplitter" in p0085
     assert "_hf_processor_takes_input_ids" in p0085
+    assert 'getattr(hf_config, "model_type", None) == "qwen4_exp"' not in p0085
 
     sys.path.insert(0, REPO)
     try:

@@ -445,23 +445,19 @@ index 1c366eda..93814f56 100644
  
  
  class OpenAIServingChat(OpenAIServingBase):
-@@ -513,6 +686,20 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -513,6 +686,16 @@ class OpenAIServingChat(OpenAIServingBase):
              cls.__name__.startswith("Qwen4Tokenizer")
              for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
          )
 +        # The checkpoint's tokenizer-compat/ Jinja template takes the same thinking
-+        # kwargs as Qwen4Tokenizer but loads as a generic fast tokenizer.
++        # kwargs as Qwen4Tokenizer but loads as a generic fast tokenizer. Note:
++        # Qwen3.8 Flash-Next (`qwen4_exp`) uses xhigh/medium/low (rejects "high"),
++        # so rely on `_is_qwen4_checkpoint` (which checks qwen4 / qwen4_moe / source_model_type).
 +        hf_config = getattr(self.tokenizer_manager.model_config, "hf_config", None)
 +        self.uses_qwen4_thinking_kwargs = (
 +            self.is_qwen4_tokenizer
 +            or self.reasoning_parser == "qwen4"
-+            or (
-+                hf_config is not None
-+                and (
-+                    _is_qwen4_checkpoint(hf_config)
-+                    or getattr(hf_config, "model_type", None) == "qwen4_exp"
-+                )
-+            )
++            or (hf_config is not None and _is_qwen4_checkpoint(hf_config))
 +        )
  
          # Which Python-based chat encoder (if any) bypasses apply_chat_template.
