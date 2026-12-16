@@ -1,0 +1,221 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index c893bfb..164f55c 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -410,7 +410,9 @@ class Envs:
+     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
+     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
+     DISABLE_OPENAPI_DOC = EnvBool(False)
+-    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
++    # Above the idle expiry of common client pools (httpx 5 s, aiohttp 15 s) and load balancers
++    # (AWS ALB 60 s), so the client closes an idle connection first; 75 s is nginx's default.
++    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(75)
+     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
+     # too short when many workers cold-start and load tokenizers in parallel.
+     SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT = EnvInt(10)
+diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
+index 96c3ce4..249c4dc 100644
+--- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
++++ b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
+@@ -13,10 +13,30 @@ The launchers refresh graph buffers on device before replay.
+ 
+ from __future__ import annotations
+ 
++import functools
++
+ import torch
+ import triton
+ import triton.language as tl
+ 
++_PAGE_BLOCK = 128
++
++
++@functools.lru_cache(maxsize=None)
++def _num_sms(device_index: int) -> int:
++    return torch.cuda.get_device_properties(device_index).multi_processor_count
++
++
++def _page_grid(row_work: int, max_pages: int, device: torch.device) -> int:
++    """Keep page-table CTAs within ~1 SM wave; high-row graphs use 1 CTA/row."""
++    max_blocks = triton.cdiv(max_pages, _PAGE_BLOCK)
++    if max_blocks <= 1 or row_work <= 0:
++        return max(max_blocks, 1)
++    device_index = (
++        device.index if device.index is not None else torch.cuda.current_device()
++    )
++    return min(max_blocks, max(1, _num_sms(device_index) // row_work))
++
+ 
+ @triton.jit
+ def _qsa_graph_layout_kernel(
+@@ -142,10 +162,20 @@ def _qsa_graph_row_metadata_kernel(
+     table_row = page_table_ptr + row.to(tl.int64) * max_pages
+     offs = tl.arange(0, PAGE_BLOCK)
+     row_width_pages = req_to_token_row_stride // FULL_PAGE
+-    idx = tl.program_id(1) * PAGE_BLOCK + offs
+-    valid = idx < tl.minimum(max_pages, row_width_pages)
+-    loc = tl.load(req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0)
+-    tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
++    max_valid = tl.minimum(max_pages, row_width_pages)
++    active_pages = tl.minimum(
++        max_valid, (tl.maximum(seq_len, 0) + FULL_PAGE - 1) // FULL_PAGE
++    )
++    stride_pages = tl.num_programs(1) * PAGE_BLOCK
++    for page_base in range(tl.program_id(1) * PAGE_BLOCK, active_pages, stride_pages):
++        idx = page_base + offs
++        valid = idx < active_pages
++        loc = tl.load(
++            req_to_token_ptr + token_row + idx.to(tl.int64) * FULL_PAGE,
++            mask=valid,
++            other=0,
++        )
++        tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
+ 
+ 
+ def supports_graph_metadata_kernels(pool, device) -> bool:
+@@ -195,7 +225,8 @@ def launch_graph_metadata(
+             num_padding,
+             num_warps=1,
+         )
+-    _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
++    page_grid = _page_grid(num_rows, max_pages, req_to_token.device)
++    _qsa_graph_row_metadata_kernel[(num_rows, page_grid)](
+         row_seq_lens,
+         row_req_pool,
+         indexer.graph_compressed_lengths,
+@@ -210,7 +241,7 @@ def launch_graph_metadata(
+         RATIO=indexer.compress_ratio,
+         RING=pool.qsa_ring_size,
+         FULL_PAGE=pool.qsa_compressed_page_size * indexer.compress_ratio,
+-        PAGE_BLOCK=128,
++        PAGE_BLOCK=_PAGE_BLOCK,
+         seq_lens_ptr=seq_lens,
+         req_pool_ptr=req_pool_indices,
+         row_prefix_lens_ptr=row_prefix_lens,
+@@ -219,7 +250,7 @@ def launch_graph_metadata(
+         extend_len=extend_len,
+         seq_offset=seq_offset,
+         MODE=mode,
+-        num_warps=1,
++        num_warps=2,
+     )
+ 
+ 
+@@ -236,6 +267,7 @@ def _qsa_draft_graph_metadata_kernel(
+     RATIO: tl.constexpr,
+     RING: tl.constexpr,
+     FULL_PAGE: tl.constexpr,
++    PAGE_BLOCK: tl.constexpr,
+ ):
+     for step in tl.static_range(len(buffers)):
+         if tl.program_id(2) == step:
+@@ -255,7 +287,7 @@ def _qsa_draft_graph_metadata_kernel(
+                 RATIO,
+                 RING,
+                 FULL_PAGE,
+-                128,
++                PAGE_BLOCK,
+                 seq_lens,
+                 req_pool,
+                 buf[8],
+@@ -297,7 +329,8 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
+     buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
+     if bs == 0:
+         return
+-    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
++    page_grid = _page_grid(bs * len(buffers), max_pages, req_to_token.device)
++    _qsa_draft_graph_metadata_kernel[(bs, page_grid, len(buffers))](
+         buffers,
+         seq_lens,
+         req_pool_indices,
+@@ -309,5 +342,6 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
+         ratio,
+         ring,
+         full_page,
+-        num_warps=1,
++        _PAGE_BLOCK,
++        num_warps=2,
+     )
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 6b3b6c4..0ef4a2c 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -2087,6 +2087,45 @@ class QwenSparseAttnBackend(AttentionBackend):
+         sequence_lens_tensor = torch.tensor(
+             sequence_lens, dtype=torch.int32, device=q.device
+         )
++        max_seqlen = max(sequence_lens, default=1)
++        _nvfp4 = self._quasar_nvfp4_buffers(layer.layer_id)
++        if _nvfp4 is None and save_kv_cache:
++            # Every selected token, prefix or new, is in the pool now, so read
++            # it in place instead of packing each request's whole context per
++            # layer. (NVFP4 KV stays on the Quasar SM120 FP4-pool path below.)
++            batch_size = len(sequence_lens)
++            kv_layer = pool.layer_router.read(layer.layer_id)
++            if self._kv_shard_pool is not None:
++                slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
++                    :batch_size
++                ]
++            elif (
++                metadata is not None
++                and metadata.token_slot_table is not None
++                and metadata.token_slot_table.device == q.device
++                and metadata.token_slot_table.shape[0] >= batch_size
++                and metadata.token_slot_table.shape[1] >= max_seqlen
++            ):
++                slot_table = metadata.token_slot_table[:batch_size]
++            else:
++                slot_table = self.req_to_token_pool.req_to_token[
++                    forward_batch.req_pool_indices, :max_seqlen
++                ]
++            if slot_table.stride(-1) != 1:
++                slot_table = slot_table.contiguous()
++            output = sparse_gqa_paged_prefill_triton(
++                q.contiguous(),
++                kv_layer.key(),
++                kv_layer.value(),
++                slot_table,
++                topk_indices,
++                cu_seqlens_q,
++                sequence_lens_tensor,
++                layer.scaling,
++                max_q=max(extend_lens, default=1),
++            )
++            return self._pad_extend_output(output, num_output_rows)
++
+         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+         req_to_token = self.req_to_token_pool.req_to_token
+         req_indices = forward_batch.req_pool_indices
+@@ -2096,7 +2135,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+             req_indices = torch.arange(
+                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
+             )
+-        _nvfp4 = self._quasar_nvfp4_buffers(layer.layer_id)
+         if _nvfp4 is not None:
+             from quasar.kernels.nvfp4_kv import nvfp4_gather_dequant_kv
+ 
+@@ -2192,7 +2230,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 req_indices=req_indices,
+                 cu_k=cu_seqlens_k,
+                 total_k=sum(sequence_lens),
+-                max_k=max(sequence_lens, default=1),
++                max_k=max_seqlen,
+                 output_dtype=q.dtype,
+             )
+         output = sparse_gqa_fwd_interface_triton_ck(
+diff --git a/python/sglang/srt/managers/cache_controller.py b/python/sglang/srt/managers/cache_controller.py
+index 85478c6..d4bfd87 100644
+--- a/python/sglang/srt/managers/cache_controller.py
++++ b/python/sglang/srt/managers/cache_controller.py
+@@ -633,6 +633,11 @@ class HiCacheController:
+         deadline = time.monotonic() + STORAGE_STOP_JOIN_S
+         for thread in threads:
+             thread.join(timeout=max(0.0, deadline - time.monotonic()))
++            if (
++                thread is self.prefetch_io_aux_thread
++                and self.prefetch_sync_queue is not None
++            ):
++                self.prefetch_sync_queue.put_nowait(None)
+ 
+     def _stop_storage_threads(self):
+         """Stop storage prefetch/backup threads and drain internal queues.

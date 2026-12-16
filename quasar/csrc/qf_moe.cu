@@ -14,6 +14,18 @@ constexpr int MAXT_CAP = 16;
 constexpr int G1_THREADS = 128;
 constexpr int G2_THREADS = 256, G2_ROWS = 128, MAX_G2_TILES = MAX_H / G2_ROWS;
 
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ float rcp_approx(float x) {
     float y;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
@@ -106,9 +118,12 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     __shared__ unsigned s_mask;
     __shared__ float s_dot[32][MAXT];
     __shared__ float s_act[MAXT][16];
+    __shared__ float s_gdot[4];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int n = T * TOPK, pos = blockIdx.x / (I / 16), jt = blockIdx.x % (I / 16);
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Pre-wait router-independent work: x is produced by HC boundary BEFORE router,
+    // shared_gate_w is static, and shared_gate_out is read only by moe_gemm2_kernel.
+    if (tid == 0) s_mask = 0;
     if (shared_gate_w != nullptr && blockIdx.x < (unsigned) T) {
         const int gt = (int) blockIdx.x;
         float gdot = 0.f;
@@ -127,7 +142,6 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) gdot += __shfl_down_sync(0xffffffffu, gdot, off);
-        __shared__ float s_gdot[4];
         if (lane == 0) s_gdot[warp] = gdot;
         __syncthreads();
         if (tid == 0) {
@@ -137,10 +151,11 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         }
         __syncthreads();
     }
+    // Wait for upstream router to finish producing topk_ids before reading ids.
+    pdl_wait();
     for (int idx = tid; idx < n; idx += G1_THREADS) s_ids[idx] = ids[idx];
-    if (tid == 0) s_mask = 0;
     __syncthreads();
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    pdl_trigger();
     const int e = s_ids[pos];
     if (e < 0 || e >= n_experts) return;
     bool dup = false;
@@ -299,7 +314,7 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         }
     }
     const int n_active = __syncthreads_count(tid < n && fp == tid);
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    pdl_wait();
     const unsigned mask = s_mask;
     const int te = __popc(mask);
     for (int c = tid; c < te * (I / 8); c += G2_THREADS) {
@@ -349,6 +364,9 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
             part[rk] += p;
         }
     }
+    // K-loop and all w2 HBM weight reads are complete; trigger downstream kernel (e.g. HC
+    // boundary K0/K1/K2) to start streaming its weights while we drain part_out + s_last epilogue.
+    pdl_trigger();
     const float alpha = g2_alpha[e] * 0.25f;
     unsigned m = mask;
 #pragma unroll

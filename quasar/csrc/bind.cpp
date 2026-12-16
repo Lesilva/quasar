@@ -46,6 +46,49 @@ at::Tensor qsa_sm120_fp4_verify(
     bool is_block_indices,
     bool pdl);
 
+void hc_boundary_fp8_sm120(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    const at::Tensor& gate_in,
+    const at::Tensor& x_out,
+    const at::Tensor& norm_w,
+    const at::Tensor& down_fp8,
+    const at::Tensor& s_down,
+    const at::Tensor& up_fp8,
+    const at::Tensor& s_up,
+    const at::Tensor& inject_bf16,
+    const at::Tensor& normed,
+    const at::Tensor& t_buf,
+    const at::Tensor& gate_out,
+    const at::Tensor& out,
+    double eps,
+    bool combine,
+    bool has_inject,
+    bool use_pdl,
+    bool prefetch);
+
+void hc_boundary_apply_sm120(
+    const at::Tensor& y,
+    const at::Tensor& r,
+    const at::Tensor& gate,
+    const at::Tensor& out,
+    bool use_pdl);
+
+at::Tensor qf_pdl_bf16_gemv(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const c10::optional<at::Tensor>& out,
+    bool pdl,
+    int64_t variant);
+
+at::Tensor qf_pdl_fp8_gemv(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const at::Tensor& scale,
+    const c10::optional<at::Tensor>& out,
+    bool pdl,
+    int64_t variant);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -81,4 +124,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("num_splits") = 0,
           py::arg("is_block_indices") = false,
           py::arg("pdl") = true);
+    m.def("hc_boundary_fp8_sm120", &hc_boundary_fp8_sm120,
+          "SM120 AOT CUDA PDL Rowwise-FP8 HyperConnection boundary fusion (M=1..16, HC=4, H in {2048,2560,3072})",
+          py::arg("x"), py::arg("y"), py::arg("gate_in"), py::arg("x_out"),
+          py::arg("norm_w"), py::arg("down_fp8"), py::arg("s_down"),
+          py::arg("up_fp8"), py::arg("s_up"), py::arg("inject_bf16"),
+          py::arg("normed"), py::arg("t_buf"), py::arg("gate_out"), py::arg("out"),
+          py::arg("eps"), py::arg("combine") = true, py::arg("has_inject") = true,
+          py::arg("use_pdl") = true, py::arg("prefetch") = true);
+    m.def("hc_boundary_apply_sm120", &hc_boundary_apply_sm120,
+          "SM120 AOT CUDA PDL deferred HyperConnection combine apply (HC=4, [M,4] or [M,4,4] gate)",
+          py::arg("y"), py::arg("r"), py::arg("gate"), py::arg("out"),
+          py::arg("use_pdl") = true);
+    m.def("qf_pdl_bf16_gemv", &qf_pdl_bf16_gemv,
+          "SM120 AOT CUDA PDL BF16 GEMV (M=1..16, any K%64==0, zero global atomics)",
+          py::arg("x"), py::arg("w"),
+          py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true,
+          py::arg("variant") = 0);
+    m.def("qf_pdl_fp8_gemv", &qf_pdl_fp8_gemv,
+          "SM120 AOT CUDA PDL Rowwise-FP8 W8A16 GEMV (M=1..16, any K%64==0, zero global atomics)",
+          py::arg("x"), py::arg("w"), py::arg("scale"),
+          py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true,
+          py::arg("variant") = 0);
 }

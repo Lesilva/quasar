@@ -2652,6 +2652,70 @@ def test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad():
     print("[PASS] Verified v0.28.0 Wave 2-3: HC prefill v2 (-82 MiB, 1.22x-1.58x), 0086 QSA hybrid FP8-PV+gate (1.28x-1.37x), 0087 1-launch NVFP4 KV (4.1x-4.9x) + G_PAD & 0088 FP8 DFlash2 draft ring (1.29x-1.37x)")
 
 
+def test_v029_qsa_topk_v2_and_aot_pdl_stack():
+    """Verify v0.29.0: 0089 QSA d={2,3,4,8} MQA, 0090 active-pages+serving fixes, 0091 topk_v2+zero-div & AOT CUDA PDL HC/GEMV."""
+    p0089 = open(
+        os.path.join(REPO, "patches/sglang/0089-quasar-qsa-grouped-verify-mqa-d2348.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "_GROUPED_DECODE_ROW_CHOICES = (8, 4, 3, 2)",
+        "def _select_grouped_decode_rows(",
+        "def _grouped_decode_gemm_cols(",
+        "capability >= (8, 9)",
+    ):
+        assert tok in p0089, tok
+
+    p0090 = open(
+        os.path.join(REPO, "patches/sglang/0090-quasar-qsa-active-pages-and-serving-fixes.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "def _page_grid(",
+        "active_pages = tl.minimum(",
+        "SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(75)",
+        "thread is self.prefetch_io_aux_thread",
+        "if _nvfp4 is None and save_kv_cache:",
+        "sparse_gqa_paged_prefill_triton(",
+    ):
+        assert tok in p0090, tok
+
+    p0091 = open(
+        os.path.join(REPO, "patches/sglang/0091-quasar-qsa-topk-v2-and-zero-div-prefill.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "QUASAR_QSA_TOPK_V2",
+        "def qsa_topk_v2(",
+        "topk_transform_ragged_v2",
+        "def qsa_logits_width(",
+        "InvScale: T.float32",
+        "_jit_topk_v2_module",
+    ):
+        assert tok in p0091, tok
+
+    bind_src = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    build_src = open(os.path.join(REPO, "quasar/csrc/build.py"), encoding="utf-8").read()
+    for sym in (
+        "hc_boundary_fp8_sm120",
+        "hc_boundary_apply_sm120",
+        "qf_pdl_bf16_gemv",
+        "qf_pdl_fp8_gemv",
+    ):
+        assert sym in bind_src, sym
+    assert "hc_boundary_fp8_sm120.cu" in build_src
+    assert "qf_pdl_gemv.cu" in build_src
+
+    qf_moe_src = open(os.path.join(REPO, "quasar/csrc/qf_moe.cu"), encoding="utf-8").read()
+    assert "pdl_trigger(" in qf_moe_src
+    hc_src = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
+    assert "QUASAR_HC_BOUNDARY_CUDA" in hc_src and "hc_boundary_fp8_sm120" in hc_src
+    gemv_src = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    assert "QUASAR_CUDA_PDL_GEMV" in gemv_src and "qf_pdl_fp8_gemv" in gemv_src
+
+    print("[PASS] Verified v0.29.0: 0089 QSA d={2,3,4,8}, 0090 active-pages+serving, 0091 topk_v2+zero-div & AOT CUDA PDL HC/GEMV/MoE")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2682,5 +2746,6 @@ if __name__ == "__main__":
     test_issue3_pro6000d_auto_profile_8m_and_qsa_int64()
     test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba()
     test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad()
+    test_v029_qsa_topk_v2_and_aot_pdl_stack()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

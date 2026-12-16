@@ -532,7 +532,9 @@ qsa_sm120_fp4_verify_kernel(
         }
     }
 
-    // 5. Epilogue: coalesced write via SMEM[0..]
+    // 5. Epilogue: all KV/index reads are complete; trigger downstream kernel (merge or o_proj)
+    // early so it starts pre-streaming weights while we drain SMEM epilogue + global writeback.
+    pdl_trigger();
     __syncthreads();
     constexpr int kOStride = 264;
     float* o_smem  = reinterpret_cast<float*>(smem);
@@ -608,8 +610,6 @@ qsa_sm120_fp4_verify_kernel(
             }
         }
     }
-
-    pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +630,20 @@ qsa_sm120_fp4_merge_gated_kernel(
     int num_splits) {
     const int rh  = blockIdx.x;
     const int tid = threadIdx.x;
+
+    // Pre-wait independent work: output_gate is produced by qkv_proj BEFORE verify_kernel,
+    // so load & sigmoid it while verify_kernel drains its epilogue.
+    float sg0 = 1.0f, sg1 = 1.0f;
+    if (gate_ptr != nullptr) {
+        const int row  = rh / heads_q;
+        const int head = rh - row * heads_q;
+        const __nv_bfloat16* gp = gate_ptr +
+            static_cast<int64_t>(row) * gate_stride_row +
+            static_cast<int64_t>(head) * gate_stride_head + 2 * tid;
+        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gp));
+        sg0 = 1.0f / (1.0f + expf(-gf.x));
+        sg1 = 1.0f / (1.0f + expf(-gf.y));
+    }
 
     pdl_wait();
 
@@ -672,6 +686,9 @@ qsa_sm120_fp4_merge_gated_kernel(
         }
     }
     __syncthreads();
+    // Merge only occupies rows*heads_q CTAs (L2-resident acc_in); trigger downstream o_proj
+    // early onto idle SMs so it streams FP8 weights from HBM during the split-K reduction.
+    pdl_trigger();
 
     float acc0 = 0.f, acc1 = 0.f;
     const float inv_l = s_inv_l;
@@ -691,20 +708,12 @@ qsa_sm120_fp4_merge_gated_kernel(
     }
 
     if (gate_ptr != nullptr) {
-        const int row  = rh / heads_q;
-        const int head = rh - row * heads_q;
-        const __nv_bfloat16* gp = gate_ptr +
-            static_cast<int64_t>(row) * gate_stride_row +
-            static_cast<int64_t>(head) * gate_stride_head + 2 * tid;
-        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gp));
-        acc0 *= 1.0f / (1.0f + expf(-gf.x));
-        acc1 *= 1.0f / (1.0f + expf(-gf.y));
+        acc0 *= sg0;
+        acc1 *= sg1;
     }
 
     __nv_bfloat16* op = out_ptr + static_cast<int64_t>(rh) * kHD + 2 * tid;
     *reinterpret_cast<uint32_t*>(op) = pack_bf16(acc0, acc1);
-
-    pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------

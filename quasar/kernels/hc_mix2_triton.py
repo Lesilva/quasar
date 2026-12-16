@@ -112,13 +112,30 @@ _HC_MIX2_SHAPES = (
     (4, 2560, 320),
     (4, 2048, 256),
 )
+_HC_BOUNDARY_CUDA_SHAPES = (
+    (4, 2048, 256),
+    (4, 2560, 320),
+    (4, 3072, 384),
+)
 _EXACT_SM120 = (12, 0)
+_HC_CUDA_LOGGED = False
 
 
 def hc_boundary_enabled() -> bool:
     import os
 
     return os.environ.get("QUASAR_HC_BOUNDARY", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def hc_boundary_cuda_enabled() -> bool:
+    import os
+
+    return os.environ.get("QUASAR_HC_BOUNDARY_CUDA", "1").lower() not in (
         "0",
         "false",
         "no",
@@ -147,6 +164,7 @@ def _hc_branch_stats_kernel(
     ZERO_BLOCK: tl.constexpr,
     COMBINE: tl.constexpr = False,
     HAS_INJECT: tl.constexpr = False,
+    GATE_PARTIAL: tl.constexpr = True,
     USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -166,13 +184,16 @@ def _hc_branch_stats_kernel(
     w = tl.load(norm_w_ptr + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
     if COMBINE:
         y = tl.load(y_ptr + m * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
-        g_base = m * (HC * HC) + c
-        g_dot = (
-            tl.load(gate_in_ptr + g_base)
-            + tl.load(gate_in_ptr + g_base + HC)
-            + tl.load(gate_in_ptr + g_base + 2 * HC)
-            + tl.load(gate_in_ptr + g_base + 3 * HC)
-        )
+        if GATE_PARTIAL:
+            g_base = m * (HC * HC) + c
+            g_dot = (
+                tl.load(gate_in_ptr + g_base)
+                + tl.load(gate_in_ptr + g_base + HC)
+                + tl.load(gate_in_ptr + g_base + 2 * HC)
+                + tl.load(gate_in_ptr + g_base + 3 * HC)
+            )
+        else:
+            g_dot = tl.load(gate_in_ptr + m * HC + c)
         a = 2.0 * tl.sigmoid(g_dot / HC)
         x_bf = (x + a * y).to(x_out_ptr.dtype.element_ty)
         tl.store(x_out_ptr + base + offs, x_bf, mask=mask_s)
@@ -214,6 +235,7 @@ def _hc_boundary_apply_kernel(
     HS,
     HC: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    GATE_PARTIAL: tl.constexpr = True,
     USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -225,13 +247,16 @@ def _hc_boundary_apply_kernel(
     pdl_wait(USE_PDL)
     r = tl.load(r_ptr + base + offs, mask=mask_s, other=0.0).to(tl.float32)
     y = tl.load(y_ptr + m * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
-    g_base = m * (HC * HC) + c
-    g_dot = (
-        tl.load(gate_part_ptr + g_base)
-        + tl.load(gate_part_ptr + g_base + HC)
-        + tl.load(gate_part_ptr + g_base + 2 * HC)
-        + tl.load(gate_part_ptr + g_base + 3 * HC)
-    )
+    if GATE_PARTIAL:
+        g_base = m * (HC * HC) + c
+        g_dot = (
+            tl.load(gate_part_ptr + g_base)
+            + tl.load(gate_part_ptr + g_base + HC)
+            + tl.load(gate_part_ptr + g_base + 2 * HC)
+            + tl.load(gate_part_ptr + g_base + 3 * HC)
+        )
+    else:
+        g_dot = tl.load(gate_part_ptr + m * HC + c)
     a = 2.0 * tl.sigmoid(g_dot / HC)
     out = (r + a * y).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + base + offs, out, mask=mask_s)
@@ -253,15 +278,38 @@ def hc_boundary_apply(
     if rows == 0:
         return out
     y = block_output.contiguous()
+    gp = gate_part.contiguous()
+    if (
+        hc_boundary_cuda_enabled()
+        and hc == _HC_MIX2_HC
+        and (hs % 16 == 0)
+        and residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and y.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and gp.dtype == torch.float32
+        and gp.numel() in (rows * hc, rows * hc * hc)
+        and _is_exact_sm120(residual.device)
+    ):
+        from quasar.runtime.moe import _load_ext
+
+        ext = _load_ext()
+        if ext is not None and hasattr(ext, "hc_boundary_apply_sm120"):
+            ext.hc_boundary_apply_sm120(y, residual, gp, out, bool(PDL))
+            return out
+    gate_is_partial = gp.numel() == rows * hc * hc
     _hc_boundary_apply_kernel[(rows * hc,)](
         y,
         residual,
-        gate_part,
+        gp,
         out,
         k,
         hs,
         HC=hc,
         BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
+        GATE_PARTIAL=gate_is_partial,
         USE_PDL=PDL,
         launch_pdl=PDL,
         num_warps=_STATS_WARPS,
@@ -515,6 +563,131 @@ def hc_norm_mix2_supported(
     return all(w.is_cuda and w.device == hyper_input.device for w in (w_down, w_up))
 
 
+def _try_hc_boundary_cuda(
+    hyper_input: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    s_down: torch.Tensor,
+    s_up: torch.Tensor,
+    hc: int,
+    hs: int,
+    lowrank: int,
+    inject_w: Optional[torch.Tensor],
+    combine: Optional[tuple[torch.Tensor, torch.Tensor]],
+    x_out: Optional[torch.Tensor],
+    boundary_mode: bool,
+):
+    global _HC_CUDA_LOGGED
+    rows, k = hyper_input.shape
+    if (
+        not hc_boundary_cuda_enabled()
+        or not (1 <= rows <= (8 if hs == 3072 else _HC_MIX2_MAX_ROWS))
+        or (hc, hs, lowrank) not in _HC_BOUNDARY_CUDA_SHAPES
+        or not (
+            hyper_input.is_cuda
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and norm_w.is_contiguous()
+            and norm_w.dtype == torch.bfloat16
+            and w_down.is_contiguous()
+            and w_up.is_contiguous()
+            and w_down.element_size() == 1
+            and w_up.element_size() == 1
+            and s_down.is_contiguous()
+            and s_down.dtype == torch.float32
+            and s_up.is_contiguous()
+            and s_up.dtype == torch.float32
+            and _is_exact_sm120(hyper_input.device)
+        )
+    ):
+        return None
+    has_combine = combine is not None
+    has_inject = inject_w is not None
+    if has_inject and not (
+        inject_w.is_contiguous()
+        and inject_w.dtype == torch.bfloat16
+        and tuple(inject_w.shape) == (hc, k)
+    ):
+        return None
+    if has_combine:
+        y_in, gate_in = combine
+        if y_in.dtype != torch.bfloat16 or gate_in.dtype != torch.float32:
+            return None
+        if gate_in.numel() not in (rows * hc, rows * hc * hc):
+            return None
+        if x_out is not None and (x_out.dtype != torch.bfloat16 or not x_out.is_contiguous()):
+            return None
+
+    from quasar.runtime.moe import _load_ext
+
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "hc_boundary_fp8_sm120"):
+        return None
+
+    if not _HC_CUDA_LOGGED:
+        _HC_CUDA_LOGGED = True
+        import logging
+
+        logging.getLogger(__name__).info(
+            "Quasar: SM120 AOT CUDA PDL Rowwise-FP8 HC boundary fusion active (HC=%d, H=%d, R=%d, PDL=%s)",
+            hc,
+            hs,
+            lowrank,
+            bool(PDL),
+        )
+
+    device = hyper_input.device
+    mixed = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
+    normed = torch.empty_like(hyper_input)
+    # FP16 scratch lets K2 consume t_buf directly with zero BF16->FP16 conversion.
+    t_buf = torch.empty((rows, lowrank), dtype=torch.float16, device=device)
+    if has_combine:
+        y_in_c = combine[0].contiguous()
+        gate_in_c = combine[1].contiguous()
+        x_out_t = x_out if x_out is not None else torch.empty_like(hyper_input)
+        combined_x = x_out_t
+    else:
+        y_in_c = hyper_input
+        gate_in_c = s_down
+        x_out_t = hyper_input
+        combined_x = hyper_input
+    if has_inject:
+        gate_out = torch.empty((rows, hc), dtype=torch.float32, device=device)
+        inj_t = inject_w
+        gate_out_arg = gate_out
+    else:
+        gate_out = None
+        inj_t = norm_w
+        gate_out_arg = s_down
+
+    ext.hc_boundary_fp8_sm120(
+        hyper_input,
+        y_in_c,
+        gate_in_c,
+        x_out_t,
+        norm_w,
+        w_down,
+        s_down,
+        w_up,
+        s_up,
+        inj_t,
+        normed,
+        t_buf,
+        gate_out_arg,
+        mixed,
+        float(eps),
+        has_combine,
+        has_inject,
+        bool(PDL),
+        True,
+    )
+    if boundary_mode:
+        return mixed, combined_x, normed, gate_out
+    return mixed, normed
+
+
 def hc_norm_mix2(
     hyper_input: torch.Tensor,
     norm_w: torch.Tensor,
@@ -565,6 +738,24 @@ def hc_norm_mix2(
             combine=combine,
             x_out=x_out,
         )
+    cuda_res = _try_hc_boundary_cuda(
+        hyper_input,
+        norm_w,
+        eps,
+        w_down,
+        w_up,
+        s_down,
+        s_up,
+        hc,
+        hs,
+        lowrank,
+        inject_w,
+        combine,
+        x_out,
+        boundary_mode,
+    )
+    if cuda_res is not None:
+        return cuda_res
     rows_pad = _HC_MIX2_MAX_ROWS
 
     mixed = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
@@ -575,11 +766,14 @@ def hc_norm_mix2(
     if has_combine:
         y_in, gate_in = combine
         y_in = y_in.contiguous()
+        gate_in = gate_in.contiguous()
+        gate_is_partial = gate_in.numel() == rows * hc * hc
         if x_out is None:
             x_out = torch.empty_like(hyper_input)
         combined_x = x_out
     else:
         y_in, gate_in, x_out = hyper_input, t_raw, hyper_input
+        gate_is_partial = True
         combined_x = hyper_input
     if has_inject:
         gate_part = torch.empty((rows, hc, hc), dtype=torch.float32, device=device)
@@ -610,6 +804,7 @@ def hc_norm_mix2(
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
         COMBINE=has_combine,
         HAS_INJECT=has_inject,
+        GATE_PARTIAL=gate_is_partial,
         USE_PDL=PDL,
         launch_pdl=PDL,
         num_warps=_STATS_WARPS,

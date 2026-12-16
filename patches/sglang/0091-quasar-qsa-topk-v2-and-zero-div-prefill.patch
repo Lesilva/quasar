@@ -1,0 +1,476 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+index 82c63d4..61a9064 100644
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -9,9 +10,74 @@ import triton
+ import triton.language as tl
+ 
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+-from sglang.srt.utils import is_hip, is_npu
++from sglang.srt.utils import is_cuda, is_hip, is_npu
+ 
+ _is_npu = is_npu()
++_is_cuda = is_cuda()
++
++
++def _qsa_topk_v2_enabled() -> bool:
++    return _is_cuda and os.environ.get("QUASAR_QSA_TOPK_V2", "1").lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def qsa_topk_v2(
++    logits: torch.Tensor,
++    lengths: torch.Tensor,
++    topk: int,
++    row_starts: Optional[torch.Tensor] = None,
++    *,
++    deterministic: bool = True,
++) -> torch.Tensor:
++    """Ragged top-k v2 for QSA (1.11x-3.87x faster than fast_topk on SM120).
++
++    Defaults to ``deterministic=True`` (mode=2), preserving deterministic
++    tie-breaking at 0% measured overhead on SM120.
++    NOTE: ``logits`` may be modified in place (<=3 alignment columns ahead of
++    an unaligned row window); callers must not reuse ``logits`` afterwards.
++    """
++    rows = logits.shape[0]
++    if rows == 0:
++        return logits.new_empty((0, topk), dtype=torch.int32)
++    if logits.shape[1] == 0:
++        return logits.new_full((rows, topk), -1, dtype=torch.int32)
++    if logits.stride(1) != 1 or logits.stride(0) % 4 != 0:
++        pad = (-logits.shape[1]) % 4
++        logits = (
++            torch.nn.functional.pad(logits, (0, pad))[:, : logits.shape[1]]
++            if pad
++            else logits.contiguous()
++        )
++    lengths_i32 = (
++        lengths
++        if lengths.dtype == torch.int32 and lengths.device == logits.device
++        else lengths.to(device=logits.device, dtype=torch.int32)
++    )
++    starts_i32 = (
++        None
++        if row_starts is None
++        else (
++            row_starts
++            if row_starts.dtype == torch.int32 and row_starts.device == logits.device
++            else row_starts.to(device=logits.device, dtype=torch.int32)
++        )
++    )
++    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
++
++    out = logits.new_empty((rows, topk), dtype=torch.int32)
++    topk_transform_ragged_v2(
++        logits,
++        lengths_i32,
++        out_offsets=torch.zeros_like(lengths_i32),
++        out_indices=out,
++        row_starts=starts_i32,
++        deterministic=deterministic,
++    )
++    return out
+ 
+ 
+ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
+@@ -37,7 +103,11 @@ def qsa_fast_topk(
+     Valid indices precede any -1 padding.
+     """
+ 
+-    lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
++    lengths = (
++        (row_ends - row_starts)
++        .to(device=logits.device, dtype=torch.int32)
++        .clamp_min_(0)
++    )
+     starts = row_starts.to(device=logits.device, dtype=torch.int32)
+     if _is_npu:
+         from sgl_kernel_npu.operators.indexer import qsa_topk as fast_topk
+@@ -60,6 +130,18 @@ def qsa_fast_topk(
+                 dsa_graph_safe=True,
+                 row_starts=starts,
+             )
++        if (
++            _qsa_topk_v2_enabled()
++            and 0 < topk <= 2048
++            and logits.dtype in (torch.float32, torch.bfloat16)
++        ):
++            return qsa_topk_v2(
++                logits,
++                lengths,
++                topk=topk,
++                row_starts=starts,
++                deterministic=True,
++            )
+         if topk == 512:
+             # Prefer the JIT kernel: it ships with the sglang python package,
+             # so top-k 512 works regardless of the installed sgl_kernel version.
+@@ -440,6 +522,7 @@ __all__ = [
+     "torch_expand_qsa_block_indices",
+     "triton_expand_qsa_block_indices",
+     "qsa_fast_topk",
++    "qsa_topk_v2",
+     "qsa_sparse_attention",
+     "qsa_sparse_attention_reference",
+ ]
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index b12f909..6d8651c 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -16,6 +16,7 @@ from sglang.srt.utils.device import (
+ )
+ 
+ _is_npu = is_npu()
++_align_logits = is_cuda() or is_hip()
+ 
+ try:
+     import flashinfer.comm  # noqa: F401
+@@ -33,6 +34,11 @@ except ImportError:
+     HAS_TILELANG = False
+ 
+ 
++def qsa_logits_width(width: int) -> int:
++    """Ragged top-k v2 loads four fp32 scores at a time. Pad the storage only."""
++    return (width + 3) // 4 * 4 if _align_logits else width
++
++
+ def _validate_q(q: torch.Tensor) -> None:
+     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
+         raise ValueError(f"QSA requires q [tokens, heads, head_dim], got {q.shape}")
+@@ -56,13 +62,18 @@ def torch_qsa_mqa_prefill(
+     _validate_k(k)
+     if q.shape[-1] != k.shape[-1]:
+         raise ValueError("QSA query and key head dimensions must match")
++    keys = k.shape[0]
++    width = qsa_logits_width(keys)
++    # Pad the small key operand in the torch fallback, never the full logits.
++    if width != keys:
++        k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, width - keys))
+     scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
+     logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
+     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
+     valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
+         columns < row_ends.to(q.device).reshape(-1, 1)
+     )
+-    return logits.masked_fill(~valid, -float("inf"))
++    return logits.masked_fill_(~valid, -float("inf"))[:, :keys]
+ 
+ 
+ def _validate_decode_inputs(
+@@ -109,12 +120,15 @@ def torch_qsa_mqa_decode(
+         positions >= context_lens.to(q.device).reshape(-1, 1), -float("inf")
+     )
+     logits = torch.full(
+-        (batch, max_model_len), -float("inf"), dtype=torch.float32, device=q.device
++        (batch, qsa_logits_width(max_model_len)),
++        -float("inf"),
++        dtype=torch.float32,
++        device=q.device,
+     )
+     copy_len = min(total, max_model_len)
+     if copy_len:
+         logits[:, :copy_len] = scores[:, :copy_len]
+-    return logits
++    return logits[:, :max_model_len]
+ 
+ 
+ # TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
+@@ -176,14 +190,16 @@ if HAS_TILELANG:
+     ):
+         rows = T.dynamic("rows")
+         keys = T.dynamic("keys")
++        width = T.dynamic("width")
+ 
+         @T.prim_func
+         def kernel(
+             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
+             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
+-            Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
++            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
+             Starts: T.Tensor([rows], T.int32),  # type: ignore
+             Ends: T.Tensor([rows], T.int32),  # type: ignore
++            InvScale: T.float32,
+         ):
+             with T.Kernel(T.ceildiv(rows, block_q), threads=threads) as bx:
+                 q_shared = T.alloc_shared([block_q * heads, head_dim], dtype)
+@@ -217,9 +233,9 @@ if HAS_TILELANG:
+                         scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
+                     T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                     for qi, n in T.Parallel(block_q, block_n):
+-                        Logits[row_base + qi, start_min + ni * block_n + n] = reduced[
+-                            n, qi
+-                        ]
++                        Logits[row_base + qi, start_min + ni * block_n + n] = (
++                            reduced[n, qi] * InvScale
++                        )
+ 
+         return kernel
+ 
+@@ -603,18 +619,18 @@ def tilelang_qsa_mqa_prefill(
+     _validate_q(q)
+     _validate_k(k)
+     rows, keys = q.shape[0], k.shape[0]
++    width = qsa_logits_width(keys)
+     if not rows or not keys:
+-        logits = torch.zeros((rows, keys), dtype=torch.float32, device=q.device)
+-        return logits.masked_fill_(
+-            torch.ones_like(logits, dtype=torch.bool), -float("inf")
+-        )
++        return torch.empty((rows, width), dtype=torch.float32, device=q.device)[
++            :, :keys
++        ]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+     # A torch.cat of the padding rows would copy the whole [rows, keys] fp32 matrix,
+     # doubling the dominant prefill buffer; allocate pre-padded instead.
+-    logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
++    logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
+     scoring_dtype = _scoring_dtype(q, k)
+     q_padded = q.to(scoring_dtype).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+@@ -636,13 +652,12 @@ def tilelang_qsa_mqa_prefill(
+         logits,
+         starts,
+         ends,
++        float(1.0 / (score_scale or math.sqrt(head_dim))),
+     )
+-    # A leading-dimension slice that retains every column is already
+-    # contiguous, so do not copy this large matrix again when removing padding.
++    # Keep the physical width for the contiguous TileLang mask kernel.
+     logits = logits[:rows]
+-    logits.div_(score_scale or math.sqrt(head_dim))
+     _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
+-    return logits
++    return logits[:, :keys]
+ 
+ 
+ # Key-split levels for the relative prefill kernel; few levels bound the
+@@ -673,11 +688,11 @@ def torch_qsa_mqa_prefill_relative(
+     and -inf elsewhere."""
+     full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+     columns = row_starts.to(q.device).long().reshape(-1, 1) + torch.arange(
+-        width, device=q.device
++        qsa_logits_width(width), device=q.device
+     )
+     valid = columns < row_ends.to(q.device).long().reshape(-1, 1)
+     gathered = full.gather(1, columns.clamp(max=max(k.shape[0] - 1, 0)))
+-    return gathered.masked_fill(~valid, -float("inf"))
++    return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
+ 
+ 
+ def tilelang_qsa_mqa_prefill_relative(
+@@ -703,16 +718,19 @@ def tilelang_qsa_mqa_prefill_relative(
+     _validate_k(k)
+     rows, keys = q.shape[0], k.shape[0]
+     width = max(int(width), 1)
++    padded_width = qsa_logits_width(width)
+     if not rows or not keys:
+         return torch.full(
+-            (rows, width), -float("inf"), dtype=torch.float32, device=q.device
+-        )
++            (rows, padded_width), -float("inf"), dtype=torch.float32, device=q.device
++        )[:, :width]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+     block_n = 64
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+-    logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
++    logits = torch.empty(
++        (padded_rows, padded_width), dtype=torch.float32, device=q.device
++    )
+     scoring_dtype = _scoring_dtype(q, k)
+     q_padded = q.to(scoring_dtype).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+@@ -743,7 +761,7 @@ def tilelang_qsa_mqa_prefill_relative(
+         float(1.0 / (score_scale or math.sqrt(head_dim))),
+     )
+     logits = logits[:rows]
+-    return logits
++    return logits[:, :width]
+ 
+ 
+ # CTAs per decode row: few enough levels to bound the TileLang specializations, and
+@@ -855,17 +873,13 @@ def tilelang_qsa_mqa_decode(
+             "TileLang QSA decode requires a compressed page size of "
+             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
+         )
+-    if min_scored_len > 0:
+-        logits = torch.empty(
+-            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+-        )
+-    else:
+-        logits = torch.full(
+-            (q.shape[0], max_model_len),
+-            -float("inf"),
+-            dtype=torch.float32,
+-            device=q.device,
+-        )
++    logits = torch.empty(
++        (q.shape[0], qsa_logits_width(max_model_len)),
++        dtype=torch.float32,
++        device=q.device,
++    )
++    if min_scored_len <= 0:
++        logits.fill_(-float("inf"))
+     # MI355X: four wavefronts per CTA (about 1.5x) and consecutive groups per CTA over
+     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
+     # groups per CTA up to 48 rows, four above: measured fastest at each row count
+@@ -881,7 +895,7 @@ def tilelang_qsa_mqa_decode(
+         or not max_model_len
+         or (gfx95_launch and not page_table.shape[1])
+     ):
+-        return logits
++        return logits[:, :max_model_len]
+     # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
+     # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+     query_heads, head_dim = q.shape[1:]
+@@ -960,7 +974,7 @@ def tilelang_qsa_mqa_decode(
+         logits,
+         float(score_scale or math.sqrt(head_dim)),
+     )
+-    return logits
++    return logits[:, :max_model_len]
+ 
+ 
+ def qsa_mqa_prefill(
+@@ -1036,6 +1050,7 @@ def qsa_mqa_decode(
+ 
+ __all__ = [
+     "HAS_TILELANG",
++    "qsa_logits_width",
+     "qsa_mqa_decode",
+     "qsa_mqa_prefill",
+     "qsa_mqa_prefill_relative",
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index 2ccc6f2..7fe75b4 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -9,9 +9,11 @@ import torch.nn.functional as F
+ 
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.layers.attention.qsa.kernel import (
++    _qsa_topk_v2_enabled,
+     average_pool_qsa_keys,
+     expand_qsa_block_indices,
+     qsa_fast_topk,
++    qsa_topk_v2,
+ )
+ from sglang.srt.layers.attention.qsa.metadata import (
+     build_group_ring_slots,
+@@ -20,6 +22,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
+ )
+ from sglang.srt.layers.attention.qsa.mqa import (
+     HAS_TILELANG,
++    qsa_logits_width,
+     qsa_mqa_decode,
+     qsa_mqa_prefill,
+     qsa_mqa_prefill_relative,
+@@ -53,7 +56,7 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
+     if rows <= 0 or keys <= 0:
+         return max(rows, 1)
+     block_q = max(1, 128 // heads)
+-    bytes_per_row = keys * torch.float32.itemsize
++    bytes_per_row = qsa_logits_width(keys) * torch.float32.itemsize
+     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
+     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
+     return min(rows, max_padded_rows)
+@@ -684,9 +687,16 @@ class QSAIndexer(MultiPlatformOp):
+         defer_expansion: bool = False,
+         rows_per_request: int = 1,
+     ) -> torch.Tensor:
+-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
+-        # their scores, and never reads past a row's length.
+-        use_fast_topk = (
++        # topk_v2 and fast_topk (k = 512) write 0..length-1 for rows that fit k
++        # without reading their scores, and never read past a row's length.
++        use_topk_v2 = (
++            not _is_npu
++            and q.is_cuda
++            and _qsa_topk_v2_enabled()
++            and 0 < self.block_topk <= 2048
++            and not is_batch_invariant_mode_enabled()
++        )
++        use_fast_topk = use_topk_v2 or (
+             not _is_npu
+             and q.is_cuda
+             and self.block_topk == 512
+@@ -720,6 +730,15 @@ class QSAIndexer(MultiPlatformOp):
+                     _comp_lens_i32,
+                     topk=self.block_topk,
+                 )
++            elif use_topk_v2:
++                # Decode rows start at zero, so compressed lengths double as row lengths.
++                block_indices = qsa_topk_v2(
++                    logits,
++                    _comp_lens_i32,
++                    topk=self.block_topk,
++                    row_starts=None,
++                    deterministic=True,
++                )
+             else:
+                 # Decode rows start at zero, so compressed lengths double as row lengths;
+                 # skip the generic zero-fill + subtract.
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index eceaba3..1a7a143 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3873,18 +3873,34 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 except Exception as _e_fp4:
+                     logger.debug("Quasar: qsa_fp4_prefill_sm120 prewarm skipped: %s", _e_fp4)
+                 try:
+-                    from sglang.kernels.ops.attention.fast_topk import (
+-                        _jit_fast_topk_module,
++                    from sglang.srt.layers.attention.qsa.kernel import (
++                        _qsa_topk_v2_enabled,
+                     )
+ 
+-                    _budget = int(getattr(self.config, "indexer_budget", 2048) or 2048)
+-                    _ratio = int(getattr(self.config, "indexer_compress_ratio", 4) or 4)
+-                    _block_topk = max(1, _budget // max(_ratio, 1))
+-                    if _block_topk in (512, 1024, 2048):
+-                        _jit_fast_topk_module(_block_topk)
+-                        _warmed.append(f"fast_topk({_block_topk})")
++                    if _qsa_topk_v2_enabled():
++                        from sglang.kernels.ops.attention.dsv4.topk import (
++                            _jit_topk_v2_module,
++                        )
++
++                        _jit_topk_v2_module(deterministic=True)
++                        _warmed.append("topk_v2(mode2)")
++                    else:
++                        from sglang.kernels.ops.attention.fast_topk import (
++                            _jit_fast_topk_module,
++                        )
++
++                        _budget = int(
++                            getattr(self.config, "indexer_budget", 2048) or 2048
++                        )
++                        _ratio = int(
++                            getattr(self.config, "indexer_compress_ratio", 4) or 4
++                        )
++                        _block_topk = max(1, _budget // max(_ratio, 1))
++                        if _block_topk in (512, 1024, 2048):
++                            _jit_fast_topk_module(_block_topk)
++                            _warmed.append(f"fast_topk({_block_topk})")
+                 except Exception as _e_tk:
+-                    logger.debug("Quasar: fast_topk prewarm skipped: %s", _e_tk)
++                    logger.debug("Quasar: QSA topk prewarm skipped: %s", _e_tk)
+                 if _warmed:
+                     logger.info(
+                         "Quasar: prewarmed SM120 long-context QSA JIT modules (%s) in %.1f s",

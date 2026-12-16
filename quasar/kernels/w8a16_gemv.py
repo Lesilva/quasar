@@ -727,6 +727,8 @@ def w8a16_gemv(
     s = scale.reshape(-1)
     if s.dtype != torch.float32 or not s.is_contiguous():
         s = s.contiguous().float()
+    if cfg is None and y2 is None and _try_cuda_pdl_fp8_gemv(x, w, s, y, M, N, K):
+        return y
     if cfg is None:
         cfg = _plan(M, N, K, w.stride(0) == 1, w.element_size(), _num_sms(x.device))
     _launch(x, w, s, y, M, N, K, s.numel() > 1, cfg, y2, split_n)
@@ -924,6 +926,8 @@ def bf16_gemv(
     N = w.shape[0]
     assert w.shape[1] == K and M <= 16
     y, y2, split_n = _split_dests(out, out2, split_n, M, N, x.device)
+    if cfg is None and y2 is None and _try_cuda_pdl_bf16_gemv(x, w, y, M, N, K):
+        return y
     one = _ONES.get(x.device)
     if one is None:
         one = torch.ones(1, dtype=torch.float32, device=x.device)
@@ -941,6 +945,118 @@ def _is_sm12x_device(device) -> bool:
         return maj == 12 and mn in (0, 1)
     except Exception:
         return False
+
+
+_CUDA_PDL_EXT_TRIED = False
+_CUDA_PDL_BF16_FN = None
+_CUDA_PDL_FP8_FN = None
+
+
+def _cuda_pdl_gemv_mode() -> str:
+    """Resolve QUASAR_CUDA_PDL_GEMV mode: 'all' (default), 'bf16', 'fp8', or '' (off)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV", "1").strip().lower()
+    if raw in ("0", "false", "no", "off", ""):
+        return ""
+    if raw in ("bf16", "fp8"):
+        return raw
+    if raw in ("1", "true", "yes", "on", "all"):
+        return "all"
+    return ""
+
+
+def _cuda_pdl_flag() -> bool:
+    raw = os.environ.get("SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", "1"))
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _get_cuda_pdl_gemv_fns():
+    global _CUDA_PDL_EXT_TRIED, _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN
+    if not _CUDA_PDL_EXT_TRIED:
+        _CUDA_PDL_EXT_TRIED = True
+        try:
+            from quasar.runtime.moe import _load_ext
+
+            ext = _load_ext()
+            if ext is not None:
+                _CUDA_PDL_BF16_FN = getattr(ext, "qf_pdl_bf16_gemv", None)
+                _CUDA_PDL_FP8_FN = getattr(ext, "qf_pdl_fp8_gemv", None)
+        except Exception:
+            _CUDA_PDL_BF16_FN = None
+            _CUDA_PDL_FP8_FN = None
+    return _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN
+
+
+def _try_cuda_pdl_bf16_gemv(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+) -> bool:
+    if _cuda_pdl_gemv_mode() not in ("all", "bf16"):
+        return False
+    if (
+        M < 1
+        or M > 16
+        or (M > 1 and (N > 9216 or K > 4096))
+        or K < 64
+        or (K & 63) != 0
+        or not x.is_cuda
+        or not w.is_cuda
+        or x.dtype is not torch.bfloat16
+        or w.dtype is not torch.bfloat16
+        or x.stride(1) != 1
+        or w.stride(1) != 1
+        or (x.stride(0) & 15) != 0
+        or (w.stride(0) & 15) != 0
+        or (x.data_ptr() & 31) != 0
+        or (w.data_ptr() & 31) != 0
+        or not _is_sm12x_device(x.device)
+    ):
+        return False
+    bf16_fn, _ = _get_cuda_pdl_gemv_fns()
+    if bf16_fn is None:
+        return False
+    bf16_fn(x, w, y, _cuda_pdl_flag(), 0)
+    return True
+
+
+def _try_cuda_pdl_fp8_gemv(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    s: torch.Tensor,
+    y: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+) -> bool:
+    if _cuda_pdl_gemv_mode() not in ("all", "fp8"):
+        return False
+    if (
+        M < 1
+        or M > 16
+        or (M > 1 and (N > 9216 or K > 4096))
+        or K < 64
+        or (K & 63) != 0
+        or not x.is_cuda
+        or not w.is_cuda
+        or x.dtype is not torch.bfloat16
+        or w.dtype not in (torch.float8_e4m3fn, torch.uint8)
+        or x.stride(1) != 1
+        or w.stride(1) != 1
+        or (x.stride(0) & 15) != 0
+        or (w.stride(0) & 15) != 0
+        or (x.data_ptr() & 31) != 0
+        or (w.data_ptr() & 15) != 0
+        or not _is_sm12x_device(x.device)
+    ):
+        return False
+    _, fp8_fn = _get_cuda_pdl_gemv_fns()
+    if fp8_fn is None:
+        return False
+    fp8_fn(x, w, s, y, _cuda_pdl_flag(), 0)
+    return True
 
 
 def gdn_ba_bf16_gemv(

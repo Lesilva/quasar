@@ -30,6 +30,8 @@ load(
         d + "/qf_moe_tc.cu",
         d + "/qf_moe_zen_prefill.cu",
         d + "/qsa_sm120_fp4_verify.cu",
+        d + "/hc_boundary_fp8_sm120.cu",
+        d + "/qf_pdl_gemv.cu",
     ],
     build_directory=bd,
     verbose=True,

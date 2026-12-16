@@ -1,0 +1,323 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index db46324..b12f909 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -446,11 +446,30 @@ if HAS_TILELANG:
+         min_scored_len: int = 0,
+         threads: int = 128,
+         dtype: str = "bfloat16",
++        group_rows: int = 4,
++        score_heads: int = 4,
+     ):
+         GROUP = 64
+-        group_rows = 4
+-        score_heads = 4
+-        assert heads == 8
++        assert 0 < score_heads <= heads
++        cols = group_rows * score_heads
++        gemm_cols = _grouped_decode_gemm_cols(cols)
++        q_shape = (
++            [group_rows, score_heads, head_dim]
++            if cols == gemm_cols
++            else [gemm_cols, head_dim]
++        )
++        # Power-of-two score_heads divide power-of-two gemm_cols directly in MMA
++        # fragments (e.g. 3x4 keeps a fourth row in the fragment, never stored).
++        # Non-pow2 heads repack via shared memory with pow2 score_rows so
++        # TileLang LayoutInference partitions [GROUP, score_rows, reduce_heads]
++        # cleanly across 128 or 256 threads.
++        direct = (score_heads & (score_heads - 1)) == 0
++        score_rows = (
++            gemm_cols // score_heads
++            if direct
++            else (1 << (group_rows - 1).bit_length())
++        )
++        reduce_heads = score_heads if direct else ((score_heads + 7) // 8) * 8
+         assert GROUP % page_size == 0
+         sub_pages = GROUP // page_size
+         batch = T.dynamic("batch")
+@@ -471,28 +490,52 @@ if HAS_TILELANG:
+                 T.ceildiv(batch, group_rows), ctas_per_row, threads=threads
+             ) as (request, cta):
+                 row_base = request * group_rows
+-                q_shared = T.alloc_shared([group_rows, score_heads, head_dim], dtype)
+-                q_gemm = T.reshape(q_shared, (group_rows * score_heads, head_dim))
++                q_shared = T.alloc_shared(q_shape, dtype)
++                q_gemm = (
++                    T.reshape(q_shared, (gemm_cols, head_dim))
++                    if cols == gemm_cols
++                    else q_shared
++                )
+                 k_shared = T.alloc_shared([GROUP, head_dim], dtype)
+-                scores = T.alloc_fragment([GROUP, group_rows * score_heads], T.float32)
+-                scores_3d = T.reshape(scores, (GROUP, group_rows, score_heads))
+-                reduced = T.alloc_fragment([GROUP, group_rows], T.float32)
++                scores = T.alloc_fragment([GROUP, gemm_cols], T.float32)
++                if direct:
++                    scores_3d = T.reshape(scores, (GROUP, score_rows, score_heads))
++                else:
++                    # Irregular groups can cross MMA lanes; repack via shared memory.
++                    staging = T.alloc_shared([GROUP, gemm_cols], T.float32)
++                    scores_3d = T.alloc_fragment(
++                        [GROUP, score_rows, reduce_heads], T.float32
++                    )
++                reduced = T.alloc_fragment([GROUP, score_rows], T.float32)
+                 context_len = T.alloc_var(T.int32)
+                 table_row = T.alloc_var(T.int32)
+                 # Graph verify rows share page prefixes and have increasing lengths.
+                 table_row = T.min(row_base + group_rows - 1, batch - 1)
+                 context_len = ContextLens[table_row]
++                # Pick a covering page prefix even if trailing verify rows are padding.
++                for qi in range(group_rows - 1):
++                    if ContextLens[row_base + qi] > context_len:
++                        table_row = row_base + qi
++                        context_len = ContextLens[table_row]
+                 num_groups = T.ceildiv(context_len, GROUP)
+                 if context_len > min_scored_len and cta < num_groups:
+-                    T.copy(
+-                        Q[
+-                            row_base : row_base + group_rows,
+-                            0,
+-                            0:score_heads,
+-                            0:head_dim,
+-                        ],
+-                        q_shared,
+-                    )
++                    if cols < gemm_cols:
++                        for col, k in T.Parallel(gemm_cols, head_dim):
++                            if col < cols:
++                                row = row_base + col // score_heads
++                                q_gemm[col, k] = Q[row, 0, col % score_heads, k]
++                            else:
++                                q_gemm[col, k] = 0.0
++                    else:
++                        T.copy(
++                            Q[
++                                row_base : row_base + group_rows,
++                                0,
++                                0:score_heads,
++                                0:head_dim,
++                            ],
++                            q_shared,
++                        )
+                     for step in T.serial(T.ceildiv(num_groups - cta, ctas_per_row)):
+                         group = step * ctas_per_row + cta
+                         for sp in range(sub_pages):
+@@ -514,16 +557,27 @@ if HAS_TILELANG:
+                             clear_accum=True,
+                             policy=T.GemmWarpPolicy.FullCol,
+                         )
++                        if not direct:
++                            T.copy(scores, staging)
++                            for token, qi, h in T.Parallel(
++                                GROUP, score_rows, reduce_heads
++                            ):
++                                if qi < group_rows and h < score_heads:
++                                    scores_3d[token, qi, h] = staging[
++                                        token, qi * score_heads + h
++                                    ]
++                                else:
++                                    scores_3d[token, qi, h] = 0.0
+                         for token, qi, head in T.Parallel(
+-                            GROUP, group_rows, score_heads
++                            GROUP, score_rows, reduce_heads
+                         ):
+                             scores_3d[token, qi, head] = T.max(
+                                 scores_3d[token, qi, head], 0.0
+                             )
+                         T.reduce_sum(scores_3d, reduced, dim=2, clear=True)
+-                        for token, qi in T.Parallel(GROUP, group_rows):
++                        for token, qi in T.Parallel(GROUP, score_rows):
+                             position = group * GROUP + token
+-                            if row_base + qi < batch:
++                            if qi < group_rows and row_base + qi < batch:
+                                 if (
+                                     ContextLens[row_base + qi] > min_scored_len
+                                     and position < ContextLens[row_base + qi]
+@@ -696,21 +750,10 @@ def tilelang_qsa_mqa_prefill_relative(
+ # a grid of about four waves (at least one CTA per row).
+ _DECODE_CTAS_PER_ROW_LEVELS = (1, 16, 256)
+ 
+-# Grouped 4-row verify CTAs per request group and validated compute capabilities.
+-# Few discrete levels bound TileLang JIT specializations while covering c=1 through high batch.
+-_GROUPED_DECODE_ROWS_PER_REQUEST = 4
+-_GROUPED_DECODE_CTAS_PER_ROW_LEVELS = (16, 32, 128, 256)
+-_GROUPED_DECODE_CAPABILITIES = frozenset(
+-    {
+-        (8, 9),
+-        (9, 0),
+-        (10, 0),
+-        (10, 3),
+-        (10, 7),
+-        (12, 0),
+-        (12, 1),
+-    }
+-)
++# Supported grouped verify CTA tile heights in descending preference order.
++# Covers native d in {2, 3, 4, 8} and evenly subdivides Adaptive DFlash2
++# widths W=6 (2x3), W=12 (3x4), and W=16 (2x8) within a single request.
++_GROUPED_DECODE_ROW_CHOICES = (8, 4, 3, 2)
+ 
+ 
+ def _device_index(device: torch.device) -> int:
+@@ -729,9 +772,37 @@ def _device_capability(device_index: int) -> tuple[int, int]:
+     return torch.cuda.get_device_capability(device_index)
+ 
+ 
+-# Ada/Hopper/Blackwell GPUs with validated bf16/fp8 TileLang MMA support.
+-def _supports_grouped_decode_arch(capability: tuple[int, int]) -> bool:
+-    return capability in _GROUPED_DECODE_CAPABILITIES
++# SM80+ for bf16 and SM89+ for fp8 TileLang MMA support (covers SM80..SM121).
++def _supports_grouped_decode_arch(
++    capability: tuple[int, int], scoring_dtype: torch.dtype
++) -> bool:
++    if scoring_dtype == torch.float8_e4m3fn:
++        return capability >= (8, 9)
++    return capability >= (8, 0)
++
++
++def _grouped_decode_gemm_cols(cols: int) -> int:
++    # FullCol MMA (M=64, kNPerWarp=8) requires N // 8 to divide num_warps (or N
++    # divisible by 8 * num_warps), so round up to a power of two >= 8.
++    return 1 << (max(8, cols) - 1).bit_length()
++
++
++def _select_grouped_decode_rows(
++    rows_per_request: int, batch_rows: int, score_heads: int
++) -> int:
++    if rows_per_request < 2 or batch_rows < 2 or score_heads <= 0 or (score_heads & (score_heads - 1)) != 0:
++        return 0
++    # Power-of-two score_heads stay direct in MMA fragments (zero staging SMEM).
++    max_cols = 128
++    for group_rows in _GROUPED_DECODE_ROW_CHOICES:
++        if (
++            rows_per_request % group_rows == 0
++            and batch_rows >= group_rows
++            and batch_rows % group_rows == 0
++            and _grouped_decode_gemm_cols(group_rows * score_heads) <= max_cols
++        ):
++            return group_rows
++    return 0
+ 
+ 
+ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
+@@ -742,21 +813,16 @@ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
+     return _DECODE_CTAS_PER_ROW_LEVELS[-1]
+ 
+ 
+-# Split each 4-row request group so total CTAs target ~12 waves per SM.
+-def _grouped_decode_ctas_per_row(rows: int, device: torch.device) -> int:
+-    num_requests = max(rows // _GROUPED_DECODE_ROWS_PER_REQUEST, 1)
+-    wanted = -(-12 * _num_sms(_device_index(device)) // num_requests)
+-    for level in _GROUPED_DECODE_CTAS_PER_ROW_LEVELS:
+-        if level >= wanted:
+-            return level
+-    return _GROUPED_DECODE_CTAS_PER_ROW_LEVELS[-1]
+-
+-
+-# Measured faster with 256 threads on SM120/SM121 bf16; preserve 128 elsewhere.
++# Measured faster with 256 threads on SM120/SM121 bf16 when gemm_cols >= 16
++# (FullCol needs at least two 8-col N tiles for 8 warps across 4 M tiles).
+ def _grouped_decode_threads(
+-    scoring_dtype: torch.dtype, capability: tuple[int, int]
++    scoring_dtype: torch.dtype, capability: tuple[int, int], gemm_cols: int
+ ) -> int:
+-    if scoring_dtype == torch.bfloat16 and capability in {(12, 0), (12, 1)}:
++    if (
++        scoring_dtype == torch.bfloat16
++        and capability in {(12, 0), (12, 1)}
++        and gemm_cols >= 16
++    ):
+         return 256
+     return 128
+ 
+@@ -826,27 +892,20 @@ def tilelang_qsa_mqa_decode(
+     )
+     scoring_dtype = _scoring_dtype(q, k_cache)
+     q_kernel = q.to(scoring_dtype)
+-    if kernel_heads != query_heads:
+-        q_kernel = torch.cat(
+-            [
+-                q_kernel,
+-                q_kernel.new_zeros(q.shape[0], kernel_heads - query_heads, head_dim),
+-            ],
+-            dim=1,
+-        )
+-    # Quasar extension over SGLang #58030: any rows_per_request divisible by 4
+-    # (e.g. DFlash2 B=4/8/12/16) keeps every 4-row CTA chunk inside a single
+-    # request sharing one PageTable prefix with monotonically increasing lengths,
+-    # while adaptive width 6 cleanly falls back to the per-row kernel.
++    score_heads = query_heads if num_query_heads is None else num_query_heads
++    # Select largest native group_rows in (8, 4, 3, 2) dividing rows_per_request
++    # so every CTA group stays inside one request sharing a PageTable prefix:
++    # W=8 -> 1x8, W=6 -> 2x3, W=4 -> 1x4, W=12 -> 3x4, W=16 -> 2x8, W=2/3 -> 1x2/1x3.
++    group_rows = _select_grouped_decode_rows(
++        rows_per_request, q.shape[0], score_heads
++    )
+     can_use_grouped_shape = (
+-        rows_per_request >= _GROUPED_DECODE_ROWS_PER_REQUEST
+-        and rows_per_request % _GROUPED_DECODE_ROWS_PER_REQUEST == 0
+-        and q.shape[0] >= _GROUPED_DECODE_ROWS_PER_REQUEST
+-        and q.shape[0] % _GROUPED_DECODE_ROWS_PER_REQUEST == 0
+-        and (query_heads if num_query_heads is None else num_query_heads) == 4
+-        and kernel_heads == 8
+-        and head_dim == 128
+-        and page_size == 16
++        group_rows > 0
++        and 0 < score_heads <= query_heads
++        and head_dim <= 128
++        and head_dim % 32 == 0
++        and 0 < page_size <= 64
++        and 64 % page_size == 0
+         and is_cuda()
+         and not is_hip()
+         and q.is_cuda
+@@ -854,7 +913,19 @@ def tilelang_qsa_mqa_decode(
+     capability = (
+         _device_capability(_device_index(q.device)) if can_use_grouped_shape else None
+     )
+-    use_grouped = capability is not None and _supports_grouped_decode_arch(capability)
++    use_grouped = capability is not None and _supports_grouped_decode_arch(
++        capability, scoring_dtype
++    )
++    if use_grouped:
++        kernel_heads = query_heads
++    elif kernel_heads != query_heads:
++        q_kernel = torch.cat(
++            [
++                q_kernel,
++                q_kernel.new_zeros(q.shape[0], kernel_heads - query_heads, head_dim),
++            ],
++            dim=1,
++        )
+     kernel = (
+         _tilelang_qsa_mqa_decode_grouped_kernel
+         if use_grouped
+@@ -862,16 +933,17 @@ def tilelang_qsa_mqa_decode(
+     )
+     # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
+     # does not multiply the kernel specializations.
+-    ctas = (
+-        _grouped_decode_ctas_per_row(q.shape[0], q.device)
+-        if use_grouped
+-        else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
+-    )
+-    launch_kwargs = (
+-        {"threads": _grouped_decode_threads(scoring_dtype, capability)}
+-        if use_grouped
+-        else gfx95_launch
+-    )
++    if use_grouped:
++        ctas = _decode_ctas_per_row(q.shape[0] // group_rows, q.device)
++        gemm_cols = _grouped_decode_gemm_cols(group_rows * score_heads)
++        launch_kwargs = {
++            "group_rows": group_rows,
++            "score_heads": score_heads,
++            "threads": _grouped_decode_threads(scoring_dtype, capability, gemm_cols),
++        }
++    else:
++        ctas = 1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
++        launch_kwargs = gfx95_launch
+     kernel(
+         heads=kernel_heads,
+         head_dim=head_dim,

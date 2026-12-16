@@ -204,6 +204,9 @@ __global__ void __launch_bounds__(1024) route_meta_o1_tc_kernel(
 
     s_cnt[tid] = excl;
     __syncthreads();
+    // Prefix sums and tile_desc are written; trigger quant_act1_tc_kernel early so its CTAs
+    // schedule onto idle SMs while we drain the scatter loop (quant_act1 waits at pdl_wait).
+    pdl_trigger();
 
     for (int32_t p = tid; p < n_slots; p += 1024) {
         int32_t const e = topk_ids[p];
@@ -216,7 +219,6 @@ __global__ void __launch_bounds__(1024) route_meta_o1_tc_kernel(
             src2dst[p] = -1;
         }
     }
-    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256) quant_act1_tc_kernel(
@@ -238,6 +240,9 @@ __global__ void __launch_bounds__(256) quant_act1_tc_kernel(
     }
     int32_t const t = dst_token[r];
     int32_t const e = dst_expert[r];
+    // Trigger gemm1 early (after pdl_wait guarantees route_meta is complete) so gemm1 CTAs
+    // launch onto idle SMs while we quantize and write act1_q/act1_sf.
+    pdl_trigger();
     float const gs = a1_gs[e * a1_stride];
     int32_t const num_b = H >> 4;
     int32_t const num_b_padded = ((num_b + 31) >> 5) << 5;
@@ -271,7 +276,6 @@ __global__ void __launch_bounds__(256) quant_act1_tc_kernel(
             *reinterpret_cast<uint32_t*>(act_sf + static_cast<int64_t>(r) * num_b + b) = s4;
         }
     }
-    pdl_trigger();
 }
 
 // Fused G1 (up + gate) + SwiGLU + FP4 QuantAct2 kernel (4 warps, kTileI = 64).
@@ -318,6 +322,11 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
     int32_t const num_k128 = k >> 7;
     int32_t const num_ib = I >> 4;
     int32_t const i_half = I >> 1;
+
+    if (blockIdx.x >= total_tiles) {
+        pdl_trigger();
+        return;
+    }
 
     for (int32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         int32_t const ntile_global = tile_id / i_tiles_per_e;
@@ -433,6 +442,12 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
             nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfag1, sfb0_1);
         }
 
+        // On this CTA's final tile, all w13/act1 global reads are done; trigger gemm2 early
+        // before SwiGLU + FP4 quantize + global writeback of act2_q/act2_sf.
+        if (tile_id + gridDim.x >= total_tiles) {
+            pdl_trigger();
+        }
+
         float const alpha = __ldg(g1_alpha + e);
         int32_t const n0 = tid_g * 2;
         int32_t const n1 = tid_g * 2 + 1;
@@ -482,7 +497,6 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
         }
         __syncthreads();
     }
-    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256, 2) nvfp4_gemm_tc_8w_kernel(
@@ -520,6 +534,11 @@ __global__ void __launch_bounds__(256, 2) nvfp4_gemm_tc_8w_kernel(
     int32_t const sf_k_div4 = sf_k >> 2;
     int32_t const num_k128 = k >> 7;
     bool const has_k64_tail = (k & 64) != 0;
+
+    if (blockIdx.x >= total_tiles) {
+        pdl_trigger();
+        return;
+    }
 
     for (int32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         int32_t const ntile_global = tile_id / m_tiles_per_n;
@@ -614,6 +633,12 @@ __global__ void __launch_bounds__(256, 2) nvfp4_gemm_tc_8w_kernel(
             nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa0, sfb0_0);
         }
 
+        // On this CTA's final tile, all w2/act2 global reads are done; trigger combine_topk early
+        // so it overlaps shared_expert_gate dot with our SMEM staging + D_out writeback.
+        if (tile_id + gridDim.x >= total_tiles) {
+            pdl_trigger();
+        }
+
         float const alpha = __ldg(g_alpha + e);
         int32_t const n0 = tid_g * 2;
         int32_t const n1 = tid_g * 2 + 1;
@@ -637,7 +662,6 @@ __global__ void __launch_bounds__(256, 2) nvfp4_gemm_tc_8w_kernel(
         }
         __syncthreads();
     }
-    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256) combine_topk_tc_kernel(
@@ -702,6 +726,9 @@ __global__ void __launch_bounds__(256) combine_topk_tc_kernel(
         s_w[threadIdx.x] = topk_w[t * topk + threadIdx.x];
     }
     __syncthreads();
+    // Only T CTAs run combine_topk; trigger downstream HC boundary K0/K1/K2 early onto the
+    // idle SMs so it streams norm_w/down_fp8/up_fp8 while we sum topk experts and write out.
+    pdl_trigger();
 
     for (int32_t col = threadIdx.x * 8; col < H; col += stride_cols) {
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -736,7 +763,6 @@ __global__ void __launch_bounds__(256) combine_topk_tc_kernel(
         }
         *reinterpret_cast<uint4*>(out + static_cast<int64_t>(t) * H + col) = *reinterpret_cast<uint4 const*>(out2);
     }
-    pdl_trigger();
 }
 
 struct TcWs {
