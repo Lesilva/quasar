@@ -4,6 +4,56 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.28.0] - 2026-12-16
+
+### Highlights
+- **New Long-Context Prefill Records on Both Flagship Models**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen4-35B-A3B-NVFP4`** crosses **30K tok/s** on `128K` diverse needle prefill for the first time (**`30,597.3 tok/s`**, `4.18 s` TTFT, `16K` Agent `C8 T1` Cold TTFT down to **`694.9 ms`**), while **`Qwen3.8 Flash-Next (85B-A10B)`** jumps **`+625–+677 tok/s`** to **`16,502.7 tok/s` (`7.76 s`, `1.50 ms` TPOT)** at `128K` and **`16,260.3 tok/s` (`11.36 s`)** at `184K` (`C8 T2` **`728.6 tok/s`**, `C16 T=0.7 ITL p95` **`28.79 ms`**).
+- **Zero-`normed` Per-Branch-FP8 Prefill HyperConnection**: Rewrote prefill HyperConnection boundary fusion to eliminate the `80 MiB` BF16 `normed` intermediate (`-82.3 MiB / -57.2%` workspace VRAM), fuse down-projection + blockwise FP8 quantization, and reconstruct exact FP32 norm from L2-resident activations (**tighter accuracy `cos = 0.999998`**, **`1.22×–1.58×`** Cold-L2 speedup, generalized to `H <= 4096`).
+- **Hybrid Union-Only `FP8-PV` & Fused Output Gate in SM120 QSA Sparse Prefill**: Enabled `FP8-PV` exclusively on high-overlap union tiles (keeping exact `BF16-PV` on scattered wide rescue tiles) and fused `output * sigmoid(gate) * v_scale` directly into the output epilogue (`128/128` multi-geometry parity PASS, **`1.28×–1.37×`** faster on `Qwen3.8` / **`1.13×–1.18×`** on `Qwen4-35B`).
+- **Native FP8 E4M3 DFlash2 `2K`-Ring Draft KV & 1-Launch Strided NVFP4 KV Store**: Added native FP8 E4M3 direct-write context KV and SM120 XQA draft attention (default on SM120 sliding-window rings, overrideable via `--draft-kv-cache-dtype bf16`: **`1.29×–1.37×`** faster 5-layer draft attention, **50% smaller draft KV ring**, lifting `Qwen3.8` ready free VRAM by **`+660 MiB`** to **`2,359 MiB`** / `3.11 GB` PyTorch headroom!), plus a 1-launch strided SM120 NVFP4 KV quantize+scatter kernel (**`4.12×–4.91×`** in-graph, `54/54` bit-exact `torch.equal`).
+- **GDN Prefill Skip, SM120 Extend-Attention, HiCache Mamba Async Copy & Qwen4 OpenAI APIs**: Skipped wasted padded tail chunks in GDN prefill graphs (**`1.09×–6.15×`**, bit-exact), tuned SM120 Triton extend-attention tiles & 3-stage pipelines (**`1.68×–2.44×`** at `head_dim=128`), upgraded Mamba/PLE side-state HiCache transfers to stream-ordered GPU copies + parallel in-flight load-back, fixed Mamba stale COW rematch state clearing, and unified Qwen4 OpenAI thinking/control-token/tool-call error handling.
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.27.0` | **`v0.28.0`** |
+|---|---|---:|---:|
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT (`TTFT`) | `29,867 tok/s` (`4.30 s`) | **`30,597 tok/s`** (**`4.18 s`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T1` / `C8 T1` Cold TTFT | `622.8` / `710.2 ms` | **`609.8` / `694.9 ms`** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C16 T=0.0` `ITL p95` / Ready Free VRAM | `15.5 ms` / `19,155 MiB` | **`13.41 ms`** / **`19,295 MiB`** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` Diverse Needle HIT (`TTFT` / `TPOT`) | `15,878 tok/s` (`8.07 s`) | **`16,503 tok/s`** (**`7.76 s` / `1.50 ms`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `184K` Diverse Needle HIT (`TTFT`) | `15,584 tok/s` (`11.85 s`) | **`16,260 tok/s`** (**`11.36 s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C4 T1` / `C8 T1` Cold TTFT | `1,446.5` / `1,609.4 ms` | **`1,361.1` / `1,578.0 ms`** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C8 T2` / `C16 T=0.7 ITL p95` | `653.8` / `28.99 ms` | **`728.6 tok/s`** / **`28.79 ms`** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | Ready Free VRAM / `eval-kl` (`v0.27`→`v0.28`) | `1,699 MiB` (`2.47 GB`) | **`2,359 MiB` (`3.11 GB`, `+660 MiB`)** / **`95.3%` PASS** |
+
+### New Features & Improvements
+- **Blackwell SM12x Kernels**:
+  - Zero-`normed` per-branch-FP8 prefill HyperConnection (`-82.3 MiB` workspace, `cos = 0.999998`, `1.22×–1.58×`).
+  - Hybrid union-only `FP8-PV` + fused sigmoid output gate + `v_scale` epilogue in SM120 QSA sparse prefill (`QUASAR_SM120_SPARSE_PREFILL_FP8_PV=0` opt-out).
+  - Single-launch strided SM120 NVFP4 KV quantize+scatter (`4.12×–4.91×` in-graph, `2.85×` prefill, bit-exact `torch.equal`).
+  - Padded-chunk early return in GDN prefill kernels (`1.09×–6.15×`) and SM86/SM89/SM120 3-stage Triton extend-attention tuning (`1.68×–2.44×` at `head_dim=128`).
+- **Speculative Decoding**:
+  - Native FP8 E4M3 DFlash2 `2K`-ring draft KV (single-launch direct-write FP8 + SM120 XQA attention, `1.29×–1.37×` faster, 50% smaller draft KV pool, auto-enabled on SM120 sliding-window rings).
+  - Non-power-of-2 group-count padding (`G_PAD`) unlocking fused DFlash2 grouped-conv + RMSNorm on `Qwen3.8` (`G=160`, `1.31×–1.35×`) and future `H=3072` (`G=192`, `1.33×–1.40×`).
+- **HiCache, Startup & OpenAI / Multimodal API**:
+  - Stream-ordered GPU kernel copies for Mamba/PLE side-state HiCache transfers and parallel sub-agent Mamba load-back beside an in-flight host-only anchor.
+  - Hardened background OS page-cache checkpoint prefetching (`SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH`, auto-enabled on discrete GPUs and auto-skipped on UMA/GB10, `drop_cache`, and `encoder_only` modes).
+  - Unified Qwen4 `enable_thinking` / `reasoning_effort` (including `"off"`) / Anthropic `thinking` resolution with HTTP 400 on contradictions, control-token text preservation (including `Qwen4VLProcessor`), inline `<think>` shielding during tool parsing, and typed `ToolCallParseError` responses respecting caller `stop_token_ids`.
+
+### Bug Fixes
+- **Mamba Stale COW Rematch Clearing**: Fixed a RadixCache edge case where an unadmitted request holding a Mamba state slot across a rematch whose COW source was evicted could prefill on stale state instead of clearing the slot.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.28.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.27.0] - 2026-12-15
 
 ### Highlights
