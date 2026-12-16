@@ -515,3 +515,268 @@ def nvfp4_gather_dequant_kv(k_fp4, v_fp4, k_sf, v_sf, k_g, v_g, index, out_dtype
         num_warps=_GATHER_NUM_WARPS,
     )
     return out_k, out_v
+
+
+@triton.jit
+def _rcp_approx_ftz(x):
+    return tl.inline_asm_elementwise(
+        "rcp.approx.ftz.f32 $0, $1;",
+        constraints="=f,f",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _f32_pair_to_e2m1x2(x_even, x_odd):
+    # PTX cvt.rn.satfinite.e2m1x2.f32 d, a, b packs b -> low nibble, a -> high nibble.
+    # Matches FlashInfer fp4_kv_quantization.cu (even element in low nibble).
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b8 b;
+            cvt.rn.satfinite.e2m1x2.f32 b, $2, $1;
+            cvt.u32.u8 $0, b;
+        }
+        """,
+        constraints="=r,f,f",
+        args=[x_even, x_odd],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    ).to(tl.uint8)
+
+
+@triton.jit
+def _quantize_and_store_nvfp4_kv_kernel(
+    k_ptr,
+    v_ptr,
+    loc_ptr,
+    k_dst_ptr,
+    v_dst_ptr,
+    k_sf_dst_ptr,
+    v_sf_dst_ptr,
+    k_g_ptr,
+    v_g_ptr,
+    k_g_val,
+    v_g_val,
+    M,
+    k_sm,
+    k_sh,
+    k_sd,
+    v_sm,
+    v_sh,
+    v_sd,
+    loc_stride,
+    dst_k_sm,
+    dst_k_sh,
+    dst_v_sm,
+    dst_v_sh,
+    dst_ksf_sm,
+    dst_ksf_sh,
+    dst_vsf_sm,
+    dst_vsf_sh,
+    HD: tl.constexpr,
+    SF_D: tl.constexpr,
+    HALF_D: tl.constexpr,
+    SF_PAD: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    UNIT_D: tl.constexpr,
+    HAS_K_G_PTR: tl.constexpr,
+    HAS_V_G_PTR: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    """1-launch strided SM120/SM100 NVFP4 KV quantize + scatter kernel with PDL.
+
+    Grid: ``(cdiv(M, BLOCK_M), HKV, 2)`` where ``pid(2) == 0`` processes K and
+    ``pid(2) == 1`` processes V (2x SM occupancy on small verify batches with
+    zero ``.contiguous()`` copies and zero intermediate HBM traffic).
+    Bit-exact with FlashInfer ``nvfp4_kv_quantize`` + ``store_nvfp4_kv_cache``.
+    """
+    pid_m = tl.program_id(0)
+    head = tl.program_id(1).to(tl.int64)
+    is_v = tl.program_id(2)
+
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < M
+
+    pdl_wait(USE_PDL)
+
+    slots = tl.load(
+        loc_ptr + rows.to(tl.int64) * loc_stride, mask=row_mask, other=-1
+    ).to(tl.int64)
+    valid = row_mask & (slots >= 0)
+
+    sf_offs = tl.arange(0, SF_PAD)
+    half_offs = tl.arange(0, SF_PAD * 8)
+    dim_offs = tl.arange(0, SF_PAD * 16)
+
+    if is_v == 0:
+        src_ptr = k_ptr
+        sm, sh, sd = k_sm, k_sh, k_sd
+        dst_ptr = k_dst_ptr
+        dst_sm, dst_sh = dst_k_sm, dst_k_sh
+        sf_dst_ptr = k_sf_dst_ptr
+        sf_sm, sf_sh = dst_ksf_sm, dst_ksf_sh
+        g = tl.load(k_g_ptr).to(tl.float32) if HAS_K_G_PTR else k_g_val
+    else:
+        src_ptr = v_ptr
+        sm, sh, sd = v_sm, v_sh, v_sd
+        dst_ptr = v_dst_ptr
+        dst_sm, dst_sh = dst_v_sm, dst_v_sh
+        sf_dst_ptr = v_sf_dst_ptr
+        sf_sm, sf_sh = dst_vsf_sm, dst_vsf_sh
+        g = tl.load(v_g_ptr).to(tl.float32) if HAS_V_G_PTR else v_g_val
+
+    if UNIT_D:
+        src_offs = rows[:, None].to(tl.int64) * sm + head * sh + dim_offs[None, :]
+    else:
+        src_offs = (
+            rows[:, None].to(tl.int64) * sm
+            + head * sh
+            + dim_offs[None, :].to(tl.int64) * sd
+        )
+
+    load_mask = valid[:, None] if EVEN_D else (valid[:, None] & (dim_offs[None, :] < HD))
+    x = tl.load(src_ptr + src_offs, mask=load_mask, other=0.0).to(tl.float32)
+    x_blk = tl.reshape(x, (BLOCK_M, SF_PAD, 16))
+    vec_max = tl.max(tl.abs(x_blk), axis=2)
+
+    rcp_g = _rcp_approx_ftz(g)
+    rcp_6 = _rcp_approx_ftz(tl.full(vec_max.shape, 6.0, dtype=tl.float32))
+    sf_fp8 = tl.minimum(rcp_g * (vec_max * rcp_6), 448.0).to(tl.float8e4nv)
+    sf_u8 = sf_fp8.to(tl.uint8, bitcast=True)
+    sf_f32 = sf_fp8.to(tl.float32)
+
+    out_scale = tl.where(sf_f32 != 0.0, _rcp_approx_ftz(sf_f32 * g), 0.0)
+    scaled = x_blk * out_scale[:, :, None]
+
+    x_even, x_odd = tl.split(tl.reshape(scaled, (BLOCK_M, SF_PAD, 8, 2)))
+    packed = _f32_pair_to_e2m1x2(
+        tl.reshape(x_even, (BLOCK_M, SF_PAD * 8)),
+        tl.reshape(x_odd, (BLOCK_M, SF_PAD * 8)),
+    )
+
+    dst_offs = slots[:, None] * dst_sm + head * dst_sh + half_offs[None, :]
+    sf_dst_offs = slots[:, None] * sf_sm + head * sf_sh + sf_offs[None, :]
+    if EVEN_D:
+        tl.store(dst_ptr + dst_offs, packed, mask=valid[:, None])
+        tl.store(sf_dst_ptr + sf_dst_offs, sf_u8, mask=valid[:, None])
+    else:
+        tl.store(
+            dst_ptr + dst_offs,
+            packed,
+            mask=valid[:, None] & (half_offs[None, :] < HALF_D),
+        )
+        tl.store(
+            sf_dst_ptr + sf_dst_offs,
+            sf_u8,
+            mask=valid[:, None] & (sf_offs[None, :] < SF_D),
+        )
+
+    pdl_trigger(USE_PDL)
+
+
+def _quant_store_block_m(m: int, sf_pad: int) -> int:
+    max_bm = max(1, min(16, 4096 // (sf_pad * 16)))
+    if m <= 64:
+        return min(2, max_bm)
+    if m <= 256:
+        return min(4, max_bm)
+    return max_bm
+
+
+def quantize_and_store_nvfp4_kv_fused(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    loc: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    k_scale_buffer: torch.Tensor,
+    v_scale_buffer: torch.Tensor,
+    k_scale=None,
+    v_scale=None,
+) -> None:
+    """Single-launch strided SM120/SM100 NVFP4 KV quantize + scatter (bit-exact, graph-safe).
+
+    Reads non-contiguous ``cache_k`` / ``cache_v`` ``[M, HKV, HD]`` (BF16/FP16) directly
+    without ``.contiguous()`` copies, quantizes both K and V with block-16 E4M3 scales +
+    packed E2M1 nibbles (matching FlashInfer ``nvfp4_kv_quantize``), and scatters directly
+    into ``(k_buffer, v_buffer, k_scale_buffer, v_scale_buffer)`` at ``loc`` while safely
+    skipping ``loc < 0`` padding entries.
+    """
+    m, hkv, hd = cache_k.shape
+    if m == 0:
+        return
+    if hd % 16 != 0:
+        raise ValueError(f"NVFP4 KV head_dim must be divisible by 16, got {hd}.")
+
+    k_u8 = k_buffer.view(torch.uint8)
+    v_u8 = v_buffer.view(torch.uint8)
+    k_sf_u8 = k_scale_buffer.view(torch.uint8)
+    v_sf_u8 = v_scale_buffer.view(torch.uint8)
+
+    sf_d = hd // 16
+    half_d = hd // 2
+    sf_pad = triton.next_power_of_2(sf_d)
+    even_d = sf_pad == sf_d
+    unit_d = cache_k.stride(2) == 1 and cache_v.stride(2) == 1
+
+    has_k_ptr = isinstance(k_scale, torch.Tensor)
+    has_v_ptr = isinstance(v_scale, torch.Tensor)
+    if has_k_ptr and k_scale.device != cache_k.device:
+        raise ValueError("NVFP4 k_scale tensor must already be on the KV tensor device.")
+    if has_v_ptr and v_scale.device != cache_v.device:
+        raise ValueError("NVFP4 v_scale tensor must already be on the KV tensor device.")
+
+    k_g_ptr = k_scale if has_k_ptr else k_u8
+    v_g_ptr = v_scale if has_v_ptr else v_u8
+    k_g_val = 1.0 if (has_k_ptr or k_scale is None) else float(k_scale)
+    v_g_val = 1.0 if (has_v_ptr or v_scale is None) else float(v_scale)
+
+    block_m = _quant_store_block_m(m, sf_pad)
+    grid = (triton.cdiv(m, block_m), hkv, 2)
+    _quantize_and_store_nvfp4_kv_kernel[grid](
+        cache_k,
+        cache_v,
+        loc,
+        k_u8,
+        v_u8,
+        k_sf_u8,
+        v_sf_u8,
+        k_g_ptr,
+        v_g_ptr,
+        k_g_val,
+        v_g_val,
+        m,
+        cache_k.stride(0),
+        cache_k.stride(1),
+        cache_k.stride(2),
+        cache_v.stride(0),
+        cache_v.stride(1),
+        cache_v.stride(2),
+        loc.stride(0),
+        k_u8.stride(0),
+        k_u8.stride(1),
+        v_u8.stride(0),
+        v_u8.stride(1),
+        k_sf_u8.stride(0),
+        k_sf_u8.stride(1),
+        v_sf_u8.stride(0),
+        v_sf_u8.stride(1),
+        HD=hd,
+        SF_D=sf_d,
+        HALF_D=half_d,
+        SF_PAD=sf_pad,
+        EVEN_D=even_d,
+        UNIT_D=unit_d,
+        HAS_K_G_PTR=has_k_ptr,
+        HAS_V_G_PTR=has_v_ptr,
+        BLOCK_M=block_m,
+        USE_PDL=PDL,
+        launch_pdl=PDL,
+        num_warps=4,
+    )

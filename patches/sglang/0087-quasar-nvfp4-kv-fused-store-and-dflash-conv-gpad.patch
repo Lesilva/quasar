@@ -1,0 +1,255 @@
+# Quasar 0087: 1-launch fused strided NVFP4 KV quant+scatter & DFlash grouped-conv non-pow2 G_PAD fix
+# - Wires QSANVFP4KVCacheMethod.quantize_and_store to quasar.kernels.nvfp4_kv.quantize_and_store_nvfp4_kv_fused
+#   on SM120/SM100 (1 launch, zero .contiguous() copies, PDL-enabled, bit-exact with FlashInfer nvfp4_kv_quantize).
+# - Lifts the power-of-two num_groups restriction in dflash_grouped_conv_finish_applies via G_PAD masking so
+#   non-pow2 draft widths (Qwen3.8 H=2560/G=160, Qwen4 Flash-Next H=3072/G=192) take the fused conv+norm path.
+diff --git a/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py b/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
+index f9080db..1c8c44c 100644
+--- a/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
++++ b/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
+@@ -237,9 +237,10 @@ def dflash_grouped_conv_finish_applies(
+     if num_groups <= 0 or h % num_groups != 0:
+         return False
+     group_size = h // num_groups
++    g_pad = triton.next_power_of_2(num_groups)
+     return (
+         h <= 8192
+-        and _is_power_of_2(num_groups)
++        and g_pad * group_size <= 8192
+         and _is_power_of_2(group_size)
+         and block_size > 0
+         and 1 <= taps <= block_size
+@@ -264,43 +265,84 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+     eps,
+     H: tl.constexpr,
+     G: tl.constexpr,
++    G_PAD: tl.constexpr,
+     GS: tl.constexpr,
+     TAPS: tl.constexpr,
++    EVEN_G: tl.constexpr,
+ ):
+     """Fused side-1 grouped depthwise conv + residual add + plain BF16 RMSNorm.
+ 
+-    Grid: ``(M,)``. Each CTA keeps one token row ``[G, GS] = H`` in registers.
+-    A uniform CTA branch ``if pos >= j`` skips out-of-block global loads for
+-    early block slots (e.g., slot 0 skips higher taps completely).
++    Grid: ``(M,)``. Each CTA keeps one token row ``[G_PAD, GS]`` in registers
++    (masking ``g < G`` when ``G`` is not a power of two, e.g. ``H=2560, G=160``
++    or ``H=3072, G=192``). A uniform CTA branch ``if pos >= j`` skips
++    out-of-block global loads for early block slots (e.g., slot 0 skips higher
++    taps completely).
+     """
+     t = tl.program_id(0).to(tl.int64)
+-    g = tl.arange(0, G)
++    g = tl.arange(0, G_PAD)
+     c = g[:, None] * GS + tl.arange(0, GS)[None, :]
+     pos = t % block_size
+ 
+-    # Tap 0 is always in-block (no branch, no mask).
+-    d0 = tl.load(D1_ptr + t * d1_stride_t + g).to(tl.float32)
+-    b0 = tl.load(BASE_ptr + c).to(tl.float32)
+-    x0 = tl.load(X_ptr + t * x_stride_t + c).to(tl.float32)
++    # Tap 0 is always in-block (no branch; masked only for non-pow2 G).
++    if EVEN_G:
++        d0 = tl.load(D1_ptr + t * d1_stride_t + g).to(tl.float32)
++        b0 = tl.load(BASE_ptr + c).to(tl.float32)
++        x0 = tl.load(X_ptr + t * x_stride_t + c).to(tl.float32)
++    else:
++        g_mask = g < G
++        c_mask = g_mask[:, None]
++        d0 = tl.load(D1_ptr + t * d1_stride_t + g, mask=g_mask, other=0.0).to(
++            tl.float32
++        )
++        b0 = tl.load(BASE_ptr + c, mask=c_mask, other=0.0).to(tl.float32)
++        x0 = tl.load(X_ptr + t * x_stride_t + c, mask=c_mask, other=0.0).to(tl.float32)
+     acc = (b0 + d0[:, None]) * x0
+ 
+     # Higher taps: uniform CTA branch skips global loads when pos < j.
+     for j in tl.static_range(1, TAPS):
+         if pos >= j:
+-            dj = tl.load(D1_ptr + t * d1_stride_t + j * d1_stride_j + g).to(tl.float32)
+-            bj = tl.load(BASE_ptr + j * base_stride_j + c).to(tl.float32)
+-            xj = tl.load(X_ptr + (t - j) * x_stride_t + c).to(tl.float32)
++            if EVEN_G:
++                dj = tl.load(D1_ptr + t * d1_stride_t + j * d1_stride_j + g).to(
++                    tl.float32
++                )
++                bj = tl.load(BASE_ptr + j * base_stride_j + c).to(tl.float32)
++                xj = tl.load(X_ptr + (t - j) * x_stride_t + c).to(tl.float32)
++            else:
++                g_mask = g < G
++                c_mask = g_mask[:, None]
++                dj = tl.load(
++                    D1_ptr + t * d1_stride_t + j * d1_stride_j + g,
++                    mask=g_mask,
++                    other=0.0,
++                ).to(tl.float32)
++                bj = tl.load(BASE_ptr + j * base_stride_j + c, mask=c_mask, other=0.0).to(
++                    tl.float32
++                )
++                xj = tl.load(
++                    X_ptr + (t - j) * x_stride_t + c, mask=c_mask, other=0.0
++                ).to(tl.float32)
+             acc += (bj + dj[:, None]) * xj
+ 
+     # Match unfused rounding: conv -> BF16, residual add & RMSNorm in FP32.
+-    s = acc.to(tl.bfloat16).to(tl.float32) + tl.load(R_ptr + t * r_stride_t + c).to(
+-        tl.float32
+-    )
+-    tl.store(RO_ptr + t * H + c, s.to(tl.bfloat16))
+-
+-    rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
+-    w = tl.load(W_ptr + c).to(tl.float32)
+-    tl.store(Y_ptr + t * H + c, (s * rstd * w).to(tl.bfloat16))
++    if EVEN_G:
++        s = acc.to(tl.bfloat16).to(tl.float32) + tl.load(R_ptr + t * r_stride_t + c).to(
++            tl.float32
++        )
++        tl.store(RO_ptr + t * H + c, s.to(tl.bfloat16))
++        rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
++        w = tl.load(W_ptr + c).to(tl.float32)
++        tl.store(Y_ptr + t * H + c, (s * rstd * w).to(tl.bfloat16))
++    else:
++        g_mask = g < G
++        c_mask = g_mask[:, None]
++        s = acc.to(tl.bfloat16).to(tl.float32) + tl.load(
++            R_ptr + t * r_stride_t + c, mask=c_mask, other=0.0
++        ).to(tl.float32)
++        s = tl.where(c_mask, s, 0.0)
++        tl.store(RO_ptr + t * H + c, s.to(tl.bfloat16), mask=c_mask)
++        rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
++        w = tl.load(W_ptr + c, mask=c_mask, other=0.0).to(tl.float32)
++        tl.store(Y_ptr + t * H + c, (s * rstd * w).to(tl.bfloat16), mask=c_mask)
+ 
+ 
+ def dflash_grouped_conv_finish_add_rmsnorm(
+@@ -332,7 +374,8 @@ def dflash_grouped_conv_finish_add_rmsnorm(
+         weight = weight.contiguous()
+ 
+     group_size = h // num_groups
+-    num_warps = 4 if h <= 2048 else 8
++    g_pad = triton.next_power_of_2(num_groups)
++    num_warps = 4 if (g_pad * group_size) <= 2048 else 8
+     _dflash_grouped_conv_finish_add_rmsnorm_kernel[(m,)](
+         hidden_states,
+         deltas,
+@@ -350,8 +393,10 @@ def dflash_grouped_conv_finish_add_rmsnorm(
+         float(eps),
+         H=h,
+         G=num_groups,
++        G_PAD=g_pad,
+         GS=group_size,
+         TAPS=taps,
++        EVEN_G=(g_pad == num_groups),
+         num_warps=num_warps,
+     )
+     return out, residual_out
+diff --git a/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py b/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
+index 651365e..c37f19b 100644
+--- a/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
++++ b/python/sglang/srt/layers/quantization/fp4_kv_cache_quant_method.py
+@@ -778,6 +778,35 @@ class QSANVFP4KVCacheMethod(NVFP4KVCacheMethod):
+ 
+     name = "qsa_nvfp4"
+ 
++    def __init__(
++        self,
++        num_layers: int,
++        device: str,
++        page_size: int = 16,
++        native_scale_layout: Optional[bool] = None,
++    ):
++        super().__init__(
++            num_layers=num_layers,
++            device=device,
++            page_size=page_size,
++            native_scale_layout=native_scale_layout,
++        )
++        import os as _os
++
++        self._use_fused_store = (
++            _os.environ.get("QUASAR_NVFP4_KV_FUSED_STORE", "1").lower()
++            not in ("0", "false", "no", "off")
++            and (get_platform().is_sm120 or get_platform().is_sm100)
++        )
++        self._fused_store_fn = None
++        if self._use_fused_store:
++            try:
++                from quasar.kernels.nvfp4_kv import quantize_and_store_nvfp4_kv_fused
++
++                self._fused_store_fn = quantize_and_store_nvfp4_kv_fused
++            except Exception:
++                self._use_fused_store = False
++
+     def needs_dequant_workspace(self) -> bool:
+         return False
+ 
+@@ -796,6 +825,68 @@ class QSANVFP4KVCacheMethod(NVFP4KVCacheMethod):
+     def configure_attention_backends_from_server_args(self, server_args) -> None:
+         return
+ 
++    def quantize_and_store(
++        self,
++        k_buffer: Tensor,
++        v_buffer: Tensor,
++        k_scale_buffer: Optional[Tensor],
++        v_scale_buffer: Optional[Tensor],
++        loc: Tensor,
++        cache_k: Tensor,
++        cache_v: Tensor,
++        k_scale=None,
++        v_scale=None,
++        native_k_scale_buffer: Optional[Tensor] = None,
++        native_v_scale_buffer: Optional[Tensor] = None,
++    ) -> None:
++        fused_fn = self._fused_store_fn
++        if (
++            fused_fn is not None
++            and native_k_scale_buffer is None
++            and native_v_scale_buffer is None
++            and k_scale_buffer is not None
++            and v_scale_buffer is not None
++            and cache_k.is_cuda
++            and cache_v.is_cuda
++            and loc.is_cuda
++            and cache_k.dtype in (torch.bfloat16, torch.float16)
++            and cache_v.dtype == cache_k.dtype
++            and cache_k.ndim == 3
++            and cache_v.shape == cache_k.shape
++            and cache_k.shape[-1] % self.SCALE_BLOCK_SIZE == 0
++            and loc.ndim == 1
++            and loc.numel() == cache_k.shape[0]
++            and k_buffer.stride(-1) == 1
++            and v_buffer.stride(-1) == 1
++            and k_scale_buffer.stride(-1) == 1
++            and v_scale_buffer.stride(-1) == 1
++        ):
++            fused_fn(
++                cache_k,
++                cache_v,
++                loc,
++                k_buffer,
++                v_buffer,
++                k_scale_buffer,
++                v_scale_buffer,
++                k_scale=k_scale,
++                v_scale=v_scale,
++            )
++            return
++        super().quantize_and_store(
++            k_buffer,
++            v_buffer,
++            k_scale_buffer,
++            v_scale_buffer,
++            loc,
++            cache_k,
++            cache_v,
++            k_scale=k_scale,
++            v_scale=v_scale,
++            native_k_scale_buffer=native_k_scale_buffer,
++            native_v_scale_buffer=native_v_scale_buffer,
++        )
++
+ 
+ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
+     """Block-16 FP4 E2M1 single-level scaling.

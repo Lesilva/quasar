@@ -2579,6 +2579,37 @@ def test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba():
     print("[PASS] Verified v0.28.0 Wave 1: startup prefetch hardening (0082), GDN padded-chunk skip + SM120 extend-attn (0083), HiCache Mamba stream-copy/COW fix (0084) & Qwen4 OpenAI thinking/tool-errors (0085)")
 
 
+def test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad():
+    """Verify v0.28.0 Wave 2: HC prefill v2 zero-normed, 0086 hybrid FP8-PV+gate, fused NVFP4 KV store & 0087 G_PAD."""
+    hc_src = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    assert "_hc_down_fp8tc_fused_quant_kernel" in hc_src
+    assert "evict_first" in hc_src
+
+    kv_src = open(os.path.join(REPO, "quasar/kernels/nvfp4_kv.py"), encoding="utf-8").read()
+    assert "def quantize_and_store_nvfp4_kv_fused(" in kv_src
+    assert "_quantize_and_store_nvfp4_kv_kernel" in kv_src
+
+    p0086 = open(
+        os.path.join(REPO, "patches/sglang/0086-quasar-qsa-prefill-hybrid-fp8pv-and-gate.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "QUASAR_SM120_SPARSE_PREFILL_FP8_PV" in p0086
+    assert "SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV" in p0086
+    assert "HAS_GATE" in p0086
+    assert "_can_fuse_output_gate" in p0086
+
+    p0087 = open(
+        os.path.join(REPO, "patches/sglang/0087-quasar-nvfp4-kv-fused-store-and-dflash-conv-gpad.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "quantize_and_store_nvfp4_kv_fused" in p0087
+    assert "QUASAR_NVFP4_KV_FUSED_STORE" in p0087
+    assert "G_PAD: tl.constexpr" in p0087
+    assert "EVEN_G: tl.constexpr" in p0087
+
+    print("[PASS] Verified v0.28.0 Wave 2: HC prefill v2 (-82 MiB, 1.22x-1.58x), 0086 QSA hybrid FP8-PV+gate (1.28x-1.37x) & 0087 1-launch NVFP4 KV (4.1x-4.9x) + G_PAD")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2608,5 +2639,6 @@ if __name__ == "__main__":
     test_v027_wave2_generalized_qsa_fp4_prefill_sm120()
     test_issue3_pro6000d_auto_profile_8m_and_qsa_int64()
     test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba()
+    test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

@@ -1,0 +1,820 @@
+diff --git a/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh b/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh
+index 74c6dbb..b998206 100644
+--- a/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh
++++ b/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh
+@@ -108,6 +108,31 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
+   return *reinterpret_cast<uint32_t*>(&v);
+ }
+ 
++__device__ __forceinline__ float fast_sigmoid(float x) {
++  return 1.0f / (1.0f + exp2f(-x * 1.4426950408889634f));
++}
++
++__device__ __forceinline__ uint32_t pack_bf16_gated(
++    float lo,
++    float hi,
++    const __nv_bfloat16* __restrict__ gate,
++    int64_t gate_row_off,
++    int ch) {
++  const __nv_bfloat162 gb = __ldg(reinterpret_cast<const __nv_bfloat162*>(gate + gate_row_off + ch));
++  const float2 gf = __bfloat1622float2(gb);
++  return pack_bf16(lo * fast_sigmoid(gf.x), hi * fast_sigmoid(gf.y));
++}
++
++__device__ __forceinline__ int64_t
++compute_gate_row_off(int64_t row_idx, int hq, int64_t gate_stride_row, int64_t gate_stride_head) {
++  if (gate_stride_head == kHD && gate_stride_row == static_cast<int64_t>(hq) * kHD) {
++    return row_idx * kHD;
++  }
++  const int64_t tok = row_idx / hq;
++  const int64_t head = row_idx - tok * hq;
++  return tok * gate_stride_row + head * gate_stride_head;
++}
++
+ __device__ __forceinline__ uint32_t pack_f16(float lo, float hi) {
+   __half2 v = __floats2half2_rn(lo, hi);
+   return *reinterpret_cast<uint32_t*>(&v);
+@@ -415,12 +440,16 @@ struct AttnArgs {
+   const __nv_bfloat16* q;
+   const uint8_t *kc, *ks, *vc, *vs;
+   const int32_t *uid, *umask, *ucnt, *tinfo, *cu_q, *kv_lens, *r2t, *req_idx;
++  const __nv_bfloat16* gate;
++  int64_t gate_stride_row;
++  int64_t gate_stride_head;
+   __nv_bfloat16* out;
+   float* part_acc;  // [n_tiles, n_y, nsplit, kQRows, HD] (unused when nsplit == 1)
+   float* part_ml;   // [n_tiles, n_y, nsplit, kQRows, 2]  (unused when nsplit == 1)
+   int hq, hkv, grp, sub_per_kv, n_y;
+   int r2t_stride, ucap, n_tiles, wide_blocks, nsplit;
+   float qk_scale;  // softmax_scale * log2(e)
++  float v_scale;
+ };
+ 
+ template <int HEADS_PER_CTA>
+@@ -666,7 +695,7 @@ struct SmemFP8 {
+ };
+ static_assert(SmemFP8::SMEM_TOTAL >= kG * kGrp12 * (256 + 32 + 4), "SmemFP8 too small for 96-row Q pack");
+ 
+-template <bool SPLIT, int HEADS_PER_CTA>
++template <bool SPLIT, int HEADS_PER_CTA, bool HAS_GATE>
+ __global__ void __launch_bounds__((HEADS_PER_CTA / 2) * 32, HEADS_PER_CTA == 8 ? 2 : 1)
+ union_attn_fp8_kernel(AttnArgs a) {
+   constexpr int BN = SmemFP8::BN;
+@@ -941,13 +970,30 @@ union_attn_fp8_kernel(AttnArgs a) {
+       }
+     }
+   } else {
+-    const float iU = lU > 0.f ? 2.0f / lU : 0.f;
+-    const float iL = lL > 0.f ? 2.0f / lL : 0.f;
++    const float iU = lU > 0.f ? (2.0f * a.v_scale) / lU : 0.f;
++    const float iL = lL > 0.f ? (2.0f * a.v_scale) / lL : 0.f;
++    if constexpr (HAS_GATE) {
++      const int64_t gOffU = compute_gate_row_off(rowU, a.hq, a.gate_stride_row, a.gate_stride_head);
++      const int64_t gOffL = compute_gate_row_off(rowL, a.hq, a.gate_stride_row, a.gate_stride_head);
+ #pragma unroll
+-    for (int n = 0; n < NT; ++n) {
+-      const int ch = n * 8 + tq * 2;
+-      if (okU) *reinterpret_cast<uint32_t*>(a.out + rowU * kHD + ch) = pack_bf16(acc[n][0] * iU, acc[n][1] * iU);
+-      if (okL) *reinterpret_cast<uint32_t*>(a.out + rowL * kHD + ch) = pack_bf16(acc[n][2] * iL, acc[n][3] * iL);
++      for (int n = 0; n < NT; ++n) {
++        const int ch = n * 8 + tq * 2;
++        if (okU) {
++          *reinterpret_cast<uint32_t*>(a.out + rowU * kHD + ch) =
++              pack_bf16_gated(acc[n][0] * iU, acc[n][1] * iU, a.gate, gOffU, ch);
++        }
++        if (okL) {
++          *reinterpret_cast<uint32_t*>(a.out + rowL * kHD + ch) =
++              pack_bf16_gated(acc[n][2] * iL, acc[n][3] * iL, a.gate, gOffL, ch);
++        }
++      }
++    } else {
++#pragma unroll
++      for (int n = 0; n < NT; ++n) {
++        const int ch = n * 8 + tq * 2;
++        if (okU) *reinterpret_cast<uint32_t*>(a.out + rowU * kHD + ch) = pack_bf16(acc[n][0] * iU, acc[n][1] * iU);
++        if (okL) *reinterpret_cast<uint32_t*>(a.out + rowL * kHD + ch) = pack_bf16(acc[n][2] * iL, acc[n][3] * iL);
++      }
+     }
+   }
+ }
+@@ -973,7 +1019,7 @@ struct SmemExact {
+ };
+ static_assert(SmemExact::SMEM_TOTAL >= kG * kGrp12 * (256 + 32 + 4), "SmemExact too small for 96-row Q pack");
+ 
+-template <bool SPLIT, int HEADS_PER_CTA>
++template <bool SPLIT, int HEADS_PER_CTA, bool HAS_GATE>
+ __global__ void __launch_bounds__((HEADS_PER_CTA / 2) * 32, HEADS_PER_CTA == 8 ? 2 : 1)
+ union_attn_exact_kernel(AttnArgs a) {
+   constexpr int BN = SmemExact::BN;
+@@ -1280,13 +1326,30 @@ union_attn_exact_kernel(AttnArgs a) {
+       }
+     }
+   } else {
+-    const float iU = lU > 0.f ? 1.f / lU : 0.f;
+-    const float iL = lL > 0.f ? 1.f / lL : 0.f;
++    const float iU = lU > 0.f ? a.v_scale / lU : 0.f;
++    const float iL = lL > 0.f ? a.v_scale / lL : 0.f;
++    if constexpr (HAS_GATE) {
++      const int64_t gOffU = compute_gate_row_off(rowU, a.hq, a.gate_stride_row, a.gate_stride_head);
++      const int64_t gOffL = compute_gate_row_off(rowL, a.hq, a.gate_stride_row, a.gate_stride_head);
+ #pragma unroll
+-    for (int n = 0; n < NT; ++n) {
+-      const int ch = n * 8 + tq * 2;
+-      if (okU) *reinterpret_cast<uint32_t*>(a.out + rowU * kHD + ch) = pack_bf16(acc[n][0] * iU, acc[n][1] * iU);
+-      if (okL) *reinterpret_cast<uint32_t*>(a.out + rowL * kHD + ch) = pack_bf16(acc[n][2] * iL, acc[n][3] * iL);
++      for (int n = 0; n < NT; ++n) {
++        const int ch = n * 8 + tq * 2;
++        if (okU) {
++          *reinterpret_cast<uint32_t*>(a.out + rowU * kHD + ch) =
++              pack_bf16_gated(acc[n][0] * iU, acc[n][1] * iU, a.gate, gOffU, ch);
++        }
++        if (okL) {
++          *reinterpret_cast<uint32_t*>(a.out + rowL * kHD + ch) =
++              pack_bf16_gated(acc[n][2] * iL, acc[n][3] * iL, a.gate, gOffL, ch);
++        }
++      }
++    } else {
++#pragma unroll
++      for (int n = 0; n < NT; ++n) {
++        const int ch = n * 8 + tq * 2;
++        if (okU) *reinterpret_cast<uint32_t*>(a.out + rowU * kHD + ch) = pack_bf16(acc[n][0] * iU, acc[n][1] * iU);
++        if (okL) *reinterpret_cast<uint32_t*>(a.out + rowL * kHD + ch) = pack_bf16(acc[n][2] * iL, acc[n][3] * iL);
++      }
+     }
+   }
+ }
+@@ -1303,13 +1366,17 @@ __global__ void qsa_merge_kernel(
+     const int32_t* __restrict__ ucnt,
+     const int32_t* __restrict__ tinfo,
+     const int32_t* __restrict__ cu_q,
++    const __nv_bfloat16* __restrict__ gate,
++    int64_t gate_stride_row,
++    int64_t gate_stride_head,
+     __nv_bfloat16* __restrict__ out,
+     int hq,
+     int grp,
+     int sub_per_kv,
+     int n_y,
+     int nsplit,
+-    int wide_blocks) {
++    int wide_blocks,
++    float v_scale) {
+   constexpr int kQRows = kG * HEADS_PER_CTA;
+   const int tile = blockIdx.x;
+   const int by = blockIdx.y;
+@@ -1355,11 +1422,19 @@ __global__ void qsa_merge_kernel(
+     }
+   }
+ 
+-  const float inv_l = (l_tot > 0.f) ? (1.0f / l_tot) : 0.f;
++  const float inv_l = (l_tot > 0.f) ? (v_scale / l_tot) : 0.f;
+   __nv_bfloat16* dst = out + (static_cast<int64_t>(q0 + tok) * hq + head) * kHD;
++  const __nv_bfloat16* g_src =
++      (gate != nullptr)
++          ? (gate + static_cast<int64_t>(q0 + tok) * gate_stride_row + static_cast<int64_t>(head) * gate_stride_head)
++          : nullptr;
+ #pragma unroll
+   for (int k = 0; k < 8; ++k) {
+-    dst[k * 32 + lane] = __float2bfloat16(acc[k] * inv_l);
++    float v = acc[k] * inv_l;
++    if (g_src != nullptr) {
++      v *= fast_sigmoid(__bfloat162float(g_src[k * 32 + lane]));
++    }
++    dst[k * 32 + lane] = __float2bfloat16(v);
+   }
+ }
+ 
+@@ -1398,7 +1473,7 @@ static_assert(
+         RowSmemLayout<2>::TOTAL >= RowSmemLayout<2>::EPILOGUE_BYTES,
+     "RowSmemLayout too small for epilogue merge");
+ 
+-template <bool ALL_ROWS, int HEADS_PER_CTA>
++template <bool ALL_ROWS, int HEADS_PER_CTA, bool HAS_GATE>
+ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4_kernel(
+     const __nv_bfloat16* __restrict__ q_ptr,
+     const uint8_t* __restrict__ kc,
+@@ -1412,6 +1487,9 @@ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4
+     const int32_t* __restrict__ req_idx,
+     const int32_t* __restrict__ counter,
+     const int32_t* __restrict__ ucnt,
++    const __nv_bfloat16* __restrict__ gate,
++    int64_t gate_stride_row,
++    int64_t gate_stride_head,
+     __nv_bfloat16* __restrict__ out,
+     int hq,
+     int hkv,
+@@ -1422,7 +1500,8 @@ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4
+     int n_tiles,
+     int topk,
+     int wide_blocks,
+-    float qk_scale) {
++    float qk_scale,
++    float v_scale) {
+   constexpr int kNSlice = (HEADS_PER_CTA + 7) / 8;  // 1 for 8 heads, 2 for 12 heads
+   using Smem = RowSmemLayout<kNSlice>;
+   constexpr int kVT = Smem::kVT;
+@@ -1803,9 +1882,19 @@ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4
+   for (int hl = 0; hl < local_heads; ++hl) {
+     const int head = h_base + hl;
+     const float l_tot = ml_smem[2 * hl + 1];
+-    const float inv_l = (any_valid && l_tot > 0.f) ? (1.0f / l_tot) : 0.f;
+-    const float v0 = any_valid ? (o_smem[hl * kOStride + 2 * tid] * inv_l) : 0.f;
+-    const float v1 = any_valid ? (o_smem[hl * kOStride + 2 * tid + 1] * inv_l) : 0.f;
++    const float inv_l = (any_valid && l_tot > 0.f) ? (v_scale / l_tot) : 0.f;
++    float v0 = any_valid ? (o_smem[hl * kOStride + 2 * tid] * inv_l) : 0.f;
++    float v1 = any_valid ? (o_smem[hl * kOStride + 2 * tid + 1] * inv_l) : 0.f;
++    if constexpr (HAS_GATE) {
++      if (any_valid) {
++        const int64_t gOff =
++            static_cast<int64_t>(row) * gate_stride_row + static_cast<int64_t>(head) * gate_stride_head;
++        const __nv_bfloat162 gb = __ldg(reinterpret_cast<const __nv_bfloat162*>(gate + gOff + 2 * tid));
++        const float2 gf = __bfloat1622float2(gb);
++        v0 *= fast_sigmoid(gf.x);
++        v1 *= fast_sigmoid(gf.y);
++      }
++    }
+     *reinterpret_cast<uint32_t*>(out + (static_cast<int64_t>(row) * hq + head) * kHD + 2 * tid) = pack_bf16(v0, v1);
+   }
+ }
+@@ -1826,6 +1915,9 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+     const int32_t* kv_lens,
+     const int32_t* r2t,
+     const int32_t* req_idx,
++    const __nv_bfloat16* gate,
++    int64_t gate_stride_row,
++    int64_t gate_stride_head,
+     __nv_bfloat16* out,
+     uint32_t* bitmap,
+     int32_t* uid,
+@@ -1850,6 +1942,7 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+     int wide_blocks,
+     int nsplit,
+     float qk_scale,
++    float v_scale,
+     bool direct,
+     bool use_fp8_pv,
+     cudaStream_t stream) {
+@@ -1857,31 +1950,44 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+   constexpr int kMergeThreads = HEADS_PER_CTA * 32;
+   constexpr int kRowSmem = RowSmemLayout<(HEADS_PER_CTA + 7) / 8>::TOTAL;
+ 
++  const bool has_gate = (gate != nullptr);
++
+   if (direct) {
+-    qsa_row_fp4_kernel<true, HEADS_PER_CTA><<<dim3(num_tokens, n_y), 128, kRowSmem, stream>>>(
+-        q,
+-        kc,
+-        ks,
+-        vc,
+-        vs,
+-        idx,
+-        cu_q,
+-        kv_lens,
+-        r2t,
+-        req_idx,
+-        counter,
+-        ucnt,
+-        out,
+-        hq,
+-        hkv,
+-        grp,
+-        sub_per_kv,
+-        r2t_stride,
+-        num_requests,
+-        n_tiles,
+-        topk,
+-        wide_blocks,
+-        qk_scale);
++    auto launch_direct = [&]<bool G>() {
++      qsa_row_fp4_kernel<true, HEADS_PER_CTA, G><<<dim3(num_tokens, n_y), 128, kRowSmem, stream>>>(
++          q,
++          kc,
++          ks,
++          vc,
++          vs,
++          idx,
++          cu_q,
++          kv_lens,
++          r2t,
++          req_idx,
++          counter,
++          ucnt,
++          gate,
++          gate_stride_row,
++          gate_stride_head,
++          out,
++          hq,
++          hkv,
++          grp,
++          sub_per_kv,
++          r2t_stride,
++          num_requests,
++          n_tiles,
++          topk,
++          wide_blocks,
++          qk_scale,
++          v_scale);
++    };
++    if (has_gate) {
++      launch_direct.template operator()<true>();
++    } else {
++      launch_direct.template operator()<false>();
++    }
+     return;
+   }
+ 
+@@ -1908,6 +2014,9 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+   a.kv_lens = kv_lens;
+   a.r2t = r2t;
+   a.req_idx = req_idx;
++  a.gate = gate;
++  a.gate_stride_row = gate_stride_row;
++  a.gate_stride_head = gate_stride_head;
+   a.out = out;
+   a.part_acc = part_acc;
+   a.part_ml = part_ml;
+@@ -1922,76 +2031,138 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+   a.wide_blocks = wide_blocks;
+   a.nsplit = nsplit;
+   a.qk_scale = qk_scale;
++  a.v_scale = v_scale;
+ 
+   int dev = 0;
+   cudaGetDevice(&dev);
+   const uint32_t dev_bit = 1u << (dev & 31);
+-  static uint32_t attr_fp8_0 = 0, attr_fp8_1 = 0, attr_ex_0 = 0, attr_ex_1 = 0;
++  static uint32_t attr_fp8_0 = 0, attr_fp8_0g = 0, attr_fp8_1 = 0;
++  static uint32_t attr_ex_0 = 0, attr_ex_0g = 0, attr_ex_1 = 0;
+   if (use_fp8_pv) {
+     constexpr int smem = SmemFP8::SMEM_TOTAL;
+     if (nsplit <= 1) {
+-      if (!(attr_fp8_0 & dev_bit)) {
+-        cudaFuncSetAttribute(
+-            union_attn_fp8_kernel<false, HEADS_PER_CTA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+-        attr_fp8_0 |= dev_bit;
++      if (has_gate) {
++        if (!(attr_fp8_0g & dev_bit)) {
++          cudaFuncSetAttribute(
++              union_attn_fp8_kernel<false, HEADS_PER_CTA, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++          attr_fp8_0g |= dev_bit;
++        }
++        union_attn_fp8_kernel<false, HEADS_PER_CTA, true><<<dim3(n_tiles, n_y), kThreads, smem, stream>>>(a);
++      } else {
++        if (!(attr_fp8_0 & dev_bit)) {
++          cudaFuncSetAttribute(
++              union_attn_fp8_kernel<false, HEADS_PER_CTA, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++          attr_fp8_0 |= dev_bit;
++        }
++        union_attn_fp8_kernel<false, HEADS_PER_CTA, false><<<dim3(n_tiles, n_y), kThreads, smem, stream>>>(a);
+       }
+-      union_attn_fp8_kernel<false, HEADS_PER_CTA><<<dim3(n_tiles, n_y), kThreads, smem, stream>>>(a);
+     } else {
+       if (!(attr_fp8_1 & dev_bit)) {
+         cudaFuncSetAttribute(
+-            union_attn_fp8_kernel<true, HEADS_PER_CTA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++            union_attn_fp8_kernel<true, HEADS_PER_CTA, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+         attr_fp8_1 |= dev_bit;
+       }
+-      union_attn_fp8_kernel<true, HEADS_PER_CTA><<<dim3(n_tiles, n_y, nsplit), kThreads, smem, stream>>>(a);
++      union_attn_fp8_kernel<true, HEADS_PER_CTA, false><<<dim3(n_tiles, n_y, nsplit), kThreads, smem, stream>>>(a);
+       qsa_merge_kernel<HEADS_PER_CTA><<<dim3(n_tiles, n_y, kG), kMergeThreads, 0, stream>>>(
+-          part_acc, part_ml, ucnt, tinfo, cu_q, out, hq, grp, sub_per_kv, n_y, nsplit, wide_blocks);
++          part_acc,
++          part_ml,
++          ucnt,
++          tinfo,
++          cu_q,
++          gate,
++          gate_stride_row,
++          gate_stride_head,
++          out,
++          hq,
++          grp,
++          sub_per_kv,
++          n_y,
++          nsplit,
++          wide_blocks,
++          v_scale);
+     }
+   } else {
+     constexpr int smem = SmemExact::SMEM_TOTAL;
+     if (nsplit <= 1) {
+-      if (!(attr_ex_0 & dev_bit)) {
+-        cudaFuncSetAttribute(
+-            union_attn_exact_kernel<false, HEADS_PER_CTA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+-        attr_ex_0 |= dev_bit;
++      if (has_gate) {
++        if (!(attr_ex_0g & dev_bit)) {
++          cudaFuncSetAttribute(
++              union_attn_exact_kernel<false, HEADS_PER_CTA, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++          attr_ex_0g |= dev_bit;
++        }
++        union_attn_exact_kernel<false, HEADS_PER_CTA, true><<<dim3(n_tiles, n_y), kThreads, smem, stream>>>(a);
++      } else {
++        if (!(attr_ex_0 & dev_bit)) {
++          cudaFuncSetAttribute(
++              union_attn_exact_kernel<false, HEADS_PER_CTA, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++          attr_ex_0 |= dev_bit;
++        }
++        union_attn_exact_kernel<false, HEADS_PER_CTA, false><<<dim3(n_tiles, n_y), kThreads, smem, stream>>>(a);
+       }
+-      union_attn_exact_kernel<false, HEADS_PER_CTA><<<dim3(n_tiles, n_y), kThreads, smem, stream>>>(a);
+     } else {
+       if (!(attr_ex_1 & dev_bit)) {
+         cudaFuncSetAttribute(
+-            union_attn_exact_kernel<true, HEADS_PER_CTA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++            union_attn_exact_kernel<true, HEADS_PER_CTA, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+         attr_ex_1 |= dev_bit;
+       }
+-      union_attn_exact_kernel<true, HEADS_PER_CTA><<<dim3(n_tiles, n_y, nsplit), kThreads, smem, stream>>>(a);
++      union_attn_exact_kernel<true, HEADS_PER_CTA, false><<<dim3(n_tiles, n_y, nsplit), kThreads, smem, stream>>>(a);
+       qsa_merge_kernel<HEADS_PER_CTA><<<dim3(n_tiles, n_y, kG), kMergeThreads, 0, stream>>>(
+-          part_acc, part_ml, ucnt, tinfo, cu_q, out, hq, grp, sub_per_kv, n_y, nsplit, wide_blocks);
++          part_acc,
++          part_ml,
++          ucnt,
++          tinfo,
++          cu_q,
++          gate,
++          gate_stride_row,
++          gate_stride_head,
++          out,
++          hq,
++          grp,
++          sub_per_kv,
++          n_y,
++          nsplit,
++          wide_blocks,
++          v_scale);
+     }
+   }
+ 
+   // 3. Zero-sync rescue for any wide tiles or per-row calls (<5 us no-op when no wide tiles)
+-  qsa_row_fp4_kernel<false, HEADS_PER_CTA><<<dim3(num_tokens, n_y), 128, kRowSmem, stream>>>(
+-      q,
+-      kc,
+-      ks,
+-      vc,
+-      vs,
+-      idx,
+-      cu_q,
+-      kv_lens,
+-      r2t,
+-      req_idx,
+-      counter,
+-      ucnt,
+-      out,
+-      hq,
+-      hkv,
+-      grp,
+-      sub_per_kv,
+-      r2t_stride,
+-      num_requests,
+-      n_tiles,
+-      topk,
+-      wide_blocks,
+-      qk_scale);
++  //    Always uses exact FP16/BF16 Tensor-Core PV (m16n8k16) even when union tiles use FP8-PV.
++  auto launch_rescue = [&]<bool G>() {
++    qsa_row_fp4_kernel<false, HEADS_PER_CTA, G><<<dim3(num_tokens, n_y), 128, kRowSmem, stream>>>(
++        q,
++        kc,
++        ks,
++        vc,
++        vs,
++        idx,
++        cu_q,
++        kv_lens,
++        r2t,
++        req_idx,
++        counter,
++        ucnt,
++        gate,
++        gate_stride_row,
++        gate_stride_head,
++        out,
++        hq,
++        hkv,
++        grp,
++        sub_per_kv,
++        r2t_stride,
++        num_requests,
++        n_tiles,
++        topk,
++        wide_blocks,
++        qk_scale,
++        v_scale);
++  };
++  if (has_gate) {
++    launch_rescue.template operator()<true>();
++  } else {
++    launch_rescue.template operator()<false>();
++  }
+ }
+ 
+ inline void launch_qsa_fp4_prefill_sm120(
+@@ -2005,6 +2176,9 @@ inline void launch_qsa_fp4_prefill_sm120(
+     const int32_t* kv_lens,
+     const int32_t* r2t,
+     const int32_t* req_idx,
++    const __nv_bfloat16* gate,
++    int64_t gate_stride_row,
++    int64_t gate_stride_head,
+     __nv_bfloat16* out,
+     uint32_t* bitmap,
+     int32_t* uid,
+@@ -2026,6 +2200,7 @@ inline void launch_qsa_fp4_prefill_sm120(
+     int wide_blocks,
+     int nsplit,
+     float qk_scale,
++    float v_scale,
+     bool direct,
+     bool use_fp8_pv,
+     cudaStream_t stream) {
+@@ -2044,6 +2219,9 @@ inline void launch_qsa_fp4_prefill_sm120(
+         kv_lens,
+         r2t,
+         req_idx,
++        gate,
++        gate_stride_row,
++        gate_stride_head,
+         out,
+         bitmap,
+         uid,
+@@ -2068,6 +2246,7 @@ inline void launch_qsa_fp4_prefill_sm120(
+         wide_blocks,
+         nsplit,
+         qk_scale,
++        v_scale,
+         direct,
+         use_fp8_pv,
+         stream);
+@@ -2085,6 +2264,9 @@ inline void launch_qsa_fp4_prefill_sm120(
+         kv_lens,
+         r2t,
+         req_idx,
++        gate,
++        gate_stride_row,
++        gate_stride_head,
+         out,
+         bitmap,
+         uid,
+@@ -2109,6 +2291,7 @@ inline void launch_qsa_fp4_prefill_sm120(
+         wide_blocks,
+         nsplit,
+         qk_scale,
++        v_scale,
+         direct,
+         use_fp8_pv,
+         stream);
+@@ -2135,12 +2318,14 @@ inline void qsa_fp4_prefill_sm120_tvm(
+     tvm::ffi::TensorView counter,
+     tvm::ffi::TensorView part_acc,
+     tvm::ffi::TensorView part_ml,
++    const tvm::ffi::Optional<tvm::ffi::TensorView> output_gate,
+     int64_t n_tiles,
+     int64_t nb,
+     int64_t ucap,
+     int64_t wide_blocks,
+     int64_t nsplit,
+     double qk_scale,
++    double v_scale,
+     bool direct,
+     bool use_fp8_pv) {
+   using namespace host;
+@@ -2174,6 +2359,41 @@ inline void qsa_fp4_prefill_sm120_tvm(
+   RuntimeCheck(HQ > 0 && HKV > 0 && (HQ % HKV) == 0, "HQ and HKV must be positive with HQ % HKV == 0");
+   RuntimeCheck(cu_q.dim() == 1 && cu_q.size(0) == B + 1, "cu_q must have shape [B + 1]");
+   RuntimeCheck(r2t.stride(1) == 1, "req_to_token must be row-contiguous");
++
++  const __nv_bfloat16* gate_ptr = nullptr;
++  int64_t gate_stride_row = 0;
++  int64_t gate_stride_head = 0;
++  if (output_gate.has_value()) {
++    const auto g_tv = output_gate.value();
++    if (g_tv.dim() == 3) {
++      auto gs0 = SymbolicSize{"gate_s0"};
++      auto gs1 = SymbolicSize{"gate_s1"};
++      TensorMatcher({num_tokens, num_q_heads, kHD})
++          .with_strides({gs0, gs1, 1})
++          .with_dtype<bf16_t>()
++          .with_device(device)
++          .verify(g_tv);
++      gate_stride_row = gs0.unwrap();
++      gate_stride_head = gs1.unwrap();
++    } else if (g_tv.dim() == 2) {
++      auto gs0 = SymbolicSize{"gate_s0"};
++      TensorMatcher({num_tokens, HQ * kHD})
++          .with_strides({gs0, 1})
++          .with_dtype<bf16_t>()
++          .with_device(device)
++          .verify(g_tv);
++      gate_stride_row = gs0.unwrap();
++      gate_stride_head = kHD;
++    } else {
++      RuntimeCheck(false, "output_gate must be 2D [T, HQ * 256] or 3D [T, HQ, 256]");
++    }
++    RuntimeCheck(
++        (reinterpret_cast<uintptr_t>(g_tv.data_ptr()) & 3u) == 0u && (gate_stride_row & 1) == 0 &&
++            (gate_stride_head & 1) == 0,
++        "output_gate must be 4-byte aligned with even row/head strides");
++    gate_ptr = static_cast<const __nv_bfloat16*>(g_tv.data_ptr());
++  }
++
+   if (!direct && nsplit > 1) {
+     const int64_t grp = HQ / HKV;
+     const bool is_g12 = (grp == kGrp12);
+@@ -2197,6 +2417,9 @@ inline void qsa_fp4_prefill_sm120_tvm(
+       static_cast<const int32_t*>(kv_lens.data_ptr()),
+       static_cast<const int32_t*>(r2t.data_ptr()),
+       static_cast<const int32_t*>(req_idx.data_ptr()),
++      gate_ptr,
++      gate_stride_row,
++      gate_stride_head,
+       static_cast<__nv_bfloat16*>(out.data_ptr()),
+       static_cast<uint32_t*>(bitmap.data_ptr()),
+       static_cast<int32_t*>(uid.data_ptr()),
+@@ -2218,6 +2441,7 @@ inline void qsa_fp4_prefill_sm120_tvm(
+       static_cast<int>(wide_blocks),
+       static_cast<int>(nsplit),
+       static_cast<float>(qk_scale),
++      static_cast<float>(v_scale),
+       direct,
+       use_fp8_pv,
+       stream);
+diff --git a/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py b/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
+index f076d6d..7b12d7b 100644
+--- a/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
++++ b/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
+@@ -229,6 +229,48 @@ def can_use_qsa_fp4_prefill_sm120(
+     )
+ 
+ 
++def _resolve_use_fp8_pv(use_fp8_pv: Optional[bool]) -> bool:
++    """Resolve union-tile FP8-PV toggle (default True; rescue kernel always uses FP16-PV)."""
++    if use_fp8_pv is not None:
++        return bool(use_fp8_pv)
++    env_val = os.environ.get("QUASAR_SM120_SPARSE_PREFILL_FP8_PV", "").strip().lower()
++    if env_val:
++        return env_val not in ("0", "false", "no", "off")
++    return True
++
++
++def _can_fuse_output_gate(
++    output_gate: Optional[torch.Tensor],
++    T: int,
++    hq: int,
++    device: torch.device,
++) -> bool:
++    """Return True if output_gate satisfies the fused CUDA BF16 sigmoid gate contract."""
++    if output_gate is None:
++        return False
++    if (
++        not output_gate.is_cuda
++        or output_gate.device != device
++        or output_gate.dtype != torch.bfloat16
++        or (output_gate.data_ptr() % 4) != 0
++    ):
++        return False
++    if output_gate.ndim == 3:
++        return (
++            tuple(output_gate.shape) == (T, hq, HD)
++            and output_gate.stride(2) == 1
++            and (output_gate.stride(0) % 2) == 0
++            and (output_gate.stride(1) % 2) == 0
++        )
++    if output_gate.ndim == 2:
++        return (
++            tuple(output_gate.shape) == (T, hq * HD)
++            and output_gate.stride(1) == 1
++            and (output_gate.stride(0) % 2) == 0
++        )
++    return False
++
++
+ def qsa_fp4_prefill_sm120(
+     q: torch.Tensor,
+     k_codes: torch.Tensor,
+@@ -244,8 +286,11 @@ def qsa_fp4_prefill_sm120(
+     kv_lens_cpu: List[int],
+     scale: float,
+     scratch: Optional[QsaFp4PrefillSM120Scratch] = None,
+-    use_fp8_pv: bool = False,
++    use_fp8_pv: Optional[bool] = None,
+     nsplit: Optional[int] = None,
++    output_gate: Optional[torch.Tensor] = None,
++    gate_applied: Optional[List[bool]] = None,
++    v_scale: float = 1.0,
+ ) -> torch.Tensor:
+     """Run SM120 in-place FP4-pool QSA sparse prefill attention.
+ 
+@@ -263,10 +308,15 @@ def qsa_fp4_prefill_sm120(
+     kv_lens_cpu : host list of total sequence lengths per request.
+     scale : attention softmax scale (typically 1 / sqrt(256)).
+     scratch : optional reusable per-device scratch buffers.
+-    use_fp8_pv : if True, use SM120 FP8-f16acc PV with ZenAttention rounded-P
+-                 denominator (~3.2-3.9x speedup, ~0.7-1.2% rel L2 error);
+-                 if False, use Exact-V FP16 PV (~2.5-3.4x speedup, ~0.3% rel L2 error).
++    use_fp8_pv : union-tile FP8-PV toggle (default True; overrideable via
++                 QUASAR_SM120_SPARSE_PREFILL_FP8_PV=0). Wide/scattered rescue
++                 tiles always use exact FP16/BF16 Tensor-Core PV (m16n8k16).
+     nsplit : optional explicit split-K factor; auto-selected from SM count when None.
++    output_gate : optional bf16 2D [T, HQ * 256] or 3D [T, HQ, 256] gate tensor;
++                  fuses ``out = out * sigmoid(output_gate)`` into the BF16 store.
++    gate_applied : optional 1-element bool list set to ``[True]`` when ``output_gate``
++                   was fused inside the kernel so callers can skip ``fused_sigmoid_mul``.
++    v_scale : optional scalar multiplier folded into output normalization (default 1.0).
+ 
+     Returns
+     -------
+@@ -281,6 +331,9 @@ def qsa_fp4_prefill_sm120(
+         raise ValueError(
+             f"Invalid (hq, hkv)=({hq}, {hkv}): require positive with hq % hkv == 0"
+         )
++    union_fp8_pv = _resolve_use_fp8_pv(use_fp8_pv)
++    fuse_gate = _can_fuse_output_gate(output_gate, T, hq, q.device)
++    gate_arg = output_gate if fuse_gate else None
+     n_y, rows_per_y, ctas_per_sm = _cta_layout(hq, hkv)
+     max_k = max(kv_lens_cpu)
+     topk = topk_indices.shape[1]
+@@ -324,13 +377,20 @@ def qsa_fp4_prefill_sm120(
+         scratch.counter,
+         scratch.part_acc if nsplit > 1 else scratch.empty_f32,
+         scratch.part_ml if nsplit > 1 else scratch.empty_f32,
++        gate_arg,
+         n_tiles,
+         nb,
+         ucap,
+         WIDE_BLOCKS,
+         nsplit,
+         float(scale * LOG2E),
++        float(v_scale),
+         direct,
+-        bool(use_fp8_pv),
++        union_fp8_pv,
+     )
++    if fuse_gate:
++        if gate_applied is not None:
++            gate_applied[0] = True
++    elif output_gate is not None and gate_applied is None:
++        out = out * torch.sigmoid(output_gate.reshape_as(out).float()).to(out.dtype)
+     return out
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 4e5737f..c893bfb 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -357,7 +357,7 @@ class Envs:
+     # and phases fall back to the original implementation.
+     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+     SGLANG_QSA_FP4_KV_SM120_PREFILL = EnvBool(True)
+-    SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV = EnvBool(False)
++    SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV = EnvBool(True)
+     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
+     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+     # SM12x (SM120/SM121): opt-in private NVFP4 Marlin draft lm_head for DFLASH.
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 60f0c36..6b3b6c4 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -2136,12 +2136,26 @@ class QwenSparseAttnBackend(AttentionBackend):
+                         self._sm120_fp4_prefill_global_scales[layer.layer_id] = _gscales
+                     else:
+                         _kg, _vg = _gscales
+-                    _use_fp8_pv = envs.SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV.get()
++                    import os as _q_os
++
++                    _fp8_pv_env = _q_os.environ.get(
++                        "QUASAR_SM120_SPARSE_PREFILL_FP8_PV", ""
++                    ).strip().lower()
++                    if _fp8_pv_env:
++                        _use_fp8_pv = _fp8_pv_env not in ("0", "false", "no", "off")
++                    else:
++                        _use_fp8_pv = envs.SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV.get()
++                    _og = (
++                        output_gate[:num_valid_rows]
++                        if output_gate is not None and num_valid_rows < num_output_rows
++                        else output_gate
++                    )
+                     if not self._sm120_fp4_prefill_logged:
+                         self._sm120_fp4_prefill_logged = True
+                         logger.info(
+-                            "Quasar: SM120 in-place FP4-pool tile-union QSA sparse prefill active (fp8_pv=%s)",
++                            "Quasar: SM120 in-place FP4-pool tile-union QSA sparse prefill active (fp8_pv=%s, fused_gate=%s)",
+                             _use_fp8_pv,
++                            _og is not None,
+                         )
+                     output = qsa_fp4_prefill_sm120(
+                         q=_q_c,
+@@ -2159,9 +2173,10 @@ class QwenSparseAttnBackend(AttentionBackend):
+                         scale=layer.scaling * _kg,
+                         scratch=self._sm120_fp4_prefill_scratch,
+                         use_fp8_pv=_use_fp8_pv,
++                        output_gate=_og,
++                        gate_applied=gate_applied,
++                        v_scale=_vg,
+                     )
+-                    if _vg != 1.0:
+-                        output = output * _vg
+                     return self._pad_extend_output(output, num_output_rows)
+             _gather_idx = torch.cat(
+                 [req_to_token[req_indices[i], : sequence_lens[i]] for i in range(len(sequence_lens))]

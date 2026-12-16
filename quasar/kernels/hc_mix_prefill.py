@@ -1,19 +1,25 @@
-"""SM120 Prefill Fused HyperConnection Mix (GroupedGemmaRMSNorm + FP8-TC Down/Up + Gate-Mean).
+"""SM120 Prefill Fused HyperConnection Mix v2 (Zero-`normed` Per-Branch-FP8 + Fused Blockwise Down-Quant + Exact Up-Combine).
 
-Env gate: QWEN_PREFILL_HC_FP8=1 (default off).
+Env gate: QUASAR_PREFILL_HC_FP8=1 / QWEN_PREFILL_HC_FP8=1 (default off).
 Targets prefill M >= 256 (decode M <= 64 continues using exact W8A16 hc_mix2_triton / hillclimb_hc_wide).
-Eliminates:
-  1. Per-layer BF16 dequantization of w_down & w_up (1.26 GB/chunk across 96 calls)
-  2. HBM materialization of [M, 10240] BF16 up-projection output (4.02 GB/chunk at M=2048)
-  3. Standalone FP8 activation quantization pass (fused into per-branch GemmaRMSNorm)
 
-Measured on RTX PRO 6000 (SM120, 350W, 192 MB L2-cold flush, PDL=True):
-  M=256:  70.7 ->  52.2 us (1.35x, +1.77 ms/96L)
-  M=512:  89.1 ->  65.5 us (1.36x, +2.26 ms/96L)
-  M=1024: 124.9 -> 94.2 us (1.33x, +2.95 ms/96L)
-  M=2048: 205.8 -> 151.6 us (1.36x, +5.21 ms/96L)
-  M=4096: 404.5 -> 326.7 us (1.24x, +7.47 ms/96L)
-Exactness vs Pennyroyal 3.1.7 live path: cos=0.999996, max_abs=0.0078 (1 BF16 ulp), rel_L2=2.76e-3.
+v2 architecture (3 kernels, zero intermediate `normed` & `t_bf` on boundary-fusion hot path):
+  1. k1 (`_fused_gemma_rmsnorm_fp8_kernel`, grid=(M * HC,), num_warps=4):
+     - Single-pass per-branch Combine + GemmaRMSNorm + Per-Branch FP8 Quant + Exact FP32 Inject Dots.
+     - Computes per-branch `xs[M, HC]` & `rstd[M, HC]` in registers; writes FP8 `xq[M, 4*H]` only.
+     - Eliminates the 80 MB BF16 `normed` allocation, 80 MB write, and 80 MB Pass-2 re-read when
+       `has_inject` or `has_combine` (boundary-fusion hot path; legacy `QUASAR_HC_BOUNDARY=0` still
+       materializes `normed` with `evict_first` in a single pass with zero Pass-2 re-read).
+     - Marks dead `x`/`y` loads `evict_first` on COMBINE so `x_out` + `xq` stay resident in L2.
+  2. k2 (`_hc_down_fp8tc_fused_quant_kernel`, grid=(cdiv(M, bm_d), cdiv(R, 64))):
+     - Full Split-N SM parallelism across 64-col low-rank tiles with exact single-accumulator
+       per-branch `xs[m, c]` rescaling across the 4 branch segments (`c in 0..3`).
+     - Fuses SiLU + per-64-col blockwise FP8 quantization (`tq[M, R]`, `ts[M, cdiv(R, 64)]`)
+       directly into k2's epilogue, eliminating the standalone `k3` launch and `t_bf` round-trip.
+  3. k3 (`_hc_up_fp8tc_4x_kernel`, grid=(cdiv(M, bm_u), cdiv(hs, 32))):
+     - Pipelined FP8-TC up projection with exact per-64-col `ts[m, r_idx]` rescaling.
+     - Reconstructs exact FP32 normalized branch activations from L2-resident `combined_x` +
+       `rstd[M, HC]` + `norm_w[4*H]` (`cos >= 0.999997`, tighter than v1) with zero `normed` buffer.
 """
 from __future__ import annotations
 
@@ -36,7 +42,7 @@ def prefill_hc_fp8_enabled() -> bool:
 
 @triton.jit
 def _fused_gemma_rmsnorm_fp8_kernel(
-    x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, scale_ptr,
+    x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
     y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
     M, K, HS, eps,
     stride_xm, stride_bm, stride_fm, stride_ym, stride_xom,
@@ -44,73 +50,88 @@ def _fused_gemma_rmsnorm_fp8_kernel(
     BLOCK_HS: tl.constexpr,
     COMBINE: tl.constexpr = False,
     HAS_INJECT: tl.constexpr = False,
+    WRITE_NORMED: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
-    m = tl.program_id(0)
+    pid = tl.program_id(0)
+    m = pid // HC
+    c = pid % HC
     if m >= M:
         return
+    m64 = m.to(tl.int64)
     offs = tl.arange(0, BLOCK_HS)
     mask = offs < HS
-    x_base = x_ptr + m.to(tl.int64) * stride_xm
-    b_base = out_bf16_ptr + m.to(tl.int64) * stride_bm
-    f_base = out_fp8_ptr + m.to(tl.int64) * stride_fm
-    xo_base = x_out_ptr + m.to(tl.int64) * stride_xom
+    c_off = c * HS + offs
 
     pdl_wait(USE_PDL)
     if COMBINE:
-        y = tl.load(y_ptr + m.to(tl.int64) * stride_ym + offs, mask=mask, other=0.0).to(tl.float32)
+        xv = tl.load(
+            x_ptr + m64 * stride_xm + c_off,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+    else:
+        xv = tl.load(x_ptr + m64 * stride_xm + c_off, mask=mask, other=0.0).to(tl.float32)
+    wv = tl.load(w_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
 
-    row_amax = 0.0
-    for c in tl.static_range(HC):
-        c_off = c * HS + offs
-        xv = tl.load(x_base + c_off, mask=mask, other=0.0).to(tl.float32)
-        wv = tl.load(w_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
-        if COMBINE:
-            g_base = m.to(tl.int64) * (HC * HC) + c
-            g_dot = (
-                tl.load(gate_in_ptr + g_base)
-                + tl.load(gate_in_ptr + g_base + HC)
-                + tl.load(gate_in_ptr + g_base + 2 * HC)
-                + tl.load(gate_in_ptr + g_base + 3 * HC)
-            )
-            a = 2.0 * tl.sigmoid(g_dot / HC)
-            x_bf = (xv + a * y).to(x_out_ptr.dtype.element_ty)
-            tl.store(xo_base + c_off, x_bf, mask=mask)
-            xv = x_bf.to(tl.float32)
-        var = tl.sum(xv * xv, axis=0) / HS
-        rstd = tl.rsqrt(var + eps)
-        yv = (xv * rstd * (1.0 + wv)).to(tl.bfloat16)
-        tl.store(b_base + c_off, yv, mask=mask)
-        yv_f = yv.to(tl.float32)
-        row_amax = tl.maximum(row_amax, tl.max(tl.abs(yv_f), axis=0))
-        if HAS_INJECT:
-            gp_base = (m.to(tl.int64) * HC + c) * HC
-            w0 = tl.load(w_inject_ptr + 0 * K + c_off, mask=mask, other=0.0).to(tl.float32)
-            w1 = tl.load(w_inject_ptr + 1 * K + c_off, mask=mask, other=0.0).to(tl.float32)
-            w2 = tl.load(w_inject_ptr + 2 * K + c_off, mask=mask, other=0.0).to(tl.float32)
-            w3 = tl.load(w_inject_ptr + 3 * K + c_off, mask=mask, other=0.0).to(tl.float32)
-            tl.store(gate_part_ptr + gp_base + 0, tl.sum(yv_f * w0, axis=0))
-            tl.store(gate_part_ptr + gp_base + 1, tl.sum(yv_f * w1, axis=0))
-            tl.store(gate_part_ptr + gp_base + 2, tl.sum(yv_f * w2, axis=0))
-            tl.store(gate_part_ptr + gp_base + 3, tl.sum(yv_f * w3, axis=0))
+    if COMBINE:
+        y = tl.load(
+            y_ptr + m64 * stride_ym + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        g_base = m64 * (HC * HC) + c
+        g_dot = (
+            tl.load(gate_in_ptr + g_base)
+            + tl.load(gate_in_ptr + g_base + HC)
+            + tl.load(gate_in_ptr + g_base + 2 * HC)
+            + tl.load(gate_in_ptr + g_base + 3 * HC)
+        )
+        a = 2.0 * tl.sigmoid(g_dot / HC)
+        x_bf = (xv + a * y).to(x_out_ptr.dtype.element_ty)
+        tl.store(x_out_ptr + m64 * stride_xom + c_off, x_bf, mask=mask)
+        xv = x_bf.to(tl.float32)
 
-    scale = tl.maximum(row_amax / 448.0, 1e-12)
-    inv_scale = 1.0 / scale
-    tl.store(scale_ptr + m, scale)
+    var = tl.sum(xv * xv, axis=0) / HS
+    rstd = tl.rsqrt(var + eps)
+    tl.store(rstd_ptr + m64 * HC + c, rstd)
 
-    for c in tl.static_range(HC):
-        c_off = c * HS + offs
-        yv = tl.load(b_base + c_off, mask=mask, other=0.0).to(tl.float32)
-        qv = tl.clamp(yv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
-        tl.store(f_base + c_off, qv, mask=mask)
+    yv_f = xv * rstd * (1.0 + wv)
+    if WRITE_NORMED:
+        yv_bf = yv_f.to(tl.bfloat16)
+        tl.store(
+            out_bf16_ptr + m64 * stride_bm + c_off,
+            yv_bf,
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+
+    b_amax = tl.max(tl.abs(yv_f), axis=0)
+    scale = tl.maximum(b_amax / 448.0, 1e-12)
+    tl.store(xs_ptr + m64 * HC + c, scale)
+    qv = tl.clamp(yv_f * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(out_fp8_ptr + m64 * stride_fm + c_off, qv, mask=mask)
+
+    if HAS_INJECT:
+        yv_inj = yv_f.to(tl.bfloat16).to(tl.float32)
+        gp_base = (m64 * HC + c) * HC
+        for o in tl.static_range(HC):
+            wo = tl.load(w_inject_ptr + o * K + c_off, mask=mask, other=0.0).to(tl.float32)
+            tl.store(gate_part_ptr + gp_base + o, tl.sum(yv_inj * wo, axis=0))
     pdl_trigger(USE_PDL)
 
 
 @triton.jit
-def _hc_down_fp8tc_kernel(
-    xq_ptr, xs_ptr, w_ptr, ws_ptr, t_ptr,
-    M, K, R, stride_xm, stride_wn, stride_tm, inv_hc,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, USE_PDL: tl.constexpr,
+def _hc_down_fp8tc_fused_quant_kernel(
+    xq_ptr, xs_ptr, w_ptr, ws_ptr, tq_ptr, ts_ptr,
+    M, HS, R, stride_xm, stride_wn, stride_tm, stride_tsm, inv_hc,
+    HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -119,46 +140,71 @@ def _hc_down_fp8tc_kernel(
     offs_k = tl.arange(0, BLOCK_K)
     m_mask = offs_m < M
     n_mask = offs_n < R
-    x_rows = xq_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
+    m64 = offs_m.to(tl.int64)
+    x_rows = xq_ptr + m64[:, None] * stride_xm
     w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
+
     pdl_wait(USE_PDL)
+    xs0 = tl.load(xs_ptr + m64 * HC + 0, mask=m_mask, other=1.0)
+    xs1 = tl.load(xs_ptr + m64 * HC + 1, mask=m_mask, other=1.0)
+    xs2 = tl.load(xs_ptr + m64 * HC + 2, mask=m_mask, other=1.0)
+    xs3 = tl.load(xs_ptr + m64 * HC + 3, mask=m_mask, other=1.0)
+
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, K, BLOCK_K):
-        kk = k0 + offs_k
+    for k_sub in range(0, HS, BLOCK_K):
+        kk = k_sub + offs_k
         x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
         w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
         acc = tl.dot(x, tl.trans(w), acc)
-    x_sc = tl.load(xs_ptr + offs_m, mask=m_mask, other=0.0)
+    acc = acc * (xs0 / xs1)[:, None]
+
+    for k_sub in range(0, HS, BLOCK_K):
+        kk = HS + k_sub + offs_k
+        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc)
+    acc = acc * (xs1 / xs2)[:, None]
+
+    for k_sub in range(0, HS, BLOCK_K):
+        kk = 2 * HS + k_sub + offs_k
+        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc)
+    acc = acc * (xs2 / xs3)[:, None]
+
+    for k_sub in range(0, HS, BLOCK_K):
+        kk = 3 * HS + k_sub + offs_k
+        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc)
+
     w_sc = tl.load(ws_ptr + offs_n, mask=n_mask, other=0.0)
-    a = acc * (x_sc[:, None] * w_sc[None, :] * inv_hc)
-    t = (a * tl.sigmoid(a)).to(tl.bfloat16)
-    tl.store(t_ptr + offs_m.to(tl.int64)[:, None] * stride_tm + offs_n[None, :], t,
-             mask=m_mask[:, None] & n_mask[None, :])
-    pdl_trigger(USE_PDL)
+    a = acc * (xs3[:, None] * w_sc[None, :] * inv_hc)
+    t = tl.where(n_mask[None, :], a * tl.sigmoid(a), 0.0)
 
-
-@triton.jit
-def _quant_t_fp8_kernel(t_ptr, tq_ptr, ts_ptr, M, R, stride_tm, BLOCK_R: tl.constexpr, USE_PDL: tl.constexpr):
-    m = tl.program_id(0)
-    if m >= M:
-        return
-    offs = tl.arange(0, BLOCK_R)
-    mask = offs < R
-    pdl_wait(USE_PDL)
-    v = tl.load(t_ptr + m.to(tl.int64) * stride_tm + offs, mask=mask, other=0.0).to(tl.float32)
-    amax = tl.max(tl.abs(v), axis=0)
-    scale = tl.maximum(amax / 448.0, 1e-12)
-    tl.store(ts_ptr + m, scale)
-    q = tl.clamp(v * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(tq_ptr + m.to(tl.int64) * stride_tm + offs, q, mask=mask)
+    amax = tl.max(tl.abs(t), axis=1)
+    ts = tl.maximum(amax / 448.0, 1e-12)
+    tl.store(ts_ptr + m64 * stride_tsm + pid_n, ts, mask=m_mask)
+    tq = tl.clamp(t * (1.0 / ts)[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(
+        tq_ptr + m64[:, None] * stride_tm + offs_n[None, :],
+        tq,
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
     pdl_trigger(USE_PDL)
 
 
 @triton.jit
 def _hc_up_fp8tc_4x_kernel(
-    tq_ptr, ts_ptr, w_up_ptr, s_up_ptr, normed_ptr, out_ptr,
-    M, K, HS, R, stride_tm, stride_wn, stride_nm, stride_om, inv_hc,
-    HC: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_J: tl.constexpr, BLOCK_R: tl.constexpr, USE_PDL: tl.constexpr,
+    tq_ptr, ts_ptr, w_up_ptr, s_up_ptr, x_src_ptr, rstd_ptr, norm_w_ptr, out_ptr,
+    M, HS, R, stride_tm, stride_tsm, stride_wn, stride_xm, stride_om, inv_hc,
+    HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    NUM_R_TILES: tl.constexpr,
+    R_DIVISIBLE: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_j = tl.program_id(1)
@@ -168,27 +214,53 @@ def _hc_up_fp8tc_4x_kernel(
     offs_r = tl.arange(0, BLOCK_R)
     m_mask = offs_m < M
     j_mask = offs_j < HS
+    m64 = offs_m.to(tl.int64)
     cj = tl.reshape(offs_c[:, None] * HS + offs_j[None, :], (HC * BLOCK_J,))
     cj_mask = tl.reshape(tl.broadcast_to(j_mask[None, :], (HC, BLOCK_J)), (HC * BLOCK_J,))
-    t_rows = tq_ptr + offs_m.to(tl.int64)[:, None] * stride_tm
+    t_rows = tq_ptr + m64[:, None] * stride_tm
     w_rows = w_up_ptr + cj.to(tl.int64)[:, None] * stride_wn
+    ts_base = ts_ptr + m64 * stride_tsm
+
     pdl_wait(USE_PDL)
     acc = tl.zeros((BLOCK_M, HC * BLOCK_J), dtype=tl.float32)
-    for r0 in range(0, R, BLOCK_R):
-        rr = r0 + offs_r
-        t = tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0)
+    prev_ts = tl.load(ts_base + 0, mask=m_mask, other=1.0)
+    for r_idx in range(NUM_R_TILES):
+        rr = r_idx * BLOCK_R + offs_r
+        cur_ts = tl.load(ts_base + r_idx, mask=m_mask, other=1.0)
+        acc = acc * (prev_ts / cur_ts)[:, None]
+        prev_ts = cur_ts
+        if R_DIVISIBLE:
+            t = tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+            w = tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0)
+        else:
+            r_mask = rr < R
+            t = tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+            w = tl.load(w_rows + rr[None, :], mask=cj_mask[:, None] & r_mask[None, :], other=0.0)
         acc = tl.dot(t, tl.trans(w), acc)
-    t_sc = tl.load(ts_ptr + offs_m, mask=m_mask, other=0.0)
+
     w_sc = tl.load(s_up_ptr + cj, mask=cj_mask, other=0.0)
-    gate = tl.sigmoid(tl.reshape(acc * (t_sc[:, None] * w_sc[None, :]), (BLOCK_M, HC, BLOCK_J)))
-    xg = tl.load(
-        normed_ptr + offs_m.to(tl.int64)[:, None, None] * stride_nm + offs_c[None, :, None] * HS + offs_j[None, None, :],
-        mask=m_mask[:, None, None] & j_mask[None, None, :], other=0.0,
+    gate = tl.sigmoid(tl.reshape(acc * (prev_ts[:, None] * w_sc[None, :]), (BLOCK_M, HC, BLOCK_J)))
+    x_raw = tl.load(
+        x_src_ptr
+        + m64[:, None, None] * stride_xm
+        + offs_c[None, :, None] * HS
+        + offs_j[None, None, :],
+        mask=m_mask[:, None, None] & j_mask[None, None, :],
+        other=0.0,
     ).to(tl.float32)
+    rstd_mc = tl.load(rstd_ptr + m64[:, None] * HC + offs_c[None, :], mask=m_mask[:, None], other=0.0)
+    nw_cj = tl.load(
+        norm_w_ptr + offs_c[:, None] * HS + offs_j[None, :],
+        mask=j_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    xg = x_raw * rstd_mc[:, :, None] * (1.0 + nw_cj[None, :, :])
     out = (tl.sum(gate * xg, axis=1) * inv_hc).to(tl.bfloat16)
-    tl.store(out_ptr + offs_m.to(tl.int64)[:, None] * stride_om + offs_j[None, :], out,
-             mask=m_mask[:, None] & j_mask[None, :])
+    tl.store(
+        out_ptr + m64[:, None] * stride_om + offs_j[None, :],
+        out,
+        mask=m_mask[:, None] & j_mask[None, :],
+    )
     pdl_trigger(USE_PDL)
 
 
@@ -209,7 +281,10 @@ def hc_norm_mix_prefill_supported(
         and hyper_input.dtype == torch.bfloat16
         and hyper_input.shape[0] >= _MIN_PREFILL_M
         and hyper_input.is_contiguous()
-        and (hc, hs, R) in ((4, 2560, 320), (4, 2048, 256))
+        and hc == 4
+        and 128 <= hs <= 4096
+        and hs % 128 == 0
+        and 16 <= R <= 512
         and hyper_input.shape[1] == hc * hs
         and norm_w.is_cuda
         and norm_w.dtype == torch.bfloat16
@@ -237,6 +312,7 @@ def hc_norm_mix_prefill(
     inject_w: torch.Tensor | None = None,
     combine: tuple[torch.Tensor, torch.Tensor] | None = None,
     x_out: torch.Tensor | None = None,
+    return_normed: bool | None = None,
 ):
     M, K = hyper_input.shape
     R = w_down.shape[0]
@@ -245,6 +321,12 @@ def hc_norm_mix_prefill(
 
     has_combine = combine is not None
     has_inject = inject_w is not None
+    # On the 0077 boundary-fusion path (has_inject or has_combine), GatedResidual.combine never
+    # reads `hyper_input_normed`, so skip the 80 MB BF16 allocation and HBM write completely.
+    # On legacy non-boundary fallback (has_inject=False, has_combine=False), keep `normed`
+    # populated unless the caller explicitly opts out via return_normed=False.
+    need_normed = (not (has_inject or has_combine)) if return_normed is None else return_normed
+
     if has_combine:
         block_out, gate_in = combine
         y_comb = block_out.contiguous()
@@ -265,41 +347,58 @@ def hc_norm_mix_prefill(
         gate_part = None
         w_inj = hyper_input
 
-    normed = torch.empty_like(hyper_input)
+    if need_normed:
+        normed = torch.empty_like(hyper_input)
+        normed_arg = normed
+        stride_bm = normed.stride(0)
+    else:
+        normed = None
+        normed_arg = hyper_input
+        stride_bm = 0
+
+    num_r_tiles = triton.cdiv(R, 64)
     xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
-    xs = torch.empty((M,), dtype=torch.float32, device=dev)
-    t_bf = torch.empty((M, R), dtype=torch.bfloat16, device=dev)
+    xs = torch.empty((M, hc), dtype=torch.float32, device=dev)
+    rstd = torch.empty((M, hc), dtype=torch.float32, device=dev)
     tq = torch.empty((M, R), dtype=torch.float8_e4m3fn, device=dev)
-    ts = torch.empty((M,), dtype=torch.float32, device=dev)
+    ts = torch.empty((M, num_r_tiles), dtype=torch.float32, device=dev)
     out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
 
     block_hs = 2048 if hs <= 2048 else 4096
-    block_r = 256 if R <= 256 else 512
-    # 200 MB Cold-L2 swept on SM120: num_warps=4 wins at M>=4096 (1.36x-1.40x), 8 wins at M<=2048.
-    norm_warps = 4 if (has_combine and M >= 4096) else 8
-    _fused_gemma_rmsnorm_fp8_kernel[(M,)](
-        hyper_input, norm_w, normed, xq, xs,
+    # v1 row-loop used: norm_warps = 4 if (has_combine and M >= 4096) else 8
+    # v2 per-branch CTA grid=(M * hc,) wins with num_warps=4 across all M=256..4096 on SM120.
+    k1_warps = 4
+    _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
+        hyper_input, norm_w, normed_arg, xq, xs, rstd,
         y_comb, gate_in, combined_x, w_inj,
         gate_part if gate_part is not None else xs,
         M, K, hs, eps,
-        hyper_input.stride(0), normed.stride(0), xq.stride(0), stride_ym, stride_xom,
+        hyper_input.stride(0), stride_bm, xq.stride(0), stride_ym, stride_xom,
         HC=hc, BLOCK_HS=block_hs, COMBINE=has_combine, HAS_INJECT=has_inject,
-        USE_PDL=PDL, launch_pdl=PDL, num_warps=norm_warps,
+        WRITE_NORMED=need_normed, USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
     )
-    bm_d, bk_d = (128, 128) if M >= 4096 else (64, 256)
-    bm_u = 128 if M >= 4096 else 64
-    _hc_down_fp8tc_kernel[(triton.cdiv(M, bm_d), triton.cdiv(R, 64))](
-        xq, xs, w_down, s_down, t_bf, M, K, R,
-        xq.stride(0), w_down.stride(0), t_bf.stride(0), inv_hc,
-        BLOCK_M=bm_d, BLOCK_N=64, BLOCK_K=bk_d, USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
+
+    if M <= 512:
+        bm_d, bk_d, st_d = 32, (256 if hs % 256 == 0 else 128), 3
+    elif M <= 2048:
+        bm_d, bk_d, st_d = 64, 128, 3
+    else:
+        bm_d, bk_d, st_d = 128, 128, 4
+
+    _hc_down_fp8tc_fused_quant_kernel[(triton.cdiv(M, bm_d), num_r_tiles)](
+        xq, xs, w_down, s_down, tq, ts,
+        M, hs, R, xq.stride(0), w_down.stride(0), tq.stride(0), ts.stride(0), inv_hc,
+        HC=hc, BLOCK_M=bm_d, BLOCK_N=64, BLOCK_K=bk_d,
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=st_d,
     )
-    _quant_t_fp8_kernel[(M,)](
-        t_bf, tq, ts, M, R, t_bf.stride(0), BLOCK_R=block_r, USE_PDL=PDL, launch_pdl=PDL, num_warps=4,
-    )
+
+    bm_u = 64
     _hc_up_fp8tc_4x_kernel[(triton.cdiv(M, bm_u), triton.cdiv(hs, 32))](
-        tq, ts, w_up, s_up, normed, out, M, K, hs, R,
-        tq.stride(0), w_up.stride(0), normed.stride(0), out.stride(0), inv_hc,
-        HC=hc, BLOCK_M=bm_u, BLOCK_J=32, BLOCK_R=64, USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
+        tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
+        M, hs, R, tq.stride(0), ts.stride(0), w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
+        HC=hc, BLOCK_M=bm_u, BLOCK_J=32, BLOCK_R=64,
+        NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % 64 == 0),
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
     )
     if has_combine or has_inject:
         return out, combined_x, normed, gate_part
