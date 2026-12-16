@@ -2554,6 +2554,15 @@ def test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba():
     assert "_init_slot_state_device_ptrs" in p0084
     assert "beside_inflight" in p0084
 
+    p0085 = open(
+        os.path.join(REPO, "patches/sglang/0085-quasar-qwen4-openai-thinking-and-tool-errors.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "_alias_off_effort" in p0085
+    assert "_normalize_qwen4_request" in p0085
+    assert "_InlineThinkSplitter" in p0085
+    assert "_hf_processor_takes_input_ids" in p0085
+
     sys.path.insert(0, REPO)
     try:
         from quasar.runtime.cli import _build_native_runtime_env
@@ -2567,7 +2576,7 @@ def test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba():
         if REPO in sys.path:
             sys.path.remove(REPO)
 
-    print("[PASS] Verified v0.28.0 Wave 1: startup prefetch hardening (0082), GDN padded-chunk skip + SM120 extend-attn (0083) & HiCache Mamba stream-copy/COW fix (0084)")
+    print("[PASS] Verified v0.28.0 Wave 1: startup prefetch hardening (0082), GDN padded-chunk skip + SM120 extend-attn (0083), HiCache Mamba stream-copy/COW fix (0084) & Qwen4 OpenAI thinking/tool-errors (0085)")
 
 
 if __name__ == "__main__":
