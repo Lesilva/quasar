@@ -1,0 +1,604 @@
+# Quasar 0088: FP8 E4M3 DFlash2 2K-Ring Draft KV (SM120)
+# - Extends 0060's single-launch direct-write _fused_norm_rope_store_stacked_kernel to
+#   natively quantize & scatter into torch.float8_e4m3fn draft KV pools (NHD & HND,
+#   commit_lens prefix-valid & full writes, optional per-layer k_scale/v_scale, bit-exact
+#   with standard set_kv_buffer FP8 conversion), and avoids allocating unused tmp_k/tmp_v
+#   workspaces on the direct-write path.
+# - Enables DFlashWorkerV2._direct_fused_kv_cache() for CUDA float8_e4m3fn MHA draft pools
+#   (store_dtype=uint8) and fixes aux-graph workspace pre-allocation dtype under FP8 weights.
+# - Hardens TRTLLMHAAttnBackend for SM120 FP8 E4M3 across all modes (TARGET_VERIFY,
+#   DRAFT_EXTEND_V2, DECODE, and EXTEND/DRAFT_EXTEND fallback for SM120 FMHAv2 FP8 /
+#   ENCODER_ONLY sliding window) plus safe scalar k_scale/v_scale handling and mask slicing.
+diff --git a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+index cde246a..7b79a3a 100644
+--- a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
++++ b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+@@ -16,6 +16,7 @@
+ Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
+ """
+ 
++import math
+ from typing import Callable, List, Optional, Tuple
+ 
+ import msgspec
+@@ -40,6 +41,9 @@ class FusedKVCache(msgspec.Struct, frozen=True, kw_only=True):
+     # Elements from one slot (page_size 1) or HND page to the next.
+     row_stride: int
+     page_size: int
++    store_fp8: bool = False
++    k_inv_scales: Optional[torch.Tensor] = None
++    v_inv_scales: Optional[torch.Tensor] = None
+ 
+ 
+ def _is_capturing() -> bool:
+@@ -83,6 +87,22 @@ def _norm_rope_k(
+     return k_normed, k_rot_first, k_rot_second
+ 
+ 
++@triton.jit
++def _to_fp8_e4m3(
++    x,
++    inv_scale,
++    HAS_KV_SCALES: tl.constexpr,
++    SRC_DTYPE: tl.constexpr,
++):
++    """Match set_kv_buffer FP8 E4M3 quantization bit-exactly (NaN-preserving clamp)."""
++    x_f32 = x.to(SRC_DTYPE).to(tl.float32)
++    if HAS_KV_SCALES:
++        x_f32 = (x_f32 * inv_scale).to(SRC_DTYPE).to(tl.float32)
++    x_f32 = tl.where(x_f32 > 448.0, 448.0, x_f32)
++    x_f32 = tl.where(x_f32 < -448.0, -448.0, x_f32)
++    return x_f32.to(tl.float8e4nv)
++
++
+ @triton.jit
+ def _store_kv_head(
+     k_write,
+@@ -97,14 +117,28 @@ def _store_kv_head(
+     head_dim: tl.constexpr,
+     rotary_dim: tl.constexpr,
+     half_rotary_dim: tl.constexpr,
++    STORE_FP8: tl.constexpr = False,
++    HAS_KV_SCALES: tl.constexpr = False,
++    k_inv_scale=1.0,
++    v_inv_scale=1.0,
+ ):
+-    tl.store(v_write + offs, v_raw, mask=mask_hd)
+-    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
+-    tl.store(
+-        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
+-    )
++    if STORE_FP8:
++        v_out = _to_fp8_e4m3(v_raw, v_inv_scale, HAS_KV_SCALES, v_raw.dtype)
++        k_first_out = _to_fp8_e4m3(k_rot_first, k_inv_scale, HAS_KV_SCALES, v_raw.dtype)
++        k_second_out = _to_fp8_e4m3(
++            k_rot_second, k_inv_scale, HAS_KV_SCALES, v_raw.dtype
++        )
++        k_pass_out = _to_fp8_e4m3(k_normed, k_inv_scale, HAS_KV_SCALES, v_raw.dtype)
++    else:
++        v_out = v_raw
++        k_first_out = k_rot_first.to(v_raw.dtype)
++        k_second_out = k_rot_second.to(v_raw.dtype)
++        k_pass_out = k_normed.to(v_raw.dtype)
++    tl.store(v_write + offs, v_out, mask=mask_hd)
++    tl.store(k_write + offs, k_first_out, mask=mask_half)
++    tl.store(k_write + half_rotary_dim + offs, k_second_out, mask=mask_half)
+     mask_pass = (offs >= rotary_dim) & (offs < head_dim)
+-    tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
++    tl.store(k_write + offs, k_pass_out, mask=mask_pass)
+ 
+ 
+ @triton.jit
+@@ -203,6 +237,8 @@ def _fused_norm_rope_store_stacked_kernel(
+     v_cache_ptrs,  # [n_layers] int64 device pointers
+     loc_ptr,  # [total_ctx] slot ids
+     commit_len_ptr,  # [bs] int32 commit lengths (when HAS_COMMIT)
++    k_inv_scales_ptr,  # [n_layers] float32 inverse K scales (when HAS_KV_SCALES)
++    v_inv_scales_ptr,  # [n_layers] float32 inverse V scales (when HAS_KV_SCALES)
+     kv_stride_ctx,
+     kv_stride_layer,
+     k_norm_weight_stride_layer,
+@@ -219,10 +255,13 @@ def _fused_norm_rope_store_stacked_kernel(
+     BLOCK_HD: tl.constexpr,
+     PAGE: tl.constexpr,
+     HAS_COMMIT: tl.constexpr,
++    STORE_FP8: tl.constexpr = False,
++    HAS_KV_SCALES: tl.constexpr = False,
+ ):
+     """_fused_norm_rope_kernel_stacked storing into each layer's cache at its slot,
+     HND ([pages, heads, PAGE, head_dim]) when PAGE > 1; with HAS_COMMIT only each
+-    request's first commit_len rows. Grid: (total_ctx, num_kv_heads, n_layers)."""
++    request's first commit_len rows; with STORE_FP8 quantizes directly to FP8 E4M3.
++    Grid: (total_ctx, num_kv_heads, n_layers)."""
+     ctx_id = tl.program_id(0)
+     head_id = tl.program_id(1)
+     layer_id = tl.program_id(2)
+@@ -244,9 +283,18 @@ def _fused_norm_rope_store_stacked_kernel(
+         + head_id * (PAGE * head_dim)
+         + (loc % PAGE) * head_dim
+     )
+-    cache_ty = tl.pointer_type(kv_ptr.dtype.element_ty)
++    if STORE_FP8:
++        cache_ty = tl.pointer_type(tl.float8e4nv)
++    else:
++        cache_ty = tl.pointer_type(kv_ptr.dtype.element_ty)
+     k_write = tl.load(k_cache_ptrs + layer_id).to(cache_ty) + cache_off
+     v_write = tl.load(v_cache_ptrs + layer_id).to(cache_ty) + cache_off
++    k_inv_scale = (
++        tl.load(k_inv_scales_ptr + layer_id).to(tl.float32) if HAS_KV_SCALES else 1.0
++    )
++    v_inv_scale = (
++        tl.load(v_inv_scales_ptr + layer_id).to(tl.float32) if HAS_KV_SCALES else 1.0
++    )
+ 
+     offs = tl.arange(0, BLOCK_HD)
+     mask_hd = offs < head_dim
+@@ -277,6 +325,10 @@ def _fused_norm_rope_store_stacked_kernel(
+         head_dim,
+         rotary_dim,
+         half_rotary_dim,
++        STORE_FP8=STORE_FP8,
++        HAS_KV_SCALES=HAS_KV_SCALES,
++        k_inv_scale=k_inv_scale,
++        v_inv_scale=v_inv_scale,
+     )
+ 
+ 
+@@ -535,13 +587,17 @@ class FusedKVMaterializeHelper:
+             cos_sin_cache = cos_sin_cache.to(self.device)
+         return cos_sin_cache
+ 
+-    def _ensure_workspace(self, total_ctx: int, dtype: torch.dtype) -> None:
++    def _ensure_workspace(
++        self, total_ctx: int, dtype: torch.dtype, *, need_kv_workspace: bool = True
++    ) -> None:
+         if (
+             self._workspace_capacity >= total_ctx
+             and self._workspace_dtype == dtype
+             and self._proj_workspace is not None
+-            and self._k_workspace is not None
+-            and self._v_workspace is not None
++            and (
++                not need_kv_workspace
++                or (self._k_workspace is not None and self._v_workspace is not None)
++            )
+         ):
+             return
+ 
+@@ -549,17 +605,27 @@ class FusedKVMaterializeHelper:
+         if self._workspace_capacity > 0:
+             new_capacity = max(new_capacity, self._workspace_capacity * 2)
+ 
+-        self._proj_workspace = torch.empty(
+-            (new_capacity, self.n_layers * self.layer_out_dim),
+-            dtype=dtype,
+-            device=self.device,
+-        )
+-        self._k_workspace = torch.empty(
+-            (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
+-            dtype=dtype,
+-            device=self.device,
+-        )
+-        self._v_workspace = torch.empty_like(self._k_workspace)
++        if (
++            self._proj_workspace is None
++            or self._workspace_capacity < new_capacity
++            or self._workspace_dtype != dtype
++        ):
++            self._proj_workspace = torch.empty(
++                (new_capacity, self.n_layers * self.layer_out_dim),
++                dtype=dtype,
++                device=self.device,
++            )
++            self._k_workspace = None
++            self._v_workspace = None
++        if need_kv_workspace and (
++            self._k_workspace is None or self._v_workspace is None
++        ):
++            self._k_workspace = torch.empty(
++                (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
++                dtype=dtype,
++                device=self.device,
++            )
++            self._v_workspace = torch.empty_like(self._k_workspace)
+         self._workspace_capacity = new_capacity
+         self._workspace_dtype = dtype
+ 
+@@ -568,7 +634,12 @@ class FusedKVMaterializeHelper:
+         self._workspace_frozen = True
+ 
+     def _project(
+-        self, ctx_hidden: torch.Tensor, positions: torch.Tensor, *, capturing: bool
++        self,
++        ctx_hidden: torch.Tensor,
++        positions: torch.Tensor,
++        *,
++        capturing: bool,
++        need_kv_workspace: bool = False,
+     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         """Stacked K/V projection [total_ctx, n_layers, 2 * kv_size], device int64
+         positions and the RoPE cos/sin table they index."""
+@@ -619,7 +690,9 @@ class FusedKVMaterializeHelper:
+                 device=self.device,
+             )
+         else:
+-            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
++            self._ensure_workspace(
++                total_ctx, ctx_hidden.dtype, need_kv_workspace=need_kv_workspace
++            )
+             assert self._proj_workspace is not None
+             proj_out_2d = self._proj_workspace[:total_ctx]
+ 
+@@ -656,7 +729,7 @@ class FusedKVMaterializeHelper:
+ 
+         capturing = _is_capturing()
+         proj_out, positions, cos_sin_cache = self._project(
+-            ctx_hidden, positions, capturing=capturing
++            ctx_hidden, positions, capturing=capturing, need_kv_workspace=True
+         )
+         tmp_k = tmp_v = None
+         if not capturing and not (
+@@ -693,10 +766,13 @@ class FusedKVMaterializeHelper:
+         k_buffers: List[torch.Tensor],
+         v_buffers: List[torch.Tensor],
+         page_size: int,
++        k_scales: Optional[List] = None,
++        v_scales: Optional[List] = None,
+     ) -> Optional[FusedKVCache]:
+         """Every layer's K/V cache, in layer order, for materialize_into_cache; None
+-        unless they are same-shape contiguous buffers of the projection dtype with
+-        [rows, num_kv_heads, head_dim] (page_size 1) or HND pages."""
++        unless they are same-shape contiguous buffers of the projection dtype (or
++        CUDA float8_e4m3fn) with [rows, num_kv_heads, head_dim] (page_size 1) or
++        HND pages."""
+         if page_size == 1:
+             slot_shape = (self.num_kv_heads, self.head_dim)
+         else:
+@@ -709,8 +785,12 @@ class FusedKVMaterializeHelper:
+             if self.flat_kv_scale is not None
+             else self.flat_kv_weight.dtype
+         )
++        buf_dtype = buffers[0].dtype
++        store_fp8 = not _is_hip and buf_dtype == torch.float8_e4m3fn
++        if buf_dtype != expected_dtype and not store_fp8:
++            return None
+         if any(
+-            buf.dtype != expected_dtype
++            buf.dtype != buf_dtype
+             or buf.device != self.flat_kv_weight.device
+             or not buf.is_contiguous()
+             or buf.shape != buffers[0].shape
+@@ -718,6 +798,40 @@ class FusedKVMaterializeHelper:
+             for buf in buffers
+         ):
+             return None
++        k_inv_scales = None
++        v_inv_scales = None
++        if store_fp8 and (k_scales is not None or v_scales is not None):
++            ks_in = k_scales if k_scales is not None else [None] * self.n_layers
++            vs_in = v_scales if v_scales is not None else [None] * self.n_layers
++            if len(ks_in) != self.n_layers or len(vs_in) != self.n_layers:
++                return None
++
++            def _parse_scale(s) -> Optional[float]:
++                if s is None:
++                    return 1.0
++                if isinstance(s, torch.Tensor):
++                    if s.numel() != 1:
++                        return None
++                    val = float(s.detach().cpu().item())
++                else:
++                    val = float(s)
++                return val if val > 0.0 and math.isfinite(val) else None
++
++            ks_vals = [_parse_scale(s) for s in ks_in]
++            vs_vals = [_parse_scale(s) for s in vs_in]
++            if any(v is None for v in ks_vals) or any(v is None for v in vs_vals):
++                return None
++            if any(not math.isclose(v, 1.0) for v in ks_vals + vs_vals):
++                k_inv_scales = torch.tensor(
++                    [1.0 / v for v in ks_vals],
++                    dtype=torch.float32,
++                    device=self.device,
++                )
++                v_inv_scales = torch.tensor(
++                    [1.0 / v for v in vs_vals],
++                    dtype=torch.float32,
++                    device=self.device,
++                )
+         return FusedKVCache(
+             k_ptrs=torch.tensor(
+                 [buf.data_ptr() for buf in k_buffers],
+@@ -731,6 +845,9 @@ class FusedKVMaterializeHelper:
+             ),
+             row_stride=int(buffers[0].stride(0)),
+             page_size=page_size,
++            store_fp8=store_fp8,
++            k_inv_scales=k_inv_scales,
++            v_inv_scales=v_inv_scales,
+         )
+ 
+     def materialize_into_cache(
+@@ -767,6 +884,14 @@ class FusedKVMaterializeHelper:
+             rows_per_req = 1
+             # Unread without HAS_COMMIT.
+             commit_lens = loc
++        has_kv_scales = (
++            cache.store_fp8
++            and cache.k_inv_scales is not None
++            and cache.v_inv_scales is not None
++        )
++        # Unread without HAS_KV_SCALES.
++        k_inv_scales = cache.k_inv_scales if has_kv_scales else self.eps_values
++        v_inv_scales = cache.v_inv_scales if has_kv_scales else self.eps_values
+         proj_out, positions, cos_sin_cache = self._project(
+             ctx_hidden, positions, capturing=_is_capturing()
+         )
+@@ -782,6 +907,8 @@ class FusedKVMaterializeHelper:
+             cache.v_ptrs,
+             loc,
+             commit_lens,
++            k_inv_scales,
++            v_inv_scales,
+             proj_out.stride(0),
+             proj_out.stride(1),
+             self.k_norm_weights.stride(0),
+@@ -798,4 +925,6 @@ class FusedKVMaterializeHelper:
+             BLOCK_HD=triton.next_power_of_2(self.head_dim),
+             PAGE=cache.page_size,
+             HAS_COMMIT=has_commit,
++            STORE_FP8=cache.store_fp8,
++            HAS_KV_SCALES=has_kv_scales,
+         )
+diff --git a/python/sglang/srt/layers/attention/trtllm_mha_backend.py b/python/sglang/srt/layers/attention/trtllm_mha_backend.py
+index e0ebe73..13f24d8 100644
+--- a/python/sglang/srt/layers/attention/trtllm_mha_backend.py
++++ b/python/sglang/srt/layers/attention/trtllm_mha_backend.py
+@@ -1235,6 +1235,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+         # Layers without checkpoint KV scales fall back to the backend-owned
+         # float32 ones tensor; letting the op synthesize one costs a fill
+         # kernel per layer per forward, baked into the captured graph.
++        def _resolve_scale(scale):
++            if isinstance(scale, torch.Tensor):
++                return scale
++            if scale is None or float(scale) == 1.0:
++                return self._default_kv_scale
++            return torch.tensor(
++                [float(scale)], dtype=torch.float32, device=self.device
++            )
++
+         return fused_fp8_qkv_kv_cache(
+             q=q,
+             k=k,
+@@ -1242,12 +1251,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+             k_cache=k_cache,
+             v_cache=v_cache,
+             cache_loc=cache_loc,
+-            k_scale=(
+-                layer.k_scale if layer.k_scale is not None else self._default_kv_scale
+-            ),
+-            v_scale=(
+-                layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+-            ),
++            k_scale=_resolve_scale(layer.k_scale),
++            v_scale=_resolve_scale(layer.v_scale),
+         )
+ 
+     def init_forward_metadata_out_graph(
+@@ -1680,7 +1685,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+             if q_len_per_req != 1:
+                 kwargs["q_len_per_req"] = q_len_per_req
+             if mask is not None:
+-                kwargs["mask"] = mask[: group_seq_lens.shape[0]]
++                kwargs["mask"] = mask[: group_seq_lens.shape[0], :q_len_per_req]
+             with self._full_attn_kv_split_scope(
+                 window_left=window_left,
+                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
+@@ -1951,6 +1956,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+             forward_batch.forward_mode.is_target_verify()
+             or forward_batch.forward_mode.is_draft_extend_v2()
+         )
++        # SM120 FMHAv2 does not support FP8 E4M3 (nor non-causal sliding window).
++        # Route SM120 ENCODER_ONLY extend (FP8 or sliding window) through XQA
++        # decode (which natively supports FP8 KV + BF16 Q + sliding window), and
++        # dequantize only the batch's copied KV pages to BF16 for causal FP8 EXTEND.
++        sm120_fp8_fmha_fallback = (
++            not uses_decode_kernel
++            and self.use_fmha_v2
++            and not cp_active
++            and get_platform().is_sm120
++            and self.data_type == torch.float8_e4m3fn
++        )
++        encoder_extend_via_xqa = (
++            not uses_decode_kernel
++            and self.use_fmha_v2
++            and not cp_active
++            and layer.attn_type == AttentionType.ENCODER_ONLY
++            and (sm120_fp8_fmha_fallback or layer.sliding_window_size >= 0)
++        )
+ 
+         q_scale = 1.0
+         if uses_native_fp4:
+@@ -1958,6 +1981,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+         elif (
+             self.data_type == torch.float8_e4m3fn
+             and (not self.is_xqa_impl or not uses_decode_kernel)
++            and not sm120_fp8_fmha_fallback
+             and not use_fused_qkv
+         ):
+             q = q.to(torch.float8_e4m3fn)
+@@ -1972,8 +1996,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+             k_cache, v_cache = kv_cache
+         else:
+             k_cache_raw, v_cache_raw = self.kv_layers.read(layer.layer_id).kv()
+-            if not self.use_fmha_v2 or uses_decode_kernel:
+-                # Decode and SM100 batch_context kernels require HND layout.
++            if (
++                not self.use_fmha_v2
++                or uses_decode_kernel
++                or encoder_extend_via_xqa
++            ):
++                # Decode, XQA encoder extend, and SM100 batch_context require HND.
+                 k_cache, v_cache = self._reshape_paged_kv_cache(
+                     k_cache_raw, v_cache_raw, layer, layer.head_dim
+                 )
+@@ -2118,12 +2146,55 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+                     q_len_per_req=self.forward_metadata.max_seq_len_q,
+                     mask=mask,
+                 )
++        elif encoder_extend_via_xqa:
++            cu_q = self.forward_metadata.cu_seqlens_q
++            q_lens = cu_q[1:] - cu_q[:-1]
++            row_map = torch.repeat_interleave(
++                torch.arange(forward_batch.batch_size, device=q.device),
++                q_lens,
++                output_size=q.shape[0],
++            )
++            o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
++                query=q,
++                kv_cache=kv_cache,
++                workspace_buffer=self.workspace_buffer,
++                block_tables=page_table[row_map],
++                seq_lens=self.forward_metadata.cache_seqlens_int32[row_map],
++                max_seq_len=self.max_kv_len,
++                bmm1_scale=bmm1_scale,
++                bmm2_scale=bmm2_scale,
++                window_left=layer.sliding_window_size,
++                sinks=attention_sink,
++                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
++                out=None,
++                out_dtype=self.q_data_type,
++                kv_cache_sf=kv_cache_block_scales,
++                q_len_per_req=1,
++                multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
++            )
+         elif self.use_fmha_v2 and not cp_active:
+             # CP must go through cp_strategy.run_attention (per-shard
+             # masking); the plain-causal fmha_v2 call below would be wrong.
+-            qkv, fmha_v2_block_tables = self._fmha_v2_paged_inputs(
+-                q=q, k_cache=k_cache, v_cache=v_cache, page_table=page_table
+-            )
++            fmha_bmm1_scale = bmm1_scale
++            fmha_bmm2_scale = bmm2_scale
++            if sm120_fp8_fmha_fallback:
++                paged_kv, fmha_v2_block_tables = self._fmha_v2_paged_kv(
++                    k_cache, v_cache, page_table
++                )
++                paged_kv = paged_kv.to(self.q_data_type)
++                k_scale_f = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
++                v_scale_f = self._get_scalar_scale(layer, "v_scale_float", "v_scale")
++                if k_scale_f != 1.0:
++                    paged_kv[:, 0].mul_(k_scale_f)
++                if v_scale_f != 1.0:
++                    paged_kv[:, 1].mul_(v_scale_f)
++                qkv = (q, paged_kv)
++                fmha_bmm1_scale = layer.scaling
++                fmha_bmm2_scale = 1.0
++            else:
++                qkv, fmha_v2_block_tables = self._fmha_v2_paged_inputs(
++                    q=q, k_cache=k_cache, v_cache=v_cache, page_table=page_table
++                )
+             out = forward_batch._attn_output
+             o = flashinfer.prefill.trtllm_fmha_v2_prefill(
+                 qkv,
+@@ -2132,8 +2203,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+                 seq_lens=self.forward_metadata.cache_seqlens_int32,
+                 max_q_len=self.forward_metadata.max_seq_len_q,
+                 max_kv_len=self.max_kv_len,
+-                bmm1_scale=bmm1_scale,
+-                bmm2_scale=bmm2_scale,
++                bmm1_scale=fmha_bmm1_scale,
++                bmm2_scale=fmha_bmm2_scale,
+                 batch_size=forward_batch.batch_size,
+                 cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
+                 cum_seq_lens_kv=self.forward_metadata.cu_seqlens_k,
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 7ff8307..a380a4f 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1293,15 +1293,22 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+     def _direct_fused_kv_cache(self) -> Optional["FusedKVCache"]:
+         """The draft KV cache the fused helper stores into directly: one plain
+-        unquantized MHA pool holding every draft layer, else None."""
++        MHA pool (compute dtype or CUDA FP8 E4M3) holding every draft layer,
++        else None."""
+         if os.environ.get("QUASAR_DFLASH_DIRECT_KV", "1") == "0":
+             return None
+         pool = self.draft_model_runner.token_to_kv_pool
++        is_fp8_e4m3 = (
++            is_cuda()
++            and not is_hip()
++            and pool.dtype == torch.float8_e4m3fn
++            and pool.store_dtype == torch.uint8
++        )
+         if (
+             self._fused_kv_helper is None
+             or type(pool) is not MHATokenToKVPool
+             or pool.is_quantized_kv_cache
+-            or pool.store_dtype != pool.dtype
++            or (pool.store_dtype != pool.dtype and not is_fp8_e4m3)
+             or pool.kv_cache_layout not in ("nhd", "hnd")
+         ):
+             return None
+@@ -1309,16 +1316,42 @@ class DFlashWorkerV2(BaseSpecWorker):
+             layer.self_attn.attn.layer_id - pool.start_layer
+             for layer in self.draft_model.layers
+         ]
++        k_buffers = [
++            pool.k_buffer[i].view(pool.dtype) if is_fp8_e4m3 else pool.k_buffer[i]
++            for i in idx
++        ]
++        v_buffers = [
++            pool.v_buffer[i].view(pool.dtype) if is_fp8_e4m3 else pool.v_buffer[i]
++            for i in idx
++        ]
++        k_scales = None
++        v_scales = None
++        if is_fp8_e4m3:
++            k_scales = [
++                getattr(layer.self_attn.attn, "k_scale_float", None)
++                if getattr(layer.self_attn.attn, "k_scale_float", None) is not None
++                else getattr(layer.self_attn.attn, "k_scale", None)
++                for layer in self.draft_model.layers
++            ]
++            v_scales = [
++                getattr(layer.self_attn.attn, "v_scale_float", None)
++                if getattr(layer.self_attn.attn, "v_scale_float", None) is not None
++                else getattr(layer.self_attn.attn, "v_scale", None)
++                for layer in self.draft_model.layers
++            ]
+         cache = self._fused_kv_helper.cache_for(
+-            k_buffers=[pool.k_buffer[i] for i in idx],
+-            v_buffers=[pool.v_buffer[i] for i in idx],
++            k_buffers=k_buffers,
++            v_buffers=v_buffers,
+             page_size=pool.page_size if pool.use_hnd else 1,
++            k_scales=k_scales,
++            v_scales=v_scales,
+         )
+         if cache is not None and get_parallel().tp_rank == 0:
+             logger.info(
+                 "Quasar: DFLASH fused KV materialization stores into the draft KV cache "
+-                "directly (layout=%s, fp8_proj=%s).",
++                "directly (layout=%s, kv_dtype=%s, fp8_proj=%s).",
+                 pool.kv_cache_layout,
++                pool.dtype,
+                 self._fused_kv_helper.flat_kv_scale is not None,
+             )
+         return cache
+@@ -3299,8 +3332,13 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 int(getattr(self.server_args, "chunked_prefill_size", 0) or 0),
+                 max_aux_rows,
+             )
++            ws_dtype = (
++                self._fused_kv_helper.k_norm_weights.dtype
++                if self._fused_kv_helper.flat_kv_scale is not None
++                else self._fused_kv_helper.flat_kv_weight.dtype
++            )
+             self._fused_kv_helper._ensure_workspace(
+-                pre_cap, self._fused_kv_helper.flat_kv_weight.dtype
++                pre_cap, ws_dtype, need_kv_workspace=self._fused_kv_cache is None
+             )
+         capture_stream = None
+         if self._aux_overlap:

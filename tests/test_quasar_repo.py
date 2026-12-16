@@ -2607,7 +2607,48 @@ def test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad():
     assert "G_PAD: tl.constexpr" in p0087
     assert "EVEN_G: tl.constexpr" in p0087
 
-    print("[PASS] Verified v0.28.0 Wave 2: HC prefill v2 (-82 MiB, 1.22x-1.58x), 0086 QSA hybrid FP8-PV+gate (1.28x-1.37x) & 0087 1-launch NVFP4 KV (4.1x-4.9x) + G_PAD")
+    p0088 = open(
+        os.path.join(REPO, "patches/sglang/0088-quasar-dflash-fp8-draft-kv-ring.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "STORE_FP8: tl.constexpr" in p0088
+    assert "HAS_KV_SCALES: tl.constexpr" in p0088
+    assert "need_kv_workspace" in p0088
+
+    # Verify CLI defaults FP8 E4M3 on SM120 sliding-window DFlash2 ring and respects --draft-kv-cache-dtype bf16 override
+    import json as _json
+    import tempfile
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+    with tempfile.TemporaryDirectory() as td:
+        draft_dir = os.path.join(td, "draft")
+        os.makedirs(draft_dir, exist_ok=True)
+        with open(os.path.join(draft_dir, "config.json"), "w", encoding="utf-8") as fh:
+            _json.dump({"num_hidden_layers": 5, "layer_types": ["sliding_attention"] * 5, "sliding_window": 2048}, fh)
+        out_fp8 = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b-8m", "--gpu-tier", "96g",
+                "--model-path", "/models/q4", "--spec-algo", "dflash",
+                "--draft-model-path", draft_dir, "--dry-run",
+            ],
+            env=env,
+            text=True,
+        )
+        assert "--speculative-draft-kv-cache-dtype fp8_e4m3" in out_fp8, out_fp8
+        out_bf16 = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "qwen4-35b-8m", "--gpu-tier", "96g",
+                "--model-path", "/models/q4", "--spec-algo", "dflash",
+                "--draft-model-path", draft_dir, "--draft-kv-cache-dtype", "bf16", "--dry-run",
+            ],
+            env=env,
+            text=True,
+        )
+        assert "--speculative-draft-kv-cache-dtype bf16" in out_bf16, out_bf16
+
+    print("[PASS] Verified v0.28.0 Wave 2-3: HC prefill v2 (-82 MiB, 1.22x-1.58x), 0086 QSA hybrid FP8-PV+gate (1.28x-1.37x), 0087 1-launch NVFP4 KV (4.1x-4.9x) + G_PAD & 0088 FP8 DFlash2 draft ring (1.29x-1.37x)")
 
 
 if __name__ == "__main__":

@@ -412,7 +412,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if spec_algo == "dflash":
         if not args.draft_model_path:
             raise SystemExit("ERROR: --spec-algo dflash requires --draft-model-path")
-        draft_kv_dtype = args.draft_kv_cache_dtype or "bf16"
         ring_req = getattr(args, "dflash_draft_kv_ring", None)
         if ring_req is True:
             use_dflash_ring = True
@@ -424,6 +423,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             and _is_sliding_window_dflash_draft(args.draft_model_path)
         ):
             use_dflash_ring = True
+        draft_kv_dtype = (
+            args.draft_kv_cache_dtype
+            or ("fp8_e4m3" if (use_dflash_ring and hw.is_sm120) else "bf16")
+        )
         spec_flags = [
             "--speculative-algorithm",
             "DFLASH",
