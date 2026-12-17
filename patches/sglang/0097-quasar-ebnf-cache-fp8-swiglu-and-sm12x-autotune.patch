@@ -1,0 +1,894 @@
+diff --git a/python/sglang/kernels/ops/activation/fused_silu_mul_quant_fp8.cu b/python/sglang/kernels/ops/activation/fused_silu_mul_quant_fp8.cu
+new file mode 100644
+index 00000000..a81af27c
+--- /dev/null
++++ b/python/sglang/kernels/ops/activation/fused_silu_mul_quant_fp8.cu
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: Apache-2.0
++// Fused SwiGLU + block-128 FP8 E4M3 quantization (SM89-SM120, CUDA >= 12).
++// One warp owns one complete 128-element scale group with 0-bit-diff rounding.
++#include <cuda_runtime.h>
++#include <cuda_bf16.h>
++#include <stdint.h>
++#include <limits.h>
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
++#error "Native E4M3x2 conversion requires SM89 or later"
++#endif
++
++namespace {
++using BF = __nv_bfloat16;
++using U = unsigned;
++
++__device__ __forceinline__ U pack4(float a, float b, float c, float d) {
++  U v;
++  asm("{ .reg .b16 lo, hi;\n"
++      "  cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n"
++      "  cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n"
++      "  mov.b32 %0, {lo, hi}; }"
++      : "=r"(v) : "f"(a), "f"(b), "f"(c), "f"(d));
++  return v;
++}
++
++template<int Silu>
++__device__ __forceinline__ float activate(float v, float up) {
++  float gate;
++  if constexpr (Silu == 0) {
++    float z;
++    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(z) : "f"(v * -1.4426950408889634f));
++    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(z) : "f"(1.f + z));
++    gate = v * z;
++  } else {
++    gate = v / (1.f + __expf(-v));
++  }
++  // Reproduce the one BF16 store/load between the two stock kernels.
++  return __bfloat162float(__float2bfloat16_rn(gate * up));
++}
++
++// Most inputs are 8-byte aligned. A contiguous slice can start at any BF16.
++__device__ __forceinline__ void load4(const BF* p, float (&v)[4]) {
++  if ((reinterpret_cast<uintptr_t>(p) & 7) == 0) {
++    const uint2 a = *reinterpret_cast<const uint2*>(p);
++    v[0] = __uint_as_float(a.x << 16);
++    v[1] = __uint_as_float(a.x & 0xffff0000u);
++    v[2] = __uint_as_float(a.y << 16);
++    v[3] = __uint_as_float(a.y & 0xffff0000u);
++  } else {
++#pragma unroll
++    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(p[i]);
++  }
++}
++
++template<int Silu, int Quant>
++__global__ void fused_silu_mul_quant_fp8_128(
++    const BF* __restrict__ x, U* __restrict__ out, float* __restrict__ scales,
++    const int* expert_ids, int K, int expert_step, int flags, bool scale_col_major) {
++#if __CUDA_ARCH__ >= 900
++  if (flags >= 0) {
++    asm volatile("griddepcontrol.wait;" ::: "memory");
++    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
++  }
++#endif
++  const int64_t row = blockIdx.x;
++  if (expert_ids && expert_ids[row / expert_step] == -1) return;
++  const int lane = threadIdx.x & 31;
++  const int G = K / 128;
++  const int64_t base = row * K;
++  for (int g = threadIdx.x / 32; g < G; g += blockDim.x / 32) {
++    const int col = 128 * g + 4 * lane;
++    const BF* p = x + 2 * base + col;
++    float f[4], up[4];
++    load4(p, f);
++    load4(p + K, up);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) f[i] = activate<Silu>(f[i], up[i]);
++
++    const float local = fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])),
++                              fmaxf(fabsf(f[2]), fabsf(f[3])));
++    // Nonnegative floats have the same ordering as their unsigned bit patterns.
++    const U bits = __reduce_max_sync(0xffffffffu, __float_as_uint(local));
++    const float mx = fmaxf(1.e-10f, __uint_as_float(bits));
++    const float s = Quant == 0 ? mx * (1.f / 448.f) : __fdiv_rn(mx, 448.f);
++    if (lane == 0) {
++      scales[scale_col_major ? int64_t(g) * gridDim.x + row : row * G + g] = s;
++    }
++    if constexpr (Quant == 2) {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) f[i] = __fdiv_rn(f[i], s);
++    } else {
++      const float k = Quant == 0 ? __fdividef(448.f, mx) : __fdiv_rn(1.f, s);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) f[i] *= k;
++    }
++    out[(base + col) / 4] = pack4(f[0], f[1], f[2], f[3]);
++  }
++}
++
++cudaError_t launch(const void* x, void* out_fp8, float* scales, const int* expert_ids,
++                   int64_t R, int K, int expert_step, int silu_mode, int quant_mode,
++                   int flags, cudaStream_t stream, bool scale_col_major) {
++  if (R == 0) return cudaSuccess;
++  if (R < 0 || R > INT_MAX || K <= 0 || K % 128 || expert_step <= 0 ||
++      U(silu_mode) > 1 || U(quant_mode) > 2 || flags < -1 ||
++      !x || !out_fp8 || !scales || (reinterpret_cast<uintptr_t>(out_fp8) & 3))
++    return cudaErrorInvalidValue;
++
++  const int G = K / 128;
++  cudaLaunchConfig_t cfg{};
++  cfg.gridDim = dim3(static_cast<U>(R));
++  cfg.blockDim = dim3(32 * (G > 16 ? 16 : G));
++  cfg.stream = stream;
++  cudaLaunchAttribute attr{};
++  if (flags >= 0) {
++    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
++    attr.val.programmaticStreamSerializationAllowed = 1;
++    cfg.attrs = &attr;
++    cfg.numAttrs = 1;
++  }
++  using Kernel = decltype(&fused_silu_mul_quant_fp8_128<0, 0>);
++  static constexpr Kernel kernels[2][3] = {
++      {fused_silu_mul_quant_fp8_128<0, 0>, fused_silu_mul_quant_fp8_128<0, 1>,
++       fused_silu_mul_quant_fp8_128<0, 2>},
++      {fused_silu_mul_quant_fp8_128<1, 0>, fused_silu_mul_quant_fp8_128<1, 1>,
++       fused_silu_mul_quant_fp8_128<1, 2>}};
++  return cudaLaunchKernelEx(&cfg, kernels[silu_mode][quant_mode],
++                            static_cast<const BF*>(x), static_cast<U*>(out_fp8),
++                            scales, expert_ids, K, expert_step, flags, scale_col_major);
++}
++}  // namespace
++
++extern "C" cudaError_t run_fused_silu_mul_quant_fp8(
++    const void* x, void* out_fp8, float* scales, const int* expert_ids,
++    int64_t R, int K, int expert_step, int silu_mode, int quant_mode,
++    int flags, cudaStream_t stream) {
++  return launch(x, out_fp8, scales, expert_ids, R, K, expert_step, silu_mode,
++                quant_mode, flags, stream, false);
++}
++
++// Same ABI, physical [G,R] storage. Keep the PDL flag independent of layout.
++extern "C" cudaError_t run_fused_silu_mul_quant_fp8_col_major(
++    const void* x, void* out_fp8, float* scales, const int* expert_ids,
++    int64_t R, int K, int expert_step, int silu_mode, int quant_mode,
++    int flags, cudaStream_t stream) {
++  return launch(x, out_fp8, scales, expert_ids, R, K, expert_step, silu_mode,
++                quant_mode, flags, stream, true);
++}
+diff --git a/python/sglang/kernels/ops/activation/fused_silu_mul_quant_fp8.py b/python/sglang/kernels/ops/activation/fused_silu_mul_quant_fp8.py
+new file mode 100644
+index 00000000..79304c30
+--- /dev/null
++++ b/python/sglang/kernels/ops/activation/fused_silu_mul_quant_fp8.py
+@@ -0,0 +1,227 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Opt-in 0-bit-diff CUDA SwiGLU + block-128 FP8 quantization (SM89-SM120)."""
++
++from __future__ import annotations
++
++import ctypes as C
++import fcntl
++import hashlib
++import os
++import shutil
++import subprocess
++import tempfile
++import threading
++from pathlib import Path
++from typing import Optional, Tuple
++
++import torch
++
++from sglang.srt.environ import envs
++
++_SOURCE = Path(__file__).resolve().with_suffix(".cu")
++_INT_MAX = (1 << 31) - 1
++_LOCK = threading.Lock()
++_LIBS: dict[str, C.CDLL] = {}
++_WARM: set[tuple[torch.device, tuple[int, int, int]]] = set()
++
++
++def _arch(cc: tuple[int, int]) -> str:
++    if cc < (8, 9):
++        raise ValueError("Native E4M3x2 conversion requires CUDA SM89 or newer")
++    return "sm_90a" if cc == (9, 0) else f"sm_{cc[0]}{cc[1]}"
++
++
++def _cache_dir() -> Path:
++    default_dir = _SOURCE.parent / "__pycache__"
++    try:
++        default_dir.mkdir(parents=True, exist_ok=True)
++        if os.access(default_dir, os.W_OK):
++            return default_dir
++    except OSError:
++        pass
++    fallback = Path(tempfile.gettempdir()) / "sglang_fused_swiglu_fp8_cache"
++    fallback.mkdir(parents=True, exist_ok=True)
++    return fallback
++
++
++def _build(arch: str) -> C.CDLL:
++    nvcc = shutil.which("nvcc")
++    if not nvcc:
++        raise RuntimeError(
++            f"fused_silu_mul_quant_fp8 requires nvcc (CUDA 12+) supporting {arch}"
++        )
++    options = [
++        "-std=c++17",
++        "-O3",
++        "--prec-div=true",
++        "-shared",
++        "-Xcompiler=-fPIC",
++        f"-arch={arch}",
++    ]
++    version = subprocess.check_output([nvcc, "--version"])
++    digest = hashlib.sha256(
++        _SOURCE.read_bytes() + version + repr(options).encode()
++    ).hexdigest()
++    cache = _cache_dir()
++    so = cache / f"fused_swiglu_fp8_{arch}_{digest[:16]}.so"
++    with so.with_suffix(".lock").open("a") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        if not so.is_file():
++            with tempfile.TemporaryDirectory(dir=cache) as tmp:
++                target = Path(tmp) / so.name
++                subprocess.run(
++                    [nvcc, *options, str(_SOURCE), "-o", str(target)],
++                    env=dict(os.environ, TMPDIR=tmp),
++                    check=True,
++                )
++                os.replace(target, so)
++    lib = C.CDLL(str(so))
++    for fn in (
++        lib.run_fused_silu_mul_quant_fp8,
++        lib.run_fused_silu_mul_quant_fp8_col_major,
++    ):
++        fn.argtypes = [C.c_void_p] * 4 + [C.c_int64] + [C.c_int] * 5 + [C.c_void_p]
++        fn.restype = C.c_int
++    return lib
++
++
++def _validate_modes(
++    cc: tuple[int, int], silu_mode: int, quant_mode: int, pdl: int
++) -> tuple[int, int, int]:
++    if (
++        silu_mode not in (0, 1)
++        or quant_mode not in (0, 1, 2)
++        or not -1 <= pdl <= _INT_MAX
++    ):
++        raise ValueError(
++            "Expected silu_mode in (0, 1), quant_mode in (0, 1, 2), pdl >= -1"
++        )
++    if pdl >= 0 and cc < (9, 0):
++        raise ValueError("PDL requires SM90 or newer; pass pdl=-1 on SM89")
++    return silu_mode, quant_mode, pdl
++
++
++def _supported_tensor(x: torch.Tensor, group_size: int) -> bool:
++    return (
++        group_size == 128
++        and x.is_cuda
++        and torch.version.hip is None
++        and x.dtype == torch.bfloat16
++        and x.dim() == 2
++        and x.is_contiguous()
++        and 0 <= x.shape[0] <= _INT_MAX
++        and 0 < x.shape[1] <= 2 * _INT_MAX
++        and x.shape[1] % 256 == 0
++    )
++
++
++def can_use_fused_silu_mul_quant_fp8(
++    x: torch.Tensor,
++    group_size: int = 128,
++    *,
++    silu_mode: int = 0,
++    quant_mode: int = 0,
++    pdl: int = -1,
++) -> bool:
++    """Cheap dispatch guard; returns False on SM < 8.9 or un-warmed CUDA graph capture."""
++    if not envs.SGLANG_FUSED_SWIGLU_FP8_QUANT.get() or not _supported_tensor(
++        x, group_size
++    ):
++        return False
++    cc = torch.cuda.get_device_capability(x.device)
++    if cc < (8, 9):
++        return False
++    try:
++        modes = _validate_modes(cc, silu_mode, quant_mode, pdl)
++    except ValueError:
++        return False
++    with torch.cuda.device(x.device):
++        return (
++            not x.shape[0]
++            or not torch.cuda.is_current_stream_capturing()
++            or (x.device, modes) in _WARM
++        )
++
++
++def fused_silu_mul_quant_fp8(
++    x: torch.Tensor,
++    group_size: int = 128,
++    *,
++    expert_ids: Optional[torch.Tensor] = None,
++    expert_step: int = 1,
++    scale_col_major: bool = False,
++    silu_mode: int = 0,
++    quant_mode: int = 0,
++    pdl: int = -1,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Fuse SwiGLU and dynamic 1x128 block FP8 E4M3 quantization on SM89-SM120.
++
++    Matches unfused `silu_and_mul` (BF16 round) + `sglang_per_token_group_quant_fp8`
++    with 0 FP8 bit differences and 0 FP32 scale bit differences under default
++    `(silu_mode=0, quant_mode=0)`.
++    """
++    if not _supported_tensor(x, group_size):
++        raise ValueError(
++            "fused_silu_mul_quant_fp8 requires contiguous CUDA BF16 [R, 2*K] "
++            "with positive K divisible by group_size=128"
++        )
++    cc = torch.cuda.get_device_capability(x.device)
++    arch = _arch(cc)
++    modes = _validate_modes(cc, silu_mode, quant_mode, pdl)
++    rows, width = x.shape
++    k = width // 2
++    if type(expert_step) is not int or not 1 <= expert_step <= _INT_MAX:
++        raise ValueError("expert_step must be a positive int32")
++    if expert_ids is not None and not (
++        expert_ids.is_cuda
++        and expert_ids.device == x.device
++        and expert_ids.dtype == torch.int32
++        and expert_ids.is_contiguous()
++        and expert_ids.numel() * expert_step >= rows
++    ):
++        raise ValueError(
++            "expert_ids must be contiguous CUDA int32 on x.device covering all rows"
++        )
++
++    with torch.cuda.device(x.device):
++        key = (x.device, modes)
++        if rows and key not in _WARM and torch.cuda.is_current_stream_capturing():
++            raise RuntimeError(
++                "Warm fused_silu_mul_quant_fp8 eagerly before CUDA graph capture"
++            )
++        out = torch.empty((rows, k), device=x.device, dtype=torch.float8_e4m3fn)
++        shape = (k // 128, rows) if scale_col_major else (rows, k // 128)
++        scales = torch.empty(shape, device=x.device, dtype=torch.float32)
++        if scale_col_major:
++            scales = scales.t()
++        if not rows:
++            return out, scales
++
++        lib = _LIBS.get(arch)
++        if lib is None:
++            with _LOCK:
++                if arch not in _LIBS:
++                    _LIBS[arch] = _build(arch)
++                lib = _LIBS[arch]
++        launch = (
++            lib.run_fused_silu_mul_quant_fp8_col_major
++            if scale_col_major
++            else lib.run_fused_silu_mul_quant_fp8
++        )
++        status = launch(
++            x.data_ptr(),
++            out.data_ptr(),
++            scales.data_ptr(),
++            None if expert_ids is None else expert_ids.data_ptr(),
++            rows,
++            k,
++            expert_step,
++            *modes,
++            torch.cuda.current_stream().cuda_stream,
++        )
++        if status:
++            raise RuntimeError(
++                f"fused_silu_mul_quant_fp8 {arch} failed: cudaError_t={status}"
++            )
++        _WARM.add(key)
++        return out, scales
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index aed8d07b..8be6e200 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -306,7 +306,7 @@ StructuralTagResponseFormat: TypeAlias = Union[
+ ]
+ 
+ ToolCallConstraint: TypeAlias = Union[
+-    Tuple[Literal["structural_tag"], StructuralTagResponseFormat],
++    Tuple[Literal["structural_tag"], Union[StructuralTagResponseFormat, str]],
+     Tuple[Literal["json_schema"], Any],  # json_schema can be dict/str/None
+     Tuple[Literal["ebnf"], str],
+     Tuple[Literal["full_assistant_ebnf"], str],
+@@ -1381,7 +1381,9 @@ class ChatCompletionRequest(PDRoutingFields):
+             constraint_type, constraint_value = tool_call_constraint
+             if constraint_type == "structural_tag":
+                 sampling_params[constraint_type] = convert_json_schema_to_str(
+-                    constraint_value.model_dump(by_alias=True)
++                    constraint_value
++                    if isinstance(constraint_value, str)
++                    else constraint_value.model_dump(by_alias=True)
+                 )
+             elif constraint_type == "json_schema":
+                 sampling_params[constraint_type] = convert_json_schema_to_str(
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 6d686fc6..1e9ae443 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -89,6 +89,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
+     request_chat_template_error,
+ )
+ from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
++from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
++    ToolCallConstraintCache,
++    tool_call_constraint_key,
++)
+ from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
+ from sglang.srt.entrypoints.openai.utils import (
+     cached_tokens_details_from_dict,
+@@ -105,7 +109,6 @@ from sglang.srt.entrypoints.request_headers import apply_header_overrides
+ from sglang.srt.environ import envs
+ from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
+ from sglang.srt.function_call.function_call_parser import FunctionCallParser
+-from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
+ from sglang.srt.function_call.json_array_parser import JsonArrayParser
+ from sglang.srt.function_call.kimik3_detector import KimiK3Detector
+ from sglang.srt.function_call.utils import (
+@@ -161,6 +164,9 @@ logger = logging.getLogger(__name__)
+ 
+ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+ _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
++_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
++# A 177-tool strict tag with its key takes about 1 MiB.
++_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
+ _QWEN4_THINK_START_TOKEN = "<think>"
+ _QWEN4_THINK_END_TOKEN = "</think>"
+ 
+@@ -729,6 +735,10 @@ class OpenAIServingChat(OpenAIServingBase):
+         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
+             OrderedDict()
+         )
++        self._tool_call_constraint_cache = ToolCallConstraintCache(
++            max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
++            max_bytes=_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES,
++        )
+         self._doc_splitter = ChatDocSplitter.for_model(
+             self, handle_window=super().handle_request
+         )
+@@ -1791,6 +1801,64 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+         return adapted_request, request
+ 
++    def _tool_call_constraint(
++        self,
++        request: ChatCompletionRequest,
++        parser: FunctionCallParser,
++        *,
++        thinking_mode: bool,
++    ) -> ToolCallConstraint | None:
++        """The tool-call constraint, serialized and cached across requests;
++        response-template parsers build theirs per request."""
++        template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
++        # The reasoning parser owns think tokens, so free text may hold them; template
++        # tags exclude their own closers, which can be think literals (Beam's <|end|>).
++        stripped_excludes = (
++            None
++            if self._reasoning_detector is None or template_parser
++            else (
++                self._reasoning_detector.think_start_token,
++                self._reasoning_detector.think_end_token,
++            )
++        )
++        full_assistant_constraint = parser.uses_full_assistant_constraint()
++        key = None
++        # Unconstrained automatic choice, the common case, stays unkeyed so it
++        # never pays for the key.
++        if not template_parser and (
++            request.tool_choice != "auto"
++            or parser.constrains_auto_tool_choice()
++            or full_assistant_constraint
++        ):
++            key = tool_call_constraint_key(
++                tool_call_parser=self.tool_call_parser,
++                tools=parser.tools,
++                tool_strict_level=parser.tool_strict_level,
++                tool_choice=request.tool_choice,
++                parallel_tool_calls=request.parallel_tool_calls,
++                thinking_mode=thinking_mode,
++                stripped_excludes=stripped_excludes,
++                full_assistant_constraint=full_assistant_constraint,
++            )
++        if key is not None:
++            cached = self._tool_call_constraint_cache.get(key)
++            if cached is not None:
++                return cached
++        constraint = parser.get_structure_constraint(
++            request.tool_choice,
++            parallel_tool_calls=request.parallel_tool_calls,
++            thinking_mode=thinking_mode,
++        )
++        if (
++            constraint is not None
++            and constraint[0] == "structural_tag"
++            and stripped_excludes is not None
++        ):
++            strip_structural_tag_excludes(constraint[1], stripped_excludes)
++        if key is None:
++            return constraint
++        return self._tool_call_constraint_cache.put(key, constraint)
++
+     def _set_response_parser_context(
+         self,
+         request: ChatCompletionRequest | ResponsesRequest,
+@@ -2216,62 +2284,31 @@ class OpenAIServingChat(OpenAIServingBase):
+         tool_call_constraint = None
+         template_tool_parser = None
+         tool_call_stop = None
+-
+-        # A grammar reaching its terminal state ends generation regardless of
+-        # `ignore_eos`, so only install it when the request allows tool calls.
+-        glm_constraint = (
+-            FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
+-            is Glm47MoeDetector
+-            and bool(effective_tools)
+-            and request.tool_choice != "none"
+-            and not any(tool.function.strict for tool in effective_tools)
+-        )
+-        if glm_constraint:
+-            enable_thinking = (request.chat_template_kwargs or {}).get(
+-                "enable_thinking"
+-            )
+-            parser = FunctionCallParser(effective_tools, self.tool_call_parser)
+-            tool_call_constraint = parser.get_structure_constraint(
+-                request.tool_choice,
+-                parallel_tool_calls=request.parallel_tool_calls,
+-                thinking_mode=(
+-                    True if enable_thinking is None else bool(enable_thinking)
+-                ),
+-            )
+-
+-        required_parsed_natively = glm_constraint
++        required_parsed_natively = False
+         kimi_k3_tool_grammar = (
+             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
+         )
+         if effective_tools and request.tool_choice != "none":
+-            if self.tool_call_parser and not glm_constraint:
++            if self.tool_call_parser:
+                 parser = FunctionCallParser(
+                     effective_tools,
+                     self.tool_call_parser,
+                     tokenizer=self.tokenizer_manager.tokenizer,
+                 )
+-                tool_call_constraint = parser.get_structure_constraint(
+-                    request.tool_choice,
+-                    parallel_tool_calls=request.parallel_tool_calls,
+-                    thinking_mode=xgrammar_reasoning,
+-                )
+-                if (
+-                    tool_call_constraint is not None
+-                    and tool_call_constraint[0] == "structural_tag"
+-                    and self._reasoning_detector is not None
+-                    # Template tags exclude their own field closers,
+-                    # which can be the think literals (Beam's <|end|>).
+-                    and not isinstance(parser.detector, ResponseTemplateToolDetector)
+-                ):
+-                    # Same ownership rule: the reasoning parser handles think
+-                    # tokens, so the grammar must not forbid them in free text.
+-                    strip_structural_tag_excludes(
+-                        tool_call_constraint[1],
+-                        (
+-                            self._reasoning_detector.think_start_token,
+-                            self._reasoning_detector.think_end_token,
+-                        ),
++                if parser.uses_full_assistant_constraint():
++                    enable_thinking = (request.chat_template_kwargs or {}).get(
++                        "enable_thinking"
++                    )
++                    constraint_thinking_mode = (
++                        True if enable_thinking is None else bool(enable_thinking)
+                     )
++                else:
++                    constraint_thinking_mode = xgrammar_reasoning
++                tool_call_constraint = self._tool_call_constraint(
++                    request,
++                    parser,
++                    thinking_mode=constraint_thinking_mode,
++                )
+                 required_parsed_natively = parser.detector.parses_required_natively()
+                 if isinstance(parser.detector, ResponseTemplateToolDetector):
+                     template_tool_parser = parser
+diff --git a/python/sglang/srt/entrypoints/openai/tool_call_constraint_cache.py b/python/sglang/srt/entrypoints/openai/tool_call_constraint_cache.py
+new file mode 100644
+index 00000000..e57f37da
+--- /dev/null
++++ b/python/sglang/srt/entrypoints/openai/tool_call_constraint_cache.py
+@@ -0,0 +1,116 @@
++from __future__ import annotations
++
++import marshal
++import sys
++import threading
++from collections import OrderedDict
++from typing import Any, Iterable, List, Optional
++
++from pydantic import BaseModel
++
++from sglang.srt.entrypoints.openai.protocol import (
++    Tool,
++    ToolCallConstraint,
++    ToolChoice,
++    convert_json_schema_to_str,
++)
++
++
++def tool_call_constraint_key(
++    *,
++    tool_call_parser: str,
++    tools: List[Tool],
++    tool_strict_level: int,
++    tool_choice: Any,
++    parallel_tool_calls: Optional[bool],
++    thinking_mode: bool,
++    stripped_excludes: Optional[Iterable[str]],
++    full_assistant_constraint: bool = False,
++) -> Optional[bytes]:
++    """Everything the constraint build reads, or None when it cannot be keyed."""
++    if isinstance(tool_choice, ToolChoice):
++        tool_choice = (tool_choice.type, tool_choice.function.name)
++    try:
++        # marshal is exact-typed: NaN stays distinct from null and subclasses
++        # are rejected, so equal keys mean equal build inputs.
++        return marshal.dumps(
++            (
++                tool_call_parser,
++                int(tool_strict_level),
++                tool_choice,
++                parallel_tool_calls,
++                thinking_mode,
++                None if stripped_excludes is None else tuple(stripped_excludes),
++                full_assistant_constraint,
++                tuple(_tool_key(tool) for tool in tools),
++            )
++        )
++    except ValueError:
++        return None
++
++
++def _tool_key(tool: Tool) -> tuple:
++    function = tool.function
++    return (
++        tool.type,
++        tool.defer_loading,
++        function.name,
++        function.description,
++        function.parameters,
++        function.strict,
++        function.defer_loading,
++        function.key_order,
++    )
++
++
++class ToolCallConstraintCache:
++    """LRU of serialized tool-call constraints, bounded in entries and bytes."""
++
++    def __init__(self, *, max_entries: int, max_bytes: int):
++        self._max_entries = max_entries
++        self._max_bytes = max_bytes
++        self._entries: OrderedDict[bytes, tuple[ToolCallConstraint, int]] = (
++            OrderedDict()
++        )
++        self._bytes = 0
++        self._lock = threading.Lock()
++
++    def get(self, key: bytes) -> Optional[ToolCallConstraint]:
++        with self._lock:
++            entry = self._entries.get(key)
++            if entry is None:
++                return None
++            self._entries.move_to_end(key)
++            return entry[0]
++
++    def put(
++        self, key: bytes, constraint: Optional[ToolCallConstraint]
++    ) -> Optional[ToolCallConstraint]:
++        """Store `constraint` in the serialized form `to_sampling_params` sends
++        and return it; other kinds pass through uncached."""
++        if constraint is None:
++            return None
++        kind, value = constraint
++        if kind == "structural_tag" and isinstance(value, BaseModel):
++            serialized = convert_json_schema_to_str(value.model_dump(by_alias=True))
++        elif kind == "json_schema" and isinstance(value, dict):
++            serialized = convert_json_schema_to_str(value)
++        elif kind in ("ebnf", "full_assistant_ebnf") and isinstance(value, str):
++            serialized = value
++        else:
++            return constraint
++        constraint = (kind, serialized)
++        size = sys.getsizeof(key) + sys.getsizeof(serialized)
++        if size > self._max_bytes:
++            return constraint
++        with self._lock:
++            if key in self._entries:
++                return constraint
++            self._entries[key] = (constraint, size)
++            self._bytes += size
++            while len(self._entries) > self._max_entries or (
++                self._bytes > self._max_bytes
++            ):
++                _, (_, evicted) = self._entries.popitem(last=False)
++                self._bytes -= evicted
++        return constraint
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 164f55ce..6857d4b5 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2865,6 +2865,9 @@ class Envs:
+     # Verify cycle fusion for hybrid GDN models: strided verify QKV views, one-pass PLE
+     # verify conv, wider conv-window scatter, and BF16 greedy draft logits.
+     SGLANG_OPT_SPEC_VERIFY_FUSION = EnvBool(False)
++    # Opt-in 0-bit-diff SM89+ CUDA fused SwiGLU and block-128 FP8 quantization
++    # for MoE down-projection inputs with 128-aligned intermediate width.
++    SGLANG_FUSED_SWIGLU_FP8_QUANT = EnvBool(False)
+ 
+     # ===================================================================
+     # Plugin system
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+index 94d03624..61e7d481 100644
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -382,6 +382,20 @@ class FunctionCallParser:
+             for tool in self.tools
+         ]
+ 
++    def constrains_auto_tool_choice(self) -> bool:
++        """Whether automatic tool choice takes the tools' structural tag."""
++        return (
++            any(tool.function.strict for tool in self.tools)
++            or self.tool_strict_level >= ToolStrictLevel.FUNCTION
++        )
++
++    def uses_full_assistant_constraint(self) -> bool:
++        """Whether this parser generates a full-assistant EBNF constraint."""
++        return (
++            isinstance(self.detector, Glm47MoeDetector)
++            and self.detector.parses_required_natively()
++        )
++
+     def get_structure_constraint(
+         self,
+         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
+@@ -400,9 +414,8 @@ class FunctionCallParser:
+             or None if no constraint applies.
+         """
+         is_required = tool_choice == "required" or isinstance(tool_choice, ToolChoice)
+-        should_constrain_auto = tool_choice == "auto" and (
+-            any(tool.function.strict for tool in self.tools)
+-            or self.tool_strict_level >= ToolStrictLevel.FUNCTION
++        should_constrain_auto = (
++            tool_choice == "auto" and self.constrains_auto_tool_choice()
+         )
+         structural_tag_tools = self.structural_tag_tools()
+         if isinstance(self.detector, ResponseTemplateToolDetector):
+@@ -418,10 +431,7 @@ class FunctionCallParser:
+             should_constrain_auto = False
+ 
+         try:
+-            if (
+-                isinstance(self.detector, Glm47MoeDetector)
+-                and self.detector.parses_required_natively()
+-            ):
++            if self.uses_full_assistant_constraint():
+                 functions = (
+                     [
+                         tool.function
+diff --git a/python/sglang/srt/function_call/utils.py b/python/sglang/srt/function_call/utils.py
+index a6f8301e..91dce15a 100644
+--- a/python/sglang/srt/function_call/utils.py
++++ b/python/sglang/srt/function_call/utils.py
+@@ -14,6 +14,7 @@ import orjson
+ import partial_json_parser
+ from jsonschema import Draft202012Validator
+ from partial_json_parser.core.options import Allow
++from pydantic import BaseModel
+ from referencing import Registry
+ 
+ from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+@@ -714,13 +715,16 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
+                 if key in node:
+                     visit(node[key])
+             return
+-        if not hasattr(node, "__dict__"):
++        if not isinstance(node, BaseModel):
+             return
+-        excludes = getattr(node, "excludes", None)
++        # Read fields from __dict__: hasattr on an absent pydantic field raises
++        # and catches an AttributeError, which made this walk slow.
++        fields = node.__dict__
++        excludes = fields.get("excludes")
+         if isinstance(excludes, list):
+             node.excludes = [s for s in excludes if s not in tokens]
+         for key in ("format", "content", "tags", "elements"):
+-            if hasattr(node, key):
+-                visit(getattr(node, key))
++            if key in fields:
++                visit(fields[key])
+ 
+     visit(structural_tag)
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+index abe8d425..84e8e95f 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+@@ -15,6 +15,10 @@ import torch.nn.functional as F
+ import triton.language as tl
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
++from sglang.kernels.ops.activation.fused_silu_mul_quant_fp8 import (
++    can_use_fused_silu_mul_quant_fp8,
++    fused_silu_mul_quant_fp8,
++)
+ from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
+     silu_and_mul_block_quant_two_group,
+ )
+@@ -743,6 +747,18 @@ def _fused_moe_kernel_sequence(
+             topk_ids,
+         )
+ 
++    use_fused_block_fp8_swiglu = (
++        not fuse_swiglu_interleaved
++        and N // 2 >= 256
++        and (N // 2) % 128 == 0
++        and gemm1_limit is None
++        and (w2_block_shape is None or w2_block_shape[1] == 128)
++        and (
++            not filter_expert
++            or (expert_ids if down_moe_use_tma else topk_ids).dtype == torch.int32
++        )
++        and can_use_fused_silu_mul_quant_fp8(intermediate_cache1)
++    )
+     use_native_fused_fp8_tail = (
+         not is_batch_invariant_mode_enabled()
+         and not fuse_swiglu_interleaved
+@@ -758,7 +774,7 @@ def _fused_moe_kernel_sequence(
+         and a2_scale is None
+         and swiglu_limit is None
+         and hooks is None
+-        and 128 < N // 2 < 256
++        and (128 < N // 2 < 256 or use_fused_block_fp8_swiglu)
+         and (N // 2) % 16 == 0
+     )
+     if not fuse_swiglu_interleaved:
+@@ -812,6 +828,17 @@ def _fused_moe_kernel_sequence(
+                     gemm1_alpha,
+                     gemm1_limit,
+                 )
++        elif use_native_fused_fp8_tail and use_fused_block_fp8_swiglu:
++            intermediate_cache2, a2_scale = fused_silu_mul_quant_fp8(
++                intermediate_cache1.view(-1, N),
++                block_shape[1],
++                expert_ids=(
++                    (expert_ids if down_moe_use_tma else topk_ids.view(-1))
++                    if filter_expert
++                    else None
++                ),
++                expert_step=config["BLOCK_SIZE_M"] if down_moe_use_tma else 1,
++            )
+         elif use_native_fused_fp8_tail:
+             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
+                 intermediate_cache1.view(-1, N),
+diff --git a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+index 451d54c1..3813bc09 100644
+--- a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
++++ b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+@@ -298,8 +298,9 @@ def _rank_key() -> str:
+ 
+ 
+ # FlashInfer's managed store is selected only where its lifecycle was validated
+-# end to end: SM90, SM100-family, and SM120-family GPUs.
+-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 12)
++# end to end: SM90, SM100-family, SM110 and SM120-family GPUs. Below SM90 nothing
++# autotunes. On SM110 / SM12x the multi-rank layouts are validated on SM9x / SM10x.
++_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)
+ 
+ 
+ def uses_flashinfer_managed_autotune_cache() -> bool:

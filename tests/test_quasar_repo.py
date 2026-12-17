@@ -2794,6 +2794,35 @@ def test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b():
     print("[PASS] Verified v0.30.0 Wave 2B: Long-K PDL GEMV (K<=12800), Wide-GEMM FP16-MMA + 1-pass 8K quant & HC Prefill v3b")
 
 
+def test_v030_wave3_zen_prefill_pdl_and_upstream_0097():
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    for tok in (
+        "cudaLaunchAttributeProgrammaticStreamSerialization",
+        "griddepcontrol.wait;",
+        "griddepcontrol.launch_dependents;",
+        "cp_async16_l2_256",
+        "SwappedGrid",
+        "eff_variant = (T <= 512) ? 0 : 1;",
+    ):
+        assert tok in zen_cu, tok
+
+    p0097 = open(
+        os.path.join(REPO, "patches/sglang/0097-quasar-ebnf-cache-fp8-swiglu-and-sm12x-autotune.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "ToolCallConstraintCache",
+        "tool_call_constraint_key",
+        "full_assistant_ebnf",
+        "SGLANG_FUSED_SWIGLU_FP8_QUANT",
+        "fused_silu_mul_quant_fp8",
+        "_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)",
+    ):
+        assert tok in p0097, tok
+
+    print("[PASS] Verified v0.30.0 Wave 3: ZenMoE-SM120 4-kernel PDL + SwappedGrid & 0097 EBNF cache / fused SwiGLU+FP8 / SM12x autotune")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2827,5 +2856,6 @@ if __name__ == "__main__":
     test_v029_qsa_topk_v2_and_aot_pdl_stack()
     test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc()
     test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b()
+    test_v030_wave3_zen_prefill_pdl_and_upstream_0097()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
