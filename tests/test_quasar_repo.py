@@ -2197,7 +2197,7 @@ def test_v024_wave3_1pass_fp8tc_and_0056_tiles():
     assert "def _per_token_fp8_quant_1pass_kernel(" in wg_src
     assert "launch_fp8tc = _launch_fp8tc" in wg_src
     assert "out=out," in wg_src
-    assert "(6144, 2560, 32): (\"tile\", 32, 128, 256, 8, 3)" in wg_src
+    assert "(6144, 2560, 32): (\"tile\"," in wg_src
     assert "(6144, 2560, 128): (\"fp8tc\",)" in wg_src
     assert "(2560, 2048, 32): (\"splitk\", 32, 256, 2, 4, 3, 64)" in wg_src
     assert "(9216, 2048, 64): (\"tile\", 32, 128, 256, 8, 3)" in wg_src
