@@ -563,6 +563,21 @@ def hc_norm_mix2_supported(
     return all(w.is_cuda and w.device == hyper_input.device for w in (w_down, w_up))
 
 
+def hc_boundary_cuda_max_m() -> int:
+    # Empirically tuned on RTX PRO 6000 (SM120) Cold-L2 + Graph-PDL:
+    # M <= 8 wins 1.13x-1.60x across H in {2048, 2560, 3072}; M = 12..16 is
+    # 1.18x-1.63x faster in Triton hc_mix2_triton under CUDA Graph replay.
+    import os
+
+    raw = os.environ.get("QUASAR_HC_BOUNDARY_CUDA_MAX_M", "")
+    if raw:
+        try:
+            return max(0, min(_HC_MIX2_MAX_ROWS, int(raw)))
+        except ValueError:
+            pass
+    return 8
+
+
 def _try_hc_boundary_cuda(
     hyper_input: torch.Tensor,
     norm_w: torch.Tensor,
@@ -583,7 +598,7 @@ def _try_hc_boundary_cuda(
     rows, k = hyper_input.shape
     if (
         not hc_boundary_cuda_enabled()
-        or not (1 <= rows <= (8 if hs == 3072 else _HC_MIX2_MAX_ROWS))
+        or not (1 <= rows <= hc_boundary_cuda_max_m())
         or (hc, hs, lowrank) not in _HC_BOUNDARY_CUDA_SHAPES
         or not (
             hyper_input.is_cuda

@@ -2733,6 +2733,32 @@ def test_v029_qsa_topk_v2_and_aot_pdl_stack():
     print("[PASS] Verified v0.29.0 Wave 1+2: 0089-0093, AOT CUDA PDL HC/FP16-MMA GEMV/MoE, Router PDL & HC Prefill v3")
 
 
+def test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc():
+    p0094 = open(
+        os.path.join(REPO, "patches/sglang/0094-quasar-sm120-tiny-gemm-mma-and-qsa-guards.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ('"sm120"', "_tiny_router_max_tokens", "safe_next_max", "PDLWaitPrimary<kPDLFinal>"):
+        assert tok in p0094, tok
+
+    p0095 = open(
+        os.path.join(REPO, "patches/sglang/0095-quasar-dflash-topk-topp-triton-and-ring-fixes.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "_dflash_adj_top_p_triton_kernel",
+        "_adjust_top_p_for_top_k_triton",
+        "draft_kv_ring_window_left",
+        "get_dflash_is_causal",
+    ):
+        assert tok in p0095, tok
+
+    hc_py = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
+    assert "QUASAR_HC_BOUNDARY_CUDA_MAX_M" in hc_py and "hc_boundary_cuda_max_m" in hc_py
+
+    print("[PASS] Verified v0.30.0 Wave 1: 0094 SM120 tiny_gemm MMA/QSA/topk_v2, 0095 DFlash top-p+ring+causal & HC CUDA M<=8 empirical cutoff")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2764,5 +2790,6 @@ if __name__ == "__main__":
     test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba()
     test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad()
     test_v029_qsa_topk_v2_and_aot_pdl_stack()
+    test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
