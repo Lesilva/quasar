@@ -971,6 +971,23 @@ def _cuda_pdl_flag() -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _cuda_pdl_gemv_max_k() -> int:
+    """Max K routed to AOT CUDA PDL FP8 GEMV for M > 1 (default 12800)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_K", "12800").strip()
+    if not raw:
+        return 12800
+    try:
+        return max(64, int(raw))
+    except ValueError:
+        return 12800
+
+
+def _cuda_pdl_gemv_lmhead_enabled() -> bool:
+    """Allow huge-N (N > max_n, e.g. lm_head / draft lm_head) on CUDA PDL FP8 GEMV for M > 1."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_LMHEAD", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def _get_cuda_pdl_gemv_fns():
     global _CUDA_PDL_EXT_TRIED, _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN
     if not _CUDA_PDL_EXT_TRIED:
@@ -1041,10 +1058,13 @@ def _try_cuda_pdl_fp8_gemv(
         return False
     unclamped = mode in ("all_unclamped", "fp8_unclamped")
     max_n = 16384 if M <= 8 else 10240
+    max_k = _cuda_pdl_gemv_max_k()
+    allow_huge_n = unclamped or _cuda_pdl_gemv_lmhead_enabled()
     if (
         M < 1
         or M > 16
-        or (not unclamped and M > 1 and (N > max_n or K > 4096))
+        or (not allow_huge_n and M > 1 and N > max_n)
+        or (not unclamped and M > 1 and K > max_k)
         or K < 64
         or (K & 63) != 0
         or not x.is_cuda

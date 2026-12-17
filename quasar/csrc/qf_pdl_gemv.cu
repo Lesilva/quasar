@@ -940,6 +940,8 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
 }
 
 // 2C. Dedicated zero-SMEM M == 1 warp-per-row FP8 PDL FMA kernel (16B/lane = 512B/warp coalesced).
+//     Dual FP32 accumulators halve FFMA latency dependency chains; ROWS_PER_WARP in {1, 2, 4} scales
+//     X reuse and HBM MLP from narrow N up to lm_head (N = 248320).
 template <int WARPS_PER_CTA, int ROWS_PER_WARP>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
         bf16 const* __restrict__ x,
@@ -959,17 +961,21 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
     int const row_base = (static_cast<int>(blockIdx.x) * WARPS_PER_CTA + warp) * ROWS_PER_WARP;
     int const col0 = lane * 16;
 
-    uint8_t const* row_ptr[ROWS_PER_WARP];
+    uint8_t const* const row_ptr0 =
+        w + static_cast<int64_t>((row_base < n) ? row_base : 0) * w_stride;
     bool row_ok[ROWS_PER_WARP];
     uint4 w_cur[ROWS_PER_WARP];
-    float acc[ROWS_PER_WARP];
+    float acc0[ROWS_PER_WARP];
+    float acc1[ROWS_PER_WARP];
 
 #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         row_ok[r] = (row_base + r) < n;
-        row_ptr[r] = w + static_cast<int64_t>(row_ok[r] ? (row_base + r) : 0) * w_stride;
-        acc[r] = 0.0f;
-        w_cur[r] = (row_ok[r] && col0 < k) ? load_u32x4_now(row_ptr[r] + col0) : zero_uint4();
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+        w_cur[r] = (row_ok[r] && col0 < k)
+                       ? load_u32x4_now(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
+                       : zero_uint4();
     }
     if (early_trigger) pdl_trigger(pdl);
     pdl_wait(pdl);
@@ -983,7 +989,9 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
         if (has_next) {
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                w_nxt[r] = row_ok[r] ? load_u32x4_nc(row_ptr[r] + col_next) : zero_uint4();
+                w_nxt[r] = row_ok[r]
+                               ? load_u32x4_nc(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
+                               : zero_uint4();
             }
         }
 
@@ -997,19 +1005,21 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
 #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
             uint32_t const qw[4] = {w_cur[r].x, w_cur[r].y, w_cur[r].z, w_cur[r].w};
-            float sum = acc[r];
+            float s0 = acc0[r];
+            float s1 = acc1[r];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 uint32_t h0, h1;
                 e4m3x4_to_f16x4(qw[i], h0, h1);
                 float2 const f0 = __half22float2(*reinterpret_cast<__half2 const*>(&h0));
                 float2 const f1 = __half22float2(*reinterpret_cast<__half2 const*>(&h1));
-                sum = fmaf(f0.x, xf_lo[2 * i], sum);
-                sum = fmaf(f0.y, xf_hi[2 * i], sum);
-                sum = fmaf(f1.x, xf_lo[2 * i + 1], sum);
-                sum = fmaf(f1.y, xf_hi[2 * i + 1], sum);
+                s0 = fmaf(f0.x, xf_lo[2 * i], s0);
+                s1 = fmaf(f0.y, xf_hi[2 * i], s1);
+                s0 = fmaf(f1.x, xf_lo[2 * i + 1], s0);
+                s1 = fmaf(f1.y, xf_hi[2 * i + 1], s1);
             }
-            acc[r] = sum;
+            acc0[r] = s0;
+            acc1[r] = s1;
             if (has_next) w_cur[r] = w_nxt[r];
         }
     }
@@ -1018,7 +1028,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
 
 #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
-        float v = acc[r];
+        float v = acc0[r] + acc1[r];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             v += __shfl_xor_sync(0xffffffffu, v, off);
@@ -1109,13 +1119,29 @@ inline void dispatch_fp8_k128_ks(
     // Choose KS to balance full-K warp parallelism (with clean divisibility of num_chunks)
     // against multi-CTA SM residency (fewer warps/CTA for wider RN tiles).
     if constexpr (HALF_N) {
-        // TILE_N = 8 (small-N regime): favor higher warp counts per CTA so 100% of small K is prefetched;
-        // for long-K (K >= 6144) at M > 8 (NB = 2), KS = 8 preserves multi-CTA SM residency.
-        if (num_chunks <= 4) {
+        // TILE_N = 8 (small-N regime):
+        // - For K >= 6144 (num_chunks >= 48), keep threads/CTA <= 320 so 320-CTA grids (N=2560)
+        //   achieve >= 2 CTAs/SM (single wave on 188 SMs) with exact chunk divisibility and zero warp skew:
+        //     K=6144 (48), K=8192 (64), K=15360 (120) -> KS=8  (256 thr, 6/8/15 iters/warp)
+        //     K=7680 (60), K=12800 (100)              -> KS=10 (320 thr, 6/10 iters/warp)
+        // - For K <= 4096 (num_chunks < 48), preserve the exact v0.29.0 high-KS fast paths.
+        if (num_chunks >= 48) {
+            if (num_chunks % 8 == 0) {
+                launch_fp8_k128<8, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else if (num_chunks % 10 == 0) {
+                launch_fp8_k128<10, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else if (num_chunks % 12 == 0) {
+                launch_fp8_k128<12, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else if (num_chunks % 4 == 0) {
+                launch_fp8_k128<4, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else {
+                launch_fp8_k128<8, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            }
+        } else if (num_chunks <= 4) {
             launch_fp8_k128<4, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
         } else if (num_chunks == 5) {
             launch_fp8_k128<5, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
-        } else if (num_chunks <= 8 || (num_chunks >= 48 && rows > 8 && (num_chunks % 8 == 0))) {
+        } else if (num_chunks <= 8) {
             launch_fp8_k128<8, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
         } else if (num_chunks == 20) {
             launch_fp8_k128<20, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
@@ -1129,8 +1155,22 @@ inline void dispatch_fp8_k128_ks(
             launch_fp8_k128<16, 1, true>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
         }
     } else if constexpr (RN == 1) {
-        // TILE_N = 16
-        if (num_chunks <= 4) {
+        // TILE_N = 16: when blocks > 188 on long-K (e.g. N=3072 -> 192 CTAs), prefer KS <= 10 for
+        // >= 2 CTAs/SM residency; when blocks <= 188 (e.g. N=2560 -> 160 CTAs), maximize warps/SM.
+        int const blocks = (n + 15) / 16;
+        if (num_chunks >= 48 && blocks > kSmCountHint) {
+            if (num_chunks % 8 == 0) {
+                launch_fp8_k128<8, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else if (num_chunks % 10 == 0) {
+                launch_fp8_k128<10, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else if (num_chunks % 12 == 0) {
+                launch_fp8_k128<12, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else if (num_chunks % 4 == 0) {
+                launch_fp8_k128<4, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            } else {
+                launch_fp8_k128<8, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
+            }
+        } else if (num_chunks <= 4) {
             launch_fp8_k128<4, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
         } else if (num_chunks == 5) {
             launch_fp8_k128<5, 1, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
@@ -1147,11 +1187,12 @@ inline void dispatch_fp8_k128_ks(
         }
     } else {
         // TILE_N = 32 (RN=2) or TILE_N = 64 (RN=4):
-        // On huge-N (e.g., lm_head, blocks >= 4 * 188), KS = 4 doubles multi-CTA occupancy, halves SMEM
-        // and epilogue reduction, and runs 4-5 steady-state ring-pipelined K chunks per warp.
+        // On huge-N (e.g., draft lm_head N=32768 -> 512 CTAs, lm_head N=248320 -> 3880 CTAs),
+        // KS = 4 doubles multi-CTA occupancy (>= 4 CTAs/SM), halves SMEM and epilogue reduction,
+        // and runs 4-6 steady-state ring-pipelined K chunks per warp with 4x X reuse.
         constexpr int kTileN = RN * 16;
         int const blocks = (n + kTileN - 1) / kTileN;
-        if (num_chunks <= 4 || (RN == 4 && blocks >= 4 * kSmCountHint && (num_chunks % 4 == 0))) {
+        if (num_chunks <= 4 || (RN == 4 && blocks >= 2 * kSmCountHint && (num_chunks % 4 == 0))) {
             launch_fp8_k128<4, RN, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
         } else if (num_chunks == 5) {
             launch_fp8_k128<5, RN, false>(stream, x, w, scale, out, x_stride, w_stride, out_stride, rows, n, num_chunks, per_channel, pdl, out_fp32);
@@ -1313,15 +1354,19 @@ at::Tensor qf_pdl_bf16_gemv(
 
 // variant:
 //   0: auto (default multi-regime SM120 dispatch: M==1 warp-per-row; M>=2 TILE_N=8/32/64)
-//   1: force TILE_N=8  (HALF_N k128 MMA)
-//   2: force TILE_N=16 (RN=1 k128 MMA)
-//   3: force TILE_N=32 (RN=2 k128 MMA)
-//   4: force TILE_N=64 (RN=4 k128 MMA)
+//   1: force TILE_N=8  (HALF_N k128 MMA, auto KS)
+//   2: force TILE_N=16 (RN=1 k128 MMA, auto KS)
+//   3: force TILE_N=32 (RN=2 k128 MMA, auto KS)
+//   4: force TILE_N=64 (RN=4 k128 MMA, auto KS)
 //   5: force M==1 warp-per-row FMA (ROWS_PER_WARP=1; falls back to auto if M>1)
 //   6: force M==1 warp-per-2-rows FMA (ROWS_PER_WARP=2; falls back to auto if M>1)
 //   7: force TILE_N=64 (RN=4, KS=4 low-warp high-occupancy k128 MMA)
 //   8: force TILE_N=32 (RN=2, KS=4 low-warp high-occupancy k128 MMA)
 //   9: force TILE_N=8  (HALF_N, KS=8 high-occupancy k128 MMA for long K)
+//  10: force TILE_N=8  (HALF_N, KS=4 high-occupancy exact-divisor k128 MMA for long K)
+//  11: force TILE_N=16 (RN=1, KS=8 high-occupancy k128 MMA)
+//  12: force M==1 warp-per-4-rows FMA (ROWS_PER_WARP=4 for lm_head; falls back to auto if M>1)
+//  13: force TILE_N=8  (HALF_N, KS=10 exact-divisor k128 MMA for K=7680/12800)
 at::Tensor qf_pdl_fp8_gemv(
         const at::Tensor& x,
         const at::Tensor& w,
@@ -1364,19 +1409,39 @@ at::Tensor qf_pdl_fp8_gemv(
     int64_t const ws = w.stride(0);
     int64_t const os = y.stride(0);
 
+    bool const k128_ok = (k % 128 == 0) &&
+                         ((w.stride(0) % 32) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(w.data_ptr()) & 31u) == 0u);
+
     // M == 1 dedicated warp-per-row FMA path (zero SMEM, zero __syncthreads, 512B coalesced W loads).
-    if (m == 1 && (variant == 0 || variant == 5 || variant == 6)) {
+    // Empirically on RTX PRO 6000 (SM120), long-K skinny projections (n <= 4096, k >= 4096, k128_ok)
+    // run 1.09x-1.29x faster on the k128 FP16-MMA path than warp-per-row FMA under CUDA Graph-PDL.
+    bool const use_m1_fma = (m == 1) && (
+        variant == 5 || variant == 6 || variant == 12 ||
+        (variant == 0 && !(k128_ok && n <= 4096 && k >= 4096))
+    );
+    if (use_m1_fma) {
         constexpr int kWarps = 4;
-        bool const two_rows = (variant == 6) || (variant == 0 && n > 4096);
-        if (!two_rows) {
+        int const rpw = (variant == 5)  ? 1 :
+                        (variant == 6)  ? 2 :
+                        (variant == 12) ? 4 :
+                        ((n > 16384) ? 4 : ((n > 4096) ? 2 : 1));
+        if (rpw == 1) {
             constexpr int kRpw = 1;
             int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
             bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
             launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
                        fp8_gemv_m1_kernel<kWarps, kRpw>,
                        x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
-        } else {
+        } else if (rpw == 2) {
             constexpr int kRpw = 2;
+            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
+            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
+            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
+                       fp8_gemv_m1_kernel<kWarps, kRpw>,
+                       x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
+        } else {
+            constexpr int kRpw = 4;
             int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
             bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
             launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
@@ -1386,9 +1451,6 @@ at::Tensor qf_pdl_fp8_gemv(
         return y;
     }
 
-    bool const k128_ok = (k % 128 == 0) &&
-                         ((w.stride(0) % 32) == 0) &&
-                         ((reinterpret_cast<uintptr_t>(w.data_ptr()) & 31u) == 0u);
     if (!k128_ok) {
         constexpr int KS = 8;
         int const blocks = (n + 15) / 16;
@@ -1409,14 +1471,18 @@ at::Tensor qf_pdl_fp8_gemv(
     }
 
     int64_t mode = variant;
-    if (mode == 0 || mode == 5 || mode == 6) {
-        // Auto-select output tile width by N to saturate 188 SMs while maximizing X reuse on huge N.
-        if (n <= 2560) {
-            mode = 1;  // TILE_N = 8  (128..320 CTAs, full SM saturation without global split-K atomics)
+    if (mode == 0 || mode == 5 || mode == 6 || mode == 12) {
+        // Empirically tuned SM120 (188-SM) auto-dispatch (200 MB Cold-L2 + Graph-PDL):
+        // - Skinny long-K (N<=3072, K>=6144) & M>8: TILE_N=16 (1.05x-1.12x on 2560x6144/7680, 1.40x vs TN8 @ M=12).
+        // - Skinny K<=4096, M<=8: TILE_N=8 (1.13x-1.32x on 2048x4096).
+        // - Wide N (9216..16384, K<=4096): TILE_N=32 KS=4 (1.02x-1.06x on 16384x2560).
+        // - Huge N (>16384, lm_head): TILE_N=32 KS=4 for M<=12, TILE_N=64 for M=16.
+        if (n <= 3072) {
+            mode = (k >= 6144 || m > 8) ? 2 : 1;
         } else if (n <= 16384) {
-            mode = 3;  // TILE_N = 32 (192..512 CTAs, 2x X reuse)
+            mode = (n >= 9216 && k <= 4096) ? 8 : 3;
         } else {
-            mode = 4;  // TILE_N = 64 (512..3880 CTAs, 4x X reuse for lm_head / draft lm_head)
+            mode = (m <= 12) ? 8 : 4;
         }
     }
 
@@ -1426,6 +1492,12 @@ at::Tensor qf_pdl_fp8_gemv(
         launch_fp8_k128<4, 2, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
     } else if (mode == 9) {
         launch_fp8_k128<8, 1, true>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
+    } else if (mode == 10) {
+        launch_fp8_k128<4, 1, true>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
+    } else if (mode == 11) {
+        launch_fp8_k128<8, 1, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
+    } else if (mode == 13) {
+        launch_fp8_k128<10, 1, true>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
     } else if (mode == 1) {
         dispatch_fp8_k128_ks<1, true>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, pdl, out_fp32);
     } else if (mode == 2) {

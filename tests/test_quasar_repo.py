@@ -2772,6 +2772,28 @@ def test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc():
     print("[PASS] Verified v0.30.0 Wave 1-2: 0094 SM120 tiny_gemm MMA/QSA/topk_v2, 0095 DFlash top-p+ring+causal, 0096 QSA MTP KV-only fast path & HC CUDA M<=8 cutoff")
 
 
+def test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b():
+    gemv_py = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    assert "QUASAR_CUDA_PDL_GEMV_MAX_K" in gemv_py and "_cuda_pdl_gemv_max_k" in gemv_py
+    gemv_cu = open(os.path.join(REPO, "quasar/csrc/qf_pdl_gemv.cu"), encoding="utf-8").read()
+    assert "use_m1_fma" in gemv_cu and "mode = (k >= 6144 || m > 8) ? 2 : 1;" in gemv_cu
+
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in (
+        "FP16_MMA: tl.constexpr",
+        "QUASAR_WIDE_FP8TC_1PASS_MAX_K",
+        "row_q = m.to(tl.int64) * K",
+        '(2560, 6144, 96): ("tile", 32, 64, 256, 8, 4, False, True)',
+    ):
+        assert tok in wg_py, tok
+
+    hc_pf = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    assert "_fused_gemma_rmsnorm_fp8_split2_kernel" in hc_pf and '"k2_mode": "fused_raw"' in hc_pf
+    assert "use_v3 = (M >= 3072 and hs >= 2560)" in hc_pf
+
+    print("[PASS] Verified v0.30.0 Wave 2B: Long-K PDL GEMV (K<=12800), Wide-GEMM FP16-MMA + 1-pass 8K quant & HC Prefill v3b")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2804,5 +2826,6 @@ if __name__ == "__main__":
     test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad()
     test_v029_qsa_topk_v2_and_aot_pdl_stack()
     test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc()
+    test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
