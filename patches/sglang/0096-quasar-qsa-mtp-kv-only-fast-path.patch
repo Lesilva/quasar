@@ -1,0 +1,1977 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+index 61a90647..04924f94 100644
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -515,10 +515,287 @@ def qsa_sparse_attention_reference(
+     return torch.stack(outputs)
+ 
+ 
++@triton.jit
++def _gather_rows_kernel(
++    src_ptr,
++    dst_ptr,
++    idx_ptr,
++    stride_row,
++    row_elems,
++    BLOCK_D: tl.constexpr,
++):
++    row_id = tl.program_id(0)
++    col_block = tl.program_id(1)
++    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
++    dst_row = row_id.to(tl.int64)
++    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
++    mask = offs < row_elems
++    vals = tl.load(src_ptr + src_row * stride_row + offs, mask=mask)
++    tl.store(dst_ptr + dst_row * stride_row + offs, vals, mask=mask)
++
++
++@triton.jit
++def _gather_rows_pair_kernel(
++    src_a_ptr,
++    src_b_ptr,
++    dst_a_ptr,
++    dst_b_ptr,
++    idx_ptr,
++    stride_row,
++    row_elems,
++    BLOCK_D: tl.constexpr,
++):
++    row_id = tl.program_id(0)
++    col_block = tl.program_id(1)
++    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
++    dst_row = row_id.to(tl.int64)
++    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
++    mask = offs < row_elems
++    a_vals = tl.load(src_a_ptr + src_row * stride_row + offs, mask=mask)
++    b_vals = tl.load(src_b_ptr + src_row * stride_row + offs, mask=mask)
++    tl.store(dst_a_ptr + dst_row * stride_row + offs, a_vals, mask=mask)
++    tl.store(dst_b_ptr + dst_row * stride_row + offs, b_vals, mask=mask)
++
++
++@triton.jit
++def _gather_qsa_decode_select_metadata_kernel(
++    page_table_ptr,
++    out_page_table_ptr,
++    comp_len_ptr,
++    out_comp_len_ptr,
++    pos_ptr,
++    out_pos_ptr,
++    seq_len_ptr,
++    out_seq_len_ptr,
++    idx_ptr,
++    pt_stride_row,
++    out_pt_stride_row,
++    num_cols,
++    BLOCK_C: tl.constexpr,
++):
++    row_id = tl.program_id(0)
++    col_block = tl.program_id(1)
++    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
++    dst_row = row_id.to(tl.int64)
++    if col_block == 0:
++        tl.store(out_comp_len_ptr + dst_row, tl.load(comp_len_ptr + src_row))
++        tl.store(out_pos_ptr + dst_row, tl.load(pos_ptr + src_row))
++        tl.store(out_seq_len_ptr + dst_row, tl.load(seq_len_ptr + src_row))
++    if num_cols > 0:
++        offs = col_block * BLOCK_C + tl.arange(0, BLOCK_C)
++        mask = offs < num_cols
++        vals = tl.load(page_table_ptr + src_row * pt_stride_row + offs, mask=mask)
++        tl.store(
++            out_page_table_ptr + dst_row * out_pt_stride_row + offs,
++            vals,
++            mask=mask,
++        )
++
++
++@triton.jit
++def _gather_qsa_1d_metadata_kernel(
++    a_ptr,
++    out_a_ptr,
++    b_ptr,
++    out_b_ptr,
++    c_ptr,
++    out_c_ptr,
++    idx_ptr,
++    num_rows,
++    HAS_B: tl.constexpr,
++    HAS_C: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++):
++    offs = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
++    mask = offs < num_rows
++    src = tl.load(idx_ptr + offs, mask=mask, other=0).to(tl.int64)
++    tl.store(out_a_ptr + offs, tl.load(a_ptr + src, mask=mask), mask=mask)
++    if HAS_B:
++        tl.store(out_b_ptr + offs, tl.load(b_ptr + src, mask=mask), mask=mask)
++    if HAS_C:
++        tl.store(out_c_ptr + offs, tl.load(c_ptr + src, mask=mask), mask=mask)
++
++
++def gather_qsa_rows(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
++    """Gather rows along dim 0 with a single vectorized Triton kernel on CUDA."""
++    num_rows = indices.numel()
++    if (
++        num_rows == 0
++        or x.shape[0] == 0
++        or not x.is_cuda
++        or not x.is_contiguous()
++        or not indices.is_contiguous()
++    ):
++        return x.index_select(0, indices)
++    row_elems = x[0].numel()
++    if row_elems == 0:
++        return x.index_select(0, indices)
++    out = torch.empty((num_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
++    block_d = min(1024, triton.next_power_of_2(max(row_elems, 128)))
++    _gather_rows_kernel[(num_rows, triton.cdiv(row_elems, block_d))](
++        x,
++        out,
++        indices,
++        row_elems,
++        row_elems,
++        BLOCK_D=block_d,
++    )
++    return out
++
++
++def gather_qsa_rows_pair(
++    a: torch.Tensor, b: torch.Tensor, indices: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Gather matching-shape rows of ``(a, b)`` along dim 0 in one CUDA kernel."""
++    num_rows = indices.numel()
++    if (
++        num_rows == 0
++        or a.shape[0] == 0
++        or not a.is_cuda
++        or not b.is_cuda
++        or a.shape != b.shape
++        or a.dtype != b.dtype
++        or not a.is_contiguous()
++        or not b.is_contiguous()
++        or not indices.is_contiguous()
++    ):
++        return gather_qsa_rows(a, indices), gather_qsa_rows(b, indices)
++    row_elems = a[0].numel()
++    if row_elems == 0:
++        return a.index_select(0, indices), b.index_select(0, indices)
++    out_a = torch.empty((num_rows, *a.shape[1:]), dtype=a.dtype, device=a.device)
++    out_b = torch.empty((num_rows, *b.shape[1:]), dtype=b.dtype, device=b.device)
++    block_d = min(1024, triton.next_power_of_2(max(row_elems, 128)))
++    _gather_rows_pair_kernel[(num_rows, triton.cdiv(row_elems, block_d))](
++        a,
++        b,
++        out_a,
++        out_b,
++        indices,
++        row_elems,
++        row_elems,
++        BLOCK_D=block_d,
++    )
++    return out_a, out_b
++
++
++def gather_qsa_decode_select_metadata(
++    page_table: torch.Tensor,
++    compressed_lengths: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    indices: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Fuse the 4 indexer decode metadata row gathers into one Triton kernel."""
++    num_rows = indices.numel()
++    if (
++        num_rows == 0
++        or not page_table.is_cuda
++        or page_table.ndim != 2
++        or page_table.stride(1) != 1
++        or not compressed_lengths.is_contiguous()
++        or not logical_positions.is_contiguous()
++        or not seq_lens.is_contiguous()
++        or not indices.is_contiguous()
++    ):
++        return (
++            page_table.index_select(0, indices),
++            compressed_lengths.index_select(0, indices),
++            logical_positions.index_select(0, indices),
++            seq_lens.index_select(0, indices),
++        )
++    num_cols = page_table.shape[1]
++    dev = page_table.device
++    out_pt = torch.empty((num_rows, num_cols), dtype=page_table.dtype, device=dev)
++    out_comp = torch.empty((num_rows,), dtype=compressed_lengths.dtype, device=dev)
++    out_pos = torch.empty((num_rows,), dtype=logical_positions.dtype, device=dev)
++    out_seq = torch.empty((num_rows,), dtype=seq_lens.dtype, device=dev)
++    block_c = 256
++    grid_cols = triton.cdiv(max(num_cols, 1), block_c)
++    _gather_qsa_decode_select_metadata_kernel[(num_rows, grid_cols)](
++        page_table,
++        out_pt,
++        compressed_lengths,
++        out_comp,
++        logical_positions,
++        out_pos,
++        seq_lens,
++        out_seq,
++        indices,
++        page_table.stride(0),
++        out_pt.stride(0),
++        num_cols,
++        BLOCK_C=block_c,
++    )
++    return out_pt, out_comp, out_pos, out_seq
++
++
++def gather_qsa_1d_metadata(
++    first: torch.Tensor,
++    second: Optional[torch.Tensor],
++    indices: torch.Tensor,
++    third: Optional[torch.Tensor] = None,
++) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
++    """Gather up to three 1D metadata tensors along dim 0 in one Triton launch."""
++    num_rows = indices.numel()
++    can_fuse = (
++        num_rows > 0
++        and first.is_cuda
++        and first.ndim == 1
++        and first.is_contiguous()
++        and indices.is_contiguous()
++        and (
++            second is None
++            or (second.is_cuda and second.ndim == 1 and second.is_contiguous())
++        )
++        and (
++            third is None
++            or (third.is_cuda and third.ndim == 1 and third.is_contiguous())
++        )
++    )
++    if not can_fuse:
++        return (
++            first.index_select(0, indices),
++            second.index_select(0, indices) if second is not None else None,
++            third.index_select(0, indices) if third is not None else None,
++        )
++    dev = first.device
++    out_a = torch.empty((num_rows,), dtype=first.dtype, device=dev)
++    out_b = (
++        torch.empty((num_rows,), dtype=second.dtype, device=dev)
++        if second is not None
++        else None
++    )
++    out_c = (
++        torch.empty((num_rows,), dtype=third.dtype, device=dev)
++        if third is not None
++        else None
++    )
++    block_m = 128
++    _gather_qsa_1d_metadata_kernel[(triton.cdiv(num_rows, block_m),)](
++        first,
++        out_a,
++        second if second is not None else first,
++        out_b if out_b is not None else out_a,
++        third if third is not None else first,
++        out_c if out_c is not None else out_a,
++        indices,
++        num_rows,
++        HAS_B=second is not None,
++        HAS_C=third is not None,
++        BLOCK_M=block_m,
++    )
++    return out_a, out_b, out_c
++
++
+ __all__ = [
+     "average_pool_qsa_keys",
+     "expand_qsa_block_indices",
++    "gather_qsa_1d_metadata",
+     "gather_qsa_compressed_keys",
++    "gather_qsa_decode_select_metadata",
++    "gather_qsa_rows",
++    "gather_qsa_rows_pair",
+     "torch_expand_qsa_block_indices",
+     "triton_expand_qsa_block_indices",
+     "qsa_fast_topk",
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index 7fe75b48..d2da8f6d 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -12,6 +12,9 @@ from sglang.srt.layers.attention.qsa.kernel import (
+     _qsa_topk_v2_enabled,
+     average_pool_qsa_keys,
+     expand_qsa_block_indices,
++    gather_qsa_1d_metadata,
++    gather_qsa_decode_select_metadata,
++    gather_qsa_rows,
+     qsa_fast_topk,
+     qsa_topk_v2,
+ )
+@@ -41,7 +44,6 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+ from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
+ from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+-from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+ from sglang.srt.utils import is_npu
+ from sglang.srt.utils.device import is_gfx95_supported
+ 
+@@ -854,13 +856,30 @@ class QSAIndexer(MultiPlatformOp):
+             ),
+         )
+ 
++    @staticmethod
++    def _normalize_query_select_index(
++        query_select_index: torch.Tensor,
++        num_rows: int,
++        device: torch.device,
++    ) -> torch.Tensor:
++        if query_select_index.ndim != 1:
++            raise ValueError(
++                "QSA query_select_index must be 1D, "
++                f"got shape={tuple(query_select_index.shape)}"
++            )
++        if query_select_index.numel() > num_rows:
++            raise ValueError(
++                "QSA query_select_index exceeds available rows: "
++                f"selected={query_select_index.numel()}, rows={num_rows}"
++            )
++        return query_select_index.to(device=device, dtype=torch.long)
++
+     def _project_and_store_keys(
+         self,
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         forward_batch,
+         indexer_metadata,
+-        selected_rows: torch.Tensor | None = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         """Project index q/k, store k in pending ring, and compress completed groups."""
+         forward_mode = forward_batch.forward_mode
+@@ -889,18 +908,6 @@ class QSAIndexer(MultiPlatformOp):
+         # DP MAX_LEN padding adds token rows without assigning them to a
+         # request. token_to_batch_idx is the source of truth for semantic rows.
+         num_valid_tokens = indexer_metadata.get_token_to_batch_idx().numel()
+-        spec_info = (
+-            forward_batch.spec_info
+-            if (is_draft_extend and selected_rows is not None)
+-            else None
+-        )
+-        keys_cached = (
+-            isinstance(spec_info, EagleDraftExtendInput)
+-            and spec_info.kv_cached_rows > 0
+-        )
+-        if selected_rows is not None and keys_cached:
+-            logical_positions = logical_positions[selected_rows]
+-            num_valid_tokens = selected_rows.numel()
+         if logical_positions.numel() < num_valid_tokens:
+             raise ValueError(
+                 "QSA logical positions are shorter than the request mapping: "
+@@ -927,15 +934,13 @@ class QSAIndexer(MultiPlatformOp):
+             if positions.ndim == 2
+             else positions[:num_valid_tokens]
+         )
+-        state_slots = None
+-        if not keys_cached:
+-            state_slots = indexer_metadata.pending_ring_slots
+-            if state_slots is None:
+-                state_slots = self._pending_ring_slots(
+-                    indexer_metadata,
+-                    logical_positions,
+-                    indexer_metadata.compress_member_rows is not None,
+-                )
++        state_slots = indexer_metadata.pending_ring_slots
++        if state_slots is None:
++            state_slots = self._pending_ring_slots(
++                indexer_metadata,
++                logical_positions,
++                indexer_metadata.compress_member_rows is not None,
++            )
+         q_heads_padded = None
+         if is_decode_or_spec:
+             # The tilelang decode MQA kernel needs query heads in multiples of 8.
+@@ -947,7 +952,6 @@ class QSAIndexer(MultiPlatformOp):
+         straddle_plan = indexer_metadata.straddle_plan
+         fused_store = (
+             layout is None
+-            and not keys_cached
+             and (straddle_plan is None or not straddle_plan.defer_ring_store)
+         )
+         q, token_k, state_stored = self.project_qk(
+@@ -958,15 +962,14 @@ class QSAIndexer(MultiPlatformOp):
+             q_heads_padded=q_heads_padded,
+             query_slice=layout.indexer_slice if layout is not None else None,
+         )
+-        if not keys_cached:
+-            self.update_key_state_and_compress(
+-                token_k,
+-                logical_positions,
+-                positions,
+-                indexer_metadata,
+-                state_slots=state_slots,
+-                state_stored=state_stored,
+-            )
++        self.update_key_state_and_compress(
++            token_k,
++            logical_positions,
++            positions,
++            indexer_metadata,
++            state_slots=state_slots,
++            state_stored=state_stored,
++        )
+         return q, logical_positions
+ 
+     def store_keys_only(
+@@ -988,11 +991,15 @@ class QSAIndexer(MultiPlatformOp):
+         forward_batch,
+         indexer_metadata,
+         cp_global_rope_positions: torch.Tensor | None = None,
+-        selected_rows: torch.Tensor | None = None,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Portable orchestration shared by different platforms.
+         Fast paths are gated per platforms inside kernel calls.
+         """
++        if query_select_index is not None and cp_global_rope_positions is not None:
++            raise ValueError(
++                "QSA query_select_index is not supported with prefill context parallelism"
++            )
+         forward_mode = forward_batch.forward_mode
+         is_target_verify = (
+             isinstance(forward_mode, ForwardMode) and forward_mode.is_target_verify()
+@@ -1016,24 +1023,33 @@ class QSAIndexer(MultiPlatformOp):
+             positions,
+             forward_batch,
+             indexer_metadata,
+-            selected_rows,
+         )
+         if forward_mode.is_decode() or is_target_verify or is_draft_extend:
+             compressed_cache, page_table, compressed_lengths, max_model_len = (
+                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
+             )
+-            sequence_lengths = indexer_metadata.get_seqlens_int32()
+-            if selected_rows is not None:
+-                spec_info = forward_batch.spec_info if is_draft_extend else None
+-                if not (
+-                    isinstance(spec_info, EagleDraftExtendInput)
+-                    and spec_info.kv_cached_rows > 0
+-                ):
+-                    q = q[selected_rows]
+-                    logical_positions = logical_positions[selected_rows]
+-                page_table = page_table[selected_rows]
+-                compressed_lengths = compressed_lengths[selected_rows]
+-                sequence_lengths = sequence_lengths[selected_rows]
++            seq_lens_i32 = indexer_metadata.get_seqlens_int32()
++            if query_select_index is not None:
++                select_rows = self._normalize_query_select_index(
++                    query_select_index, q.shape[0], q.device
++                )
++                q = gather_qsa_rows(q, select_rows)
++                page_table, compressed_lengths, logical_positions, seq_lens_i32 = (
++                    gather_qsa_decode_select_metadata(
++                        page_table,
++                        compressed_lengths,
++                        logical_positions,
++                        seq_lens_i32,
++                        select_rows,
++                    )
++                )
++            if q.shape[0] == 0:
++                width = (
++                    self.block_topk
++                    if (q.is_cuda and indexer_metadata.defer_block_expansion)
++                    else self.token_topk + self.compress_ratio - 1
++                )
++                return torch.empty((0, width), dtype=torch.int32, device=q.device)
+             return self.select_decode_tokens(
+                 q,
+                 compressed_cache,
+@@ -1041,13 +1057,13 @@ class QSAIndexer(MultiPlatformOp):
+                 compressed_lengths,
+                 max_model_len,
+                 logical_positions,
+-                sequence_lengths,
++                seq_lens_i32,
+                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                 rows_per_request=(
+                     _verify_rows_per_request(
+                         forward_batch, indexer_metadata, int(q.shape[0])
+                     )
+-                    if is_target_verify and selected_rows is None
++                    if is_target_verify and query_select_index is None
+                     else 1
+                 ),
+             )
+@@ -1057,8 +1073,27 @@ class QSAIndexer(MultiPlatformOp):
+         query_positions = logical_positions
+         query_sequence_ids = request_ids
+         if layout is not None:
++            if query_select_index is not None:
++                raise ValueError(
++                    "QSA query_select_index is not supported with the prefill TP "
++                    "indexer layout"
++                )
+             query_positions = logical_positions[layout.indexer_slice]
+             query_sequence_ids = request_ids[layout.indexer_slice]
++        elif query_select_index is not None:
++            select_rows = self._normalize_query_select_index(
++                query_select_index, q.shape[0], q.device
++            )
++            q = gather_qsa_rows(q, select_rows)
++            query_positions, query_sequence_ids, _ = gather_qsa_1d_metadata(
++                logical_positions, request_ids, select_rows
++            )
++        if q.shape[0] == 0:
++            return torch.empty(
++                (0, self.token_topk + self.compress_ratio - 1),
++                dtype=torch.int32,
++                device=q.device,
++            )
+         compressed_keys, row_starts, row_ends, sequence_lengths = (
+             indexer_metadata.get_prefill_mqa_inputs(
+                 self.layer_id, query_positions, query_sequence_ids=query_sequence_ids
+@@ -1096,16 +1131,15 @@ class QSAIndexer(MultiPlatformOp):
+         forward_batch,
+         indexer_metadata,
+         cp_global_rope_positions: torch.Tensor | None = None,
+-        selected_rows: torch.Tensor | None = None,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        if selected_rows is not None:
++        if query_select_index is None:
+             return self._forward_impl(
+                 hidden_states,
+                 positions,
+                 forward_batch,
+                 indexer_metadata,
+                 cp_global_rope_positions,
+-                selected_rows=selected_rows,
+             )
+         return self._forward_impl(
+             hidden_states,
+@@ -1113,6 +1147,7 @@ class QSAIndexer(MultiPlatformOp):
+             forward_batch,
+             indexer_metadata,
+             cp_global_rope_positions,
++            query_select_index=query_select_index,
+         )
+ 
+     def forward_xpu(
+@@ -1121,14 +1156,18 @@ class QSAIndexer(MultiPlatformOp):
+         positions: torch.Tensor,
+         forward_batch,
+         indexer_metadata,
+-        selected_rows: torch.Tensor | None = None,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if query_select_index is None:
++            return self._forward_impl(
++                hidden_states, positions, forward_batch, indexer_metadata
++            )
+         return self._forward_impl(
+             hidden_states,
+             positions,
+             forward_batch,
+             indexer_metadata,
+-            selected_rows=selected_rows,
++            query_select_index=query_select_index,
+         )
+ 
+     def forward_npu(
+@@ -1137,14 +1176,18 @@ class QSAIndexer(MultiPlatformOp):
+         positions: torch.Tensor,
+         forward_batch,
+         indexer_metadata,
+-        selected_rows: torch.Tensor | None = None,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if query_select_index is None:
++            return self._forward_impl(
++                hidden_states, positions, forward_batch, indexer_metadata
++            )
+         return self._forward_impl(
+             hidden_states,
+             positions,
+             forward_batch,
+             indexer_metadata,
+-            selected_rows=selected_rows,
++            query_select_index=query_select_index,
+         )
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index ba899eb9..799541d8 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profil
+ from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
+ from sglang.srt.layers.attention.qsa.kernel import (
+     expand_qsa_block_indices,
++    gather_qsa_1d_metadata,
+     qsa_sparse_attention,
+ )
+ from sglang.srt.layers.attention.qsa.metadata import (
+@@ -68,7 +69,6 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+-from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+ from sglang.srt.utils import (
+     is_gfx95_supported,
+     is_hip,
+@@ -1557,7 +1557,12 @@ class QwenSparseAttnBackend(AttentionBackend):
+         return mode.is_draft_extend_v2() or mode.is_extend_without_speculative()
+ 
+     def capture_mtp_sparse_indices(
+-        self, topk_indices: torch.Tensor, forward_batch, layer_id: int, metadata=None
++        self,
++        topk_indices: torch.Tensor,
++        forward_batch,
++        layer_id: int,
++        metadata=None,
++        selected_rows: Optional[torch.Tensor] = None,
+     ) -> None:
+         """Store each request's final accepted row as the iteration seed."""
+         if topk_indices.shape[0] == 0:
+@@ -1566,13 +1571,33 @@ class QwenSparseAttnBackend(AttentionBackend):
+             metadata = self.get_indexer_metadata(layer_id, forward_batch)
+         if metadata.is_cuda_graph or forward_batch.forward_mode.is_draft_extend_v2():
+             self._capture_mtp_sparse_indices_from_extend_lens(
+-                topk_indices, forward_batch, metadata, layer_id
++                topk_indices,
++                forward_batch,
++                metadata,
++                layer_id,
++                selected_rows=selected_rows,
+             )
+             return
+         if metadata.req_pool_indices is None or metadata.req_pool_indices.numel() == 0:
+             return
+         state = self._mtp_shared_sparse_indices
+         num_rows = topk_indices.shape[0]
++        if selected_rows is not None:
++            bs = metadata.req_pool_indices.numel()
++            if num_rows != bs or selected_rows.numel() != bs:
++                raise ValueError(
++                    "QSA selected_rows with MTP sparse index capture requires "
++                    f"one row per request: topk={num_rows}, "
++                    f"selected={selected_rows.numel()}, requests={bs}"
++                )
++            select_rows = selected_rows.to(
++                device=metadata.sequence_lengths.device, dtype=torch.long
++            ).reshape(-1)
++            captured_lens = metadata.get_seqlens_expanded().index_select(0, select_rows)
++            state.capture(
++                topk_indices, metadata.req_pool_indices.long(), captured_lens, layer_id
++            )
++            return
+         row_to_req = metadata.get_token_to_batch_idx()[:num_rows].long()
+         # Each request's last row by scatter-max: nonzero() would read its size back
+         # (a stream sync); requests with no rows write the trash row.
+@@ -1605,7 +1630,12 @@ class QwenSparseAttnBackend(AttentionBackend):
+         return extend_seq_lens
+ 
+     def _capture_mtp_sparse_indices_from_extend_lens(
+-        self, topk_indices, forward_batch, metadata, layer_id: int
++        self,
++        topk_indices,
++        forward_batch,
++        metadata,
++        layer_id: int,
++        selected_rows: Optional[torch.Tensor] = None,
+     ) -> None:
+         """DRAFT_EXTEND_V2 packs each request as [front rows][draft-window rows],
+         so its last accepted row is block_end - (window - front - num_accept);
+@@ -1616,6 +1646,33 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if bs == 0 or forward_batch.req_pool_indices.numel() < bs:
+             return
+         request_extend_lens = self._capture_extend_seq_lens(forward_batch)[:bs].long()
++        req_pool_rows = forward_batch.req_pool_indices[:bs].long()
++        req_rows = torch.where(
++            (request_extend_lens > 0) & (req_pool_rows > 0),
++            req_pool_rows,
++            state.trash_row,
++        )
++        if selected_rows is not None:
++            if topk_indices.shape[0] < bs or selected_rows.numel() != bs:
++                raise ValueError(
++                    "QSA selected_rows with MTP sparse index capture requires "
++                    f"one row per request: topk={topk_indices.shape[0]}, "
++                    f"selected={selected_rows.numel()}, batch_size={bs}"
++                )
++            select_rows = selected_rows.to(
++                device=metadata.sequence_lengths.device, dtype=torch.long
++            ).reshape(-1)
++            seq_lens_src = (
++                metadata.get_seqlens_int32()
++                if metadata.sequence_lengths.numel()
++                == metadata.get_token_to_batch_idx().numel()
++                else metadata.get_seqlens_expanded()
++            )
++            captured_lens, _, _ = gather_qsa_1d_metadata(
++                seq_lens_src, None, select_rows
++            )
++            state.capture(topk_indices[:bs], req_rows, captured_lens, layer_id)
++            return
+         block_ends = request_extend_lens.cumsum(0) - 1
+         spec_info = forward_batch.spec_info
+         num_accept_tokens = getattr(spec_info, "num_accept_tokens", None)
+@@ -1628,17 +1685,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+             )
+         else:
+             anchor_rows = block_ends
+-        req_pool_rows = forward_batch.req_pool_indices[:bs].long()
+-        req_rows = torch.where(
+-            (request_extend_lens > 0) & (req_pool_rows > 0),
+-            req_pool_rows,
+-            state.trash_row,
+-        )
+-        selected_rows = self.selected_draft_extend_rows(forward_batch)
+-        if selected_rows is not None:
+-            captured_lens = metadata.get_seqlens_expanded()[selected_rows]
+-            state.capture(topk_indices[:bs], req_rows, captured_lens, layer_id)
+-            return
+         anchor_rows = anchor_rows.clamp(min=0, max=topk_indices.shape[0] - 1)
+         captured_lens = metadata.get_seqlens_expanded()[anchor_rows]
+         state.capture(
+@@ -1673,13 +1719,10 @@ class QwenSparseAttnBackend(AttentionBackend):
+         logical_indices: torch.Tensor,
+         metadata: QwenSparseAttnMetadata,
+         row_slice: Optional[slice] = None,
+-        rows: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         sequence_ids = metadata.token_to_batch_idx
+         if row_slice is not None:
+             sequence_ids = sequence_ids[row_slice]
+-        if rows is not None:
+-            sequence_ids = sequence_ids[rows]
+         sequence_ids = sequence_ids.long()
+         if sequence_ids.numel() != logical_indices.shape[0]:
+             raise ValueError("QSA top-k rows do not match query rows")
+@@ -1738,21 +1781,14 @@ class QwenSparseAttnBackend(AttentionBackend):
+             and indices.shape[1] == self.qsa_profile.block_topk
+         )
+ 
+-    def _expand_block_indices(
+-        self, indices, metadata, rows: Optional[torch.Tensor] = None
+-    ):
++    def _expand_block_indices(self, indices, metadata):
+         if not self._uses_block_indices(indices):
+             return indices
+         indexer = metadata.indexer_metadata
+-        logical_positions = indexer.decode_logical_positions
+-        seqlens = indexer.get_seqlens_int32()
+-        if rows is not None:
+-            logical_positions = logical_positions[rows]
+-            seqlens = seqlens[rows]
+         return expand_qsa_block_indices(
+             indices,
+-            logical_positions,
+-            seqlens,
++            indexer.decode_logical_positions,
++            indexer.get_seqlens_int32(),
+             self.compress_ratio,
+             self.qsa_profile.budget,
+         )
+@@ -1824,19 +1860,162 @@ class QwenSparseAttnBackend(AttentionBackend):
+             new_kv=(k, v, loc, width),
+         )
+ 
+-    def selected_draft_extend_rows(self, forward_batch) -> Optional[torch.Tensor]:
+-        """Return each request's last accepted row during DRAFT_EXTEND_V2."""
+-        if not forward_batch.forward_mode.is_draft_extend_v2():
+-            return None
+-        if forward_batch.forward_mode.is_idle():
+-            return None
+-        if forward_batch.attn_cp_metadata is not None and is_cp_active(forward_batch):
+-            return None
+-        spec_info = forward_batch.spec_info
+-        return (
+-            spec_info.select_index
+-            if isinstance(spec_info, EagleDraftExtendInput)
+-            else None
++    @staticmethod
++    def _select_paged_metadata(
++        metadata: QwenSparseAttnMetadata,
++        selected_rows: torch.Tensor,
++        *,
++        include_logical_positions: bool = True,
++    ) -> QwenSparseAttnMetadata:
++        """Restrict 1-row-per-token paged metadata to ``selected_rows``."""
++        total_rows = metadata.sequence_lengths.numel()
++        if metadata.token_to_batch_idx.numel() != total_rows:
++            raise ValueError(
++                "QSA paged metadata must have one row per token: "
++                f"seq_lens={total_rows}, mapping={metadata.token_to_batch_idx.numel()}"
++            )
++        select_rows = selected_rows.to(
++            device=metadata.sequence_lengths.device, dtype=torch.long
++        )
++        num_selected = select_rows.numel()
++        if not 0 < num_selected <= total_rows:
++            raise ValueError(
++                "QSA selected_rows count out of range: "
++                f"selected={num_selected}, total={total_rows}"
++            )
++        indexer = metadata.indexer_metadata
++        logical_pos_src = (
++            indexer.decode_logical_positions if include_logical_positions else None
++        )
++        req_src = metadata.row_req_pool_indices
++        sequence_lengths, row_req_pool_indices, decode_logical_positions = (
++            gather_qsa_1d_metadata(
++                metadata.sequence_lengths,
++                req_src,
++                select_rows,
++                third=logical_pos_src,
++            )
++        )
++        token_to_batch_idx = metadata.token_to_batch_idx[:num_selected]
++        token_slot_table = (
++            metadata.token_slot_table[:num_selected]
++            if metadata.is_cuda_graph
++            else metadata.token_slot_table.index_select(0, select_rows)
++        )
++        if indexer.req_pool_indices is None:
++            indexer_req_pool_indices = None
++        elif req_src is not None and (
++            indexer.req_pool_indices is req_src
++            or (
++                indexer.req_pool_indices.data_ptr() == req_src.data_ptr()
++                and indexer.req_pool_indices.shape == req_src.shape
++                and indexer.req_pool_indices.stride() == req_src.stride()
++                and indexer.req_pool_indices.dtype == req_src.dtype
++            )
++        ):
++            indexer_req_pool_indices = row_req_pool_indices
++        else:
++            indexer_req_pool_indices = indexer.req_pool_indices.index_select(
++                0, select_rows
++            )
++        selected_indexer = msgspec.structs.replace(
++            indexer,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            req_pool_indices=indexer_req_pool_indices,
++            decode_logical_positions=decode_logical_positions,
++        )
++        return msgspec.structs.replace(
++            metadata,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            indexer_metadata=selected_indexer,
++            row_req_pool_indices=row_req_pool_indices,
++            fa2_valid_counts=(
++                metadata.fa2_valid_counts[:num_selected]
++                if metadata.fa2_valid_counts is not None
++                else None
++            ),
++            fa2_cu_seqlens_k=(
++                metadata.fa2_cu_seqlens_k[: num_selected + 1]
++                if metadata.fa2_cu_seqlens_k is not None
++                else None
++            ),
++            fa2_cu_seqlens_q=(
++                metadata.fa2_cu_seqlens_q[: num_selected + 1]
++                if metadata.fa2_cu_seqlens_q is not None
++                else None
++            ),
++        )
++
++    @staticmethod
++    def _select_extend_metadata(
++        metadata: QwenSparseAttnMetadata,
++        forward_batch,
++        selected_rows: torch.Tensor,
++    ) -> QwenSparseAttnMetadata:
++        """Build 1-row-per-selected-token paged metadata from an extend batch."""
++        if metadata.is_cuda_graph:
++            raise ValueError(
++                "QSA selected_rows in extend mode does not support CUDA graph metadata"
++            )
++        total_tokens = metadata.token_to_batch_idx.numel()
++        select_rows = selected_rows.to(
++            device=metadata.sequence_lengths.device, dtype=torch.long
++        )
++        num_selected = select_rows.numel()
++        if not 0 < num_selected <= total_tokens:
++            raise ValueError(
++                "QSA selected_rows count out of range: "
++                f"selected={num_selected}, total={total_tokens}"
++            )
++        seq_ids = metadata.token_to_batch_idx.long().index_select(0, select_rows)
++        max_seq_lens = metadata.sequence_lengths.to(torch.int32).index_select(
++            0, seq_ids
++        )
++        positions = forward_batch.positions
++        if positions is None:
++            raise ValueError("QSA selected_rows in extend mode requires positions")
++        if positions.ndim == 2:
++            positions = positions[0]
++        positions = positions.flatten()
++        if positions.numel() < total_tokens:
++            raise ValueError(
++                "QSA extend positions are shorter than the request mapping: "
++                f"positions={positions.numel()}, mapping={total_tokens}"
++            )
++        logical_positions = positions.to(
++            device=max_seq_lens.device, dtype=torch.int32
++        ).index_select(0, select_rows)
++        sequence_lengths = (logical_positions + 1).clamp(min=1).minimum(max_seq_lens)
++        token_to_batch_idx = torch.arange(
++            num_selected, device=sequence_lengths.device, dtype=torch.int32
++        )
++        row_req_pool_indices = (
++            metadata.row_req_pool_indices.index_select(0, seq_ids)
++            if metadata.row_req_pool_indices is not None
++            else forward_batch.req_pool_indices.to(
++                device=sequence_lengths.device
++            ).index_select(0, seq_ids)
++        )
++        token_slot_table = metadata.token_slot_table.index_select(0, seq_ids)
++        selected_indexer = msgspec.structs.replace(
++            metadata.indexer_metadata,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            req_pool_indices=row_req_pool_indices,
++            decode_logical_positions=logical_positions,
++        )
++        return msgspec.structs.replace(
++            metadata,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            indexer_metadata=selected_indexer,
++            row_req_pool_indices=row_req_pool_indices,
+         )
+ 
+     def forward_kv_only(
+@@ -1996,7 +2175,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+ 
+     @staticmethod
+     def _finish_output(output, dtype, output_gate):
+-        if output_gate is None:
++        if output_gate is None or output.shape[0] == 0:
+             return output.to(dtype)
+         out = fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
+         return out if out.dtype == dtype else out.to(dtype)
+@@ -2011,6 +2190,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         save_kv_cache: bool = True,
+         topk_indices: Optional[torch.Tensor] = None,
+         output_gate: Optional[torch.Tensor] = None,
++        selected_rows: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> torch.Tensor:
+         gate_applied = [False]
+@@ -2024,6 +2204,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+             topk_indices,
+             output_gate=output_gate,
+             gate_applied=gate_applied,
++            selected_rows=selected_rows,
+             **kwargs,
+         )
+         return self._finish_output(output, q.dtype, None if gate_applied[0] else output_gate)
+@@ -2039,56 +2220,36 @@ class QwenSparseAttnBackend(AttentionBackend):
+         topk_indices: Optional[torch.Tensor] = None,
+         output_gate: Optional[torch.Tensor] = None,
+         gate_applied: Optional[list] = None,
++        selected_rows: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> torch.Tensor:
+         if topk_indices is None:
+             raise ValueError("QSA sparse attention requires topk_indices")
+-        selected_rows = self.selected_draft_extend_rows(forward_batch)
+-        kv_cached = (
+-            selected_rows is not None
+-            and isinstance(forward_batch.spec_info, EagleDraftExtendInput)
+-            and forward_batch.spec_info.kv_cached_rows > 0
+-        )
+-        save_kv_cache = save_kv_cache and not kv_cached
+         if getattr(
+             forward_batch, "attn_cp_metadata", None
+         ) is not None and is_cp_active(forward_batch):
++            if selected_rows is not None:
++                raise ValueError(
++                    "QSA selected_rows is not supported with prefill context parallelism"
++                )
+             return self._forward_extend_cp(
+                 q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+             )
+-        if save_kv_cache:
+-            fused_output = self._try_fused_kv_attention(
+-                q, k, v, layer, forward_batch, topk_indices
++        if selected_rows is not None and self._kv_shard_pool is not None:
++            raise ValueError(
++                "QSA selected_rows is not supported with KV-sharded extend"
+             )
+-            if fused_output is not None:
+-                return fused_output
++        if save_kv_cache:
++            if selected_rows is None:
++                fused_output = self._try_fused_kv_attention(
++                    q, k, v, layer, forward_batch, topk_indices
++                )
++                if fused_output is not None:
++                    return fused_output
+             self.kv_layers.layer(layer.layer_id).store(
+                 layer, forward_batch.out_cache_loc, k, v
+             )
+         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+-        if selected_rows is not None and kv_cached:
+-            return self._forward_paged_attention(
+-                q,
+-                layer,
+-                forward_batch,
+-                topk_indices,
+-                rows=selected_rows,
+-                output_gate=output_gate,
+-                gate_applied=gate_applied,
+-            )
+-        if selected_rows is not None:
+-            output = q.new_zeros((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+-            return output.index_copy_(
+-                0,
+-                selected_rows,
+-                self._forward_paged_attention(
+-                    q[selected_rows],
+-                    layer,
+-                    forward_batch,
+-                    topk_indices,
+-                    rows=selected_rows,
+-                ),
+-            )
+         num_output_rows = q.shape[0]
+         metadata = self.forward_metadata
+         layout = None
+@@ -2111,6 +2272,55 @@ class QwenSparseAttnBackend(AttentionBackend):
+         # DP attention may pad q beyond the indexer's query rows.
+         # The kernels see only valid rows; the output is zero-padded to q's row count.
+         q = q[:num_valid_rows]
++        if selected_rows is not None:
++            if layout is not None:
++                raise ValueError(
++                    "QSA selected_rows is not supported with the prefill TP indexer layout"
++                )
++            if selected_rows.ndim != 1:
++                raise ValueError(
++                    "QSA selected_rows must be 1D, "
++                    f"got shape={tuple(selected_rows.shape)}"
++                )
++            if (
++                selected_rows.numel() != num_output_rows
++                or selected_rows.numel() != num_valid_rows
++            ):
++                raise ValueError(
++                    "QSA selected_rows must match query and top-k row counts: "
++                    f"selected={selected_rows.numel()}, query={num_output_rows}, "
++                    f"topk={num_valid_rows}"
++                )
++            speculative_paged = self._is_speculative_paged_mode(
++                forward_batch.forward_mode
++            )
++            if not save_kv_cache and not speculative_paged:
++                raise ValueError(
++                    "QSA selected_rows in extend mode requires save_kv_cache=True"
++                )
++            if num_valid_rows == 0:
++                return q.reshape(0, -1)
++            metadata = self._resolve_metadata(forward_batch)
++            selected_metadata = (
++                self._select_paged_metadata(
++                    metadata,
++                    selected_rows,
++                    include_logical_positions=self._uses_block_indices(topk_indices),
++                )
++                if speculative_paged
++                else self._select_extend_metadata(
++                    metadata, forward_batch, selected_rows
++                )
++            )
++            return self._forward_paged_attention(
++                q,
++                layer,
++                forward_batch,
++                topk_indices,
++                metadata=selected_metadata,
++                output_gate=output_gate,
++                gate_applied=gate_applied,
++            )
+         if layout is None and self._is_speculative_paged_mode(
+             forward_batch.forward_mode
+         ):
+@@ -2591,7 +2801,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+         topk_indices: torch.Tensor,
+         trtllm_decode,
+         new_kv=None,
+-        rows: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """Pack selected KV at page-aligned row strides for FlashInfer's paged decode,
+         driven by a static arange block table and the per-row valid counts."""
+@@ -2604,17 +2813,11 @@ class QwenSparseAttnBackend(AttentionBackend):
+         pages_per_row = (topk + page - 1) // page
+         stride = pages_per_row * page
+         device = q.device
+-        sequence_lens = (
+-            metadata.sequence_lengths[rows]
+-            if rows is not None
+-            else metadata.sequence_lengths
+-        )
++        sequence_lens = metadata.sequence_lengths
+         if metadata.is_cuda_graph:
+             valid_counts = metadata.fa2_valid_counts
+             if valid_counts is None:
+                 raise RuntimeError("QSA CUDA graph metadata is incomplete")
+-            if rows is not None:
+-                valid_counts = valid_counts[:batch]
+         else:
+             valid_counts = torch.empty(batch, dtype=torch.int32, device=device)
+         cu_strided, block_tables = self._get_trtllm_sparse_tables(
+@@ -2646,8 +2849,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+         row_requests = metadata.row_req_pool_indices
+         if row_requests is None:
+             row_requests = forward_batch.req_pool_indices
+-        if rows is not None:
+-            row_requests = row_requests[rows]
+         if new_kv is not None and _nvfp4 is None:
+             k, v, loc, width = new_kv
+             fused_kv_prepare(
+@@ -2757,7 +2958,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+         forward_batch,
+         metadata,
+         topk_indices: torch.Tensor,
+-        rows: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """gfx950 sparse decode straight from the pool: no gather, KV split across CTAs.
+ 
+@@ -2784,9 +2984,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+             else forward_batch.req_pool_indices
+         )
+         seq_lens = metadata.sequence_lengths
+-        if rows is not None:
+-            row_requests = row_requests[rows]
+-            seq_lens = seq_lens[rows]
+         output = flydsl_decode.flydsl_qsa_sparse_decode(
+             q.contiguous(),
+             k_buffer,
+@@ -2952,17 +3149,18 @@ class QwenSparseAttnBackend(AttentionBackend):
+         layer,
+         forward_batch,
+         topk_indices: torch.Tensor,
+-        rows: Optional[torch.Tensor] = None,
++        metadata: Optional[QwenSparseAttnMetadata] = None,
+         output_gate: Optional[torch.Tensor] = None,
+         gate_applied: Optional[list] = None,
+     ) -> torch.Tensor:
+         pool = self.token_to_kv_pool
+         k_buffer = pool.layer_router.read(layer.layer_id).key()
+         v_buffer = pool.layer_router.read(layer.layer_id).value()
+-        metadata = self._resolve_metadata(forward_batch)
+-        topk_indices = self._expand_block_indices(topk_indices, metadata, rows=rows)
++        if metadata is None:
++            metadata = self._resolve_metadata(forward_batch)
++        topk_indices = self._expand_block_indices(topk_indices, metadata)
+         if _is_npu or not q.is_cuda:
+-            slots = self._logical_to_physical(topk_indices, metadata, rows=rows)
++            slots = self._logical_to_physical(topk_indices, metadata)
+             if _is_npu:
+                 attention = _npu_sparse_attention
+             else:
+@@ -2995,9 +3193,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+                     else forward_batch.req_pool_indices
+                 )
+                 _seq_lens = metadata.sequence_lengths
+-                if rows is not None:
+-                    _row_req = _row_req[rows]
+-                    _seq_lens = _seq_lens[rows]
+                 _ws = self._get_quasar_fp4_decode_workspace(
+                     q.shape[0], q.shape[1], q.shape[2], topk_indices.shape[1], q.device
+                 )
+@@ -3030,7 +3225,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 metadata,
+                 topk_indices,
+                 trtllm_decode,
+-                rows=rows,
+             )
+ 
+         flydsl_decode = _resolve_flydsl_sparse_decode()
+@@ -3046,25 +3240,16 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 forward_batch,
+                 metadata,
+                 topk_indices,
+-                rows=rows,
+             )
+ 
+         batch, topk = topk_indices.shape
+-        sequence_lens = (
+-            metadata.sequence_lengths[rows]
+-            if rows is not None
+-            else metadata.sequence_lengths
+-        )
++        sequence_lens = metadata.sequence_lengths
+         if metadata.is_cuda_graph:
+             valid_counts = metadata.fa2_valid_counts
+             cu_seqlens_k = metadata.fa2_cu_seqlens_k
+             cu_seqlens_q = metadata.fa2_cu_seqlens_q
+             if valid_counts is None or cu_seqlens_k is None or cu_seqlens_q is None:
+                 raise RuntimeError("QSA CUDA graph FA2 metadata is incomplete")
+-            if rows is not None:
+-                valid_counts = valid_counts[:batch]
+-                cu_seqlens_k = cu_seqlens_k[: batch + 1]
+-                cu_seqlens_q = cu_seqlens_q[: batch + 1]
+         else:
+             valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)
+             cu_seqlens_k = torch.empty(batch + 1, dtype=torch.int32, device=q.device)
+@@ -3097,8 +3282,6 @@ class QwenSparseAttnBackend(AttentionBackend):
+             if metadata.row_req_pool_indices is not None
+             else forward_batch.req_pool_indices
+         )
+-        if rows is not None:
+-            _fa2_row_req = _fa2_row_req[rows]
+         if _nvfp4 is not None:
+             from quasar.kernels.nvfp4_kv import qwen_sparse_kv_extraction_compact_nvfp4_triton
+ 
+diff --git a/python/sglang/srt/layers/layer_boundary/residual/gated.py b/python/sglang/srt/layers/layer_boundary/residual/gated.py
+index 7fc314d3..bc5b100e 100644
+--- a/python/sglang/srt/layers/layer_boundary/residual/gated.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/gated.py
+@@ -90,6 +90,34 @@ class GatedResidualState:
+         self.normed = None
+         self.gate_partials = None
+ 
++    def select_rows(
++        self, indices: torch.Tensor, residual: Optional[torch.Tensor] = None
++    ) -> Optional[torch.Tensor]:
++        if (
++            residual is not None
++            and self.normed is not None
++            and residual.is_cuda
++            and self.normed.is_cuda
++            and residual.shape == self.normed.shape
++            and residual.dtype == self.normed.dtype
++        ):
++            from sglang.srt.layers.attention.qsa.kernel import gather_qsa_rows_pair
++
++            residual, self.normed = gather_qsa_rows_pair(residual, self.normed, indices)
++        else:
++            if residual is not None:
++                residual = residual.index_select(0, indices)
++            if self.normed is not None:
++                self.normed = self.normed.index_select(0, indices)
++        if self.gate_partials is not None:
++            if self.gate_partials.is_cuda:
++                from sglang.srt.layers.attention.qsa.kernel import gather_qsa_rows
++
++                self.gate_partials = gather_qsa_rows(self.gate_partials, indices)
++            else:
++                self.gate_partials = self.gate_partials.index_select(0, indices)
++        return residual
++
+     def slice_residual_attn_tp(self, residual):
+         parallel = get_parallel()
+         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 154955a7..0cd239fd 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -437,6 +437,10 @@ class LogitsMetadata:
+     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
+     verify_vocab_shards: bool = False
+ 
++    # Model forward already pruned hidden_states down to the rows that need
++    # logits / LAST capture (e.g. single-layer MTP KV-only fast path).
++    rows_already_pruned: bool = False
++
+     @classmethod
+     def from_forward_batch(cls, forward_batch: ForwardBatch):
+         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
+@@ -941,6 +945,16 @@ class LogitsProcessor(nn.Module):
+         aux_pruned_states = None
+         token_to_seq_idx = []
+ 
++        if getattr(logits_metadata, "rows_already_pruned", False):
++            return (
++                hidden_states,
++                hidden_states_before_norm,
++                aux_hidden_states,
++                None,
++                None,
++                [],
++            )
++
+         if (
+             logits_metadata.forward_mode.is_decode_or_idle()
+             or logits_metadata.forward_mode.is_target_verify()
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 1a7a143b..77661675 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -49,6 +49,10 @@ from sglang.srt.layers import layernorm_sp
+ from sglang.srt.layers.attention.linear.utils import (
+     pp_spec_stable_rows_enabled,
+ )
++from sglang.srt.layers.attention.qsa.kernel import (
++    gather_qsa_rows,
++    gather_qsa_rows_pair,
++)
+ from sglang.srt.layers.aux_hidden_states import (
+     AuxHiddenStateAccumulator,
+     AuxHiddenStatePacker,
+@@ -2207,18 +2211,19 @@ class Qwen4ExpLayerExtensionMixin:
+             use_mix=True,
+             use_combine=True,
+         )
++        self._gated_residual_state = GatedResidualState(
++            expand=self._widen_streams,
++            attn_mix=self._attn_mix,
++            ffn_mix=self._ffn_mix,
++            attn_combine=self._attn_combine,
++            ffn_combine=self._ffn_combine,
++            # The PLE embedding is computed for every row.
++            attn_reads_every_row=_has_ple(layer_id, config),
++        )
+         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
+             config,
+             layer_id,
+-            GatedResidualState(
+-                expand=self._widen_streams,
+-                attn_mix=self._attn_mix,
+-                ffn_mix=self._ffn_mix,
+-                attn_combine=self._attn_combine,
+-                ffn_combine=self._ffn_combine,
+-                # The PLE embedding is computed for every row.
+-                attn_reads_every_row=_has_ple(layer_id, config),
+-            ).residual_ops(),
++            self._gated_residual_state.residual_ops(),
+             linear_attention=linear_attention,
+         )
+ 
+@@ -2329,6 +2334,27 @@ class Qwen4ExpLayerExtensionMixin:
+             captured.capture(hidden_states)
+         return hidden_states
+ 
++    def _select_residual_rows(
++        self, forward_batch: ForwardBatch, query_select_index: torch.Tensor
++    ) -> None:
++        """Prune the active hyper-connection residual and stage coefficients to
++        ``query_select_index`` so downstream combines and FFN run only on those rows."""
++        stream = residual_batch.stream_of(forward_batch)
++        if stream.pending is not None:
++            raise RuntimeError(
++                "cannot select residual rows while a residual update is pending"
++            )
++        if stream.residual is None:
++            raise RuntimeError(
++                "cannot select residual rows without an active residual stream"
++            )
++        select_rows = query_select_index.to(
++            device=stream.residual.device, dtype=torch.long
++        ).reshape(-1)
++        stream.residual = self._gated_residual_state.select_rows(
++            select_rows, residual=stream.residual
++        )
++
+     def _run_ffn_stage(
+         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+     ) -> torch.Tensor:
+@@ -2413,6 +2439,10 @@ class Qwen4ExpLinearDecoderLayer(
+         hidden_states: torch.Tensor,
+         **kwargs,
+     ):
++        if kwargs.get("query_select_index") is not None:
++            raise ValueError(
++                "query_select_index is not supported for linear attention layers"
++            )
+         forward_batch = kwargs.get("forward_batch", None)
+ 
+         hidden_states = self._prepare_attn_stage(
+@@ -2480,8 +2510,13 @@ class Qwen4ExpAttentionDecoderLayer(
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
++            if query_select_index is not None:
++                raise ValueError(
++                    "query_select_index is not supported inside breakable prefill CUDA graphs"
++                )
+             rows = hidden_states.shape[0]
+             bridges = self._qsa_prefill_topk_bridges
+             output = (
+@@ -2505,6 +2540,7 @@ class Qwen4ExpAttentionDecoderLayer(
+             hidden_states=hidden_states,
+             positions=positions,
+             forward_batch=forward_batch,
++            query_select_index=query_select_index,
+         )
+ 
+     def _compute_qsa_topk_indices_eager(
+@@ -2512,32 +2548,43 @@ class Qwen4ExpAttentionDecoderLayer(
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         from sglang.srt.layers.attention.qsa.glue import (
+             get_qsa_indexer_metadata,
+             resolve_qsa_sparse_backend,
+         )
+-        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+-            QwenSparseAttnBackend,
+-        )
+ 
+         backend = get_attn_backend()
+         sparse_backend = resolve_qsa_sparse_backend(backend)
+         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
+         if should_reuse is not None and should_reuse(forward_batch):
++            if query_select_index is not None:
++                raise ValueError(
++                    "query_select_index cannot be combined with reused MTP sparse indices"
++                )
+             # MTP decode steps reuse the draft-extend's target-aligned
+             # selection; the indexer never runs inside the decode graph.
+             return sparse_backend.lookup_mtp_sparse_indices(
+                 forward_batch, self.layer_id
+             )
++        should_capture = getattr(
++            sparse_backend, "should_capture_mtp_sparse_indices", None
++        )
++        captures_mtp = should_capture is not None and should_capture(forward_batch)
++        if (
++            query_select_index is not None
++            and captures_mtp
++            and query_select_index.numel() != forward_batch.batch_size
++        ):
++            raise ValueError(
++                "query_select_index with MTP sparse index capture requires "
++                "one selected row per request"
++            )
+         indexer_metadata = get_qsa_indexer_metadata(
+             backend, self.layer_id, forward_batch
+         )
+         indexer_kwargs = {}
+-        if isinstance(sparse_backend, QwenSparseAttnBackend):
+-            selected_rows = sparse_backend.selected_draft_extend_rows(forward_batch)
+-            if selected_rows is not None:
+-                indexer_kwargs["selected_rows"] = selected_rows
+         if _shards_rows_over_cp(forward_batch):
+             # Prefill CP: this rank's rows select against the index keys of the
+             # whole sequence, gathered in token order with the RoPE positions
+@@ -2547,6 +2594,8 @@ class Qwen4ExpAttentionDecoderLayer(
+                 if positions.ndim == 2
+                 else forward_batch.positions
+             )
++        if query_select_index is not None:
++            indexer_kwargs["query_select_index"] = query_select_index
+         topk_indices = self.indexer(
+             hidden_states,
+             positions,
+@@ -2554,12 +2603,12 @@ class Qwen4ExpAttentionDecoderLayer(
+             indexer_metadata,
+             **indexer_kwargs,
+         )
+-        should_capture = getattr(
+-            sparse_backend, "should_capture_mtp_sparse_indices", None
+-        )
+-        if should_capture is not None and should_capture(forward_batch):
++        if captures_mtp:
++            capture_kwargs = {"metadata": indexer_metadata}
++            if query_select_index is not None:
++                capture_kwargs["selected_rows"] = query_select_index
+             sparse_backend.capture_mtp_sparse_indices(
+-                topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
++                topk_indices, forward_batch, self.layer_id, **capture_kwargs
+             )
+         return topk_indices
+ 
+@@ -2568,7 +2617,12 @@ class Qwen4ExpAttentionDecoderLayer(
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
++        if query_select_index is not None and not self.is_qsa:
++            raise ValueError(
++                "query_select_index is only supported for QSA attention layers"
++            )
+         overlap_indexer = (
+             self.is_qsa
+             and self.alt_stream is not None
+@@ -2596,7 +2650,10 @@ class Qwen4ExpAttentionDecoderLayer(
+         if overlap_indexer:
+             with torch.cuda.stream(self.alt_stream):
+                 topk_indices = self._compute_qsa_topk_indices(
+-                    hidden_states, positions, forward_batch
++                    hidden_states,
++                    positions,
++                    forward_batch,
++                    query_select_index=query_select_index,
+                 )
+             current_stream.wait_stream(self.alt_stream)
+             # Allocated on alt_stream, consumed by attention on the current
+@@ -2615,9 +2672,22 @@ class Qwen4ExpAttentionDecoderLayer(
+                     self.attn, k, v, forward_batch
+                 )
+             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
+-                hidden_states, positions, forward_batch
++                hidden_states,
++                positions,
++                forward_batch,
++                query_select_index=query_select_index,
+             )
+ 
++        if query_select_index is not None:
++            select_rows = query_select_index.to(
++                device=q.device, dtype=torch.long
++            ).reshape(-1)
++            if gate is not None:
++                q, gate = gather_qsa_rows_pair(q, gate, select_rows)
++            else:
++                q = gather_qsa_rows(q, select_rows)
++            attention_kwargs["selected_rows"] = select_rows
++
+         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+             attention_kwargs["output_gate"] = gate
+             gate = None
+@@ -2674,6 +2744,7 @@ class Qwen4ExpAttentionDecoderLayer(
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+         **kwargs: Any,
+     ):
+         hidden_states = self._prepare_attn_stage(
+@@ -2685,6 +2756,10 @@ class Qwen4ExpAttentionDecoderLayer(
+ 
+         if not forward_batch.forward_mode.is_idle():
+             if get_forward().sp_active:
++                if query_select_index is not None:
++                    raise ValueError(
++                        "query_select_index is not supported with sequence parallelism"
++                    )
+                 hidden_states = layernorm_sp.run_replicated_token_rows(
+                     hidden_states,
+                     lambda full_tokens: self.self_attention(
+@@ -2700,7 +2775,10 @@ class Qwen4ExpAttentionDecoderLayer(
+                     positions=positions,
+                     hidden_states=hidden_states,
+                     forward_batch=forward_batch,
++                    query_select_index=query_select_index,
+                 )
++            if query_select_index is not None:
++                self._select_residual_rows(forward_batch, query_select_index)
+ 
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+         return self._run_ffn_stage(hidden_states, forward_batch)
+@@ -2926,7 +3004,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         forward_batch: ForwardBatch,
+         inputs_embeds: Optional[torch.Tensor] = None,
+         pp_proxy_tensors: Optional[PPProxyTensors] = None,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
++        if query_select_index is not None:
++            if (
++                not self.pp_group.is_first_rank
++                or not self.pp_group.is_last_rank
++                or self.end_layer - self.start_layer != 1
++            ):
++                raise ValueError(
++                    "query_select_index is only supported for single-layer models "
++                    "without pipeline parallelism"
++                )
++            if _shards_rows_over_cp(forward_batch):
++                raise ValueError(
++                    "query_select_index is not supported with prefill context parallelism"
++                )
+         if self.pp_group.is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -3030,6 +3123,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                             )
+                             else None
+                         ),
++                        query_select_index=query_select_index,
+                     )
+ 
+                 prepared_norm = norms.output
+diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
+index a177799a..d53fe7f3 100644
+--- a/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -11,20 +11,32 @@ from transformers import PretrainedConfig
+ 
+ from sglang.srt.environ import envs
+ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
++from sglang.srt.layers.layer_boundary import get_attn_tp_context
+ from sglang.srt.layers.layernorm import GemmaRMSNorm
+ from sglang.srt.layers.logits_processor import (
+     LogitsMetadata,
+     LogitsProcessor,
+     LogitsProcessorOutput,
+ )
++from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.layers.utils.common import add_prefix
+ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.model_executor.forward_context import get_attn_backend
++from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
++    is_in_breakable_cuda_graph,
++)
++from sglang.srt.model_executor.runner_utils.prefill_graph import (
++    is_in_full_prefill_graph,
++)
+ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+-from sglang.srt.models.qwen4_exp import Qwen4ExpModel, Qwen4ExpPinnedHostEmbedding
+-from sglang.srt.runtime_context import get_model, get_parallel
++from sglang.srt.models.qwen4_exp import (
++    Qwen4ExpAttentionDecoderLayer,
++    Qwen4ExpModel,
++    Qwen4ExpPinnedHostEmbedding,
++)
++from sglang.srt.runtime_context import get_forward, get_model, get_parallel
+ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+ from sglang.srt.utils import is_npu
+ 
+@@ -175,31 +187,169 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             embed = None
+         super().set_embed_and_head(embed, head)
+ 
++    def _query_select_index(
++        self,
++        forward_batch: ForwardBatch,
++        num_tokens: int,
++    ) -> Optional[torch.Tensor]:
++        """Return the row indices whose post-KV outputs are needed, or None.
++
++        For a single-layer QSA MTP model, tokens outside the returned indices
++        only need their KV cache and QSA indexer key-state/compressed-K writes;
++        scoring, sparse attention, output projection, hyper-connection updates,
++        and MoE FFN run solely on the selected rows. Shared by both decode
++        ``DRAFT_EXTEND_V2`` and prefill ``EXTEND``/``MIXED``.
++        """
++        mode = forward_batch.forward_mode
++        if (
++            num_tokens <= 1
++            or mode.is_idle()
++            or getattr(forward_batch, "_original_forward_mode", None) is not None
++        ):
++            return None
++        if (
++            not self.pp_group.is_first_rank
++            or not self.pp_group.is_last_rank
++            or len(self.model.layers) != 1
++            or self.model.start_layer != 0
++            or self.model.end_layer != 1
++        ):
++            return None
++        layer = self.model.layers[0]
++        if (
++            not isinstance(layer, Qwen4ExpAttentionDecoderLayer)
++            or not layer.is_qsa
++            or layer.ple is not None
++        ):
++            return None
++
++        parallel = get_parallel()
++        global_non_padded = getattr(
++            forward_batch, "global_num_token_non_padded_cpu", None
++        )
++        if (
++            parallel.attn_dp_size != 1
++            or parallel.attn_cp_size != 1
++            or parallel.moe_ep_size != 1
++            or get_attn_tp_context().input_scattered
++            or get_forward().sp_active
++            or getattr(forward_batch, "attn_tp_sequence_sharded", False)
++            or not get_moe_a2a_backend().is_none()
++            or getattr(layer.mlp, "_use_mega_moe", False)
++            or (global_non_padded is not None and int(global_non_padded) != num_tokens)
++            or is_in_breakable_cuda_graph()
++            or is_in_full_prefill_graph()
++        ):
++            return None
++
++        spec_info = forward_batch.spec_info
++        if (
++            getattr(layer, "_is_layer_to_capture", False)
++            or self.model.capture_final_mix
++            or getattr(spec_info, "dsa_seed_topk_capture", None) is not None
++        ):
++            return None
++
++        from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
++
++        sparse_backend = resolve_qsa_sparse_backend(get_attn_backend())
++        should_capture = getattr(
++            sparse_backend, "should_capture_mtp_sparse_indices", None
++        )
++        should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
++        if (
++            should_capture is None
++            or should_reuse is None
++            or getattr(sparse_backend, "_kv_shard_pool", None) is not None
++            or should_reuse(forward_batch)
++        ):
++            return None
++        captures_mtp = should_capture(forward_batch)
++
++        skips_logits = (
++            isinstance(spec_info, EagleDraftExtendInput) and spec_info.hidden_only
++        ) or (
++            getattr(self, "draft_extend_hidden_only", False)
++            and mode.is_draft_extend_v2()
++        )
++        if not skips_logits:
++            capture_mode = forward_batch.capture_hidden_mode
++            if (
++                forward_batch.return_logprob
++                or (capture_mode is not None and capture_mode.is_full())
++                or getattr(forward_batch, "token_indices_to_pool", None) is not None
++                or getattr(forward_batch, "multi_item_delimiter_indices", None)
++                is not None
++                or getattr(forward_batch, "is_prefill_only", False)
++            ):
++                return None
++
++        if mode.is_draft_extend_v2():
++            select_index = getattr(spec_info, "select_index", None)
++            if select_index is None or not 0 < select_index.numel() < num_tokens:
++                return None
++            if captures_mtp and select_index.numel() != forward_batch.batch_size:
++                return None
++            return select_index
++
++        if mode.is_extend_or_draft_extend_or_mixed(
++            include_draft_extend_v2=False
++        ) and not (mode.is_mixed() and is_npu()):
++            extend_seq_lens = forward_batch.extend_seq_lens
++            if (
++                extend_seq_lens is None
++                or extend_seq_lens.ndim != 1
++                or not 0 < extend_seq_lens.numel() < num_tokens
++            ):
++                return None
++            if captures_mtp and extend_seq_lens.numel() != forward_batch.batch_size:
++                return None
++            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
++            if extend_seq_lens_cpu is not None:
++                if (
++                    len(extend_seq_lens_cpu) != extend_seq_lens.numel()
++                    or any(int(length) <= 0 for length in extend_seq_lens_cpu)
++                    or sum(int(length) for length in extend_seq_lens_cpu) != num_tokens
++                ):
++                    return None
++            elif (
++                not bool((extend_seq_lens > 0).all())
++                or int(extend_seq_lens.sum()) != num_tokens
++            ):
++                return None
++            return torch.cumsum(extend_seq_lens.to(torch.int64), dim=0) - 1
++
++        return None
++
+     def _set_hc_logits_hidden_states(
+         self,
+         logits_output,
+         hc_hidden_states: Optional[torch.Tensor],
+         forward_batch: ForwardBatch,
++        *,
++        already_selected: bool = False,
+     ) -> None:
+         if hc_hidden_states is None:
+             return
+ 
+-        # The EAGLE v2 future map holds one hidden state per request;
+-        # reduce a token-shaped draft-extend HC tensor to its last token per request.
+-        if forward_batch.forward_mode.is_draft_extend_v2():
+-            # Mirror LogitsProcessor: the graph path selects rows via
+-            # spec_info.select_index and the worker no longer re-indexes them.
+-            select_index = forward_batch.spec_info.select_index
+-            if select_index is not None:
+-                hc_hidden_states = hc_hidden_states[select_index]
+-        elif (
+-            forward_batch.extend_seq_lens is not None
+-            and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
+-        ):
+-            last_index = (
+-                torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
+-            )
+-            hc_hidden_states = hc_hidden_states[last_index]
++        if not already_selected:
++            # The EAGLE v2 future map holds one hidden state per request;
++            # reduce a token-shaped draft-extend HC tensor to its last token per request.
++            if forward_batch.forward_mode.is_draft_extend_v2():
++                # Mirror LogitsProcessor: the graph path selects rows via
++                # spec_info.select_index and the worker no longer re-indexes them.
++                select_index = forward_batch.spec_info.select_index
++                if select_index is not None:
++                    hc_hidden_states = hc_hidden_states[select_index]
++            elif (
++                forward_batch.extend_seq_lens is not None
++                and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
++            ):
++                last_index = (
++                    torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0)
++                    - 1
++                )
++                hc_hidden_states = hc_hidden_states[last_index]
+ 
+         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
+         logits_output.hidden_states = hc_hidden_states
+@@ -216,11 +366,6 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+         spec_info = forward_batch.spec_info
+         if isinstance(spec_info, EagleDraftExtendInput) and spec_info.kv_only:
+             return self.forward_kv_only(input_ids, positions, forward_batch)
+-        selected_rows = self._selected_layer_rows(forward_batch)
+-        if selected_rows is not None:
+-            return self._forward_selected_rows(
+-                input_ids, positions, forward_batch, selected_rows
+-            )
+         with self._npu_quant_context():
+             input_embeds = self._prepare_input_embeds(
+                 input_ids, forward_batch, input_embeds
+@@ -229,12 +374,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             if not forward_batch.forward_mode.is_idle():
+                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
+ 
++            query_select_index = self._query_select_index(
++                forward_batch, hidden_states.shape[0]
++            )
+             with get_global_expert_distribution_recorder().disable_this_region():
+                 model_output = self.model(
+                     input_ids,
+                     positions,
+                     forward_batch,
+                     hidden_states,
++                    query_select_index=query_select_index,
+                 )
+ 
+             hc_hidden_states = None
+@@ -243,20 +392,35 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             else:
+                 hidden_states = model_output
+ 
+-        if isinstance(spec_info, EagleDraftExtendInput) and spec_info.hidden_only:
++        if (
++            isinstance(spec_info, EagleDraftExtendInput) and spec_info.hidden_only
++        ) or (
++            getattr(self, "draft_extend_hidden_only", False)
++            and forward_batch.forward_mode.is_draft_extend_v2()
++        ):
+             logits_output = LogitsProcessorOutput(next_token_logits=None)
+             self._set_hc_logits_hidden_states(
+-                logits_output, hc_hidden_states, forward_batch
++                logits_output,
++                hc_hidden_states,
++                forward_batch,
++                already_selected=query_select_index is not None,
+             )
+             if logits_output.hidden_states is None:
+                 logits_output.hidden_states = hidden_states
+             return logits_output
+ 
++        logits_metadata = forward_batch
++        if query_select_index is not None:
++            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
++            logits_metadata.rows_already_pruned = True
+         logits_output = self.logits_processor(
+-            input_ids, hidden_states, self.lm_head, forward_batch
++            input_ids, hidden_states, self.lm_head, logits_metadata
+         )
+         self._set_hc_logits_hidden_states(
+-            logits_output, hc_hidden_states, forward_batch
++            logits_output,
++            hc_hidden_states,
++            forward_batch,
++            already_selected=query_select_index is not None,
+         )
+         return logits_output
+ 
+@@ -289,87 +453,5 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             )
+         return LogitsProcessorOutput(next_token_logits=None)
+ 
+-    def _selected_layer_rows(self, forward_batch: ForwardBatch):
+-        from sglang.srt.layers.dp_attention import require_gathered_buffer
+-        from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
+-
+-        if (
+-            forward_batch.forward_mode.is_idle()
+-            or self.model.end_layer - self.model.start_layer != 1
+-            or forward_batch.attn_cp_metadata is not None
+-            or get_parallel().attn_dp_enabled
+-            or require_gathered_buffer()
+-            or input_scattered_configured()
+-        ):
+-            return None
+-        from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+-        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+-            QwenSparseAttnBackend,
+-        )
+-
+-        sparse_backend = resolve_qsa_sparse_backend(get_attn_backend())
+-        if not isinstance(sparse_backend, QwenSparseAttnBackend):
+-            return None
+-        return sparse_backend.selected_draft_extend_rows(forward_batch)
+-
+-    def _forward_selected_rows(
+-        self,
+-        input_ids: torch.Tensor,
+-        positions: torch.Tensor,
+-        forward_batch: ForwardBatch,
+-        selected_rows: torch.Tensor,
+-    ) -> LogitsProcessorOutput:
+-        """Write K/V and index keys for all rows, then run the layer on selected_rows."""
+-        spec_info = forward_batch.spec_info
+-        with self._npu_quant_context():
+-            input_embeds = self._prepare_input_embeds(input_ids, forward_batch, None)
+-            hidden_states = self._mtp_input_fusion(
+-                input_embeds, spec_info.hidden_states
+-            )
+-            self.model.forward_kv_only(
+-                positions=positions,
+-                forward_batch=forward_batch,
+-                hidden_states=hidden_states,
+-            )
+-            selected_positions = (
+-                positions[:, selected_rows]
+-                if positions.ndim == 2
+-                else positions[selected_rows]
+-            )
+-            spec_info.kv_cached_rows = hidden_states.shape[0]
+-            try:
+-                with get_global_expert_distribution_recorder().disable_this_region():
+-                    model_output = self.model(
+-                        input_ids[selected_rows],
+-                        selected_positions,
+-                        forward_batch,
+-                        hidden_states[selected_rows],
+-                    )
+-                hc_hidden_states = None
+-                if isinstance(model_output, tuple):
+-                    hidden_states, hc_hidden_states = model_output
+-                else:
+-                    hidden_states = model_output
+-            finally:
+-                spec_info.kv_cached_rows = 0
+-        if isinstance(spec_info, EagleDraftExtendInput) and spec_info.hidden_only:
+-            if hc_hidden_states is not None:
+-                assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
+-                return LogitsProcessorOutput(
+-                    next_token_logits=None, hidden_states=hc_hidden_states
+-                )
+-            return LogitsProcessorOutput(
+-                next_token_logits=None, hidden_states=hidden_states
+-            )
+-        logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+-        logits_metadata.draft_extend_select_index = None
+-        logits_output = self.logits_processor(
+-            input_ids[selected_rows], hidden_states, self.lm_head, logits_metadata
+-        )
+-        if hc_hidden_states is not None:
+-            assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
+-            logits_output.hidden_states = hc_hidden_states
+-        return logits_output
+-
+ 
+ EntryClass = [Qwen4ExpForCausalLMMTP]

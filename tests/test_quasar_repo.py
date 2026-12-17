@@ -2756,7 +2756,20 @@ def test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc():
     hc_py = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
     assert "QUASAR_HC_BOUNDARY_CUDA_MAX_M" in hc_py and "hc_boundary_cuda_max_m" in hc_py
 
-    print("[PASS] Verified v0.30.0 Wave 1: 0094 SM120 tiny_gemm MMA/QSA/topk_v2, 0095 DFlash top-p+ring+causal & HC CUDA M<=8 empirical cutoff")
+    p0096 = open(
+        os.path.join(REPO, "patches/sglang/0096-quasar-qsa-mtp-kv-only-fast-path.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "gather_qsa_rows",
+        "gather_qsa_decode_select_metadata",
+        "_query_select_index",
+        "rows_already_pruned",
+        "selected_rows",
+    ):
+        assert tok in p0096, tok
+
+    print("[PASS] Verified v0.30.0 Wave 1-2: 0094 SM120 tiny_gemm MMA/QSA/topk_v2, 0095 DFlash top-p+ring+causal, 0096 QSA MTP KV-only fast path & HC CUDA M<=8 cutoff")
 
 
 if __name__ == "__main__":
