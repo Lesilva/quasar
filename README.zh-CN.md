@@ -109,7 +109,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.28.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.29.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -134,25 +134,25 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，96K FR-Spec + NVFP4 草稿头 + FP8 Draft Ring）
 
-| 指标 | 实测成绩（`v0.28.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.29.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路解码 (`T=0`, C1)** | **651–687 tok/s** 三题均值（**`1,034.0 tok/s`** JSON，`0.97 ms` TPOT）· **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + NVFP4 Marlin 草稿 `lm_head` + FP8 E4M3 Draft Ring + SM120 FP4 MoE |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,198` / `1,755` / `2,619 tok/s`**（`ITL95 13.41 ms`，`8M` KV）· **16K Agent `C4 T3` `1,045` / `C8 T3` `1,551 tok/s`**（`C8 T1 694.9 ms`！） | AOT `ZenMoE-SM120` + Zero-`normed` HC v2 + 1-Launch NVFP4 KV 写回 + GDN 跳过空块 + Mixed-Chunk |
-| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,099.7` / `1,682.9` / `2,523.2 tok/s`**（`ITL95 7.6 / 10.0 / 13.1 ms`）· `top_p=0.95` **`2,853.9 tok/s`** | 单调用 CUDA 严格保序 Softmax + FlashInfer AIR Top-P Verify（`1.47×–3.32×` 提速） |
-| **多模态视觉 & Anthropic / Codex API** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.125 s`）+ Codex `/v1/responses` | Qwen4 统一思考/工具错误解析、独立视频线程、原生 `/v1/messages` 与 `/v1/responses` |
-| **长上下文大海捞针 (128K – 1.01M)** | **128K `30,597 tok/s`**（**`4.18 s`**，首次破 3 万！）· **438K `25,344 tok/s`** · **1.01M 命中 (`18,405 tok/s`)** | 混合 Union `FP8-PV` + 融合 Gate SM120 QSA Prefill + Zero-`normed` HC v2 + 4-row Verify MQA |
+| **单路解码 (`T=0`, C1)** | **651–687 tok/s** 三题均值（**`1,034.0 tok/s`** JSON，`0.97 ms` TPOT）· **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + NVFP4 Marlin 草稿 `lm_head` + FP8 Draft Ring + 全层 SM120 PDL |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,198` / `1,720–1,755` / `2,494–2,619 tok/s`**（`TPOT 5.22 ms`，`8M` KV）· **16K Agent `C4 T1 598.8 ms` / `C8 T1 688.6 ms` / `C8 T3 1,469–1,551 tok/s`** | AOT `ZenMoE-SM120` + FP16-MMA PDL GEMV/HC/Router + Chunk-0 FP4 QSA + Active-Pages 元数据 + Mixed-Chunk |
+| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,099.7` / `1,682.9` / `2,523.2 tok/s`**（`ITL95 7.4 / 9.3 / 13.1–13.5 ms`）· `top_p=0.95` **`2,853.9 tok/s`** | 单调用 CUDA 严格保序 Softmax + FlashInfer AIR Top-P Verify（`1.47×–3.32×` 提速） |
+| **多模态视觉 & Anthropic / Codex API** | **5/5 PASS**（双色 `vl_red_blue_png: R=Red B=Blue`，`0.131 s`）+ Codex `/v1/responses` | Qwen4 统一思考/工具错误解析、`75 s` 默认 Keep-Alive、独立视频线程、原生 `/v1/messages` 与 `/v1/responses` |
+| **长上下文大海捞针 (128K – 1.01M)** | **128K `30,951 tok/s`**（**`4.14 s`**，**`1.73 ms` TPOT = `578 tok/s`！**）· **438K `25,344 tok/s`** · **1.01M 命中 (`18,405 tok/s`)** | Chunk-0 + 混合 Union `FP8-PV` SM120 QSA Prefill + 确定性 `TopK-v2` (`2.80×`) + 泛化 `d∈{2,3,4,8}` Verify MQA |
 | **L2 内存 & 纯 L3 NVMe 跨重启恢复** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **纯 L3 NVMe 重启恢复 `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | 内存 L2 NVFP4 HiCache + 流有序 Mamba 侧状态拷贝 + 并发回载 + `--host-mlock` |
-| **KV 池 & 显存余量 (96 GB / 84 GB 6000D)** | **8.0M GPU NVFP4 KV**（96 GB 余 **`19.7 GiB` PyTorch / `19.3 GiB` NVML** · **84 GB 6000D 余 `7.3–9.1 GiB`**） | Storage-only NVFP4 KV + FP8 E4M3 Draft Ring（省一半显存）+ Draft 权重共享 |
+| **KV 池 & 显存余量 (96 GB / 84 GB 6000D)** | **8.0M GPU NVFP4 KV**（96 GB 余 **`19.7 GiB` PyTorch / `19.4 GiB` NVML** · **84 GB 6000D 余 `7.3–9.1 GiB`**） | Storage-only NVFP4 KV + FP8 E4M3 Draft Ring（省一半显存）+ Draft 权重共享 |
 
 ### B. `Qwen3.8 Flash-Next 524K NVFP4`（模型 ID `qwen38-flash-next`，YaRN ×2，PLE 内存卸载）
 
-| 指标 | 实测成绩（`v0.28.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.29.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与小并发解码** | **C1 `254–273`（`535` 代码 / `672` JSON）** · **C2 `418.4`** · **C4 `636.7 tok/s`** | 融合 `G1+SwiGLU+Quant2` SM120 FP4 MoE + `G_PAD` DFlash2 卷积融合 (`G=160`) + NVFP4 草稿头 |
-| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `937.8` / `895.3`** · **C16 `1,241.0` (`28.93 ms`) / `1,173.7` (`28.79 ms` ITL95)** · **16K Agent `C8 T2` `728.6` (`C8 T1 1,578 ms`)** | 单卡 96 GB 满血 `mamba=64 + C16` + 1-Launch NVFP4 KV 写回 + FP8 Draft Ring (`1.29×–1.37×`) |
-| **长上下文大海捞针 (128K / 184K / 474K)** | **128K `16,502.7 tok/s`（`7.76 s`, `1.50 ms` TPOT）** · **184K `16,260.3 tok/s`（`11.36 s`）** · **474K 命中 (`13,647 tok/s`)** | 混合 Union `FP8-PV` + 融合 Gate SM120 QSA (`GRP=12`) + Zero-`normed` HC v2 + GDN 跳过空块 |
-| **精度门禁、多模态 & Anthropic** | **`eval-kl` `95.3%–97.7%` Top-1（`Sym-KL 0.014–0.017`）** · **5/5 PASS**（双色 VL + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
-| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`3.25×` 524K，`C16` FP8 Draft Ring，`mamba=64`，余 **`2,359 MiB` / `3.11 GB`！**） | FP8 E4M3 Draft Ring（`0.36 GB`，省一半）+ Zero-`normed` HC v2 (`-82 MiB`) + 零分配 PLE Prefill |
+| **单路与小并发解码** | **C1 `266.9–273`（`TPOT 3.75 ms` · `535` 代码 / `672` JSON）** · **C2 `418.4`** · **C4 `636.7 tok/s`** | 全层 SM120 PDL（FP16-MMA HC/GEMV + `5.8×` PDL Router + MoE）+ `G_PAD` DFlash2 卷积 + NVFP4 草稿头 |
+| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `937.8` / `895.3`** · **C16 `1,206–1,241` (`28.93 ms`) / `1,173.7` (`28.79 ms` ITL95)** · **16K Agent `C8 T1 1,384 ms` (`-194 ms`!) / `C8 T2 728.6`** | Chunk-0 FP4 QSA (`3.39×` vs Triton) + 满血 `mamba=64 + C16` + 1-Launch NVFP4 KV + FP8 Draft Ring |
+| **长上下文大海捞针 (128K / 184K / 386K / 474K)** | **128K `16,871 tok/s`（`7.59 s`）** · **184K `16,337 tok/s`（`11.30 s`）** · **386K `15,755 tok/s`（`2.07 ms` TPOT!）** · **474K 命中 (`13,647 tok/s`)** | Chunk-0 + 混合 Union `FP8-PV` SM120 QSA (`GRP=12`) + `TopK-v2` (`2.80×–3.87×`) + Zero-`normed` HC v2/v3 |
+| **精度门禁、多模态 & Anthropic** | **`eval-kl` `96.61%` Top-1（`Sym-KL 0.0169`，`6/6 PASS`）** · **5/5 PASS**（双色 VL + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
+| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`3.25×` 524K，`C16` FP8 Draft Ring，`mamba=64`，余 **`2,339–2,359 MiB` / `3.11 GB`！**） | FP8 E4M3 Draft Ring（`0.36 GB`，省一半）+ Zero-`normed` HC v2 (`-82 MiB`) + 零分配 PLE Prefill |
 
 ---
 

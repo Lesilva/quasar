@@ -4,6 +4,58 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.29.0] - 2026-12-17
+
+### Highlights
+- **All-Time Long-Context & Multi-Agent Records on Both Flagships**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen4-35B-A3B-NVFP4`** hits **`30,951.4 tok/s`** on `128K` diverse needle prefill (`4.14 s` TTFT, **`1.73 ms` TPOT = `578 tok/s`** decode at 128K!) and breaks sub-600 ms / sub-690 ms on `16K` multi-agent cold TTFT (**`C4 T1 598.8 ms`**, **`C8 T1 688.6 ms`**, `C8 T3` **`1,469.0 tok/s` / `113.0 ms`**), while **`Qwen3.8 Flash-Next (85B-A10B)`** reaches new highs across every long-context point (**`128K` `16,871.1 tok/s`**, **`184K` `16,337.1 tok/s`**, **`386K` `15,754.9 tok/s`** with `2.07 ms` TPOT = `483 tok/s` decode!), slashes `16K` Agent `C8 T1` cold TTFT by **`-194 ms` (`-12.3%`, `1,578 → 1,384 ms`)**, and lifts `C1` decode to **`266.9 tok/s`** (`eval-kl` **`96.61%` Top-1**, `Mean Sym-KL 0.0169`, `0` errors).
+- **Full-Layer SM120 Programmatic Dependent Launch (PDL) & Native FP16-MMA Kernels**: Added AOT SM120 CUDA PDL kernels for HyperConnection boundary fusion (`1.42×–1.72×` Graph-PDL via hardware 1-op `cvt.rn.f16x2.e4m3x2` + native FP16 MMA + 32-byte pre-wait streaming), dual BF16/Rowwise-FP8 low-batch GEMV (`1,514–1,563 GB/s`), and MoE router GEMV (`5.1×–5.8×` faster than `tiny_simt_kernel`, restoring an unbroken per-layer PDL pipeline alongside MoE & QSA verify PDL triggers).
+- **Chunk-0 SM120 In-Place FP4-Pool QSA Prefill & Deterministic `TopK-v2`**: Unlocked SM120 in-place FP4-pool QSA sparse prefill with fused output gate on the initial chunk (`prefix_len == 0, T > 512`) — **`3.39×`** faster than Triton on `Qwen3.8` (`-16.79 ms/12L`) and **`5.18×`** faster than Triton (`3.52×–3.66×` faster than prior CUDA prefill) on `Qwen4-35B` — while upgrading QSA CUDA Top-K to deterministic `topk_transform_ragged_v2` (**`2.80×`** at `128K`, **`2.21×–3.87×`** across `256K–512K`) and fusing `InvScale` inside TileLang MQA prefill to eliminate out-of-kernel `logits.div_()`.
+- **Generalized QSA Grouped Verify MQA (`d ∈ {2, 3, 4, 8}`) & Active-Pages Metadata**: Generalized SM120 QSA grouped verify MQA to arbitrary adaptive DFlash2 widths (`W=6 → 2×3`: **`2.25×–2.59×`**; `W=8 → 1×8`: **`2.47×–4.09×`** vs ungrouped, 0 bit diffs, zero-copy Q, dynamic split-K) and bounded CUDA-graph page-table copies to `active_pages` (**`3.66×–5.00×`** faster metadata copy on 1M Qwen4 / **`2.25×–3.01×`** on 524K Qwen3.8).
+- **Serving Stability & Next-Gen Readiness**: Raised default HTTP keep-alive timeout (`5 → 75 s`), fixed HiCache shutdown prefetch-sync wakeup, enabled non-FP4 cached-prefix in-place paged QSA prefill, and empirically gated Prefill HyperConnection v3 for future `H >= 3072` models (**`1.34×`**, `+13.2 ms/step` Day-0 gain) and `H == 2560, M <= 2048` (**`1.06×`**).
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.28.0` | **`v0.29.0`** |
+|---|---|---:|---:|
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT (`TTFT` / `TPOT`) | `30,597 tok/s` (`4.18 s`) | **`30,951 tok/s`** (**`4.14 s` / `1.73 ms`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T1` / `C8 T1` Cold TTFT | `609.8` / `694.9 ms` | **`598.8`** / **`688.6 ms`** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T2` / `C8 T2` (`ITL p95`) | `986` / `1,408 tok/s` | **`1,016.3`** (`7.40 ms`) / **`1,464.1 tok/s`** (`9.31 ms`) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C16 T=0.0` / `C16 T=0.7 ITL p95` / Free VRAM | `2,566` / `13.41 ms` / `19,295 MiB` | **`2,494`** (`5.22 ms` TPOT) / **`13.45 ms`** / **`19,385 MiB`** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` Diverse Needle HIT (`TTFT`) | `16,503 tok/s` (`7.76 s`) | **`16,871 tok/s`** (**`7.59 s`, `+368 tok/s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `184K` / `386K` Diverse Needle HIT (`TPOT`) | `16,260` / — | **`16,337`** (`2.45 ms`) / **`15,755 tok/s`** (**`2.07 ms`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C8 T1` Cold TTFT | `1,578.0 ms` | **`1,384.0 ms`** (**`-194 ms / -12.3%`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C1 T=0.0` Decode / `eval-kl` (`v0.28`→`v0.29`) | `254 tok/s` / `95.3%` | **`266.9 tok/s`** (`3.75 ms`) / **`96.61%` PASS** (`Sym-KL 0.0169`) |
+
+### New Features & Improvements
+- **Blackwell SM12x PDL & Native FP16-MMA Kernels**:
+  - AOT SM120 CUDA PDL HyperConnection boundary kernel (`hc_boundary_fp8_sm120.cu`) with 1-op `cvt.rn.f16x2.e4m3x2`, native FP16 Tensor-Core MMA, and 32-byte `.v8.b32` pre-wait streaming (`15/15` shapes `cos = 1.000000`, `1.42×` on `Qwen4-35B`, `1.72×` on `Qwen3.8`, `1.34×` on `H=3072`).
+  - AOT SM120 CUDA PDL dual BF16 & Rowwise-FP8 low-batch GEMV (`qf_pdl_gemv.cu`), lifting large-`N` `in_proj_qkvz` projections to `1,514–1,563 GB/s` and routing low-batch MoE routers (`M <= 16`) onto `qf_pdl_bf16_gemv` (`5.1×–5.8×` faster than `tiny_simt_kernel`, `1.02–1.85 µs` Graph-PDL).
+  - Completed PDL launch-trigger wiring across SM120 MoE (`moe_gemm1`/`moe_gemm2`/`qf_moe_tc`) and QSA verify attention (`qsa_sm120_fp4_verify.cu`), including hoisting router-independent shared-expert gate loads above `pdl_wait()`.
+  - Empirically gated Prefill HyperConnection v3 (`1.34×` / `+13.22 ms/step` on `H >= 3072` and `1.06×` on `H == 2560, M <= 2048`, retaining v2 where faster).
+- **QSA Sparse Attention & Speculative Verification**:
+  - Unlocked Chunk-0 (`prefix_len == 0, T > 512`) SM120 in-place FP4-pool QSA sparse prefill with fused output gate (`3.39×` vs Triton on `Qwen3.8`, `5.18×` vs Triton on `Qwen4-35B`, `13/13` parity PASS).
+  - Generalized SM120 QSA grouped verify MQA to `d ∈ {2, 3, 4, 8}` with power-of-2 `score_heads` direct MMA fragment routing, zero-copy Q, and dynamic split-K (`2.25×–2.59×` on adaptive `W=6`, `2.47×–4.09×` vs ungrouped on `W=8`, 0 bit diffs).
+  - Upgraded QSA CUDA Top-K to deterministic `topk_transform_ragged_v2(mode=2)` (`2.80×` at `128K`, `2.21×–3.87×` at `256K–512K`, with startup prewarm) and fused `InvScale` into non-relative TileLang MQA prefill (removing out-of-kernel `logits.div_()`).
+  - Enabled in-place paged QSA prefill for non-FP4 cached-prefix workloads when saving KV cache.
+- **Serving Runtime & Metadata**:
+  - Bounded CUDA-graph page-table copies to `active_pages` (`3.66×–5.00×` faster on 1M Qwen4, `2.25×–3.01×` on 524K Qwen3.8).
+  - Raised default `SGLANG_TIMEOUT_KEEP_ALIVE` from `5 s` to `75 s` for long-lived agentic HTTP connections.
+  - Audited `FlashInfer v0.7.8` GA across 48 SM120 shapes (`0.99×–1.00×`, with `nvfp4_quantize` regression at `H=2560, T=8`); intentionally kept `0.7.6.post1` pinned pending `0.7.9` SM120 kernels.
+
+### Bug Fixes
+- **HiCache Shutdown Prefetch-Sync Wakeup**: Fixed a shutdown hang where HiCache prefetch synchronization could stall waiting on an event after worker teardown.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.29.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.28.0] - 2026-12-16
 
 ### Highlights
