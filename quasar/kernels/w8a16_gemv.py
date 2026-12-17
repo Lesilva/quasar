@@ -953,12 +953,14 @@ _CUDA_PDL_FP8_FN = None
 
 
 def _cuda_pdl_gemv_mode() -> str:
-    """Resolve QUASAR_CUDA_PDL_GEMV mode: 'all' (default), 'bf16', 'fp8', or '' (off)."""
+    """Resolve QUASAR_CUDA_PDL_GEMV mode: 'all' (default), 'all_unclamped', 'fp8_unclamped', 'bf16', 'fp8', or ''."""
     raw = os.environ.get("QUASAR_CUDA_PDL_GEMV", "1").strip().lower()
     if raw in ("0", "false", "no", "off", ""):
         return ""
-    if raw in ("bf16", "fp8"):
+    if raw in ("bf16", "fp8", "fp8_unclamped"):
         return raw
+    if raw in ("all_unclamped", "unclamped"):
+        return "all_unclamped"
     if raw in ("1", "true", "yes", "on", "all"):
         return "all"
     return ""
@@ -994,12 +996,15 @@ def _try_cuda_pdl_bf16_gemv(
     N: int,
     K: int,
 ) -> bool:
-    if _cuda_pdl_gemv_mode() not in ("all", "bf16"):
+    mode = _cuda_pdl_gemv_mode()
+    if mode not in ("all", "all_unclamped", "bf16"):
         return False
+    unclamped = mode == "all_unclamped"
+    max_n = 16384 if M <= 8 else 10240
     if (
         M < 1
         or M > 16
-        or (M > 1 and (N > 9216 or K > 4096))
+        or (not unclamped and M > 1 and (N > max_n or K > 4096))
         or K < 64
         or (K & 63) != 0
         or not x.is_cuda
@@ -1031,12 +1036,15 @@ def _try_cuda_pdl_fp8_gemv(
     N: int,
     K: int,
 ) -> bool:
-    if _cuda_pdl_gemv_mode() not in ("all", "fp8"):
+    mode = _cuda_pdl_gemv_mode()
+    if mode not in ("all", "all_unclamped", "fp8", "fp8_unclamped"):
         return False
+    unclamped = mode in ("all_unclamped", "fp8_unclamped")
+    max_n = 16384 if M <= 8 else 10240
     if (
         M < 1
         or M > 16
-        or (M > 1 and (N > 9216 or K > 4096))
+        or (not unclamped and M > 1 and (N > max_n or K > 4096))
         or K < 64
         or (K & 63) != 0
         or not x.is_cuda

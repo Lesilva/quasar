@@ -2712,8 +2712,25 @@ def test_v029_qsa_topk_v2_and_aot_pdl_stack():
     assert "QUASAR_HC_BOUNDARY_CUDA" in hc_src and "hc_boundary_fp8_sm120" in hc_src
     gemv_src = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
     assert "QUASAR_CUDA_PDL_GEMV" in gemv_src and "qf_pdl_fp8_gemv" in gemv_src
+    pdl_cu = open(os.path.join(REPO, "quasar/csrc/qf_pdl_gemv.cu"), encoding="utf-8").read()
+    assert "mma_m16n8k16_f16" in pdl_cu and "bf16x2_to_f16x2_clamped" in pdl_cu
 
-    print("[PASS] Verified v0.29.0: 0089 QSA d={2,3,4,8}, 0090 active-pages+serving, 0091 topk_v2+zero-div & AOT CUDA PDL HC/GEMV/MoE")
+    p0092 = open(
+        os.path.join(REPO, "patches/sglang/0092-quasar-pdl-router-gemv.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "QUASAR_PDL_ROUTER" in p0092 and "bf16_gemv" in p0092
+
+    p0093 = open(
+        os.path.join(REPO, "patches/sglang/0093-quasar-qsa-chunk0-fp4-prefill.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "QUASAR_QSA_CHUNK0_FP4_PREFILL" in p0093 and "_run_chunk0_fp4" in p0093
+
+    hc_pf_src = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    assert "QUASAR_HC_PREFILL_V3" in hc_pf_src and "_hc_up_fp8tc_v3_kernel" in hc_pf_src
+
+    print("[PASS] Verified v0.29.0 Wave 1+2: 0089-0093, AOT CUDA PDL HC/FP16-MMA GEMV/MoE, Router PDL & HC Prefill v3")
 
 
 if __name__ == "__main__":

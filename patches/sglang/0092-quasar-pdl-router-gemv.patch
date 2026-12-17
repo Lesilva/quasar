@@ -1,0 +1,123 @@
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index b51eb486..e18a3535 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -440,17 +440,39 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         self.is_nextn = is_nextn
+         self._tiny_router_max_tokens = 0
+         self._tiny_router_align = 32
++        self._pdl_router_max_tokens = 0
++        self._pdl_router_fn = None
++        self._pdl_router_slot_cls = None
+         import os as _q_os
+ 
+-        if (
+-            _is_cuda
+-            and not _is_hip
+-            and torch.cuda.is_available()
+-            and _q_os.environ.get("QUASAR_TINY_ROUTER", "1").lower()
+-            not in ("0", "false", "no", "off")
+-        ):
++        if _is_cuda and not _is_hip and torch.cuda.is_available():
+             arch = current_arch()
+-            if arch.cuda is not None and arch.cuda.is_sm_at_least(9):
++            if (
++                arch.cuda is not None
++                and arch.cuda.major == 12
++                and arch.cuda.minor in (0, 1)
++                and config.hidden_size >= 64
++                and (config.hidden_size % 64) == 0
++                and _q_os.environ.get("QUASAR_PDL_ROUTER", "1").lower()
++                not in ("0", "false", "no", "off")
++            ):
++                try:
++                    from quasar.kernels.w8a16_gemv import (
++                        bf16_gemv as _quasar_bf16_gemv,
++                        scratch_slot as _quasar_scratch_slot,
++                    )
++
++                    self._pdl_router_max_tokens = 16
++                    self._pdl_router_fn = _quasar_bf16_gemv
++                    self._pdl_router_slot_cls = _quasar_scratch_slot
++                except ImportError:
++                    pass
++            if (
++                _q_os.environ.get("QUASAR_TINY_ROUTER", "1").lower()
++                not in ("0", "false", "no", "off")
++                and arch.cuda is not None
++                and arch.cuda.is_sm_at_least(9)
++            ):
+                 from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+ 
+                 if can_use_tiny_gemm(config.num_experts, config.hidden_size):
+@@ -753,29 +775,57 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             if topk_output is not None:
+                 return self.experts(hidden_states, topk_output)
+         # router_logits: (num_tokens, n_experts)
++        router_logits = None
+         if (
+-            self._tiny_router_max_tokens > 0
+-            and 1 <= hidden_states.shape[0] <= self._tiny_router_max_tokens
++            self._pdl_router_max_tokens > 0
++            and 1 <= hidden_states.shape[0] <= self._pdl_router_max_tokens
+             and hidden_states.is_cuda
+             and hidden_states.dtype == torch.bfloat16
+             and hidden_states.ndim == 2
+             and hidden_states.is_contiguous()
+-            and hidden_states.data_ptr() % self._tiny_router_align == 0
++            and hidden_states.shape[1] >= 64
++            and (hidden_states.shape[1] & 63) == 0
++            and (hidden_states.data_ptr() & 31) == 0
++            and self.gate.weight.ndim == 2
++            and self.gate.weight.shape[1] == hidden_states.shape[1]
+             and self.gate.weight.dtype == torch.bfloat16
+             and self.gate.weight.is_contiguous()
+-            and self.gate.weight.data_ptr() % self._tiny_router_align == 0
++            and (self.gate.weight.data_ptr() & 31) == 0
++            and getattr(self.gate, "bias", None) is None
+             and not is_batch_invariant_mode_enabled()
+-            and not get_exec().deterministic.enable_deterministic_inference
+         ):
+-            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
++            try:
++                with self._pdl_router_slot_cls(1):
++                    router_logits = self._pdl_router_fn(
++                        hidden_states,
++                        self.gate.weight,
++                    )
++            except RuntimeError:
++                router_logits = None
++        if router_logits is None:
++            if (
++                self._tiny_router_max_tokens > 0
++                and 1 <= hidden_states.shape[0] <= self._tiny_router_max_tokens
++                and hidden_states.is_cuda
++                and hidden_states.dtype == torch.bfloat16
++                and hidden_states.ndim == 2
++                and hidden_states.is_contiguous()
++                and hidden_states.data_ptr() % self._tiny_router_align == 0
++                and self.gate.weight.dtype == torch.bfloat16
++                and self.gate.weight.is_contiguous()
++                and self.gate.weight.data_ptr() % self._tiny_router_align == 0
++                and not is_batch_invariant_mode_enabled()
++                and not get_exec().deterministic.enable_deterministic_inference
++            ):
++                from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+ 
+-            router_logits = tiny_gemm_bf16(
+-                hidden_states,
+-                self.gate.weight,
+-                out_dtype=torch.bfloat16,
+-            )
+-        else:
+-            router_logits, _ = self.gate(hidden_states)
++                router_logits = tiny_gemm_bf16(
++                    hidden_states,
++                    self.gate.weight,
++                    out_dtype=torch.bfloat16,
++                )
++            else:
++                router_logits, _ = self.gate(hidden_states)
+         topk_output = self.topk(hidden_states, router_logits)
+         if defer_finalize:
+             if not self.supports_deferred_finalize:

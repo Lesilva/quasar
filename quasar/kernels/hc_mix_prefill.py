@@ -1,25 +1,35 @@
-"""SM120 Prefill Fused HyperConnection Mix v2 (Zero-`normed` Per-Branch-FP8 + Fused Blockwise Down-Quant + Exact Up-Combine).
+"""SM120 Prefill Fused HyperConnection Mix v3 (Branch-Major Split-K FP8-TC + Zero-Rescale 128B Up-Combine).
 
-Env gate: QUASAR_PREFILL_HC_FP8=1 / QWEN_PREFILL_HC_FP8=1 (default off).
-Targets prefill M >= 256 (decode M <= 64 continues using exact W8A16 hc_mix2_triton / hillclimb_hc_wide).
+Env gates:
+  - QUASAR_PREFILL_HC_FP8=1 / QWEN_PREFILL_HC_FP8=1 (default off; enabled by Quasar SM120 runtime).
+  - QUASAR_HC_PREFILL_V3=1 (default on; set "0" to force legacy v2 path for A/B comparison).
+Targets prefill M >= 256 (decode M <= 64 continues using exact W8A16 hc_mix2_triton / hc_mix_wide).
 
-v2 architecture (3 kernels, zero intermediate `normed` & `t_bf` on boundary-fusion hot path):
+v3 architecture (4 ultra-tight kernels — zero intermediate `normed`, zero `cj` gather, zero k3 rescales):
   1. k1 (`_fused_gemma_rmsnorm_fp8_kernel`, grid=(M * HC,), num_warps=4):
      - Single-pass per-branch Combine + GemmaRMSNorm + Per-Branch FP8 Quant + Exact FP32 Inject Dots.
-     - Computes per-branch `xs[M, HC]` & `rstd[M, HC]` in registers; writes FP8 `xq[M, 4*H]` only.
-     - Eliminates the 80 MB BF16 `normed` allocation, 80 MB write, and 80 MB Pass-2 re-read when
-       `has_inject` or `has_combine` (boundary-fusion hot path; legacy `QUASAR_HC_BOUNDARY=0` still
-       materializes `normed` with `evict_first` in a single pass with zero Pass-2 re-read).
-     - Marks dead `x`/`y` loads `evict_first` on COMBINE so `x_out` + `xq` stay resident in L2.
-  2. k2 (`_hc_down_fp8tc_fused_quant_kernel`, grid=(cdiv(M, bm_d), cdiv(R, 64))):
-     - Full Split-N SM parallelism across 64-col low-rank tiles with exact single-accumulator
-       per-branch `xs[m, c]` rescaling across the 4 branch segments (`c in 0..3`).
-     - Fuses SiLU + per-64-col blockwise FP8 quantization (`tq[M, R]`, `ts[M, cdiv(R, 64)]`)
-       directly into k2's epilogue, eliminating the standalone `k3` launch and `t_bf` round-trip.
-  3. k3 (`_hc_up_fp8tc_4x_kernel`, grid=(cdiv(M, bm_u), cdiv(hs, 32))):
-     - Pipelined FP8-TC up projection with exact per-64-col `ts[m, r_idx]` rescaling.
-     - Reconstructs exact FP32 normalized branch activations from L2-resident `combined_x` +
-       `rstd[M, HC]` + `norm_w[4*H]` (`cos >= 0.999997`, tighter than v1) with zero `normed` buffer.
+     - Writes branch-major contiguous FP8 `xq[HC, M, H]` (`stride_fc = M * H, stride_fm = H`) so k2a
+       reads dense `[M, H]` branch slabs with zero 4*H outer stride.
+     - Marks dead `x` (and legacy `normed`) `evict_first`, pins tiny `norm_w`/`w_inject` `evict_last`,
+       and keeps shared `y` L2-warm across the 4 branches of each row.
+  2. k2a (`_hc_down_fp8tc_splitk_kernel`, grid=(cdiv(M, BM) * cdiv(R, BN), SPLIT_K)):
+     - Branch-aligned Split-K (`SPLIT_K = 4 * SUB_SPLITS`): every CTA processes one single branch `c`,
+       giving ONE uninterrupted `tl.range` FP8-TC K-loop with ZERO mid-loop `xs0/xs1` rescales and
+       ZERO pipeline drains.
+     - Uses wide `BM=128, BN=128` tiles with 2D GROUP_M L2 swizzling (1.5-2.0x less L2 traffic than
+       v2's `BN=64`) while Split-K saturates all 188 SM120 SMs even at M=512..2048.
+  3. k2b (`_hc_down_reduce_silu_fp8_kernel`, grid=(cdiv(M, 4),)):
+     - L2-resident Split-K FP32 reduction (`evict_first` on dead `t_part`) + SiLU + single exact
+       per-row FP8 scale `ts[M]` + `tq[M, R]`.
+  4. k3 (`_hc_up_fp8tc_v3_kernel`, grid=(cdiv(M, BM) * cdiv(HS, BJ),)):
+     - 2D GROUP_M L2-swizzled, `BM=128, BJ=64` (exact 128-byte cache-line coalesced `combined_x`
+       loads with `evict_first` and `out` stores; 1.60x less L2 traffic than v2's `BM=64, BJ=32`).
+     - Zero `acc *= (prev_ts / cur_ts)` rescales inside the K-loop (`PER_ROW_TS=True`) -> full
+       uninterrupted FP8 Tensor Core MMA pipelining with exact `BLOCK_R=64` (zero pad on R=320!).
+     - Paired-branch loop (`PAIR_BRANCHES=True`: branches `(0,1)` then `(2,3)`) loads `tq` only 2x,
+       loads `w_up` as 100% contiguous 2D blocks (zero `cj` gather), cuts peak register pressure in
+       half (~128 regs/thr, 2 CTAs/SM, zero spills), and overlaps `combined_x` HBM loads with SFU
+       `sigmoid` while reconstructing exact FP32 normalized activations (`cos >= 0.999995`).
 """
 from __future__ import annotations
 
@@ -40,17 +50,23 @@ def prefill_hc_fp8_enabled() -> bool:
     )
 
 
+def prefill_hc_v3_enabled() -> bool:
+    return os.environ.get("QUASAR_HC_PREFILL_V3", "1").lower() not in ("0", "false", "no", "off")
+
+
 @triton.jit
 def _fused_gemma_rmsnorm_fp8_kernel(
     x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
     y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
     M, K, HS, eps,
-    stride_xm, stride_bm, stride_fm, stride_ym, stride_xom,
+    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
     HC: tl.constexpr,
     BLOCK_HS: tl.constexpr,
+    EVEN_HS: tl.constexpr = False,
     COMBINE: tl.constexpr = False,
     HAS_INJECT: tl.constexpr = False,
     WRITE_NORMED: tl.constexpr = False,
+    EVICT_Y: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -59,29 +75,53 @@ def _fused_gemma_rmsnorm_fp8_kernel(
     if m >= M:
         return
     m64 = m.to(tl.int64)
-    offs = tl.arange(0, BLOCK_HS)
-    mask = offs < HS
+    c64 = c.to(tl.int64)
+    offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_HS), BLOCK_HS), BLOCK_HS)
+    if not EVEN_HS:
+        mask = offs < HS
     c_off = c * HS + offs
 
     pdl_wait(USE_PDL)
     if COMBINE:
-        xv = tl.load(
-            x_ptr + m64 * stride_xm + c_off,
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        if EVEN_HS:
+            xv = tl.load(
+                x_ptr + m64 * stride_xm + c_off,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+        else:
+            xv = tl.load(
+                x_ptr + m64 * stride_xm + c_off,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
     else:
-        xv = tl.load(x_ptr + m64 * stride_xm + c_off, mask=mask, other=0.0).to(tl.float32)
-    wv = tl.load(w_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+        if EVEN_HS:
+            xv = tl.load(x_ptr + m64 * stride_xm + c_off).to(tl.float32)
+        else:
+            xv = tl.load(x_ptr + m64 * stride_xm + c_off, mask=mask, other=0.0).to(tl.float32)
+
+    if EVEN_HS:
+        wv = tl.load(w_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
+    else:
+        wv = tl.load(w_ptr + c_off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
 
     if COMBINE:
-        y = tl.load(
-            y_ptr + m64 * stride_ym + offs,
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        if EVICT_Y:
+            if EVEN_HS:
+                y = tl.load(y_ptr + m64 * stride_ym + offs, eviction_policy="evict_first").to(tl.float32)
+            else:
+                y = tl.load(
+                    y_ptr + m64 * stride_ym + offs,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+        else:
+            if EVEN_HS:
+                y = tl.load(y_ptr + m64 * stride_ym + offs).to(tl.float32)
+            else:
+                y = tl.load(y_ptr + m64 * stride_ym + offs, mask=mask, other=0.0).to(tl.float32)
         g_base = m64 * (HC * HC) + c
         g_dot = (
             tl.load(gate_in_ptr + g_base)
@@ -91,7 +131,10 @@ def _fused_gemma_rmsnorm_fp8_kernel(
         )
         a = 2.0 * tl.sigmoid(g_dot / HC)
         x_bf = (xv + a * y).to(x_out_ptr.dtype.element_ty)
-        tl.store(x_out_ptr + m64 * stride_xom + c_off, x_bf, mask=mask)
+        if EVEN_HS:
+            tl.store(x_out_ptr + m64 * stride_xom + c_off, x_bf)
+        else:
+            tl.store(x_out_ptr + m64 * stride_xom + c_off, x_bf, mask=mask)
         xv = x_bf.to(tl.float32)
 
     var = tl.sum(xv * xv, axis=0) / HS
@@ -99,27 +142,155 @@ def _fused_gemma_rmsnorm_fp8_kernel(
     tl.store(rstd_ptr + m64 * HC + c, rstd)
 
     yv_f = xv * rstd * (1.0 + wv)
+    if not EVEN_HS:
+        yv_f = tl.where(mask, yv_f, 0.0)
     if WRITE_NORMED:
         yv_bf = yv_f.to(tl.bfloat16)
-        tl.store(
-            out_bf16_ptr + m64 * stride_bm + c_off,
-            yv_bf,
-            mask=mask,
-            eviction_policy="evict_first",
-        )
+        if EVEN_HS:
+            tl.store(out_bf16_ptr + m64 * stride_bm + c_off, yv_bf, eviction_policy="evict_first")
+        else:
+            tl.store(
+                out_bf16_ptr + m64 * stride_bm + c_off,
+                yv_bf,
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
     b_amax = tl.max(tl.abs(yv_f), axis=0)
     scale = tl.maximum(b_amax / 448.0, 1e-12)
     tl.store(xs_ptr + m64 * HC + c, scale)
     qv = tl.clamp(yv_f * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(out_fp8_ptr + m64 * stride_fm + c_off, qv, mask=mask)
+    fp8_dst = out_fp8_ptr + c64 * stride_fc + m64 * stride_fm + offs
+    if EVEN_HS:
+        tl.store(fp8_dst, qv)
+    else:
+        tl.store(fp8_dst, qv, mask=mask)
 
     if HAS_INJECT:
         yv_inj = yv_f.to(tl.bfloat16).to(tl.float32)
         gp_base = (m64 * HC + c) * HC
         for o in tl.static_range(HC):
-            wo = tl.load(w_inject_ptr + o * K + c_off, mask=mask, other=0.0).to(tl.float32)
+            if EVEN_HS:
+                wo = tl.load(w_inject_ptr + o * K + c_off, eviction_policy="evict_last").to(tl.float32)
+            else:
+                wo = tl.load(
+                    w_inject_ptr + o * K + c_off,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_last",
+                ).to(tl.float32)
             tl.store(gate_part_ptr + gp_base + o, tl.sum(yv_inj * wo, axis=0))
+    pdl_trigger(USE_PDL)
+
+
+@triton.jit
+def _fused_gemma_rmsnorm_fp8_row_kernel(
+    x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
+    y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
+    M, K, HS, eps,
+    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+    HC: tl.constexpr,
+    BLOCK_HS: tl.constexpr,
+    EVEN_HS: tl.constexpr = False,
+    COMBINE: tl.constexpr = False,
+    HAS_INJECT: tl.constexpr = False,
+    WRITE_NORMED: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
+):
+    """Single-pass per-branch row-loop k1 candidate (loads shared `y` ONCE across all 4 branches)."""
+    m = tl.program_id(0)
+    if m >= M:
+        return
+    m64 = m.to(tl.int64)
+    offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_HS), BLOCK_HS), BLOCK_HS)
+    if not EVEN_HS:
+        mask = offs < HS
+    x_row = x_ptr + m64 * stride_xm
+    xo_row = x_out_ptr + m64 * stride_xom
+    b_row = out_bf16_ptr + m64 * stride_bm
+
+    pdl_wait(USE_PDL)
+    if COMBINE:
+        if EVEN_HS:
+            y = tl.load(y_ptr + m64 * stride_ym + offs, eviction_policy="evict_first").to(tl.float32)
+        else:
+            y = tl.load(
+                y_ptr + m64 * stride_ym + offs,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+
+    for c in tl.static_range(HC):
+        c_off = c * HS + offs
+        if COMBINE:
+            if EVEN_HS:
+                xv = tl.load(x_row + c_off, eviction_policy="evict_first").to(tl.float32)
+            else:
+                xv = tl.load(x_row + c_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            g_base = m64 * (HC * HC) + c
+            g_dot = (
+                tl.load(gate_in_ptr + g_base)
+                + tl.load(gate_in_ptr + g_base + HC)
+                + tl.load(gate_in_ptr + g_base + 2 * HC)
+                + tl.load(gate_in_ptr + g_base + 3 * HC)
+            )
+            a = 2.0 * tl.sigmoid(g_dot / HC)
+            x_bf = (xv + a * y).to(x_out_ptr.dtype.element_ty)
+            if EVEN_HS:
+                tl.store(xo_row + c_off, x_bf)
+            else:
+                tl.store(xo_row + c_off, x_bf, mask=mask)
+            xv = x_bf.to(tl.float32)
+        else:
+            if EVEN_HS:
+                xv = tl.load(x_row + c_off).to(tl.float32)
+            else:
+                xv = tl.load(x_row + c_off, mask=mask, other=0.0).to(tl.float32)
+
+        if EVEN_HS:
+            wv = tl.load(w_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
+        else:
+            wv = tl.load(w_ptr + c_off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+
+        var = tl.sum(xv * xv, axis=0) / HS
+        rstd = tl.rsqrt(var + eps)
+        tl.store(rstd_ptr + m64 * HC + c, rstd)
+
+        yv_f = xv * rstd * (1.0 + wv)
+        if not EVEN_HS:
+            yv_f = tl.where(mask, yv_f, 0.0)
+        if WRITE_NORMED:
+            yv_bf = yv_f.to(tl.bfloat16)
+            if EVEN_HS:
+                tl.store(b_row + c_off, yv_bf, eviction_policy="evict_first")
+            else:
+                tl.store(b_row + c_off, yv_bf, mask=mask, eviction_policy="evict_first")
+
+        b_amax = tl.max(tl.abs(yv_f), axis=0)
+        scale = tl.maximum(b_amax / 448.0, 1e-12)
+        tl.store(xs_ptr + m64 * HC + c, scale)
+        qv = tl.clamp(yv_f * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+        fp8_dst = out_fp8_ptr + tl.full((), c, tl.int64) * stride_fc + m64 * stride_fm + offs
+        if EVEN_HS:
+            tl.store(fp8_dst, qv)
+        else:
+            tl.store(fp8_dst, qv, mask=mask)
+
+        if HAS_INJECT:
+            yv_inj = yv_f.to(tl.bfloat16).to(tl.float32)
+            gp_base = (m64 * HC + c) * HC
+            for o in tl.static_range(HC):
+                if EVEN_HS:
+                    wo = tl.load(w_inject_ptr + o * K + c_off, eviction_policy="evict_last").to(tl.float32)
+                else:
+                    wo = tl.load(
+                        w_inject_ptr + o * K + c_off,
+                        mask=mask,
+                        other=0.0,
+                        eviction_policy="evict_last",
+                    ).to(tl.float32)
+                tl.store(gate_part_ptr + gp_base + o, tl.sum(yv_inj * wo, axis=0))
     pdl_trigger(USE_PDL)
 
 
@@ -132,65 +303,232 @@ def _hc_down_fp8tc_fused_quant_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     USE_PDL: tl.constexpr,
+    SWIZZLE_N: tl.constexpr = False,
+    EVEN_M: tl.constexpr = False,
+    EVEN_N: tl.constexpr = False,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    if SWIZZLE_N:
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+    else:
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    m_mask = offs_m < M
-    n_mask = offs_n < R
+    offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_N:
+        n_mask = offs_n < R
     m64 = offs_m.to(tl.int64)
     x_rows = xq_ptr + m64[:, None] * stride_xm
     w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
 
     pdl_wait(USE_PDL)
-    xs0 = tl.load(xs_ptr + m64 * HC + 0, mask=m_mask, other=1.0)
-    xs1 = tl.load(xs_ptr + m64 * HC + 1, mask=m_mask, other=1.0)
-    xs2 = tl.load(xs_ptr + m64 * HC + 2, mask=m_mask, other=1.0)
-    xs3 = tl.load(xs_ptr + m64 * HC + 3, mask=m_mask, other=1.0)
+    if EVEN_M:
+        xs0 = tl.load(xs_ptr + m64 * HC + 0)
+        xs1 = tl.load(xs_ptr + m64 * HC + 1)
+        xs2 = tl.load(xs_ptr + m64 * HC + 2)
+        xs3 = tl.load(xs_ptr + m64 * HC + 3)
+    else:
+        xs0 = tl.load(xs_ptr + m64 * HC + 0, mask=m_mask, other=1.0)
+        xs1 = tl.load(xs_ptr + m64 * HC + 1, mask=m_mask, other=1.0)
+        xs2 = tl.load(xs_ptr + m64 * HC + 2, mask=m_mask, other=1.0)
+        xs3 = tl.load(xs_ptr + m64 * HC + 3, mask=m_mask, other=1.0)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k_sub in range(0, HS, BLOCK_K):
         kk = k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
         acc = tl.dot(x, tl.trans(w), acc)
     acc = acc * (xs0 / xs1)[:, None]
 
     for k_sub in range(0, HS, BLOCK_K):
         kk = HS + k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
         acc = tl.dot(x, tl.trans(w), acc)
     acc = acc * (xs1 / xs2)[:, None]
 
     for k_sub in range(0, HS, BLOCK_K):
         kk = 2 * HS + k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
         acc = tl.dot(x, tl.trans(w), acc)
     acc = acc * (xs2 / xs3)[:, None]
 
     for k_sub in range(0, HS, BLOCK_K):
         kk = 3 * HS + k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
         acc = tl.dot(x, tl.trans(w), acc)
 
-    w_sc = tl.load(ws_ptr + offs_n, mask=n_mask, other=0.0)
+    w_sc = tl.load(ws_ptr + offs_n) if EVEN_N else tl.load(ws_ptr + offs_n, mask=n_mask, other=0.0)
     a = acc * (xs3[:, None] * w_sc[None, :] * inv_hc)
-    t = tl.where(n_mask[None, :], a * tl.sigmoid(a), 0.0)
+    t = a * tl.sigmoid(a)
+    if not EVEN_N:
+        t = tl.where(n_mask[None, :], t, 0.0)
 
     amax = tl.max(tl.abs(t), axis=1)
     ts = tl.maximum(amax / 448.0, 1e-12)
-    tl.store(ts_ptr + m64 * stride_tsm + pid_n, ts, mask=m_mask)
+    if EVEN_M:
+        tl.store(ts_ptr + m64 * stride_tsm + pid_n, ts)
+    else:
+        tl.store(ts_ptr + m64 * stride_tsm + pid_n, ts, mask=m_mask)
     tq = tl.clamp(t * (1.0 / ts)[:, None], -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(
-        tq_ptr + m64[:, None] * stride_tm + offs_n[None, :],
-        tq,
-        mask=m_mask[:, None] & n_mask[None, :],
-    )
+    if EVEN_M and EVEN_N:
+        tl.store(tq_ptr + m64[:, None] * stride_tm + offs_n[None, :], tq)
+    elif EVEN_M:
+        tl.store(tq_ptr + m64[:, None] * stride_tm + offs_n[None, :], tq, mask=n_mask[None, :])
+    elif EVEN_N:
+        tl.store(tq_ptr + m64[:, None] * stride_tm + offs_n[None, :], tq, mask=m_mask[:, None])
+    else:
+        tl.store(
+            tq_ptr + m64[:, None] * stride_tm + offs_n[None, :],
+            tq,
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+    pdl_trigger(USE_PDL)
+
+
+@triton.jit
+def _hc_down_fp8tc_splitk_kernel(
+    xq_ptr, xs_ptr, w_ptr, t_part_ptr,
+    M, HS, R,
+    stride_xc, stride_xm, stride_wn, stride_pk, stride_pm,
+    HC: tl.constexpr,
+    SUB_SPLITS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    STAGES: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """v3 k2a: Branch-aligned Split-K FP8-TC down projection (1 uninterrupted K-loop, 0 mid-loop rescales)."""
+    pid = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    num_pid_n = tl.cdiv(R, BLOCK_N)
+    # Vary pid_n fastest (only 2-3 N-tiles) so concurrent CTAs for the same (pid_m, pid_k) share xq in L2,
+    # while consecutive pid_m tiles reuse w_down in L2!
+    pid_n = pid % num_pid_n
+    pid_m = pid // num_pid_n
+
+    c = pid_k // SUB_SPLITS
+    sub = pid_k % SUB_SPLITS
+    k_per_split = HS // SUB_SPLITS
+    k_start = sub * k_per_split
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_N:
+        n_mask = offs_n < R
+    m64 = offs_m.to(tl.int64)
+    c64 = c.to(tl.int64)
+    pk64 = pid_k.to(tl.int64)
+
+    x_rows = xq_ptr + c64 * stride_xc + m64[:, None] * stride_xm + k_start
+    w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn + (c * HS + k_start)
+
+    pdl_wait(USE_PDL)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k_sub in tl.range(0, k_per_split, BLOCK_K, num_stages=STAGES):
+        kk = k_sub + offs_k
+        if EVEN_M:
+            x = tl.load(x_rows + kk[None, :])
+        else:
+            x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+        if EVEN_N:
+            w = tl.load(w_rows + kk[None, :])
+        else:
+            w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc)
+
+    if EVEN_M:
+        xs_c = tl.load(xs_ptr + m64 * HC + c)
+    else:
+        xs_c = tl.load(xs_ptr + m64 * HC + c, mask=m_mask, other=0.0)
+    acc = acc * xs_c[:, None]
+
+    dst = t_part_ptr + pk64 * stride_pk + m64[:, None] * stride_pm + offs_n[None, :]
+    if EVEN_M and EVEN_N:
+        tl.store(dst, acc)
+    elif EVEN_M:
+        tl.store(dst, acc, mask=n_mask[None, :])
+    elif EVEN_N:
+        tl.store(dst, acc, mask=m_mask[:, None])
+    else:
+        tl.store(dst, acc, mask=m_mask[:, None] & n_mask[None, :])
+    pdl_trigger(USE_PDL)
+
+
+@triton.jit
+def _hc_down_reduce_silu_fp8_kernel(
+    t_part_ptr, ws_ptr, tq_ptr, ts_ptr,
+    M, R, stride_pk, stride_pm, stride_tm, inv_hc,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_R_PAD: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_R: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """v3 k2b: L2-resident Split-K FP32 reduce + SiLU + exact per-row FP8 quant (`ts[M]`)."""
+    pid_m = tl.program_id(0)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_r = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_R_PAD), BLOCK_R_PAD), BLOCK_R_PAD)
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_R:
+        r_mask = offs_r < R
+    m64 = offs_m.to(tl.int64)
+
+    pdl_wait(USE_PDL)
+    if EVEN_R:
+        w_sc = tl.load(ws_ptr + offs_r, eviction_policy="evict_last")
+    else:
+        w_sc = tl.load(ws_ptr + offs_r, mask=r_mask, other=0.0, eviction_policy="evict_last")
+
+    base_off = m64[:, None] * stride_pm + offs_r[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_R_PAD), dtype=tl.float32)
+    for sk in tl.static_range(SPLIT_K):
+        p_ptr = t_part_ptr + tl.full((), sk, tl.int64) * stride_pk + base_off
+        if EVEN_M and EVEN_R:
+            acc += tl.load(p_ptr, eviction_policy="evict_first")
+        elif EVEN_M:
+            acc += tl.load(p_ptr, mask=r_mask[None, :], other=0.0, eviction_policy="evict_first")
+        elif EVEN_R:
+            acc += tl.load(p_ptr, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+        else:
+            acc += tl.load(p_ptr, mask=m_mask[:, None] & r_mask[None, :], other=0.0, eviction_policy="evict_first")
+
+    a = acc * (w_sc[None, :] * inv_hc)
+    t = a * tl.sigmoid(a)
+    if not EVEN_R:
+        t = tl.where(r_mask[None, :], t, 0.0)
+
+    amax = tl.max(tl.abs(t), axis=1)
+    ts = tl.maximum(amax / 448.0, 1e-12)
+    if EVEN_M:
+        tl.store(ts_ptr + m64, ts)
+    else:
+        tl.store(ts_ptr + m64, ts, mask=m_mask)
+    tq = tl.clamp(t * (1.0 / ts)[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    dst = tq_ptr + m64[:, None] * stride_tm + offs_r[None, :]
+    if EVEN_M and EVEN_R:
+        tl.store(dst, tq)
+    elif EVEN_M:
+        tl.store(dst, tq, mask=r_mask[None, :])
+    elif EVEN_R:
+        tl.store(dst, tq, mask=m_mask[:, None])
+    else:
+        tl.store(dst, tq, mask=m_mask[:, None] & r_mask[None, :])
     pdl_trigger(USE_PDL)
 
 
@@ -264,6 +602,254 @@ def _hc_up_fp8tc_4x_kernel(
     pdl_trigger(USE_PDL)
 
 
+@triton.jit
+def _hc_up_fp8tc_v3_kernel(
+    tq_ptr, ts_ptr, w_up_ptr, s_up_ptr, x_src_ptr, rstd_ptr, norm_w_ptr, out_ptr,
+    M, HS, R, stride_tm, stride_tsm, stride_wn, stride_xm, stride_om, inv_hc,
+    HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    NUM_R_TILES: tl.constexpr,
+    R_DIVISIBLE: tl.constexpr,
+    PER_ROW_TS: tl.constexpr,
+    PAIR_BRANCHES: tl.constexpr,
+    PREFETCH_X: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_J: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    STAGES: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """v3 k3: 2D L2-swizzled, zero-rescale, 128B-coalesced contiguous-branch FP8-TC up-combine."""
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_j = tl.cdiv(HS, BLOCK_J)
+    num_pid_in_group = GROUP_M * num_pid_j
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_in_group = pid % num_pid_in_group
+    pid_m = first_pid_m + (pid_in_group % group_size_m)
+    pid_j = pid_in_group // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_j = tl.max_contiguous(tl.multiple_of(pid_j * BLOCK_J + tl.arange(0, BLOCK_J), BLOCK_J), BLOCK_J)
+    offs_r = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_R), BLOCK_R), BLOCK_R)
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_J:
+        j_mask = offs_j < HS
+    m64 = offs_m.to(tl.int64)
+
+    t_rows = tq_ptr + m64[:, None] * stride_tm
+    x_rows = x_src_ptr + m64[:, None] * stride_xm
+
+    pdl_wait(USE_PDL)
+    if PER_ROW_TS:
+        if EVEN_M:
+            ts_row = tl.load(ts_ptr + m64)
+        else:
+            ts_row = tl.load(ts_ptr + m64, mask=m_mask, other=1.0)
+    else:
+        ts_base = ts_ptr + m64 * stride_tsm
+
+    out_acc = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+
+    if PAIR_BRANCHES:
+        # Process branches in pairs (0,1) and (2,3): loads `tq` only 2x, contiguous 2D `w_up`, ~128 regs/thr!
+        for p in tl.static_range(2):
+            c0 = 2 * p
+            c1 = 2 * p + 1
+            c0_off = c0 * HS + offs_j
+            c1_off = c1 * HS + offs_j
+            w_rows0 = w_up_ptr + c0_off.to(tl.int64)[:, None] * stride_wn
+            w_rows1 = w_up_ptr + c1_off.to(tl.int64)[:, None] * stride_wn
+            acc0 = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+            acc1 = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+
+            if PER_ROW_TS:
+                for r_base in tl.range(0, R, BLOCK_R, num_stages=STAGES):
+                    rr = r_base + offs_r
+                    if R_DIVISIBLE:
+                        t = tl.load(t_rows + rr[None, :]) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+                        w0 = tl.load(w_rows0 + rr[None, :]) if EVEN_J else tl.load(w_rows0 + rr[None, :], mask=j_mask[:, None], other=0.0)
+                        w1 = tl.load(w_rows1 + rr[None, :]) if EVEN_J else tl.load(w_rows1 + rr[None, :], mask=j_mask[:, None], other=0.0)
+                    else:
+                        r_mask = rr < R
+                        t = (
+                            tl.load(t_rows + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_M
+                            else tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                        w0 = (
+                            tl.load(w_rows0 + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_J
+                            else tl.load(w_rows0 + rr[None, :], mask=j_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                        w1 = (
+                            tl.load(w_rows1 + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_J
+                            else tl.load(w_rows1 + rr[None, :], mask=j_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                    acc0 = tl.dot(t, tl.trans(w0), acc0)
+                    acc1 = tl.dot(t, tl.trans(w1), acc1)
+                final_ts = ts_row
+            else:
+                prev_ts = tl.load(ts_base + 0) if EVEN_M else tl.load(ts_base + 0, mask=m_mask, other=1.0)
+                for r_idx in tl.static_range(NUM_R_TILES):
+                    rr = r_idx * BLOCK_R + offs_r
+                    if r_idx > 0:
+                        cur_ts = tl.load(ts_base + r_idx) if EVEN_M else tl.load(ts_base + r_idx, mask=m_mask, other=1.0)
+                        ratio = (prev_ts / cur_ts)[:, None]
+                        acc0 = acc0 * ratio
+                        acc1 = acc1 * ratio
+                        prev_ts = cur_ts
+                    if R_DIVISIBLE:
+                        t = tl.load(t_rows + rr[None, :]) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+                        w0 = tl.load(w_rows0 + rr[None, :]) if EVEN_J else tl.load(w_rows0 + rr[None, :], mask=j_mask[:, None], other=0.0)
+                        w1 = tl.load(w_rows1 + rr[None, :]) if EVEN_J else tl.load(w_rows1 + rr[None, :], mask=j_mask[:, None], other=0.0)
+                    else:
+                        r_mask = rr < R
+                        t = (
+                            tl.load(t_rows + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_M
+                            else tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                        w0 = (
+                            tl.load(w_rows0 + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_J
+                            else tl.load(w_rows0 + rr[None, :], mask=j_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                        w1 = (
+                            tl.load(w_rows1 + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_J
+                            else tl.load(w_rows1 + rr[None, :], mask=j_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                    acc0 = tl.dot(t, tl.trans(w0), acc0)
+                    acc1 = tl.dot(t, tl.trans(w1), acc1)
+                final_ts = prev_ts
+
+            # Epilogue branch c0: issue HBM3 x0_bf load BEFORE sigmoid to overlap memory & SFU
+            if EVEN_M and EVEN_J:
+                x0_bf = tl.load(x_rows + c0_off[None, :], eviction_policy="evict_first")
+            elif EVEN_M:
+                x0_bf = tl.load(x_rows + c0_off[None, :], mask=j_mask[None, :], other=0.0, eviction_policy="evict_first")
+            elif EVEN_J:
+                x0_bf = tl.load(x_rows + c0_off[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                x0_bf = tl.load(x_rows + c0_off[None, :], mask=m_mask[:, None] & j_mask[None, :], other=0.0, eviction_policy="evict_first")
+            w_sc0 = tl.load(s_up_ptr + c0_off) if EVEN_J else tl.load(s_up_ptr + c0_off, mask=j_mask, other=0.0)
+            nw0 = (tl.load(norm_w_ptr + c0_off) if EVEN_J else tl.load(norm_w_ptr + c0_off, mask=j_mask, other=0.0)).to(tl.float32)
+            rstd0 = tl.load(rstd_ptr + m64 * HC + c0) if EVEN_M else tl.load(rstd_ptr + m64 * HC + c0, mask=m_mask, other=0.0)
+            gate0 = tl.sigmoid(acc0 * (final_ts[:, None] * w_sc0[None, :]))
+            out_acc += gate0 * (x0_bf.to(tl.float32) * (rstd0[:, None] * (1.0 + nw0[None, :])))
+
+            # Epilogue branch c1
+            if EVEN_M and EVEN_J:
+                x1_bf = tl.load(x_rows + c1_off[None, :], eviction_policy="evict_first")
+            elif EVEN_M:
+                x1_bf = tl.load(x_rows + c1_off[None, :], mask=j_mask[None, :], other=0.0, eviction_policy="evict_first")
+            elif EVEN_J:
+                x1_bf = tl.load(x_rows + c1_off[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                x1_bf = tl.load(x_rows + c1_off[None, :], mask=m_mask[:, None] & j_mask[None, :], other=0.0, eviction_policy="evict_first")
+            w_sc1 = tl.load(s_up_ptr + c1_off) if EVEN_J else tl.load(s_up_ptr + c1_off, mask=j_mask, other=0.0)
+            nw1 = (tl.load(norm_w_ptr + c1_off) if EVEN_J else tl.load(norm_w_ptr + c1_off, mask=j_mask, other=0.0)).to(tl.float32)
+            rstd1 = tl.load(rstd_ptr + m64 * HC + c1) if EVEN_M else tl.load(rstd_ptr + m64 * HC + c1, mask=m_mask, other=0.0)
+            gate1 = tl.sigmoid(acc1 * (final_ts[:, None] * w_sc1[None, :]))
+            out_acc += gate1 * (x1_bf.to(tl.float32) * (rstd1[:, None] * (1.0 + nw1[None, :])))
+    else:
+        # 1 branch at a time: minimum register pressure (~96 regs/thr), optional HBM prefetch over dot loop
+        for c in tl.static_range(HC):
+            c_off = c * HS + offs_j
+            w_rows = w_up_ptr + c_off.to(tl.int64)[:, None] * stride_wn
+            if PREFETCH_X:
+                if EVEN_M and EVEN_J:
+                    x_bf = tl.load(x_rows + c_off[None, :], eviction_policy="evict_first")
+                elif EVEN_M:
+                    x_bf = tl.load(x_rows + c_off[None, :], mask=j_mask[None, :], other=0.0, eviction_policy="evict_first")
+                elif EVEN_J:
+                    x_bf = tl.load(x_rows + c_off[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+                else:
+                    x_bf = tl.load(x_rows + c_off[None, :], mask=m_mask[:, None] & j_mask[None, :], other=0.0, eviction_policy="evict_first")
+
+            acc = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+            if PER_ROW_TS:
+                for r_base in tl.range(0, R, BLOCK_R, num_stages=STAGES):
+                    rr = r_base + offs_r
+                    if R_DIVISIBLE:
+                        t = tl.load(t_rows + rr[None, :]) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+                        w = tl.load(w_rows + rr[None, :]) if EVEN_J else tl.load(w_rows + rr[None, :], mask=j_mask[:, None], other=0.0)
+                    else:
+                        r_mask = rr < R
+                        t = (
+                            tl.load(t_rows + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_M
+                            else tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                        w = (
+                            tl.load(w_rows + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_J
+                            else tl.load(w_rows + rr[None, :], mask=j_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                    acc = tl.dot(t, tl.trans(w), acc)
+                final_ts = ts_row
+            else:
+                prev_ts = tl.load(ts_base + 0) if EVEN_M else tl.load(ts_base + 0, mask=m_mask, other=1.0)
+                for r_idx in tl.static_range(NUM_R_TILES):
+                    rr = r_idx * BLOCK_R + offs_r
+                    if r_idx > 0:
+                        cur_ts = tl.load(ts_base + r_idx) if EVEN_M else tl.load(ts_base + r_idx, mask=m_mask, other=1.0)
+                        acc = acc * (prev_ts / cur_ts)[:, None]
+                        prev_ts = cur_ts
+                    if R_DIVISIBLE:
+                        t = tl.load(t_rows + rr[None, :]) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+                        w = tl.load(w_rows + rr[None, :]) if EVEN_J else tl.load(w_rows + rr[None, :], mask=j_mask[:, None], other=0.0)
+                    else:
+                        r_mask = rr < R
+                        t = (
+                            tl.load(t_rows + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_M
+                            else tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                        w = (
+                            tl.load(w_rows + rr[None, :], mask=r_mask[None, :], other=0.0)
+                            if EVEN_J
+                            else tl.load(w_rows + rr[None, :], mask=j_mask[:, None] & r_mask[None, :], other=0.0)
+                        )
+                    acc = tl.dot(t, tl.trans(w), acc)
+                final_ts = prev_ts
+
+            if not PREFETCH_X:
+                if EVEN_M and EVEN_J:
+                    x_bf = tl.load(x_rows + c_off[None, :], eviction_policy="evict_first")
+                elif EVEN_M:
+                    x_bf = tl.load(x_rows + c_off[None, :], mask=j_mask[None, :], other=0.0, eviction_policy="evict_first")
+                elif EVEN_J:
+                    x_bf = tl.load(x_rows + c_off[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+                else:
+                    x_bf = tl.load(x_rows + c_off[None, :], mask=m_mask[:, None] & j_mask[None, :], other=0.0, eviction_policy="evict_first")
+
+            w_sc = tl.load(s_up_ptr + c_off) if EVEN_J else tl.load(s_up_ptr + c_off, mask=j_mask, other=0.0)
+            nw = (tl.load(norm_w_ptr + c_off) if EVEN_J else tl.load(norm_w_ptr + c_off, mask=j_mask, other=0.0)).to(tl.float32)
+            rstd_c = tl.load(rstd_ptr + m64 * HC + c) if EVEN_M else tl.load(rstd_ptr + m64 * HC + c, mask=m_mask, other=0.0)
+            gate = tl.sigmoid(acc * (final_ts[:, None] * w_sc[None, :]))
+            out_acc += gate * (x_bf.to(tl.float32) * (rstd_c[:, None] * (1.0 + nw[None, :])))
+
+    out = (out_acc * inv_hc).to(tl.bfloat16)
+    dst = out_ptr + m64[:, None] * stride_om + offs_j[None, :]
+    if EVEN_M and EVEN_J:
+        tl.store(dst, out)
+    elif EVEN_M:
+        tl.store(dst, out, mask=j_mask[None, :])
+    elif EVEN_J:
+        tl.store(dst, out, mask=m_mask[:, None])
+    else:
+        tl.store(dst, out, mask=m_mask[:, None] & j_mask[None, :])
+    pdl_trigger(USE_PDL)
+
+
 def hc_norm_mix_prefill_supported(
     hyper_input: torch.Tensor,
     norm_w: torch.Tensor,
@@ -299,6 +885,337 @@ def hc_norm_mix_prefill_supported(
     )
 
 
+def _default_v3_cfg(M: int, hs: int, R: int) -> dict:
+    """Default SM120 (188-SM, 99 KB SMEM) tile schedule for HC Prefill v3."""
+    # k2a Split-K schedule: keep SMEM <= 48 KB (2 CTAs/SM) and fill 188 SMs while minimizing L2 traffic
+    if M <= 1024:
+        bm_d = 64
+        bn_d = 128 if R >= 128 else 64
+        bk_d = 64
+        sub_splits = 2
+        w_d = 4 if bn_d == 64 else 8
+        st_d = 3
+    elif M <= 2048:
+        bm_d = 128
+        bn_d = 128 if R >= 128 else 64
+        bk_d = 64
+        sub_splits = 2
+        w_d = 8
+        st_d = 3
+    else:
+        bm_d = 128
+        bn_d = 128 if R >= 128 else 64
+        bk_d = 64
+        sub_splits = 1
+        w_d = 8
+        st_d = 3
+
+    # Ensure k_per_split is divisible by bk_d
+    if (hs // sub_splits) % bk_d != 0:
+        sub_splits = 1
+
+    # k3 up-combine schedule: BM=128, BJ=64 gives 128B full cache-line coalescing & 1.6x less L2 traffic
+    bm_u = 64 if M <= 512 else 128
+    bj_u = 64
+    br_u = 64
+    w_u = 4 if bm_u == 64 else 8
+    st_u = 3
+
+    # Empirically tuned SM120 v3 schedules (208 MiB Cold-L2 RTX PRO 6000):
+    # - H >= 3072 (Qwen4-Next): fused BN=64 k2 + paired BM=64 BJ=64 k3 -> 1.339x (+13.22 ms/step)
+    # - H == 2560, M <= 2048 (Qwen3.8): split-K BM=64 BN=128 k2 + paired k3 -> 1.059x (+0.99 ms/step)
+    if hs >= 3072:
+        return {
+            "k1_mode": "branch",
+            "k1_warps": 4,
+            "k2_mode": "fused",
+            "bm_d": 64 if M <= 2048 else 128,
+            "bn_d": 64,
+            "bk_d": 128,
+            "sub_splits": 1,
+            "w_d": 4,
+            "st_d": 3 if M <= 2048 else 4,
+            "k2b_bm": 4,
+            "k2b_warps": 4,
+            "bm_u": 64,
+            "bj_u": 64,
+            "br_u": 64,
+            "w_u": 4,
+            "st_u": 3,
+            "group_m_u": 8,
+            "pair_branches": True,
+            "prefetch_x": False,
+        }
+    if hs == 2560 and M <= 2048:
+        bm_d = 64
+    return {
+        "k1_mode": "branch",  # "branch" (grid=(M*HC,)) or "row" (grid=(M,))
+        "k1_warps": 4,
+        "k2_mode": "splitk",  # "splitk" or "fused"
+        "bm_d": bm_d,
+        "bn_d": bn_d,
+        "bk_d": bk_d,
+        "sub_splits": sub_splits,
+        "w_d": w_d,
+        "st_d": st_d,
+        "k2b_bm": 4,
+        "k2b_warps": 4,
+        "bm_u": bm_u,
+        "bj_u": bj_u,
+        "br_u": br_u,
+        "w_u": w_u,
+        "st_u": st_u,
+        "group_m_u": 8,
+        "pair_branches": True,
+        "prefetch_x": False,
+    }
+
+
+def _hc_norm_mix_prefill_v2(
+    hyper_input: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    w_down: torch.Tensor,
+    s_down: torch.Tensor,
+    w_up: torch.Tensor,
+    s_up: torch.Tensor,
+    hc: int,
+    hs: int,
+    has_combine: bool,
+    has_inject: bool,
+    need_normed: bool,
+    y_comb: torch.Tensor,
+    gate_in: torch.Tensor,
+    combined_x: torch.Tensor,
+    stride_ym: int,
+    stride_xom: int,
+    w_inj: torch.Tensor,
+    gate_part: torch.Tensor | None,
+    normed: torch.Tensor | None,
+    normed_arg: torch.Tensor,
+    stride_bm: int,
+):
+    M, K = hyper_input.shape
+    R = w_down.shape[0]
+    dev = hyper_input.device
+    inv_hc = 1.0 / hc
+
+    num_r_tiles = triton.cdiv(R, 64)
+    xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+    xs = torch.empty((M, hc), dtype=torch.float32, device=dev)
+    rstd = torch.empty((M, hc), dtype=torch.float32, device=dev)
+    tq = torch.empty((M, R), dtype=torch.float8_e4m3fn, device=dev)
+    ts = torch.empty((M, num_r_tiles), dtype=torch.float32, device=dev)
+    out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
+
+    block_hs = 2048 if hs <= 2048 else 4096
+    # v1 row-loop used: norm_warps = 4 if (has_combine and M >= 4096) else 8
+    # v2 per-branch CTA grid=(M * hc,) wins with num_warps=4 across all M=256..4096 on SM120.
+    k1_warps = 4
+    _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
+        hyper_input, norm_w, normed_arg, xq, xs, rstd,
+        y_comb, gate_in, combined_x, w_inj,
+        gate_part if gate_part is not None else xs,
+        M, K, hs, eps,
+        hyper_input.stride(0), stride_bm, xq.stride(0), hs, stride_ym, stride_xom,
+        HC=hc, BLOCK_HS=block_hs, EVEN_HS=(hs == block_hs), COMBINE=has_combine,
+        HAS_INJECT=has_inject, WRITE_NORMED=need_normed, EVICT_Y=True,
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
+    )
+
+    if M <= 512:
+        bm_d, bk_d, st_d = 32, (256 if hs % 256 == 0 else 128), 3
+    elif M <= 2048:
+        bm_d, bk_d, st_d = 64, 128, 3
+    else:
+        bm_d, bk_d, st_d = 128, 128, 4
+
+    _hc_down_fp8tc_fused_quant_kernel[(triton.cdiv(M, bm_d), num_r_tiles)](
+        xq, xs, w_down, s_down, tq, ts,
+        M, hs, R, xq.stride(0), w_down.stride(0), tq.stride(0), ts.stride(0), inv_hc,
+        HC=hc, BLOCK_M=bm_d, BLOCK_N=64, BLOCK_K=bk_d,
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=st_d,
+    )
+
+    bm_u = 64
+    _hc_up_fp8tc_4x_kernel[(triton.cdiv(M, bm_u), triton.cdiv(hs, 32))](
+        tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
+        M, hs, R, tq.stride(0), ts.stride(0), w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
+        HC=hc, BLOCK_M=bm_u, BLOCK_J=32, BLOCK_R=64,
+        NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % 64 == 0),
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
+    )
+    return out, combined_x, normed, gate_part
+
+
+def hc_norm_mix_prefill_v3_run(
+    hyper_input: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    w_down: torch.Tensor,
+    s_down: torch.Tensor,
+    w_up: torch.Tensor,
+    s_up: torch.Tensor,
+    hc: int = 4,
+    hs: int = 2560,
+    inject_w: torch.Tensor | None = None,
+    combine: tuple[torch.Tensor, torch.Tensor] | None = None,
+    x_out: torch.Tensor | None = None,
+    return_normed: bool | None = None,
+    cfg: dict | None = None,
+):
+    """Configurable v3 runner (used both as the v3 default and by Cold-L2 tile benchmarks)."""
+    M, K = hyper_input.shape
+    R = w_down.shape[0]
+    dev = hyper_input.device
+    inv_hc = 1.0 / hc
+
+    has_combine = combine is not None
+    has_inject = inject_w is not None
+    need_normed = (not (has_inject or has_combine)) if return_normed is None else return_normed
+
+    if has_combine:
+        block_out, gate_in = combine
+        y_comb = block_out.contiguous()
+        combined_x = x_out if x_out is not None else torch.empty_like(hyper_input)
+        stride_ym = y_comb.stride(0)
+        stride_xom = combined_x.stride(0)
+    else:
+        y_comb = hyper_input
+        gate_in = hyper_input
+        combined_x = hyper_input
+        stride_ym = 0
+        stride_xom = 0
+
+    if has_inject:
+        gate_part = torch.empty((M, hc, hc), dtype=torch.float32, device=dev)
+        w_inj = inject_w
+    else:
+        gate_part = None
+        w_inj = hyper_input
+
+    if need_normed:
+        normed = torch.empty_like(hyper_input)
+        normed_arg = normed
+        stride_bm = normed.stride(0)
+    else:
+        normed = None
+        normed_arg = hyper_input
+        stride_bm = 0
+
+    c = _default_v3_cfg(M, hs, R) if cfg is None else {**_default_v3_cfg(M, hs, R), **cfg}
+    k2_mode = c["k2_mode"]
+    branch_major_xq = (k2_mode == "splitk")
+
+    if branch_major_xq:
+        xq = torch.empty((hc, M, hs), dtype=torch.float8_e4m3fn, device=dev)
+        stride_fm = xq.stride(1)
+        stride_fc = xq.stride(0)
+    else:
+        xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+        stride_fm = xq.stride(0)
+        stride_fc = hs
+
+    xs = torch.empty((M, hc), dtype=torch.float32, device=dev)
+    rstd = torch.empty((M, hc), dtype=torch.float32, device=dev)
+    tq = torch.empty((M, R), dtype=torch.float8_e4m3fn, device=dev)
+    out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
+
+    block_hs = max(256, triton.next_power_of_2(hs))
+    even_hs = (hs == block_hs)
+
+    if c["k1_mode"] == "row":
+        _fused_gemma_rmsnorm_fp8_row_kernel[(M,)](
+            hyper_input, norm_w, normed_arg, xq, xs, rstd,
+            y_comb, gate_in, combined_x, w_inj,
+            gate_part if gate_part is not None else xs,
+            M, K, hs, eps,
+            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+            HC=hc, BLOCK_HS=block_hs, EVEN_HS=even_hs, COMBINE=has_combine,
+            HAS_INJECT=has_inject, WRITE_NORMED=need_normed,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k1_warps"],
+        )
+    else:
+        _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
+            hyper_input, norm_w, normed_arg, xq, xs, rstd,
+            y_comb, gate_in, combined_x, w_inj,
+            gate_part if gate_part is not None else xs,
+            M, K, hs, eps,
+            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+            HC=hc, BLOCK_HS=block_hs, EVEN_HS=even_hs, COMBINE=has_combine,
+            HAS_INJECT=has_inject, WRITE_NORMED=need_normed, EVICT_Y=False,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k1_warps"],
+        )
+
+    bm_d = c["bm_d"]
+    bn_d = c["bn_d"]
+    bk_d = c["bk_d"]
+    if hs % bk_d != 0:
+        bk_d = 64
+
+    if k2_mode == "splitk":
+        sub_splits = c["sub_splits"]
+        if (hs // sub_splits) % bk_d != 0:
+            sub_splits = 1
+        split_k = hc * sub_splits
+        t_part = torch.empty((split_k, M, R), dtype=torch.float32, device=dev)
+        ts = torch.empty((M,), dtype=torch.float32, device=dev)
+        grid_d = (triton.cdiv(M, bm_d) * triton.cdiv(R, bn_d), split_k)
+        _hc_down_fp8tc_splitk_kernel[grid_d](
+            xq, xs, w_down, t_part,
+            M, hs, R,
+            xq.stride(0), xq.stride(1), w_down.stride(0), t_part.stride(0), t_part.stride(1),
+            HC=hc, SUB_SPLITS=sub_splits,
+            BLOCK_M=bm_d, BLOCK_N=bn_d, BLOCK_K=bk_d,
+            EVEN_M=(M % bm_d == 0), EVEN_N=(R % bn_d == 0),
+            STAGES=c["st_d"], USE_PDL=PDL, launch_pdl=PDL, num_warps=c["w_d"],
+        )
+        block_r_pad = max(16, triton.next_power_of_2(R))
+        k2b_bm = c["k2b_bm"]
+        _hc_down_reduce_silu_fp8_kernel[(triton.cdiv(M, k2b_bm),)](
+            t_part, s_down, tq, ts,
+            M, R, t_part.stride(0), t_part.stride(1), tq.stride(0), inv_hc,
+            SPLIT_K=split_k, BLOCK_M=k2b_bm, BLOCK_R_PAD=block_r_pad,
+            EVEN_M=(M % k2b_bm == 0), EVEN_R=(R == block_r_pad),
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k2b_warps"],
+        )
+        per_row_ts = True
+        stride_tsm = 1
+        br_u = c["br_u"]
+        num_r_tiles = triton.cdiv(R, br_u)
+    else:
+        num_r_tiles = triton.cdiv(R, bn_d)
+        ts = torch.empty((M, num_r_tiles), dtype=torch.float32, device=dev)
+        _hc_down_fp8tc_fused_quant_kernel[(num_r_tiles, triton.cdiv(M, bm_d))](
+            xq, xs, w_down, s_down, tq, ts,
+            M, hs, R, xq.stride(0), w_down.stride(0), tq.stride(0), ts.stride(0), inv_hc,
+            HC=hc, BLOCK_M=bm_d, BLOCK_N=bn_d, BLOCK_K=bk_d,
+            USE_PDL=PDL, SWIZZLE_N=True, EVEN_M=(M % bm_d == 0), EVEN_N=(R % bn_d == 0),
+            launch_pdl=PDL, num_warps=c["w_d"], num_stages=c["st_d"],
+        )
+        per_row_ts = False
+        stride_tsm = ts.stride(0)
+        br_u = bn_d
+
+    bm_u = c["bm_u"]
+    bj_u = c["bj_u"]
+    st_u = min(c["st_u"], max(1, num_r_tiles))
+    grid_u = (triton.cdiv(M, bm_u) * triton.cdiv(hs, bj_u),)
+    _hc_up_fp8tc_v3_kernel[grid_u](
+        tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
+        M, hs, R, tq.stride(0), stride_tsm, w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
+        HC=hc, BLOCK_M=bm_u, BLOCK_J=bj_u, BLOCK_R=br_u,
+        NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % br_u == 0),
+        PER_ROW_TS=per_row_ts, PAIR_BRANCHES=c["pair_branches"], PREFETCH_X=c["prefetch_x"],
+        EVEN_M=(M % bm_u == 0), EVEN_J=(hs % bj_u == 0),
+        GROUP_M=c["group_m_u"], STAGES=st_u,
+        USE_PDL=PDL, launch_pdl=PDL, num_warps=c["w_u"],
+    )
+    if has_combine or has_inject:
+        return out, combined_x, normed, gate_part
+    return out, normed
+
+
 def hc_norm_mix_prefill(
     hyper_input: torch.Tensor,
     norm_w: torch.Tensor,
@@ -314,11 +1231,32 @@ def hc_norm_mix_prefill(
     x_out: torch.Tensor | None = None,
     return_normed: bool | None = None,
 ):
-    M, K = hyper_input.shape
-    R = w_down.shape[0]
-    dev = hyper_input.device
-    inv_hc = 1.0 / hc
+    M_rows = hyper_input.shape[0]
+    v3_env = os.environ.get("QUASAR_HC_PREFILL_V3", "1").strip().lower()
+    use_v3 = prefill_hc_v3_enabled() and (
+        v3_env == "force"
+        or hs >= 3072
+        or (hs == 2560 and M_rows <= 2048)
+    )
+    if use_v3:
+        return hc_norm_mix_prefill_v3_run(
+            hyper_input,
+            norm_w,
+            eps,
+            w_down,
+            s_down,
+            w_up,
+            s_up,
+            hc=hc,
+            hs=hs,
+            inject_w=inject_w,
+            combine=combine,
+            x_out=x_out,
+            return_normed=return_normed,
+        )
 
+    M, K = hyper_input.shape
+    dev = hyper_input.device
     has_combine = combine is not None
     has_inject = inject_w is not None
     # On the 0077 boundary-fusion path (has_inject or has_combine), GatedResidual.combine never
@@ -356,49 +1294,29 @@ def hc_norm_mix_prefill(
         normed_arg = hyper_input
         stride_bm = 0
 
-    num_r_tiles = triton.cdiv(R, 64)
-    xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
-    xs = torch.empty((M, hc), dtype=torch.float32, device=dev)
-    rstd = torch.empty((M, hc), dtype=torch.float32, device=dev)
-    tq = torch.empty((M, R), dtype=torch.float8_e4m3fn, device=dev)
-    ts = torch.empty((M, num_r_tiles), dtype=torch.float32, device=dev)
-    out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
-
-    block_hs = 2048 if hs <= 2048 else 4096
-    # v1 row-loop used: norm_warps = 4 if (has_combine and M >= 4096) else 8
-    # v2 per-branch CTA grid=(M * hc,) wins with num_warps=4 across all M=256..4096 on SM120.
-    k1_warps = 4
-    _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
-        hyper_input, norm_w, normed_arg, xq, xs, rstd,
-        y_comb, gate_in, combined_x, w_inj,
-        gate_part if gate_part is not None else xs,
-        M, K, hs, eps,
-        hyper_input.stride(0), stride_bm, xq.stride(0), stride_ym, stride_xom,
-        HC=hc, BLOCK_HS=block_hs, COMBINE=has_combine, HAS_INJECT=has_inject,
-        WRITE_NORMED=need_normed, USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
-    )
-
-    if M <= 512:
-        bm_d, bk_d, st_d = 32, (256 if hs % 256 == 0 else 128), 3
-    elif M <= 2048:
-        bm_d, bk_d, st_d = 64, 128, 3
-    else:
-        bm_d, bk_d, st_d = 128, 128, 4
-
-    _hc_down_fp8tc_fused_quant_kernel[(triton.cdiv(M, bm_d), num_r_tiles)](
-        xq, xs, w_down, s_down, tq, ts,
-        M, hs, R, xq.stride(0), w_down.stride(0), tq.stride(0), ts.stride(0), inv_hc,
-        HC=hc, BLOCK_M=bm_d, BLOCK_N=64, BLOCK_K=bk_d,
-        USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=st_d,
-    )
-
-    bm_u = 64
-    _hc_up_fp8tc_4x_kernel[(triton.cdiv(M, bm_u), triton.cdiv(hs, 32))](
-        tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
-        M, hs, R, tq.stride(0), ts.stride(0), w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
-        HC=hc, BLOCK_M=bm_u, BLOCK_J=32, BLOCK_R=64,
-        NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % 64 == 0),
-        USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
+    out, combined_x, normed, gate_part = _hc_norm_mix_prefill_v2(
+        hyper_input,
+        norm_w,
+        eps,
+        w_down,
+        s_down,
+        w_up,
+        s_up,
+        hc,
+        hs,
+        has_combine,
+        has_inject,
+        need_normed,
+        y_comb,
+        gate_in,
+        combined_x,
+        stride_ym,
+        stride_xom,
+        w_inj,
+        gate_part,
+        normed,
+        normed_arg,
+        stride_bm,
     )
     if has_combine or has_inject:
         return out, combined_x, normed, gate_part

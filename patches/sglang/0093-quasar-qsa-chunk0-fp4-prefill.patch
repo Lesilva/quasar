@@ -1,0 +1,349 @@
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 0ef4a2c..812ab4f 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -431,6 +431,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         self._sm120_fp4_prefill_scratch: Optional[QsaFp4PrefillSM120Scratch] = None
+         self._sm120_fp4_prefill_global_scales: dict[int, tuple[float, float]] = {}
+         self._sm120_fp4_prefill_logged: bool = False
++        self._sm120_fp4_chunk0_logged: bool = False
+         self._graph_fa2_valid_counts = None
+         self._graph_fa2_cu_seqlens_k = None
+         self._graph_write_locs = None
+@@ -1848,6 +1849,151 @@ class QwenSparseAttnBackend(AttentionBackend):
+             layer, forward_batch.out_cache_loc, k, v
+         )
+ 
++    @staticmethod
++    def _chunk0_fp4_prefill_mode() -> str:
++        """Resolve Chunk-0 (prefix_len == 0) SM120 FP4-pool prefill policy.
++
++        - ``"auto"`` (default): use ``qsa_fp4_prefill_sm120`` whenever
++          ``sparse_gqa_prefill_sm120`` is not supported (e.g., Qwen3.8 24x2,
++          TP>1 HKV=1, Qwen4-Next, or short T<=512), avoiding the slow Triton
++          ``_sparse_gqa_prefill`` fallback.
++        - ``"force"`` (``1``/``true``/``yes``/``on``/``force``): try FP4-pool
++          prefill first on Chunk 0 even for 16x2 (Qwen4-35B) for Cold-L2 A/B.
++        - ``"off"`` (``0``/``false``/``no``/``off``): disable Chunk-0 FP4 path.
++        """
++        import os as _q_os
++
++        val = (
++            _q_os.environ.get("QUASAR_QSA_CHUNK0_FP4_PREFILL", "auto")
++            .strip()
++            .lower()
++        )
++        if val in ("0", "false", "no", "off"):
++            return "off"
++        if val in ("1", "true", "yes", "on", "force"):
++            return "force"
++        return "auto"
++
++    def _try_qsa_fp4_prefill_sm120(
++        self,
++        *,
++        q_contig: torch.Tensor,
++        layer,
++        nvfp4_buffers,
++        topk_indices: torch.Tensor,
++        cu_seqlens_q: torch.Tensor,
++        kv_lens_tensor: torch.Tensor,
++        req_to_token: Optional[torch.Tensor],
++        req_indices: Optional[torch.Tensor],
++        extend_lens: List[int],
++        sequence_lens: List[int],
++        output_gate: Optional[torch.Tensor],
++        gate_applied: Optional[list],
++        num_valid_rows: int,
++        num_output_rows: int,
++        chunk0_mode: Optional[str] = None,
++    ) -> Optional[torch.Tensor]:
++        if (
++            nvfp4_buffers is None
++            or req_to_token is None
++            or req_indices is None
++            or not envs.SGLANG_QSA_FP4_KV_SM120_PREFILL.get()
++            or _is_batch_invariant_mode_enabled()
++        ):
++            return None
++        num_reqs = len(sequence_lens)
++        if (
++            num_reqs == 0
++            or cu_seqlens_q.numel() != num_reqs + 1
++            or kv_lens_tensor.numel() != num_reqs
++            or req_indices.numel() < num_reqs
++        ):
++            return None
++        req_indices = req_indices[:num_reqs]
++        _k_fp4, _v_fp4, _k_sf, _v_sf, _k_g, _v_g = nvfp4_buffers
++        _kc = _k_fp4.view(torch.uint8)
++        _vc = _v_fp4.view(torch.uint8)
++        _ks = _k_sf.view(torch.uint8)
++        _vs = _v_sf.view(torch.uint8)
++        if not can_use_qsa_fp4_prefill_sm120(
++            q_contig,
++            _kc,
++            _ks,
++            _vc,
++            _vs,
++            topk_indices,
++            req_to_token,
++            extend_lens,
++            sequence_lens,
++        ):
++            return None
++        if (
++            self._sm120_fp4_prefill_scratch is None
++            or self._sm120_fp4_prefill_scratch.device != q_contig.device
++        ):
++            self._sm120_fp4_prefill_scratch = QsaFp4PrefillSM120Scratch(q_contig.device)
++        _gscales = self._sm120_fp4_prefill_global_scales.get(layer.layer_id)
++        if _gscales is None:
++            _kg = float(_k_g.item()) if _k_g is not None else 1.0
++            _vg = float(_v_g.item()) if _v_g is not None else 1.0
++            _gscales = (_kg, _vg)
++            self._sm120_fp4_prefill_global_scales[layer.layer_id] = _gscales
++        else:
++            _kg, _vg = _gscales
++        import os as _q_os
++
++        _fp8_pv_env = _q_os.environ.get(
++            "QUASAR_SM120_SPARSE_PREFILL_FP8_PV", ""
++        ).strip().lower()
++        if _fp8_pv_env:
++            _use_fp8_pv = _fp8_pv_env not in ("0", "false", "no", "off")
++        else:
++            _use_fp8_pv = envs.SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV.get()
++        _og = (
++            output_gate[:num_valid_rows]
++            if output_gate is not None and num_valid_rows < num_output_rows
++            else output_gate
++        )
++        if chunk0_mode is not None:
++            if not self._sm120_fp4_chunk0_logged:
++                self._sm120_fp4_chunk0_logged = True
++                logger.info(
++                    "Quasar: SM120 Chunk-0 in-place FP4-pool QSA sparse prefill active "
++                    "(HQ=%d, HKV=%d, fp8_pv=%s, fused_gate=%s, mode=%s)",
++                    q_contig.shape[1],
++                    _kc.shape[1],
++                    _use_fp8_pv,
++                    _og is not None,
++                    chunk0_mode,
++                )
++        elif not self._sm120_fp4_prefill_logged:
++            self._sm120_fp4_prefill_logged = True
++            logger.info(
++                "Quasar: SM120 in-place FP4-pool tile-union QSA sparse prefill active (fp8_pv=%s, fused_gate=%s)",
++                _use_fp8_pv,
++                _og is not None,
++            )
++        return qsa_fp4_prefill_sm120(
++            q=q_contig,
++            k_codes=_kc,
++            k_scales=_ks,
++            v_codes=_vc,
++            v_scales=_vs,
++            topk_indices=topk_indices,
++            cu_seqlens_q=cu_seqlens_q,
++            kv_lens=kv_lens_tensor,
++            req_to_token=req_to_token,
++            req_indices=req_indices,
++            q_lens=extend_lens,
++            kv_lens_cpu=sequence_lens,
++            scale=layer.scaling * _kg,
++            scratch=self._sm120_fp4_prefill_scratch,
++            use_fp8_pv=_use_fp8_pv,
++            output_gate=_og,
++            gate_applied=gate_applied,
++            v_scale=_vg,
++        )
++
+     @staticmethod
+     def _finish_output(output, dtype, output_gate):
+         if output_gate is None:
+@@ -2031,13 +2177,56 @@ class QwenSparseAttnBackend(AttentionBackend):
+             import os as _q_os
+ 
+             q_contig = q.contiguous()
+-            k_valid = k[:num_valid_rows].contiguous()
+-            v_valid = v[:num_valid_rows].contiguous()
+             max_seqlen = max(sequence_lens, default=1)
+             output = None
++            chunk0_fp4_mode = self._chunk0_fp4_prefill_mode()
++
++            def _run_chunk0_fp4() -> Optional[torch.Tensor]:
++                if not save_kv_cache or self._kv_shard_pool is not None:
++                    return None
++                _nvfp4_c0 = self._quasar_nvfp4_buffers(layer.layer_id)
++                if _nvfp4_c0 is None:
++                    return None
++                _r2t = (
++                    self.req_to_token_pool.req_to_token
++                    if self.req_to_token_pool is not None
++                    else self.req_to_token
++                )
++                _kv_lens = (
++                    forward_batch.extend_seq_lens[: len(sequence_lens)]
++                    .to(q_contig.device, dtype=torch.int32)
++                    .contiguous()
++                )
++                return self._try_qsa_fp4_prefill_sm120(
++                    q_contig=q_contig,
++                    layer=layer,
++                    nvfp4_buffers=_nvfp4_c0,
++                    topk_indices=topk_indices,
++                    cu_seqlens_q=cu_seqlens_q,
++                    kv_lens_tensor=_kv_lens,
++                    req_to_token=_r2t,
++                    req_indices=forward_batch.req_pool_indices,
++                    extend_lens=extend_lens,
++                    sequence_lens=sequence_lens,
++                    output_gate=output_gate,
++                    gate_applied=gate_applied,
++                    num_valid_rows=num_valid_rows,
++                    num_output_rows=num_output_rows,
++                    chunk0_mode=chunk0_fp4_mode,
++                )
++
++            if chunk0_fp4_mode == "force" or (chunk0_fp4_mode == "auto" and q_contig.shape[0] > 512):
++                output = _run_chunk0_fp4()
++
++            k_valid = None
++            v_valid = None
+             if (
+-                sum(extend_lens) == q_contig.shape[0]
++                output is None
++                and sum(extend_lens) == q_contig.shape[0]
+                 and q_contig.shape[0] > 512
++                and q_contig.shape[1] == 16
++                and k.ndim == 3
++                and k.shape[1] == 2
+                 and _q_os.environ.get("QUASAR_SM120_SPARSE_PREFILL", "1").lower()
+                 not in ("0", "false", "no", "off")
+             ):
+@@ -2049,6 +2238,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+                     is_batch_invariant_mode_enabled,
+                 )
+ 
++                k_valid = k[:num_valid_rows].contiguous()
++                v_valid = v[:num_valid_rows].contiguous()
+                 cu_q_i64 = cu_seqlens_q.to(torch.int64)
+                 if (
+                     not is_batch_invariant_mode_enabled()
+@@ -2070,7 +2261,12 @@ class QwenSparseAttnBackend(AttentionBackend):
+                         cu_q_i64,
+                         layer.scaling,
+                     )
++            if output is None and chunk0_fp4_mode == "auto":
++                output = _run_chunk0_fp4()
+             if output is None:
++                if k_valid is None:
++                    k_valid = k[:num_valid_rows].contiguous()
++                    v_valid = v[:num_valid_rows].contiguous()
+                 output = sparse_gqa_fwd_interface_triton(
+                     q_contig,
+                     k_valid,
+@@ -2138,84 +2334,25 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if _nvfp4 is not None:
+             from quasar.kernels.nvfp4_kv import nvfp4_gather_dequant_kv
+ 
++            output = self._try_qsa_fp4_prefill_sm120(
++                q_contig=q.contiguous(),
++                layer=layer,
++                nvfp4_buffers=_nvfp4,
++                topk_indices=topk_indices,
++                cu_seqlens_q=cu_seqlens_q,
++                kv_lens_tensor=sequence_lens_tensor,
++                req_to_token=req_to_token,
++                req_indices=req_indices,
++                extend_lens=extend_lens,
++                sequence_lens=sequence_lens,
++                output_gate=output_gate,
++                gate_applied=gate_applied,
++                num_valid_rows=num_valid_rows,
++                num_output_rows=num_output_rows,
++            )
++            if output is not None:
++                return self._pad_extend_output(output, num_output_rows)
+             _k_fp4, _v_fp4, _k_sf, _v_sf, _k_g, _v_g = _nvfp4
+-            if (
+-                envs.SGLANG_QSA_FP4_KV_SM120_PREFILL.get()
+-                and not _is_batch_invariant_mode_enabled()
+-            ):
+-                _q_c = q.contiguous()
+-                _kc = _k_fp4.view(torch.uint8)
+-                _vc = _v_fp4.view(torch.uint8)
+-                _ks = _k_sf.view(torch.uint8)
+-                _vs = _v_sf.view(torch.uint8)
+-                if can_use_qsa_fp4_prefill_sm120(
+-                    _q_c,
+-                    _kc,
+-                    _ks,
+-                    _vc,
+-                    _vs,
+-                    topk_indices,
+-                    req_to_token,
+-                    extend_lens,
+-                    sequence_lens,
+-                ):
+-                    if (
+-                        self._sm120_fp4_prefill_scratch is None
+-                        or self._sm120_fp4_prefill_scratch.device != q.device
+-                    ):
+-                        self._sm120_fp4_prefill_scratch = QsaFp4PrefillSM120Scratch(
+-                            q.device
+-                        )
+-                    _gscales = self._sm120_fp4_prefill_global_scales.get(layer.layer_id)
+-                    if _gscales is None:
+-                        _kg = float(_k_g.item()) if _k_g is not None else 1.0
+-                        _vg = float(_v_g.item()) if _v_g is not None else 1.0
+-                        _gscales = (_kg, _vg)
+-                        self._sm120_fp4_prefill_global_scales[layer.layer_id] = _gscales
+-                    else:
+-                        _kg, _vg = _gscales
+-                    import os as _q_os
+-
+-                    _fp8_pv_env = _q_os.environ.get(
+-                        "QUASAR_SM120_SPARSE_PREFILL_FP8_PV", ""
+-                    ).strip().lower()
+-                    if _fp8_pv_env:
+-                        _use_fp8_pv = _fp8_pv_env not in ("0", "false", "no", "off")
+-                    else:
+-                        _use_fp8_pv = envs.SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV.get()
+-                    _og = (
+-                        output_gate[:num_valid_rows]
+-                        if output_gate is not None and num_valid_rows < num_output_rows
+-                        else output_gate
+-                    )
+-                    if not self._sm120_fp4_prefill_logged:
+-                        self._sm120_fp4_prefill_logged = True
+-                        logger.info(
+-                            "Quasar: SM120 in-place FP4-pool tile-union QSA sparse prefill active (fp8_pv=%s, fused_gate=%s)",
+-                            _use_fp8_pv,
+-                            _og is not None,
+-                        )
+-                    output = qsa_fp4_prefill_sm120(
+-                        q=_q_c,
+-                        k_codes=_kc,
+-                        k_scales=_ks,
+-                        v_codes=_vc,
+-                        v_scales=_vs,
+-                        topk_indices=topk_indices,
+-                        cu_seqlens_q=cu_seqlens_q,
+-                        kv_lens=sequence_lens_tensor,
+-                        req_to_token=req_to_token,
+-                        req_indices=req_indices,
+-                        q_lens=extend_lens,
+-                        kv_lens_cpu=sequence_lens,
+-                        scale=layer.scaling * _kg,
+-                        scratch=self._sm120_fp4_prefill_scratch,
+-                        use_fp8_pv=_use_fp8_pv,
+-                        output_gate=_og,
+-                        gate_applied=gate_applied,
+-                        v_scale=_vg,
+-                    )
+-                    return self._pad_extend_output(output, num_output_rows)
+             _gather_idx = torch.cat(
+                 [req_to_token[req_indices[i], : sequence_lens[i]] for i in range(len(sequence_lens))]
+             )
