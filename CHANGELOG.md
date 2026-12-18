@@ -4,6 +4,60 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.30.0] - 2026-12-18
+
+### Highlights
+- **New Single-GPU Long-Context & Multi-Agent Records Across Both Flagships**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen3.8 Flash-Next (85B-A10B)`** breaks **17K tok/s** on `128K` diverse needle prefill for the first time (**`17,392.4 tok/s`**, `7.36 s`, **`+521 tok/s`** over `v0.29.0`), crosses **16K tok/s** at `386K` (**`16,251.3 tok/s`**, `23.92 s`, **`+496 tok/s`**) and **`16,840.7 tok/s`** (`10.95 s`, **`+504 tok/s`**) at `184K`, lifts `C1 T=0.0` single-stream decode by **`+11.3%`** to **`297.0 tok/s` (`3.37 ms` TPOT)**, and cuts `16K` Agent `C4 T1` cold TTFT to **`1,302.1 ms`** (`eval-kl` **`96.09%` Top-1**, `Mean Sym-KL 0.0172`, `6/6` PASS, `0` errors). **`Qwen4-35B-A3B-NVFP4` (`8.0M` KV)** pushes `128K` diverse needle prefill to **`31,498.3 tok/s` (`4.07 s`, `1.74 ms` TPOT = `575 tok/s`, `+547 tok/s`)**, breaks **`1,200+ tok/s`** at `C4 T=0.0` (**`1,206.0 tok/s`**, `2.90 ms` TPOT) and **`1,152.2 tok/s`** at `C4 T=0.7` (`+52.5 tok/s`), and sets new all-time lows on `16K` multi-turn Agent TTFT (**`C4 T1 596.7 ms` / `T3 103.9 ms`**, **`C8 T1 674.9 ms` / `T3 106.6 ms` at `1,527.7 tok/s`, `6.33×` cache**).
+- **4-Kernel SM120 PDL & Swapped-Grid `ZenMoE-SM120` Prefill**: Upgraded in-place NVFP4 `ZenMoE-SM120` prefill to a full 4-kernel SM120 Programmatic Dependent Launch (PDL) pipeline with L2-coherent pre-wait metadata + `w2` prefetch, swapped `dim3(N_tiles, max_m_tiles)` L2 grid scheduling, loop-invariant pointer hoisting, zero-SMEM `s_slot` elimination, `cp.async` `L2::256B/128B` prefetch hints, bank-free `bf16x2` epilogue packing, and empirically tuned `T <= 512` / `T > 512` auto-dispatch (**`1.04×–1.24×`** Cold-L2 Graph-PDL, saving **`9.9–11.6 ms`** per 4K chunk uniform / **`1.65–2.67 ms`** Zipf on `Qwen3.8`, and **`1.03×–1.12×`** on `Qwen4-35B`, zero register spills, `cos >= 0.999987`).
+- **Full-48-Layer Long-`K` SM120 PDL GEMV, Hardware FP16-MMA Wide-GEMM & Prefill HC v3b**: Unlocked SM120 FP16-MMA PDL GEMV up to `K <= 12800` so all 48/48 layers stay inside the unbroken PDL chain (`1.05×–1.12×` on `Qwen3.8` `out_proj` / `df2_down` at `1,460+ GB/s`, `1.13×–1.94×` on `Qwen4-35B` `out_proj`), added hardware 1-op `cvt.rn.f16x2.e4m3x2` + FP16-MMA and single-pass `8K/16K` FP8 quantization in `wide_gemm` (saving **`0.41–0.50 ms/step`** at `M=96/128` on `Qwen3.8`), tightened the CUDA PDL HyperConnection cutoff to `M <= 8` (`+20%–+63%` faster `M=12..16`), and landed Prefill HyperConnection v3b `split2`/`fused_raw` (**`1.05×–1.07×`** on `Qwen3.8 M=4096`, **`1.15×–1.17×`** Day-0 on `Qwen4-Next`).
+- **Unified QSA MTP KV-Only Fast Path, SM120 `tiny_gemm` MMA & Triton DFlash2 Top-K/Top-P**: Added a unified single-pass QSA MTP KV-only fast path with fused Triton row-gather (`1.67×–8.83×` bit-exact, `108.5 → 12.3 µs`) covering **both `DMTP` and `NEXTN`**, enabled SM120 MMA `tiny_gemm` MoE routing for `M ∈ (16, 64]` alongside the `M <= 16` PDL router, and replaced DFlash2 eager top-k/top-p adjustment with a fused Triton kernel (**`3.03×–12.31×`** faster, **`6,063×`** lower peak HBM: `121.3 → 0.020 MB`).
+- **Tool-Call EBNF Caching, Opt-In Zero-Bit-Diff Fused SwiGLU+FP8 & SM12x Autotune Store**: Added a thread-safe byte-bounded LRU cache for tool-call EBNF / JSON Schema / structural-tag constraints, an opt-in zero-bit-diff SM89–SM120 CUDA fused SwiGLU + block-128 FP8 quant kernel (**`1.25×–1.37×`** Cold-L2), and FlashInfer managed autotune store coverage for SM110/SM12x.
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.29.0` | **`v0.30.0`** |
+|---|---|---:|---:|
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` Diverse Needle HIT (`TTFT`) | `16,871 tok/s` (`7.59 s`) | **`17,392 tok/s`** (**`7.36 s`, `+521 tok/s`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `184K` / `386K` Diverse Needle HIT (`TTFT`) | `16,337` (`11.30 s`) / `15,755` (`24.68 s`) | **`16,841`** (**`10.95 s`**) / **`16,251 tok/s`** (**`23.92 s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C1 T=0.0` Decode (`TPOT`) / `C4 T=0.0` Agg | `266.9` (`3.75 ms`) / `636.7 tok/s` | **`297.0 tok/s`** (**`3.37 ms`, `+11.3%`**) / **`676.0 tok/s`** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C4 T1` Cold TTFT / `eval-kl` (`v0.29`→`v0.30`) | `1,361.1 ms` / `96.61%` | **`1,302.1 ms`** / **`96.09%` PASS** (`Sym-KL 0.0172`) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT (`TTFT` / `TPOT`) | `30,951 tok/s` (`4.14 s`) | **`31,498 tok/s`** (**`4.07 s` / `1.74 ms`, `+547 tok/s`!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C4 T=0.0` / `C4 T=0.7` Agg (`TPOT`) | `1,198` / `1,099.7 tok/s` | **`1,206.0`** (**`2.90 ms`**) / **`1,152.2 tok/s`** (**`+52.5 tok/s`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T1` / `C8 T1` Cold TTFT | `598.8` / `688.6 ms` | **`596.7`** / **`674.9 ms`** (**`-13.7 ms`**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T3` / `C8 T3` (`TTFT` / `Agg`) | `109.8 ms` / `113.0 ms` (`1,469 tok/s`) | **`103.9 ms`** (`1,001.5`) / **`106.6 ms`** (**`1,527.7 tok/s`, `6.33×`**) |
+
+### New Features & Improvements
+- **Blackwell SM12x Prefill & Decode Kernels**:
+  - **4-Kernel PDL & Swapped-Grid `ZenMoE-SM120` Prefill**: Full SM120 PDL serialization with pre-wait L2-coherent metadata + `w2` prefetch, `dim3(N_tiles, max_m_tiles)` L2 tile ordering, loop-invariant pointer hoisting, `cp.async` `L2::256B/128B` hints, bank-free `bf16x2` epilogue packing, and `T <= 512` / `T > 512` auto-dispatch (`1.04×–1.24×` Cold-L2 Graph-PDL on `Qwen3.8`, `1.03×–1.12×` on `Qwen4-35B`, 0 spills).
+  - **Long-`K` SM120 FP16-MMA PDL GEMV**: Raised `QUASAR_CUDA_PDL_GEMV_MAX_K` to `12800` with empirically tuned tile/split-K dispatch covering all 48/48 layers (`1.05×–1.12×` on `Qwen3.8` `out_proj`/`df2_down`, `1.13×–1.94×` on `Qwen4-35B` `out_proj`, `1.04×–1.09×` on `Qwen4-Next`).
+  - **Hardware FP16-MMA Wide-GEMM & Single-Pass `8K/16K` Quant**: Added `cvt.rn.f16x2.e4m3x2` + FP16-MMA with FP32 outlier clamping across 25 empirically winning shapes (`-0.20` to `-0.50 ms/step` on `Qwen3.8` `M=64..128`) and single-pass `8K/16K` input quantization (`1.33×–2.33×`).
+  - **Prefill HyperConnection v3b & Empirical CUDA Cutoff**: Landed `split2`/`fused_raw` prefill HC (`1.05×–1.07×` on `Qwen3.8 M=4096`, `1.15×–1.17×` on `Qwen4-Next`) and tightened low-batch CUDA PDL HC to `M <= 8` (`+20%–+63%` faster `M=12..16`).
+  - **SM120 `tiny_gemm` MMA MoE Routing**: Recognized `sm120` in `tiny_gemm` MMA dispatch and raised `Qwen2MoeSparseMoeBlock._tiny_router_max_tokens` to `64` on SM120 (handing `M ∈ (16, 64]` to SM120 MMA while retaining `M <= 16` on the PDL router GEMV).
+- **Speculative Decoding & QSA Sparse Attention**:
+  - **Unified QSA MTP KV-Only Fast Path (`DMTP` + `NEXTN`)**: Added single-pass `query_select_index` with 5 fused Triton row-gather kernels (`1.67×–8.83×` bit-exact including CUDA Graph replay) and MTP sparse index capture for both `DMTP` and `NEXTN`.
+  - **Triton DFlash2 Top-K/Top-P Adjustment**: Replaced eager host/device adjustment with `_dflash_adj_top_p_triton_kernel` (`3.03×` at `R=48`, `7.68×` at `R=96`, `12.31×` vs eager / `4.43×` vs compile at `R=128`; peak HBM `121.3 → 0.020 MB`).
+  - **DFlash2 Draft KV Ring Window & Causal Config**: Unlocked `DFlashDraftKVRing` with `--speculative-draft-window-size` and honored `dflash_config.causal`.
+- **Serving & Runtime Ecosystem**:
+  - **Tool-Call Constraint Cache**: Added thread-safe byte-bounded LRU caching for EBNF, `full_assistant_ebnf`, JSON Schema, and structural-tag grammars.
+  - **Opt-In Zero-Bit-Diff Fused SwiGLU + FP8 Quant (`SGLANG_FUSED_SWIGLU_FP8_QUANT=1`)**: SM89–SM120 CUDA kernel delivering bit-exact FP8+scale parity and `1.25×–1.37×` Cold-L2 speedup.
+  - **FlashInfer Managed Autotune Store on SM110/SM12x**: Extended managed autotune cache support to SM majors `(9, 10, 11, 12)`.
+
+### Bug Fixes
+- **QSA Triton Prefill Empty-Tile NaN Guard**: Guarded `_sparse_gqa_prefill` and `_sparse_gqa_chunk_prefill` against leading all-`-1` / empty tiles producing `NaN` softmax weights.
+- **Persistent-Cluster `topk_v2` PDL Wait Races**: Fixed two real persistent-cluster PDL synchronization races in `topk_v2.cuh`.
+- **Strided Wide-GEMM Per-Token FP8 Quant**: Fixed a latent `stride_xm != K` addressing bug in `_per_token_fp8_quant_wide_kernel`.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.30.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.29.0] - 2026-12-17
 
 ### Highlights
