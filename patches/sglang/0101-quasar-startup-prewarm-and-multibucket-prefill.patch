@@ -1,0 +1,222 @@
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index 5d811e0..7f75d22 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -3391,6 +3391,126 @@ def is_sm120_dynamic_rowwise_fp8_row_linear(linear: torch.nn.Module) -> bool:
+     return False
+ 
+ 
++def prewarm_quasar_sm120_prefill_and_wide_kernels(model: torch.nn.Module) -> None:
++    """Prewarm Quasar SM120 prefill FP8 fusion and wide_gemm Triton kernels at startup.
++
++    Runs once after weight loading (before KV pool sizing and CUDA graph capture)
++    with <8 MiB transient peak VRAM (immediately freed) so cold-boot eager
++    multi-turn / mixed-chunk requests never trigger mid-serving Triton JIT stalls.
++    """
++    if (
++        not _is_cuda
++        or not torch.cuda.is_available()
++        or not is_sm120()
++        or torch.cuda.is_current_stream_capturing()
++    ):
++        return
++    import time
++
++    dev = torch.device("cuda", torch.cuda.current_device())
++    cfg = getattr(model, "config", None)
++    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
++    hidden_size = int(getattr(text_cfg, "hidden_size", 0) or 0)
++
++    num_v_heads = 0
++    head_v_dim = 128
++    gdn_activation = "swish"
++    norm_before_gate = True
++    weight_shared = True
++    weight_dtype = torch.bfloat16
++    shared_inter = 0
++    has_gdn_fp8 = False
++    has_shared_fp8 = False
++    has_any_fp8_linear = False
++
++    for mod in model.modules():
++        if not has_any_fp8_linear:
++            w = getattr(mod, "weight", None)
++            if (
++                w is not None
++                and getattr(w, "dtype", None) is torch.float8_e4m3fn
++                and getattr(mod, "weight_scale", None) is not None
++            ):
++                has_any_fp8_linear = True
++        if (
++            not has_gdn_fp8
++            and hasattr(mod, "head_v_dim")
++            and hasattr(mod, "num_v_heads")
++            and hasattr(mod, "norm")
++            and hasattr(mod, "out_proj")
++        ):
++            try:
++                if is_sm120_dynamic_rowwise_fp8_row_linear(mod.out_proj):
++                    attn_tp = max(1, int(getattr(mod, "attn_tp_size", 1)))
++                    num_v_heads = int(mod.num_v_heads) // attn_tp
++                    head_v_dim = int(mod.head_v_dim)
++                    norm = mod.norm
++                    gdn_activation = str(getattr(norm, "activation", "swish"))
++                    norm_before_gate = bool(getattr(norm, "norm_before_gate", True))
++                    nw = getattr(norm, "weight", None)
++                    if nw is not None:
++                        weight_shared = nw.numel() == head_v_dim
++                        weight_dtype = nw.dtype
++                    has_gdn_fp8 = True
++            except Exception:
++                pass
++        if (
++            not has_shared_fp8
++            and hasattr(mod, "down_proj")
++            and hasattr(mod, "gate_up_proj")
++            and hasattr(mod, "act_fn")
++        ):
++            try:
++                if is_sm120_dynamic_rowwise_fp8_row_linear(mod.down_proj):
++                    shared_inter = int(mod.down_proj.weight.shape[0])
++                    has_shared_fp8 = True
++            except Exception:
++                pass
++
++    t0 = time.perf_counter()
++    warmed_pf: list[str] = []
++    if has_any_fp8_linear or has_gdn_fp8 or has_shared_fp8:
++        mod_pf = _get_quasar_prefill_fp8_fusion_mod()
++        prewarm_pf = getattr(mod_pf, "prewarm", None) if mod_pf is not None else None
++        if prewarm_pf is not None:
++            try:
++                warmed_pf = prewarm_pf(
++                    dev,
++                    hidden_size=hidden_size if has_any_fp8_linear else 0,
++                    num_v_heads=num_v_heads if has_gdn_fp8 else 0,
++                    head_v_dim=head_v_dim,
++                    shared_inter=shared_inter if has_shared_fp8 else 0,
++                    activation=gdn_activation,
++                    norm_before_gate=norm_before_gate,
++                    weight_shared=weight_shared,
++                    weight_dtype=weight_dtype,
++                )
++            except Exception as exc:
++                logger.warning("Quasar: prefill_fp8_fusion prewarm skipped: %s", exc)
++
++    wg_summary: dict[str, int] = {}
++    if hidden_size > 0 and (has_any_fp8_linear or has_gdn_fp8 or has_shared_fp8):
++        try:
++            from quasar.kernels import wide_gemm as _wg
++
++            if _wg.j_enabled() or _wg.i_enabled():
++                wg_summary = _wg.prewarm_model_shapes(dev, hidden_size)
++        except ImportError:
++            pass
++        except Exception as exc:
++            logger.warning("Quasar: wide_gemm prewarm skipped: %s", exc)
++
++    if warmed_pf or any(wg_summary.values()):
++        logger.info(
++            "Quasar: startup SM120 prewarm finished in %.2f s "
++            "(prefill_fp8=%d [%s], wide_gemm=%s)",
++            time.perf_counter() - t0,
++            len(warmed_pf),
++            ", ".join(warmed_pf),
++            wg_summary,
++        )
++
++
+ def apply_fp8_linear(
+     input: torch.Tensor,
+     weight: torch.Tensor,
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index dacba43..39bb582 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -1992,11 +1992,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+             )
+ 
+     def _capture_one_stream(self) -> None:
+-        avail_mem = get_available_gpu_memory(
++        t0 = time.perf_counter()
++        avail_start = get_available_gpu_memory(
+             self.model_runner.device,
+             self.model_runner.gpu_id,
+             empty_cache=False,
+         )
++        avail_mem = avail_start
+         capture_shapes = list(reversed(self.capture_num_tokens))
+         if self.max_context_size is not None:
+             logger.info(
+@@ -2019,6 +2021,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
+                 )
+             self._capture_shape(num_tokens)
++        if get_parallel().tp_rank == 0:
++            avail_end = get_available_gpu_memory(
++                self.model_runner.device,
++                self.model_runner.gpu_id,
++                empty_cache=False,
++            )
++            logger.info(
++                "Captured %d prefill CUDA graph bucket(s) %s in %.2f s "
++                "(VRAM delta %.1f MiB, %.2f GB free).",
++                len(self.capture_num_tokens),
++                list(self.capture_num_tokens),
++                time.perf_counter() - t0,
++                max(0.0, (avail_start - avail_end) * 1024.0),
++                avail_end,
++            )
+ 
+     def _capture_shape(self, num_tokens: int) -> None:
+         """Captures one token shape and its variants, noting whether its graphs
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 1d09c47..e88d06c 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -3108,6 +3108,14 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
+     )
+ 
+ 
++def _qwen3_5_precompile_kernels_after_loading(self) -> None:
++    from sglang.srt.layers.quantization.fp8_utils import (
++        prewarm_quasar_sm120_prefill_and_wide_kernels,
++    )
++
++    prewarm_quasar_sm120_prefill_and_wide_kernels(self)
++
++
+ # Every class the loader may instantiate for a Qwen3.5 checkpoint answers the
+ # fusion question the same way.
+ for _entry_class in (
+@@ -3119,6 +3127,10 @@ for _entry_class in (
+     _entry_class.shared_experts_fusion_disable_reason = staticmethod(
+         _qwen3_5_shared_experts_fusion_disable_reason
+     )
++    if "precompile_kernels_after_loading" not in _entry_class.__dict__:
++        _entry_class.precompile_kernels_after_loading = (
++            _qwen3_5_precompile_kernels_after_loading
++        )
+ 
+ 
+ EntryClass = [Qwen3_5MoeForConditionalGeneration, Qwen3_5ForConditionalGeneration]
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 5b7becc..fd2dab8 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3906,11 +3906,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         return loaded_params
+ 
+     def precompile_kernels_after_loading(self) -> None:
++        from sglang.srt.layers.quantization.fp8_utils import (
++            prewarm_quasar_sm120_prefill_and_wide_kernels,
++        )
+         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
+ 
+         if precompile_splitk_tactics():
+             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
+         self.model.prewarm_fused_hc()
++        prewarm_quasar_sm120_prefill_and_wide_kernels(self)
+         try:
+             from sglang.srt.layers.attention.qsa.mqa import (
+                 HAS_TILELANG,

@@ -676,3 +676,281 @@ def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
     else:
         _launch_splitk(x, w, s, y, cfg)
     return y
+
+
+# ----------------------------------------------------------------------------------------------
+# Startup prewarm (eliminates cold-boot mid-request Triton JIT stalls on eager M=17..128)
+# ----------------------------------------------------------------------------------------------
+_PREWARMED_SHAPES: set[tuple] = set()
+
+
+def prewarm_enabled() -> bool:
+    return os.environ.get("QUASAR_WIDE_GEMM_PREWARM", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str, set]:
+    """Collect the exact deduplicated set of reachable Triton specializations for a model.
+
+    Matches all unique ``(N, K)`` shapes in ``TUNED`` where ``K == hidden_size``
+    or ``N == hidden_size`` (or exact ``(N, K)`` pairs when ``shapes`` is
+    provided) and resolves every ``M in [MIN_M, MAX_M]`` through ``plan(M, N, K)``
+    so cross-bucket fallbacks (e.g. ``mb=96 -> 64``), non-div16 ``fp8tc``
+    fallbacks, and untuned generic fallback tiles are 100% covered.
+    """
+    hs = int(hidden_size or 0)
+    if shapes is not None:
+        nk_pairs = sorted({(int(n), int(k)) for n, k in shapes})
+    else:
+        nk_pairs = sorted(
+            {
+                (N, K)
+                for (N, K, _mb) in TUNED
+                if hs <= 0 or K == hs or N == hs
+            }
+        )
+    tile_specs: set[tuple] = set()
+    splitk_specs: set[tuple] = set()
+    reduce_specs: set[tuple] = set()
+    fp8tc_specs: set[tuple] = set()
+
+    def_evict_w = evict_w_enabled()
+    def_fp16_mma = fp16_mma_enabled()
+    lim_1pass = fp8tc_1pass_max_k()
+
+    for N, K in nk_pairs:
+        even_n = (N % 64 == 0)
+        for m in range(MIN_M, MAX_M + 1):
+            cfg = plan(m, N, K)
+            fam = cfg[0]
+            if fam == "tile":
+                bm, bn, bk, warps, stages = cfg[1:6]
+                use_evict_w = bool(cfg[6]) if len(cfg) >= 7 else def_evict_w
+                use_fp16_mma = bool(cfg[7]) if len(cfg) >= 8 else def_fp16_mma
+                req_sk = int(cfg[8]) if len(cfg) >= 9 else 1
+                eff_sk = min(max(1, req_sk), max(1, (K + bk - 1) // bk))
+                if eff_sk > 1 and not _tile_splitk_fits(m, N, eff_sk):
+                    eff_sk = 1
+                even_k = (K % bk == 0)
+                tile_specs.add(
+                    (bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, m % bm == 0, m % 16 == 0)
+                )
+                if eff_sk > 1:
+                    red_bm = 16 if m >= 64 else 8
+                    reduce_specs.add((eff_sk, red_bm, m % red_bm == 0, even_n, m % 16 == 0))
+            elif fam == "splitk":
+                bn, bk, splits, warps, stages = cfg[1:6]
+                m_pad = int(cfg[6]) if len(cfg) >= 7 else max(16, 1 << (m - 1).bit_length())
+                use_fp16_mma = bool(cfg[7]) if len(cfg) >= 8 else def_fp16_mma
+                even_k = (K % bk == 0)
+                splitk_specs.add((bn, bk, splits, warps, stages, m_pad, use_fp16_mma, even_k, m % 16 == 0))
+            elif fam == "fp8tc":
+                if K <= lim_1pass:
+                    bk = max(128, 1 << (K - 1).bit_length())
+                    w_fp8 = 16 if bk >= 16384 else (8 if bk >= 4096 else 4)
+                    fp8tc_specs.add((True, bk, w_fp8))
+                else:
+                    fp8tc_specs.add((False, 2048, 8))
+
+    # Generic untuned fallback in plan(): ("tile", 32 if M > 64 else 16, 64, 128, 4, 3)
+    if tile_specs or splitk_specs or fp8tc_specs:
+        for bm in (16, 32):
+            for even_m, m_div16 in ((True, True), (False, False)):
+                tile_specs.add((bm, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, even_m, m_div16))
+        tile_specs.add((32, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, False, True))
+
+    return {
+        "tile": tile_specs,
+        "splitk": splitk_specs,
+        "reduce": reduce_specs,
+        "fp8tc": fp8tc_specs,
+    }
+
+
+def prewarm_model_shapes(
+    device,
+    hidden_size: int,
+    *,
+    shapes=None,
+    force: bool = False,
+) -> dict[str, int]:
+    """Prewarm unique Triton specializations of ``wide_gemm`` for ``hidden_size``.
+
+    Since ``M, N, K`` are runtime args in ``_w8a16_mtile_kernel``,
+    ``_splitk_reduce_kernel``, and ``_w8a16_gemv_kernel`` (only tile/split/even
+    flags and ``M_PAD`` are ``tl.constexpr``), tiny dummy tensors (<2 MiB peak,
+    immediately freed) compile the exact PTX/CUBIN needed for both graph and
+    eager mixed-chunk shapes (e.g. ``M=17, 27, 34, 76, 79, 91``) at startup.
+
+    Safe no-op on CPU, non-SM120 GPUs, active CUDA graph capture, or when
+    disabled via env. Idempotent per ``(device, hidden_size, shapes, flags)``.
+    """
+    empty = {"tile": 0, "splitk": 0, "reduce": 0, "fp8tc": 0}
+    if not force and (not prewarm_enabled() or not (j_enabled() or i_enabled())):
+        return empty
+    if not torch.cuda.is_available():
+        return empty
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    if dev.type != "cuda":
+        return empty
+    if torch.cuda.get_device_capability(dev) != (12, 0):
+        return empty
+    if torch.cuda.is_current_stream_capturing():
+        return empty
+
+    hs = int(hidden_size or 0)
+    if hs <= 0 and shapes is None:
+        return empty
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    shape_key = frozenset((int(n), int(k)) for n, k in shapes) if shapes is not None else None
+    dedup_key = (
+        dev_idx,
+        hs,
+        shape_key,
+        fp8tc_enabled(),
+        fp16_mma_enabled(),
+        evict_w_enabled(),
+        fp8tc_1pass_max_k(),
+        bool(PDL),
+    )
+    if not force and dedup_key in _PREWARMED_SHAPES:
+        return empty
+
+    specs = collect_model_specializations(hs, shapes=shapes)
+    tile_specs = sorted(specs["tile"])
+    splitk_specs = sorted(specs["splitk"])
+    reduce_specs = sorted(specs["reduce"])
+    fp8tc_specs = sorted(specs["fp8tc"])
+    if not (tile_specs or splitk_specs or reduce_specs or fp8tc_specs):
+        return empty
+
+    prealloc(dev)
+    ws, cnt = _scratch(dev, 0)
+
+    # Size one tiny reusable pool (<1 MiB) covering all dummy M/N/K shapes.
+    max_n = 128
+    max_k = 256
+    for bm, bn, bk, _w, _st, _ew, _f16, eff_sk, even_k, _em, _md16 in tile_specs:
+        max_n = max(max_n, bn)
+        kd = bk * eff_sk + (0 if even_k else (64 if bk >= 128 else 16))
+        max_k = max(max_k, kd)
+    for bn, bk, splits, _w, _st, _mp, _f16, even_k, _md16 in splitk_specs:
+        max_n = max(max_n, bn)
+        kd = bk * splits + (0 if even_k else (64 if bk >= 128 else 16))
+        max_k = max(max_k, kd)
+    max_n = ((max_n + 63) // 64) * 64
+    max_k = ((max_k + 63) // 64) * 64
+    max_m = 65
+
+    with torch.no_grad():
+        x_pool = torch.empty((max_m, max_k), dtype=torch.bfloat16, device=dev)
+        w_pool = torch.empty((max_n, max_k), dtype=torch.float8_e4m3fn, device=dev)
+        y_pool = torch.empty((max_m, max_n), dtype=torch.bfloat16, device=dev)
+        s_pool = torch.ones((max_n,), dtype=torch.float32, device=dev)
+
+        for bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, even_m, m_div16 in tile_specs:
+            if even_m:
+                m_d = bm
+            elif m_div16:
+                m_d = 16
+            else:
+                m_d = 17
+            n_d = max(128, bn)
+            k_d = bk * eff_sk + (0 if even_k else (64 if bk >= 128 else 16))
+            x = x_pool[:m_d, :k_d]
+            w = w_pool[:n_d, :k_d]
+            y = y_pool[:m_d, :n_d]
+            s = s_pool[:n_d]
+            if eff_sk == 1:
+                grid = (triton.cdiv(m_d, bm), triton.cdiv(n_d, bn))
+                _w8a16_mtile_kernel[grid](
+                    x, w, s, y, y, m_d, n_d, k_d, x.stride(0), w.stride(0), y.stride(0), 0,
+                    BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=even_k,
+                    USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=even_m,
+                    SPLIT_K=1,
+                    launch_pdl=PDL, num_warps=warps, num_stages=stages,
+                )
+            else:
+                stride_pk = m_d * n_d
+                grid = (triton.cdiv(m_d, bm), triton.cdiv(n_d, bn), eff_sk)
+                _w8a16_mtile_kernel[grid](
+                    x, w, s, y, ws, m_d, n_d, k_d, x.stride(0), w.stride(0), y.stride(0), stride_pk,
+                    BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=even_k,
+                    USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=even_m,
+                    SPLIT_K=eff_sk,
+                    launch_pdl=PDL, num_warps=warps, num_stages=stages,
+                )
+
+        for eff_sk, red_bm, even_m, even_n, m_div16 in reduce_specs:
+            if red_bm == 8:
+                m_d = 16 if (even_m and m_div16) else (24 if even_m else 17)
+            else:
+                m_d = 64 if even_m else 65
+            n_d = 128 if even_n else 80
+            stride_pk = m_d * n_d
+            y = y_pool[:m_d, :n_d]
+            s = s_pool[:n_d]
+            red_grid = (triton.cdiv(m_d, red_bm), triton.cdiv(n_d, 64))
+            _splitk_reduce_kernel[red_grid](
+                ws, s, y, m_d, n_d, stride_pk, y.stride(0),
+                SPLIT_K=eff_sk, BLOCK_M=red_bm, BLOCK_N=64,
+                EVEN_M=even_m, EVEN_N=even_n,
+                USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=2,
+            )
+
+        if splitk_specs:
+            from quasar.kernels import w8a16_gemv as g
+
+            for bn, bk, splits, warps, stages, m_pad, use_fp16_mma, even_k, m_div16 in splitk_specs:
+                m_d = m_pad if m_div16 else (m_pad - 1)
+                n_d = max(128, bn)
+                k_d = bk * splits + (0 if even_k else (64 if bk >= 128 else 16))
+                x = x_pool[:m_d, :k_d]
+                w = w_pool[:n_d, :k_d]
+                y = y_pool[:m_d, :n_d]
+                s = s_pool[:n_d]
+                g._w8a16_gemv_kernel[(triton.cdiv(n_d, bn), splits)](
+                    x, w, s, y, y, ws, cnt, x, x, m_d, n_d, k_d,
+                    x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1), y.stride(0),
+                    x.stride(0), 0.0,
+                    SPLIT_N=0, PER_CHANNEL=True, BLOCK_N=bn, BLOCK_K=bk, M_PAD=m_pad, SPLITS=splits,
+                    EVEN_K=even_k, W_KN=False, USE_DOT=True, USE_PDL=PDL, SEG_NB0=0, NORM_G=0,
+                    NORM_SIGMOID=False, FP16_MMA=use_fp16_mma, launch_pdl=PDL, num_warps=warps, num_stages=stages,
+                )
+
+        del x_pool, w_pool, y_pool, s_pool
+
+        for is_1pass, bk, w_fp8 in fp8tc_specs:
+            m_d = 32
+            k_d = bk if is_1pass else max(bk * 2, 4096)
+            x_q = torch.empty((m_d, k_d), dtype=torch.bfloat16, device=dev)
+            xq = torch.empty((m_d, k_d), dtype=torch.float8_e4m3fn, device=dev)
+            xs = torch.empty((m_d, 1), dtype=torch.float32, device=dev)
+            if is_1pass:
+                _per_token_fp8_quant_1pass_kernel[(m_d,)](
+                    x_q, xq, xs, m_d, k_d, x_q.stride(0),
+                    BLOCK_K=bk, USE_PDL=PDL, launch_pdl=PDL, num_warps=w_fp8,
+                )
+            else:
+                _per_token_fp8_quant_wide_kernel[(m_d,)](
+                    x_q, xq, xs, m_d, k_d, x_q.stride(0),
+                    BLOCK_K=bk, USE_PDL=PDL, launch_pdl=PDL, num_warps=w_fp8,
+                )
+            del x_q, xq, xs
+
+    _PREWARMED_SHAPES.add(dedup_key)
+    return {
+        "tile": len(tile_specs),
+        "splitk": len(splitk_specs),
+        "reduce": len(reduce_specs),
+        "fp8tc": len(fp8tc_specs),
+    }

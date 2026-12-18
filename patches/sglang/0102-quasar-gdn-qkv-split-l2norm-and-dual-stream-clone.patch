@@ -1,0 +1,263 @@
+diff --git a/python/sglang/kernels/ops/attention/fla/l2norm.py b/python/sglang/kernels/ops/attention/fla/l2norm.py
+index 6a68e30..3ad0d7c 100644
+--- a/python/sglang/kernels/ops/attention/fla/l2norm.py
++++ b/python/sglang/kernels/ops/attention/fla/l2norm.py
+@@ -2,6 +2,7 @@
+ # -*- coding: utf-8 -*-
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+ 
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -14,6 +15,16 @@ from sglang.kernels.ops.attention.fla.utils import input_guard
+ BT_LIST = [8, 16, 32, 64, 128]
+ 
+ 
++def gdn_fused_qkv_l2norm_enabled() -> bool:
++    """Return True when 1-pass GDN prefill QKV split + L2Norm fusion is enabled."""
++    return os.environ.get("QUASAR_GDN_FUSED_QKV_L2NORM", "1").lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
+ # @triton.autotune(
+ #     configs=[
+ #         triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16, 32]
+@@ -145,8 +156,11 @@ def gdn_prefill_qkv_prepare_kernel(
+     D: tl.constexpr,
+     BT: tl.constexpr,
+     BD: tl.constexpr,
++    EPS: tl.constexpr = 1e-6,
++    FUSE_L2NORM: tl.constexpr = False,
+ ):
+-    """Materialize strided Q/K/V into token-major tensors in one launch."""
++    """Materialize strided Q/K/V into token-major tensors in one launch,
++    optionally fusing per-head FP32 L2 normalization on Q and K in registers."""
+     token_block = tl.program_id(0).to(tl.int64)
+     head_idx = tl.program_id(1)
+ 
+@@ -170,6 +184,11 @@ def gdn_prefill_qkv_prepare_kernel(
+         )
+         q_values = tl.load(q_block, mask=m_x, other=0.0).to(tl.float32)
+         k_values = tl.load(k_block, mask=m_x, other=0.0).to(tl.float32)
++        if FUSE_L2NORM:
++            q_var = tl.sum(q_values * q_values, axis=1)
++            k_var = tl.sum(k_values * k_values, axis=1)
++            q_values = q_values / tl.sqrt(q_var + EPS)[:, None]
++            k_values = k_values / tl.sqrt(k_var + EPS)[:, None]
+         q_output_block = q_out + head_idx * D + o_t[:, None] * (H_QK * D) + o_d[None, :]
+         k_output_block = k_out + head_idx * D + o_t[:, None] * (H_QK * D) + o_d[None, :]
+         tl.store(
+@@ -203,9 +222,12 @@ def gdn_prefill_qkv_prepare_fwd(
+     v: torch.Tensor,
+     eps: float = 1e-6,
+     qk_planes: bool = False,
++    fuse_l2norm: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Prepare Q/K/V for FlashInfer, materializing only strided inputs. ``qk_planes``:
+-    q and k may be adjacent planes of one buffer (the split conv), normalized in one launch."""
++    q and k may be adjacent planes of one buffer (the split conv), normalized in one launch.
++    When ``fuse_l2norm`` is True on strided inputs, Q/K L2 normalization is fused directly
++    into the 1-pass QKV split kernel, eliminating the two separate ``l2norm_fwd`` launches."""
+     if q.ndim != 3 or k.shape != q.shape or v.ndim != 3:
+         raise ValueError(
+             "GDN fused prepare requires equal Q/K [T, Hqk, D] shapes and "
+@@ -240,6 +262,8 @@ def gdn_prefill_qkv_prepare_fwd(
+     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+     k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+     v_out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
++    if T == 0:
++        return q_out, k_out, v_out
+     BT = 16
+     BD = triton.next_power_of_2(D)
+     grid = (triton.cdiv(T, BT), H_QK + H_V)
+@@ -265,9 +289,13 @@ def gdn_prefill_qkv_prepare_fwd(
+         D=D,
+         BT=BT,
+         BD=BD,
++        EPS=eps,
++        FUSE_L2NORM=fuse_l2norm,
+         num_warps=4,
+         num_stages=2,
+     )
++    if fuse_l2norm:
++        return q_out, k_out, v_out
+     return l2norm_fwd(q_out, eps), l2norm_fwd(k_out, eps), v_out
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index e9016b6..b6ad1ad 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -79,6 +79,13 @@ if not is_cpu():
+     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
+         CHUNK_SIZE as FLA_CHUNK_SIZE,
+     )
++    from sglang.kernels.ops.attention.fla.l2norm import (
++        gdn_fused_qkv_l2norm_enabled,
++    )
++else:
++
++    def gdn_fused_qkv_l2norm_enabled() -> bool:
++        return False
+ 
+ if is_cuda() or is_hip() or is_xpu():
+     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+@@ -1724,6 +1731,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
+ 
+         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+         qk_planes = isinstance(mixed_qkv, tuple)
++        skip_fused_qkv_split = (
++            not is_target_verify
++            and getattr(
++                self.kernel_dispatcher.extend_kernel,
++                "fuses_qkv_split_l2norm",
++                False,
++            )
++            and layer.num_q_heads == layer.num_k_heads
++            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
++            and layer.head_q_dim <= 512
++            and gdn_fused_qkv_l2norm_enabled()
++        )
+         if qk_planes:
+             query, key, value = mixed_qkv
+             query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
+@@ -1733,6 +1752,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             (is_cuda() or is_hip() or is_xpu())
+             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+             and not self._use_strided_target_verify_qkv
++            and not skip_fused_qkv_split
+         ):
+             query, key, value = fused_qkv_split_gdn_prefill(
+                 mixed_qkv,
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index db1c327..c758f16 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -270,6 +270,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+     # Fuse exp(g) into fused_gdn_gating inside extend() so FlashInfer skips
+     # the extra torch.exp() and float32 cast launches per GDN layer.
+     defers_prefill_gates = True
++    # Fuse strided Q/K/V split with FP32 Q/K L2Norm inside extend() in 1 pass.
++    fuses_qkv_split_l2norm = True
+ 
+     def __init__(self):
+         (
+@@ -583,6 +585,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         **kwargs,
+     ) -> tuple:
+         from sglang.kernels.ops.attention.fla.l2norm import (
++            gdn_fused_qkv_l2norm_enabled,
+             gdn_prefill_qkv_prepare_fwd,
+         )
+ 
+@@ -591,7 +594,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         head_v_dim = v.shape[3]
+ 
+         q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(
+-            q[0], k[0], v[0], qk_planes=kwargs.get("qk_planes", False)
++            q[0],
++            k[0],
++            v[0],
++            qk_planes=kwargs.get("qk_planes", False),
++            fuse_l2norm=gdn_fused_qkv_l2norm_enabled(),
+         )
+ 
+         output = kwargs.get("output")
+@@ -802,6 +809,28 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             return inputs, modes
+ 
+         num_runs = 0
++        # Prewarm the 1-pass strided QKV split + L2Norm Triton kernel once with a
++        # non-multiple-of-16 token count (T=17; T is unspecialized) so neither graph
++        # capture nor arbitrary-T eager prefills incur Triton JIT mid-serving.
++        if head_k_dim == head_v_dim and head_k_dim <= 512:
++            from sglang.kernels.ops.attention.fla.l2norm import (
++                gdn_fused_qkv_l2norm_enabled,
++                gdn_prefill_qkv_prepare_fwd,
++            )
++
++            if gdn_fused_qkv_l2norm_enabled():
++                q_dim = num_qk_heads * head_k_dim
++                v_dim = num_v_heads * head_v_dim
++                mixed_warm = torch.zeros(
++                    (17, 2 * q_dim + v_dim), dtype=io_dtype, device=device
++                )
++                q_w, k_w, v_w = torch.split(mixed_warm, [q_dim, q_dim, v_dim], dim=-1)
++                gdn_prefill_qkv_prepare_fwd(
++                    q_w.view(17, num_qk_heads, head_k_dim),
++                    k_w.view(17, num_qk_heads, head_k_dim),
++                    v_w.view(17, num_v_heads, head_v_dim),
++                    fuse_l2norm=True,
++                )
+         # The native kernel's compile key does not depend on the sequence count.
+         # Serving needs it; a failure here is a real one and propagates.
+         inputs, modes = batch(1)
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index 6d7fe2d..f559dcb 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -19,6 +19,7 @@
+ """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
+ 
+ import logging
++import os
+ from contextlib import nullcontext
+ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+ 
+@@ -145,6 +146,35 @@ _is_npu = is_npu()
+ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+ 
+ 
++def _quasar_skip_dual_stream_clone_enabled(experts) -> bool:
++    """Return True when dual-stream MoE can safely share hidden_states without .clone().
++
++    Neither Quasar's NVFP4 MoE kernels (DP4A / TC / ZenMoE) nor the shared expert
++    mutate hidden_states in place, and Qwen2MoeSparseMoeBlock disables inplace MoE
++    whenever a separate shared expert is present. Eliminates 1 memcpy CUDA Graph
++    node per MoE layer per decode/verify step (48 nodes/step on Qwen3.8, 40 on Qwen4-35B).
++    """
++    if os.environ.get("QUASAR_SKIP_DUAL_STREAM_CLONE", "1").lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    moe_cfg = getattr(experts, "moe_runner_config", None)
++    if moe_cfg is not None:
++        if getattr(moe_cfg, "inplace", True):
++            return False
++    elif getattr(experts, "inplace", False):
++        return False
++    try:
++        from quasar.runtime.moe import enabled as _quasar_moe_enabled
++
++        return bool(_quasar_moe_enabled())
++    except ImportError:
++        return False
++
++
+ def get_num_shared_experts(config: PretrainedConfig) -> int:
+     n_shared_experts = getattr(config, "n_shared_experts", None)
+     if n_shared_experts is not None:
+@@ -916,9 +946,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             return router_output, shared_output
+ 
+         self.alt_stream.wait_stream(current_stream)
++        shared_input = (
++            hidden_states
++            if _quasar_skip_dual_stream_clone_enabled(self.experts)
++            else hidden_states.clone()
++        )
+         shared_output = (
+             self._forward_shared_experts(
+-                hidden_states.clone(), apply_gate=not use_fused_gate
++                shared_input, apply_gate=not use_fused_gate
+             )
+             if self.shared_expert is not None
+             else None

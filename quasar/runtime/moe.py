@@ -31,10 +31,20 @@ _ZEN_SUPPORTED_SHAPES = frozenset(((256, 8, 2048, 512), (512, 10, 2560, 640)))
 _STAGED_SHARED_GATE: tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Event]] | None = None
 _STAGED_SHARED_CONSUMED: bool = False
 _EXT_HAS_SHARED_FUSE: bool | None = None
+_EXT_HAS_ZEN_SHARED_FUSE: bool | None = None
 
 
 def fused_shared_gate_enabled() -> bool:
     return os.environ.get("QUASAR_MOE_FUSED_SHARED_GATE", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def zen_prefill_shared_gate_enabled() -> bool:
+    return os.environ.get("QUASAR_ZEN_PREFILL_SHARED_GATE", "1").lower() not in (
         "0",
         "false",
         "no",
@@ -255,7 +265,7 @@ def try_quasar_gated_fp4_moe(
 ) -> Optional[torch.Tensor]:
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
     global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_ZEN_CAP
-    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE, _EXT_HAS_ZEN_SHARED_FUSE
     if (
         not enabled()
         or output is not None
@@ -345,6 +355,45 @@ def try_quasar_gated_fp4_moe(
         ids_i32 = topk_ids.to(torch.int32).contiguous()
         w_f32 = topk_weights.to(torch.float32).contiguous()
         variant = 2 if two_limb else -1
+        staged = _STAGED_SHARED_GATE
+        if (
+            staged is not None
+            and zen_prefill_shared_gate_enabled()
+            and _EXT_HAS_ZEN_SHARED_FUSE is not False
+        ):
+            so, sgw, sev = staged
+            if (
+                so is not None
+                and sgw is not None
+                and so.is_cuda
+                and sgw.is_cuda
+                and so.device == x.device
+                and sgw.device == x.device
+                and so.dtype == torch.bfloat16
+                and sgw.dtype in (torch.bfloat16, torch.float32)
+                and so.dim() == 2
+                and so.shape[0] == T
+                and so.shape[1] == H
+                and sgw.numel() == H
+            ):
+                so_c = so.contiguous()
+                sgw_c = sgw.contiguous()
+                if sev is not None:
+                    so_c.record_stream(torch.cuda.current_stream())
+                ev_handle = int(sev.cuda_event) if sev is not None else 0
+                try:
+                    out_t = ext.nvfp4_moe_zen_prefill(
+                        x_c, ids_i32, w_f32,
+                        quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],
+                        quant_info.w2_weight, qs[4].view(torch.uint8), qs[5], qs[3],
+                        variant, so_c, sgw_c, ev_handle,
+                    )
+                    _EXT_HAS_ZEN_SHARED_FUSE = True
+                    _STAGED_SHARED_CONSUMED = True
+                    _STAGED_SHARED_GATE = None
+                    return out_t
+                except TypeError:
+                    _EXT_HAS_ZEN_SHARED_FUSE = False
         return ext.nvfp4_moe_zen_prefill(
             x_c, ids_i32, w_f32,
             quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],

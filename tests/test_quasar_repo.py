@@ -2901,6 +2901,62 @@ def test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8():
     print("[PASS] Verified v0.31.0 Wave 1: 0098 upstream + 0099 prefill guard/GDN + Wave 1B wide_gemm Split-K/FP16-MMA + Wave 1C prefill FP8 fusion (0100)")
 
 
+def test_v031_wave2_prewarm_multibucket_zen_shared_and_0102():
+    # 1. Wave 2A: startup prewarm (prefill_fp8_fusion + wide_gemm) & multi-bucket prefill graph (cli + 0101)
+    pf_py = open(os.path.join(REPO, "quasar/kernels/prefill_fp8_fusion.py"), encoding="utf-8").read()
+    assert "QUASAR_PREFILL_FP8_PREWARM" in pf_py and "def prewarm(" in pf_py
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    assert "QUASAR_WIDE_GEMM_PREWARM" in wg_py and "def prewarm_model_shapes(" in wg_py
+
+    cli_py = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
+    assert "def _parse_prefill_cuda_graph_bs(" in cli_py
+    out_mb = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli",
+            "serve", "--profile", "qwen38-512k", "--gpu-tier", "96g", "--tp", "1",
+            "--model-path", "/models/qwen38", "--prefill-cuda-graph-bs", "512,1024,2048,4096",
+            "--dry-run",
+        ],
+        cwd=REPO,
+        text=True,
+    )
+    assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_mb, out_mb
+
+    p0101 = open(
+        os.path.join(REPO, "patches/sglang/0101-quasar-startup-prewarm-and-multibucket-prefill.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "prewarm_quasar_sm120_prefill_and_wide_kernels",
+        "Captured %d prefill CUDA graph bucket(s)",
+    ):
+        assert tok in p0101, f"0101 missing {tok}"
+
+    # 2. Wave 2C: ZenMoE-SM120 fused shared-gate prologue & 0102 (1-pass GDN QKV Split+L2Norm + clone skip)
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    for tok in ("int SharedGateMode = 0", "shared_out", "shared_gate_w", "cudaStreamWaitEvent"):
+        assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'm.def("nvfp4_moe_zen_prefill"' in bind_cpp and 'py::arg("shared_event") = 0' in bind_cpp
+    moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    assert "QUASAR_ZEN_PREFILL_SHARED_GATE" in moe_py and "_EXT_HAS_ZEN_SHARED_FUSE" in moe_py
+
+    p0102 = open(
+        os.path.join(REPO, "patches/sglang/0102-quasar-gdn-qkv-split-l2norm-and-dual-stream-clone.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "QUASAR_GDN_FUSED_QKV_L2NORM",
+        "FUSE_L2NORM: tl.constexpr = False",
+        "fuses_qkv_split_l2norm = True",
+        "QUASAR_SKIP_DUAL_STREAM_CLONE",
+        "_quasar_skip_dual_stream_clone_enabled",
+    ):
+        assert tok in p0102, f"0102 missing {tok}"
+
+    print("[PASS] Verified v0.31.0 Wave 2: 0101 prewarm+multibucket, ZenMoE fused shared-gate & 0102 GDN split-L2Norm / dual-stream clone skip")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2936,5 +2992,6 @@ if __name__ == "__main__":
     test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b()
     test_v030_wave3_zen_prefill_pdl_and_upstream_0097()
     test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8()
+    test_v031_wave2_prewarm_multibucket_zen_shared_and_0102()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

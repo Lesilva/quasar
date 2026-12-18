@@ -114,6 +114,52 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
 }
 
 
+def _parse_prefill_cuda_graph_bs(raw) -> list[int]:
+    """Parse ``--prefill-cuda-graph-bs`` accepting space- or comma-separated ints.
+
+    Supports ``4096``, ``[512, 1024, 4096]``, ``["512,1024,4096"]``, mixed forms,
+    or ``0``/``none``/``off`` to disable prefill CUDA graphs. Returns a
+    deduplicated, ascending-sorted list of positive token bucket sizes.
+    """
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, (int, str)) else list(raw)
+    buckets: set[int] = set()
+    disabled = False
+    for item in items:
+        if isinstance(item, int):
+            if item == 0:
+                disabled = True
+                continue
+            if item < 0:
+                raise SystemExit(
+                    f"ERROR: --prefill-cuda-graph-bs values must be positive integers, got {item}"
+                )
+            buckets.add(item)
+            continue
+        for tok in str(item).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if tok.lower() in ("0", "none", "off", "disabled", "false"):
+                disabled = True
+                continue
+            try:
+                val = int(tok)
+            except ValueError as exc:
+                raise SystemExit(
+                    f"ERROR: invalid --prefill-cuda-graph-bs token {tok!r}; expected positive int(s) like '512,1024,4096'"
+                ) from exc
+            if val <= 0:
+                raise SystemExit(
+                    f"ERROR: --prefill-cuda-graph-bs values must be positive integers, got {val}"
+                )
+            buckets.add(val)
+    if disabled and not buckets:
+        return []
+    return sorted(buckets)
+
+
 def _is_sliding_window_dflash_draft(draft_model_path: str | None) -> bool:
     """Return True if draft_model_path/config.json describes an all-sliding-window DFlash2 draft."""
     if not draft_model_path:
@@ -534,7 +580,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
     resolved_prefill_graph_bs = (
         [resolved_chunked_prefill]
         if explicit_prefill_graph is None
-        else list(explicit_prefill_graph)
+        else _parse_prefill_cuda_graph_bs(explicit_prefill_graph)
+    )
+    extra_overrides_prefill_graph = any(
+        tok in ("--cuda-graph-bs-prefill", "--disable-prefill-cuda-graph")
+        or tok.startswith(("--cuda-graph-bs-prefill=", "--cuda-graph-backend-prefill="))
+        for tok in extra
     )
 
     cmd = [
@@ -644,9 +695,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "--cuda-graph-bs-decode",
         *decode_bs,
         *(
-            ["--cuda-graph-bs-prefill", *[str(b) for b in resolved_prefill_graph_bs]]
-            if (not is_generic and resolved_prefill_graph_bs)
-            else (["--disable-prefill-cuda-graph"] if not is_generic else [])
+            []
+            if extra_overrides_prefill_graph
+            else (
+                ["--cuda-graph-bs-prefill", *[str(b) for b in resolved_prefill_graph_bs]]
+                if (not is_generic and resolved_prefill_graph_bs)
+                else (["--disable-prefill-cuda-graph"] if not is_generic else [])
+            )
         ),
         *(
             [
@@ -1174,10 +1229,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_serve.add_argument(
         "--prefill-cuda-graph-bs",
-        type=int,
         nargs="+",
         default=None,
-        help="Prefill CUDA graph batch sizes (default: [chunked_prefill_size]); pass --disable-prefill-cuda-graph in extra to disable.",
+        help="Prefill CUDA graph token bucket(s), space- or comma-separated (e.g. '512 1024 4096' or '512,1024,4096'; default: [chunked_prefill_size]; pass '0' or '--disable-prefill-cuda-graph' in extra to disable).",
     )
     p_serve.add_argument("--served-model-name", default=None, help="Exposed OpenAI/Anthropic model ID (e.g. qwen4-35b-a3b or qwen38-flash-next)")
     p_serve.add_argument("--api-key", default=None, help="Optional Bearer API key required for HTTP endpoints (recommended for Colab tunnels)")

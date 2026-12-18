@@ -41,6 +41,7 @@ dependent control flow, optional preallocated ``out_q`` / ``out_s`` buffers).
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -1212,8 +1213,205 @@ def fused_rms_norm_gated_per_token_fp8_quant(
     return q, s
 
 
+# =============================================================================
+# 4. Startup Prewarm (eliminates first-request Triton JIT spikes on SM120)
+# =============================================================================
+
+_PREWARMED: set[tuple] = set()
+
+
+def prewarm_enabled() -> bool:
+    """Return True when SM120 startup prewarm for prefill FP8 fusion is enabled."""
+    if os.environ.get("QUASAR_PREFILL_FP8_FUSION", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return False
+    return os.environ.get("QUASAR_PREFILL_FP8_PREWARM", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _prewarm_m_pair(m: int, max_bytes_per_row: int, max_budget_bytes: int = 8 << 20) -> tuple[int, ...]:
+    """Choose a low-VRAM pair of M values covering both M % 16 == 0 and M % 16 != 0."""
+    m = max(1, int(m))
+    if max_bytes_per_row > 0:
+        cap = max(16, (max_budget_bytes // max_bytes_per_row // 16) * 16)
+        m = min(m, cap)
+    if m < 16:
+        return (m,)
+    if m % 16 == 0:
+        return (m, m - 1)
+    return (m, (m // 16) * 16)
+
+
+def prewarm(
+    device: Optional[torch.device | str | int] = None,
+    *,
+    hidden_size: int = 0,
+    num_v_heads: int = 0,
+    head_v_dim: int = 128,
+    shared_inter: int = 0,
+    activation: str = "swish",
+    norm_before_gate: bool = True,
+    weight_shared: bool = True,
+    weight_dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = torch.bfloat16,
+    m: int = 256,
+    extra_quant_ks: tuple[int, ...] = (),
+    force: bool = False,
+) -> list[str]:
+    """Prewarm the active model's SM120 Triton prefill FP8 fusion specializations.
+
+    Allocates only lightweight dummy tensors (<8 MiB peak, immediately freed)
+    and compiles both ``M % 16 == 0`` (graph buckets) and ``M % 16 != 0``
+    (eager multi-turn deltas) Triton specializations so the first live request
+    after cold boot incurs zero JIT stalls.
+
+    Safe no-op on CPU, non-SM120 GPUs, active CUDA graph capture streams, or
+    when ``QUASAR_PREFILL_FP8_PREWARM=0``. Idempotent per specialization tuple.
+    """
+    if not force and not prewarm_enabled():
+        return []
+    if not torch.cuda.is_available():
+        return []
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    if dev.type != "cuda":
+        return []
+    if torch.cuda.get_device_capability(dev) != (12, 0):
+        return []
+    if torch.cuda.is_current_stream_capturing():
+        return []
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    hs = int(hidden_size or 0)
+    nv = int(num_v_heads or 0)
+    hd = int(head_v_dim or 0)
+    si = int(shared_inter or 0)
+    act = str(activation or "swish")
+    extra_ks = tuple(sorted({int(k) for k in extra_quant_ks if int(k) > 0}))
+    key = (
+        dev_idx,
+        hs,
+        hd,
+        nv,
+        si,
+        act,
+        bool(norm_before_gate),
+        bool(weight_shared),
+        weight_dtype,
+        dtype,
+        extra_ks,
+        bool(PDL),
+    )
+    if not force and key in _PREWARMED:
+        return []
+
+    warmed: list[str] = []
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    v_dim = nv * hd if (nv > 0 and hd > 0) else 0
+
+    with torch.no_grad():
+        # 1. Fused GDN RMSNormGated -> per-token FP8 (strided 3D z + contiguous 2D z)
+        if v_dim > 0 and act in ("swish", "silu", "sigmoid"):
+            # Peak simultaneous bytes: x (elem*v_dim) + z_parent (elem*(v_dim+hd)) + q (v_dim)
+            bytes_per_row = elem_bytes * (2 * v_dim + hd) + v_dim + 4
+            m_vals = _prewarm_m_pair(m, bytes_per_row)
+            m_alloc = max(m_vals)
+            x_buf = torch.empty((m_alloc, v_dim), dtype=dtype, device=dev)
+            z_parent = torch.empty((m_alloc, v_dim + hd), dtype=dtype, device=dev)
+            w_buf = torch.ones(
+                (hd if weight_shared else v_dim,), dtype=weight_dtype, device=dev
+            )
+            out_q = torch.empty((m_alloc, v_dim), dtype=torch.float8_e4m3fn, device=dev)
+            out_s = torch.empty((m_alloc, 1), dtype=torch.float32, device=dev)
+            for mi in m_vals:
+                # Strided 3D z layout (qwen3_5.py use_strided_prefill_z=True)
+                x_flat = x_buf[:mi].reshape(mi * nv, hd)
+                z_strided = z_parent[:mi, :v_dim].view(mi, nv, hd)
+                fused_rms_norm_gated_per_token_fp8_quant(
+                    x_flat,
+                    z_strided,
+                    w_buf,
+                    group_size=hd,
+                    norm_before_gate=norm_before_gate,
+                    activation=act,
+                    out_q=out_q[:mi],
+                    out_s=out_s[:mi],
+                )
+                # Contiguous 2D z layout (zero extra allocation via flat slice of z_parent)
+                z_contig = z_parent.reshape(-1)[: mi * v_dim].view(mi, v_dim)
+                fused_rms_norm_gated_per_token_fp8_quant(
+                    x_buf[:mi],
+                    z_contig,
+                    w_buf,
+                    group_size=hd,
+                    norm_before_gate=norm_before_gate,
+                    activation=act,
+                    out_q=out_q[:mi],
+                    out_s=out_s[:mi],
+                )
+            del x_buf, z_parent, w_buf, out_q, out_s
+            warmed.append(f"rms_norm_gated_fp8({nv}x{hd},{act})")
+
+        # 2. Fused SiluAndMul -> per-token FP8 (shared-expert down_proj)
+        if si > 0:
+            bytes_per_row = elem_bytes * (2 * si) + si + 4
+            m_vals = _prewarm_m_pair(m, bytes_per_row)
+            m_alloc = max(m_vals)
+            gu_buf = torch.empty((m_alloc, 2 * si), dtype=dtype, device=dev)
+            out_q = torch.empty((m_alloc, si), dtype=torch.float8_e4m3fn, device=dev)
+            out_s = torch.empty((m_alloc, 1), dtype=torch.float32, device=dev)
+            for mi in m_vals:
+                fused_silu_mul_per_token_fp8_quant(
+                    gu_buf[:mi],
+                    out_q=out_q[:mi],
+                    out_s=out_s[:mi],
+                )
+            del gu_buf, out_q, out_s
+            warmed.append(f"silu_mul_fp8({si})")
+
+        # 3. Single-pass per-token FP8 quant (non-pow2 K in [2560, 8192])
+        quant_ks = sorted(
+            {
+                k
+                for k in (hs, v_dim, *extra_ks)
+                if 2560 <= k <= _ONE_PASS_MAX_K and not _is_pow2(k)
+            }
+        )
+        for k in quant_ks:
+            bytes_per_row = elem_bytes * k + k + 4
+            m_vals = _prewarm_m_pair(m, bytes_per_row)
+            m_alloc = max(m_vals)
+            x_q = torch.empty((m_alloc, k), dtype=dtype, device=dev)
+            out_q = torch.empty((m_alloc, k), dtype=torch.float8_e4m3fn, device=dev)
+            out_s = torch.empty((m_alloc, 1), dtype=torch.float32, device=dev)
+            for mi in m_vals:
+                per_token_fp8_quant_1pass(
+                    x_q[:mi],
+                    out_q=out_q[:mi],
+                    out_s=out_s[:mi],
+                )
+            del x_q, out_q, out_s
+            warmed.append(f"quant_1pass({k})")
+
+    _PREWARMED.add(key)
+    return warmed
+
+
 __all__ = [
     "per_token_fp8_quant_1pass",
     "fused_silu_mul_per_token_fp8_quant",
     "fused_rms_norm_gated_per_token_fp8_quant",
+    "prewarm",
+    "prewarm_enabled",
 ]
