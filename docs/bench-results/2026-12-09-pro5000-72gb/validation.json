@@ -1,0 +1,15 @@
+{
+  "positive_requests": 120,
+  "positive_batches": 60,
+  "exact_needles": 36,
+  "rejected_negative_controls": [
+    "wrong_hash",
+    "wrong_needle",
+    "missing_batch",
+    "no_done",
+    "usage_mismatch",
+    "finish_mismatch",
+    "time_not_monotonic"
+  ],
+  "sse_replay": "complete accepted, truncated EOF rejected on Roy"
+}

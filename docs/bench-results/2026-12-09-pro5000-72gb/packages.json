@@ -1,0 +1,7 @@
+{
+  "torch": "2.14.1",
+  "flashinfer-python": "0.7.5.post1",
+  "sglang-kernel": "0.4.11",
+  "quasar-llm": "0.19.6",
+  "transformers": "5.19.0"
+}

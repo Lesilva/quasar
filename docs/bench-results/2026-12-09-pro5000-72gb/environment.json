@@ -1,0 +1,12 @@
+{
+  "packages": {
+    "torch": "2.14.1",
+    "flashinfer-python": "0.7.5.post1",
+    "sglang-kernel": "0.4.11",
+    "quasar-llm": "0.19.6",
+    "transformers": "5.19.0"
+  },
+  "gpu_snapshot": "0, NVIDIA RTX PRO 5000 72GB Blackwell, 73415 MiB, 300.00 W, 57, 2355 MHz\n1, NVIDIA RTX PRO 5000 72GB Blackwell, 73415 MiB, 300.00 W, 52, 2557 MHz\n",
+  "runner_sha256": "3171fe516b2dceb991d5899e722abe63bf56ebc3d4f4b3308f58f97bdb45ffa7",
+  "upstream_bench_sha256": "a76ce73ab9918157a8ed9a139ca4b807f2201f99daf261748eb2801d46b6f6a9"
+}
