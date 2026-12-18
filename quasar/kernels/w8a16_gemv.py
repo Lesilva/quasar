@@ -193,6 +193,7 @@ def _w8a16_gemv_kernel(
     SEG_NB0: tl.constexpr = 0,
     NORM_G: tl.constexpr = 0,
     NORM_SIGMOID: tl.constexpr = False,
+    FP16_MMA: tl.constexpr = False,
 ):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -262,10 +263,22 @@ def _w8a16_gemv_kernel(
                 else:
                     yn = yn * (zt * tl.sigmoid(zt))
                 x = yn.to(tl.bfloat16)
-            if W_KN:
-                acc += tl.dot(x, w.to(tl.bfloat16), out_dtype=tl.float32)
+            if FP16_MMA:
+                # SM120: fp8e4nv -> fp16 is a single hardware instruction (cvt.rn.f16x2.e4m3x2),
+                # whereas fp8e4nv -> bf16 lowers to a 4-op e4m3->f16->f32->bf16 sequence.
+                # Clamp BF16 activations in FP32 to [-65504, 65504] before FP16 cast so outlier
+                # activations never produce Inf/NaN while normal BF16 values stay bit-exact in FP16.
+                x_f16 = tl.clamp(x.to(tl.float32), -65504.0, 65504.0).to(tl.float16)
+                w_f16 = w.to(tl.float16)
+                if W_KN:
+                    acc = tl.dot(x_f16, w_f16, acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(x_f16, tl.trans(w_f16), acc, out_dtype=tl.float32)
             else:
-                acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)), out_dtype=tl.float32)
+                if W_KN:
+                    acc += tl.dot(x, w.to(tl.bfloat16), out_dtype=tl.float32)
+                else:
+                    acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)), out_dtype=tl.float32)
         else:
             # M == 1: broadcast-multiply and reduce instead of padding to a 16-row mma.
             if EVEN_K:
@@ -586,7 +599,8 @@ def _plan(M: int, N: int, K: int, contig_n: bool, w_bytes: int, sms: int):
 
 def _fit(M: int, N: int, cfg, n_blocks: Optional[int] = None):
     """Drop to SPLITS=1 if the plan would not fit the preallocated scratch."""
-    block_n, block_k, splits, use_dot, w_kn, warps, stages = cfg
+    block_n, block_k, splits, use_dot, w_kn, warps, stages = cfg[:7]
+    extra = cfg[7:]
     if splits == 1:
         return cfg
     m_pad = 16 if (use_dot or M > 1) else 1
@@ -597,12 +611,31 @@ def _fit(M: int, N: int, cfg, n_blocks: Optional[int] = None):
         or n_blocks > _WS_COUNTERS
         or n_blocks * splits * m_pad * block_n > _WS_FLOATS
     ):
-        return (block_n, block_k, 1, use_dot, w_kn, warps, stages)
+        return (block_n, block_k, 1, use_dot, w_kn, warps, stages, *extra)
     return cfg
 
 
-def _launch(x, w, s, y, M, N, K, per_channel, cfg, y2=None, split_n=0, norm=None):
-    block_n, block_k, splits, use_dot, w_kn, num_warps, num_stages = cfg
+def _launch(
+    x,
+    w,
+    s,
+    y,
+    M,
+    N,
+    K,
+    per_channel,
+    cfg,
+    y2=None,
+    split_n=0,
+    norm=None,
+    fp16_mma: Optional[bool] = None,
+):
+    block_n, block_k, splits, use_dot, w_kn, num_warps, num_stages = cfg[:7]
+    use_fp16_mma = (
+        bool(fp16_mma)
+        if fp16_mma is not None
+        else (bool(cfg[7]) if len(cfg) >= 8 else False)
+    )
     use_dot = use_dot or M > 1
     m_pad = 16 if use_dot else 1
     ws, cnt = _workspace(x.device)
@@ -656,6 +689,7 @@ def _launch(x, w, s, y, M, N, K, per_channel, cfg, y2=None, split_n=0, norm=None
         SEG_NB0=seg_nb0,
         NORM_G=norm_g,
         NORM_SIGMOID=norm_sigmoid,
+        FP16_MMA=use_fp16_mma,
         launch_pdl=PDL,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -714,6 +748,7 @@ def w8a16_gemv(
     out: Optional[torch.Tensor] = None,
     out2: Optional[torch.Tensor] = None,
     split_n: int = 0,
+    fp16_mma: Optional[bool] = None,
 ):
     """x: [M,K] bf16; w: [N,K] fp8_e4m3 (any strides); scale: [N] or [N,1] or scalar fp32.
 
@@ -727,11 +762,11 @@ def w8a16_gemv(
     s = scale.reshape(-1)
     if s.dtype != torch.float32 or not s.is_contiguous():
         s = s.contiguous().float()
-    if cfg is None and y2 is None and _try_cuda_pdl_fp8_gemv(x, w, s, y, M, N, K):
+    if cfg is None and fp16_mma is None and y2 is None and _try_cuda_pdl_fp8_gemv(x, w, s, y, M, N, K):
         return y
     if cfg is None:
         cfg = _plan(M, N, K, w.stride(0) == 1, w.element_size(), _num_sms(x.device))
-    _launch(x, w, s, y, M, N, K, s.numel() > 1, cfg, y2, split_n)
+    _launch(x, w, s, y, M, N, K, s.numel() > 1, cfg, y2, split_n, fp16_mma=fp16_mma)
     return y if y2 is None else (y, y2)
 
 

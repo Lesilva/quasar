@@ -1882,7 +1882,7 @@ def test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm():
     assert 'extra_buffer_lazy' in p54
 
     wg_src = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
-    assert '(248320, 2048, 96): ("tile", 32, 128, 128, 8, 3)' in wg_src
+    assert '(248320, 2048, 96): ("tile", 32, 128, 128,' in wg_src
     assert '(248320, 2048, 128): ("tile", 64, 128, 64, 4, 3)' in wg_src
     assert '(10240, 2560, 128): ("fp8tc",)' in wg_src
     print("[PASS] Verified v0.22.0 Wave 3: GDN ReplaySSM lazy-fold (0054, MCL=32) & wide_gemm Q4 lm_head / Q38 aux_proj upgrades")
@@ -2199,7 +2199,7 @@ def test_v024_wave3_1pass_fp8tc_and_0056_tiles():
     assert "out=out," in wg_src
     assert "(6144, 2560, 32): (\"tile\"," in wg_src
     assert "(6144, 2560, 128): (\"fp8tc\",)" in wg_src
-    assert "(2560, 2048, 32): (\"splitk\", 32, 256, 2, 4, 3, 64)" in wg_src
+    assert "(2560, 2048, 32): (\"tile\", 16, 32, 256, 4, 4, False, True, 2)" in wg_src
     assert "(9216, 2048, 64): (\"tile\", 32, 128, 256, 8, 3)" in wg_src
     assert "(99328, 2560, 64): (\"fp8tc\",)" in wg_src
 
@@ -2783,7 +2783,7 @@ def test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b():
         "FP16_MMA: tl.constexpr",
         "QUASAR_WIDE_FP8TC_1PASS_MAX_K",
         "row_q = m.to(tl.int64) * K",
-        '(2560, 6144, 96): ("tile", 32, 64, 256, 8, 4, False, True)',
+        '(2560, 6144, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3)',
     ):
         assert tok in wg_py, tok
 
@@ -2823,6 +2823,84 @@ def test_v030_wave3_zen_prefill_pdl_and_upstream_0097():
     print("[PASS] Verified v0.30.0 Wave 3: ZenMoE-SM120 4-kernel PDL + SwappedGrid & 0097 EBNF cache / fused SwiGLU+FP8 / SM12x autotune")
 
 
+def test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8():
+    # 1. Patch 0098: 8 upstream PR backports (spec metrics, autotune v2, memcache sync, media cast)
+    p0098 = open(
+        os.path.join(REPO, "patches/sglang/0098-quasar-spec-metrics-autotune-v2-and-memcache-sync.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "has_draft_proposals",
+        "flashinfer_autotune_run_id",
+        "scatter_rows",
+        "packed_free_pages",
+        "network_pinned_pages",
+        "include_stream_readers",
+        "_add_error_param",
+        "extend_prefix_lens",
+    ):
+        assert tok in p0098, f"0098 missing {tok}"
+
+    # 2. Patch 0099: single-bucket prefill graph padding guard, gdn_verify_conv (4,6,8,12) + strided win,
+    #    fused_gdn_gating(return_exp_g=True); SM120 tiled ReplaySSM commit honestly pruned (0.60x-0.95x).
+    p0099 = open(
+        os.path.join(REPO, "patches/sglang/0099-quasar-prefill-graph-guard-and-gdn-sm120.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "_MAX_EXEMPT_MIN_PREFILL_CAPTURE_TOKENS",
+        "QUASAR_PREFILL_GRAPH_PAD_GUARD",
+        "_SUPPORTED_DRAFT_TOKENS = (4, 6, 8, 12)",
+        "s_win_ch",
+        "RETURN_EXP_G: tl.constexpr = False",
+        "defers_prefill_gates = True",
+    ):
+        assert tok in p0099, f"0099 missing {tok}"
+    assert "gdn_replayssm_spec_decode" not in p0099, "0099 should keep SM120 tiled ReplaySSM commit pruned"
+
+    # 3. Wave 1B: w8a16_gemv FP16_MMA + wide_gemm zero-atomic SPLIT_K + 105 Cold-L2 winners (incl. Q4N H=3072)
+    gemv_py = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    assert "FP16_MMA: tl.constexpr = False" in gemv_py
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in (
+        "SPLIT_K: tl.constexpr = 1",
+        "def _splitk_reduce_kernel(",
+        '(2560, 6144, 48): ("tile", 16, 64, 128, 4, 3, True, True, 3)',
+        '(2048, 4096, 64): ("tile", 16, 128, 128, 4, 3, True, True, 4)',
+        '(3072, 6144, 64): ("tile", 32, 128, 128, 4, 4, False, True, 3)',
+        '(99328, 3072, 128): ("fp8tc",)',
+    ):
+        assert tok in wg_py, f"wide_gemm missing {tok}"
+    tune_py = open(os.path.join(REPO, "quasar/runtime/tune_gemm.py"), encoding="utf-8").read()
+    assert "_tile_splitk_fits" in tune_py and '("fp8tc",)' in tune_py
+
+    # 4. Wave 1C: prefill_fp8_fusion.py kernels + patch 0100 SGLang wiring
+    pf_py = open(os.path.join(REPO, "quasar/kernels/prefill_fp8_fusion.py"), encoding="utf-8").read()
+    for tok in (
+        "def per_token_fp8_quant_1pass(",
+        "def fused_silu_mul_per_token_fp8_quant(",
+        "def fused_rms_norm_gated_per_token_fp8_quant(",
+    ):
+        assert tok in pf_py, f"prefill_fp8_fusion missing {tok}"
+
+    p0100 = open(
+        os.path.join(REPO, "patches/sglang/0100-quasar-prefill-fp8-gemm-and-quant-fusion.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "QUASAR_PREFILL_FP8_FUSION",
+        "_prefer_sm120_prefill_torch_rowwise_fp8_shape",
+        "_should_use_quasar_1pass_fp8_quant",
+        "is_sm120_dynamic_rowwise_fp8_row_linear",
+        "fused_rms_norm_gated_per_token_fp8_quant",
+        "fused_silu_mul_per_token_fp8_quant",
+        "if isinstance(x, tuple):",
+    ):
+        assert tok in p0100, f"0100 missing {tok}"
+
+    print("[PASS] Verified v0.31.0 Wave 1: 0098 upstream + 0099 prefill guard/GDN + Wave 1B wide_gemm Split-K/FP16-MMA + Wave 1C prefill FP8 fusion (0100)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2857,5 +2935,6 @@ if __name__ == "__main__":
     test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc()
     test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b()
     test_v030_wave3_zen_prefill_pdl_and_upstream_0097()
+    test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

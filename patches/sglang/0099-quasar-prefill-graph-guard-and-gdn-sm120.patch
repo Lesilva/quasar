@@ -1,0 +1,338 @@
+diff --git a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+index 61bdb73..b925c42 100644
+--- a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
++++ b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+@@ -1,4 +1,4 @@
+-// GDN target verify: width-4 causal conv + SiLU over each request's kS (4 or 8) draft tokens,
++// GDN target verify: width-4 causal conv + SiLU over each request's kS (4, 6, 8, or 12) draft tokens,
+ // deduplicated conv window and all-accepted state (bit-identical to Triton).
+ 
+ #include <sgl_kernel/tensor.h>
+@@ -21,11 +21,11 @@ struct Params {
+   const uint32_t* x;      // bf16 pairs [rows * kS, dim / 2], row stride s_x pairs
+   const uint32_t* w;      // bf16 pairs [dim, 4] as [dim / 2, 4]
+   uint32_t* state;        // bf16 pairs [slots, dim, 3] as [slots, 3 dim / 2]
+-  uint32_t* win;          // bf16 pairs [window rows, dim, kS + 2]
++  uint32_t* win;          // bf16 pairs [window rows, dim, win_cols], channel stride s_win_ch pairs
+   uint32_t* out;          // bf16 pairs [rows * kS, dim / 2]
+   const void* state_idx;  // [rows]
+   const void* win_idx;    // [rows]
+-  int64_t s_x, s_out, s_state, s_win;
++  int64_t s_x, s_out, s_state, s_win, s_win_ch;
+   int32_t pairs, pad_slot;
+   bool si64, wi64;
+ };
+@@ -60,7 +60,7 @@ SGL_DEVICE uint32_t silu(const float acc) {
+ 
+ template <bool kUsePDL, int kS>
+ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ Params p) {
+-  static_assert(kS == 4 || kS == 8, "kS must be 4 or 8");
++  static_assert(kS == 4 || kS == 6 || kS == 8 || kS == 12, "kS must be 4, 6, 8, or 12");
+   const int c = blockIdx.x * kThreads + threadIdx.x;
+   const int64_t n = blockIdx.y;
+   if (c >= p.pairs) return;
+@@ -109,16 +109,16 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__
+ #pragma unroll
+   for (int t = 0; t < kS; ++t)
+     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
+-  constexpr int kWinPairs = (kS + 2) / 2;
+-  uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
+-  wdst[0] = (s[0] >> 16) | (s[1] << 16);
++  uint32_t* const wdst0 = p.win + wrow * p.s_win + (2 * static_cast<int64_t>(c)) * p.s_win_ch;
++  uint32_t* const wdst1 = wdst0 + p.s_win_ch;
++  wdst0[0] = (s[0] >> 16) | (s[1] << 16);
+ #pragma unroll
+   for (int i = 0; i < kS / 2; ++i)
+-    wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
+-  wdst[kWinPairs] = s[2];
++    wdst0[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
++  wdst1[0] = s[2];
+ #pragma unroll
+   for (int i = 0; i < kS / 2; ++i)
+-    wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
++    wdst1[1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
+   st[0] = (x[kS - 3] & 0xffffu) | (x[kS - 2] << 16);
+   st[1] = (x[kS - 1] & 0xffffu) | (x[kS - 3] & 0xffff0000u);
+   st[2] = (x[kS - 2] >> 16) | (x[kS - 1] & 0xffff0000u);
+@@ -148,17 +148,20 @@ struct GdnVerifyConv {
+     TensorMatcher({T_, C_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(out);
+     TensorMatcher({C_, 4}).with_dtype<bf16_t>().with_device(device).with_strides({4, 1}).verify(weight);
+     TensorMatcher({-1, C_, 3}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 3, 1}).verify(state);
+-    TensorMatcher({-1, C_, kS + 2})
++    TensorMatcher({-1, C_, -1})
+         .with_dtype<bf16_t>()
+         .with_device(device)
+-        .with_strides({-1, kS + 2, 1})
++        .with_strides({-1, -1, 1})
+         .verify(window);
+     TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(state_idx);
+     TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(win_idx);
+     const int64_t rows = B_.unwrap();
+     const int64_t dim = C_.unwrap();
++    const int64_t win_cols = window.size(2);
+     RuntimeCheck(T_.unwrap() == rows * kS, "the conv takes kS draft tokens per request");
+     RuntimeCheck(dim % 2 == 0, "dim must be even");
++    RuntimeCheck(win_cols >= kS + 2 && win_cols % 2 == 0, "window width must be even and >= kS + 2");
++    RuntimeCheck(window.stride(1) == win_cols, "window dim stride must equal window width");
+     const auto aligned = [](const tvm::ffi::TensorView t) {
+       return reinterpret_cast<uintptr_t>(t.data_ptr()) % 4 == 0 && t.stride(0) % 2 == 0;
+     };
+@@ -178,6 +181,7 @@ struct GdnVerifyConv {
+         .s_out = out.stride(0) / 2,
+         .s_state = state.stride(0) / 2,
+         .s_win = window.stride(0) / 2,
++        .s_win_ch = window.stride(1) / 2,
+         .pairs = static_cast<int32_t>(dim / 2),
+         .pad_slot = static_cast<int32_t>(pad_slot),
+         .si64 = state_idx.dtype().bits == 64,
+diff --git a/python/sglang/kernels/ops/attention/linear/fused_gdn_gating.py b/python/sglang/kernels/ops/attention/linear/fused_gdn_gating.py
+index ffc3133..efd2668 100644
+--- a/python/sglang/kernels/ops/attention/linear/fused_gdn_gating.py
++++ b/python/sglang/kernels/ops/attention/linear/fused_gdn_gating.py
+@@ -33,6 +33,7 @@ def fused_gdn_gating_kernel(
+     beta: tl.constexpr,
+     threshold: tl.constexpr,
+     BLK_HEADS: tl.constexpr,
++    RETURN_EXP_G: tl.constexpr = False,
+ ):
+     i_b, i_s, i_d = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+     head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
+@@ -45,6 +46,8 @@ def fused_gdn_gating_kernel(
+     blk_g, blk_beta_output = _gdn_gating_values(
+         blk_A_log, blk_a, blk_b, blk_bias, beta, threshold
+     )
++    if RETURN_EXP_G:
++        blk_g = tl.exp(blk_g)
+     tl.store(g + off, blk_g.to(g.dtype.element_ty), mask=mask)
+     tl.store(beta_output + off, blk_beta_output.to(b.dtype.element_ty), mask=mask)
+ 
+@@ -56,6 +59,7 @@ def fused_gdn_gating(
+     dt_bias: torch.Tensor,
+     beta: float = 1.0,
+     threshold: float = 20.0,
++    return_exp_g: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     batch, num_heads = a.shape
+     seq_len = 1
+@@ -78,6 +82,7 @@ def fused_gdn_gating(
+         beta,
+         threshold,
+         8,
++        RETURN_EXP_G=return_exp_g,
+         num_warps=1,
+     )
+     return g, beta_output
+diff --git a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+index c97f352..db3df0c 100644
+--- a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
++++ b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+@@ -1,4 +1,4 @@
+-"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 4 or 8 tokens)."""
++"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 4, 6, 8, or 12 tokens)."""
+ 
+ from __future__ import annotations
+ 
+@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
+ if TYPE_CHECKING:
+     from tvm_ffi.module import Module
+ 
+-_SUPPORTED_DRAFT_TOKENS = (4, 8)
++_SUPPORTED_DRAFT_TOKENS = (4, 6, 8, 12)
+ _WIDTH = 4
+ _INDEX_DTYPES = (torch.int32, torch.int64)
+ 
+@@ -43,16 +43,16 @@ def _aligned_rows(t: torch.Tensor) -> bool:
+ def gdn_verify_conv_window(
+     intermediate_conv_window: torch.Tensor,
+ ) -> torch.Tensor | None:
+-    """Return the [rows, dim, draft_tokens + 2] storage behind the deduplicated window view, or None."""
++    """Return the [rows, dim, max_draft_tokens + 2] storage behind the deduplicated window view, or None."""
+     w = intermediate_conv_window
+     if (
+         w.ndim != 4
+-        or w.shape[1] not in _SUPPORTED_DRAFT_TOKENS
++        or w.shape[1] < min(_SUPPORTED_DRAFT_TOKENS)
+         or w.shape[3] != _WIDTH - 1
+     ):
+         return None
+     cols = w.shape[1] + _WIDTH - 2
+-    if w.stride(1) != 1 or w.stride(3) != 1 or w.stride(2) != cols:
++    if cols % 2 != 0 or w.stride(1) != 1 or w.stride(3) != 1 or w.stride(2) != cols:
+         return None
+     return w.as_strided((w.shape[0], w.shape[2], cols), (w.stride(0), cols, 1))
+ 
+@@ -87,7 +87,10 @@ def gdn_verify_conv_supported(
+         and conv_states.stride(1) == _WIDTH - 1
+         and conv_states.stride(2) == 1
+         and window.shape[1] == dim
+-        and window.shape[2] == draft_token_num + _WIDTH - 2
++        and window.shape[2] >= draft_token_num + _WIDTH - 2
++        and window.shape[2] % 2 == 0
++        and window.stride(1) == window.shape[2]
++        and window.stride(2) == 1
+         and conv_state_indices.dtype in _INDEX_DTYPES
+         and window_indices.dtype in _INDEX_DTYPES
+         and conv_state_indices.is_contiguous()
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 0bf5cf9..e9016b6 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1,3 +1,4 @@
++import os
+ import time
+ from typing import Optional, Tuple, Union
+ 
+@@ -572,8 +573,8 @@ class GDNKernelDispatcher:
+         q: torch.Tensor,
+         k: torch.Tensor,
+         v: torch.Tensor,
+-        g: torch.Tensor,
+-        beta: torch.Tensor,
++        g: Optional[torch.Tensor],
++        beta: Optional[torch.Tensor],
+         *,
+         ssm_states: torch.Tensor,
+         cache_indices: torch.Tensor,
+@@ -712,11 +713,34 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         )
+         if self._verify_conv_cuda:
+             from sglang.kernels.ops.mamba.gdn_verify_conv import (
++                _SUPPORTED_DRAFT_TOKENS,
+                 _jit_gdn_verify_conv_module,
+             )
+ 
+             spec_draft_tokens = get_spec().speculative_num_draft_tokens or 4
+-            _jit_gdn_verify_conv_module(4 if spec_draft_tokens <= 4 else 8)
++            precompile_widths: set[int] = set()
++            if spec_draft_tokens in _SUPPORTED_DRAFT_TOKENS:
++                precompile_widths.add(spec_draft_tokens)
++            elif spec_draft_tokens <= 4:
++                precompile_widths.add(4)
++            elif spec_draft_tokens <= 8:
++                precompile_widths.add(8)
++            raw_adaptive = envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS.get()
++            if raw_adaptive:
++                for tok in raw_adaptive.split(","):
++                    tok = tok.strip()
++                    if tok.isdigit() and int(tok) in _SUPPORTED_DRAFT_TOKENS:
++                        precompile_widths.add(int(tok))
++            raw_caps = os.environ.get("SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS", "")
++            if raw_caps:
++                for part in raw_caps.split(","):
++                    if ":" in part:
++                        _, w_str = part.rsplit(":", 1)
++                        w_str = w_str.strip()
++                        if w_str.isdigit() and int(w_str) in _SUPPORTED_DRAFT_TOKENS:
++                            precompile_widths.add(int(w_str))
++            for width in sorted(precompile_widths):
++                _jit_gdn_verify_conv_module(width)
+         if envs.SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION.get():
+             from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                 FlashInferGDNKernel,
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index 30bbd28..db1c327 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -267,6 +267,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+     # extend() gathers each request's state by pool index and scatters the
+     # final state back the same way, so any slot pitch works.
+     extend_honors_slot_pitch = True
++    # Fuse exp(g) into fused_gdn_gating inside extend() so FlashInfer skips
++    # the extra torch.exp() and float32 cast launches per GDN layer.
++    defers_prefill_gates = True
+ 
+     def __init__(self):
+         (
+@@ -568,8 +571,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         q: torch.Tensor,
+         k: torch.Tensor,
+         v: torch.Tensor,
+-        g: torch.Tensor,
+-        beta: torch.Tensor,
++        g: Optional[torch.Tensor],
++        beta: Optional[torch.Tensor],
+         *,
+         ssm_states: torch.Tensor,
+         cache_indices: torch.Tensor,
+@@ -615,9 +618,26 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             if not output_fi.is_contiguous():
+                 raise ValueError("FlashInfer GDN prefill output must be contiguous")
+ 
+-        # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
+-        alpha_fi = torch.exp(g[0].to(torch.float32))
+-        beta_fi = beta[0].to(torch.float32)
++        # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer.
++        # When gates were deferred by GDNAttnBackend, compute alpha = exp(g) and
++        # fp32 beta in a single fused_gdn_gating Triton launch.
++        if g is None or beta is None:
++            from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
++                fused_gdn_gating,
++            )
++
++            alpha_3d, beta_3d = fused_gdn_gating(
++                kwargs["A_log"],
++                kwargs["a"],
++                kwargs["b"],
++                kwargs["dt_bias"],
++                return_exp_g=True,
++            )
++            alpha_fi = alpha_3d[0]
++            beta_fi = beta_3d[0]
++        else:
++            alpha_fi = torch.exp(g[0].to(torch.float32))
++            beta_fi = beta[0].to(torch.float32)
+ 
+         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
+             ssm_states, cache_indices
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index 5550957..dacba43 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -41,6 +41,7 @@ import copy
+ import dataclasses
+ import inspect
+ import logging
++import os
+ import time
+ from collections.abc import Sequence
+ from contextlib import contextmanager, nullcontext
+@@ -202,6 +203,20 @@ logger = logging.getLogger(__name__)
+ # lists can otherwise turn the lower launch overhead into substantially more
+ # model work than an exact-shape eager forward.
+ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
++# Only small minimum capture buckets (matching the default [64, 128, 256, ...]
++# ladder) are exempt from the padding-factor guard for num_tokens < min_bucket.
++# Large single-bucket captures (e.g. [4096] or [2048]) must still fall back to
++# exact-shape eager prefill on small multi-turn deltas.
++_MAX_EXEMPT_MIN_PREFILL_CAPTURE_TOKENS = 256
++
++
++def _prefill_graph_pad_guard_enabled() -> bool:
++    return os.environ.get("QUASAR_PREFILL_GRAPH_PAD_GUARD", "1").lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
+ # Prefix attention adds one loop body per chunk to the captured topology, so
+ # capture a small geometric set and round each replay up to the nearest one.
+ _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
+@@ -1644,9 +1659,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         if num_tokens > self.max_num_tokens:
+             return False
+         # No exact-shape check: load_batch bucket-pads; only reject
+-        # disproportionate padding waste.
++        # disproportionate padding waste. Restrict the sub-minimum exemption to
++        # genuinely small minimum buckets (<= 256) so large single-bucket
++        # captures (e.g. [4096] or [2048]) do not bypass the 2x padding guard
++        # on small multi-turn prefill deltas.
+         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+-        is_below_minimum_capture = 0 < num_tokens < self.capture_num_tokens[0]
++        min_capture = self.capture_num_tokens[0]
++        is_below_minimum_capture = 0 < num_tokens < min_capture and (
++            not _prefill_graph_pad_guard_enabled()
++            or min_capture <= _MAX_EXEMPT_MIN_PREFILL_CAPTURE_TOKENS
++        )
+         if (
+             not is_below_minimum_capture
+             and padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR

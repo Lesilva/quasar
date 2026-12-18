@@ -297,13 +297,24 @@ def run_cold_l2_sweep(
             cur_cfg = wg.plan(M, N, K)
             t_cur = _bench(lambda: wg.w8a16_gemv_wide(x, w_fp8, scale, cfg=cur_cfg, out=y, tag="cur"), warmup=2)
             best_t, best_cfg = t_cur, cur_cfg
-            cands = list(TILE_CANDIDATES)
+            cands: list[tuple[Any, ...]] = list(TILE_CANDIDATES)
+            # FP16_MMA=True tile candidates (+ split-K=2/4 for narrow-N shapes)
+            for tc in TILE_CANDIDATES:
+                cands.append((*tc, False, True))
+                bm, bn, bk = tc[1], tc[2], tc[3]
+                if bm <= 32 and bn <= 128 and K >= 1024 and N <= 4096:
+                    for sk in (2, 4):
+                        if wg._tile_splitk_fits(M, N, sk) and (K // bk) >= sk:
+                            cands.append((*tc, False, True, sk))
             if M <= 64:
                 mpad = 32 if M <= 32 else 64
                 for sc in SPLITK_CANDIDATES:
-                    cfg = (*sc, mpad)
-                    if wg._splitk_fits(N, cfg):
-                        cands.append(cfg)
+                    cfg_bf16 = (*sc, mpad)
+                    if wg._splitk_fits(N, cfg_bf16, M):
+                        cands.append(cfg_bf16)
+                        cands.append((*sc, mpad, True))
+            if label != "lm_head" and M % 16 == 0 and N % 16 == 0 and K % 16 == 0:
+                cands.append(("fp8tc",))
             for cfg in cands:
                 try:
                     t = _bench(lambda c=cfg: wg.w8a16_gemv_wide(x, w_fp8, scale, cfg=c, out=y, tag="sw"), warmup=1, n_iters=max(6, iters - 2))

@@ -1,0 +1,398 @@
+diff --git a/python/sglang/kernels/ops/gemm/__init__.py b/python/sglang/kernels/ops/gemm/__init__.py
+index ec47ff6..a622243 100644
+--- a/python/sglang/kernels/ops/gemm/__init__.py
++++ b/python/sglang/kernels/ops/gemm/__init__.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from functools import lru_cache
+ from typing import TYPE_CHECKING, Optional, Tuple
+ 
+@@ -158,6 +159,44 @@ def _sm120_torch_fp8_max_n(device: torch.device) -> int:
+     return props.multi_processor_count // 3 * 128
+ 
+ 
++def _quasar_prefill_fp8_fusion_enabled() -> bool:
++    return os.environ.get("QUASAR_PREFILL_FP8_FUSION", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _prefer_sm120_prefill_torch_rowwise_fp8_shape(m: int, n: int, k: int) -> bool:
++    """Verified RTX PRO 6000 (SM120) Cold-L2 winning regimes for prefill ``torch._scaled_mm``.
++
++    Covers only empirically verified winning (m, n, k) regimes with zero
++    regressions (excluding CUTLASS-winning shapes such as Q38 out_proj at
++    M >= 2048 and Q4 attn_qkv N=9216 across all M).
++    """
++    if m <= 128 or (m & 15) != 0 or (n & 15) != 0 or (k & 15) != 0:
++        return False
++    # Narrow-N medium-M (Q38/Q4/Q4N out_proj, shared_gate_up, shared_down): 1.00x-1.40x.
++    if n <= 3072 and m <= 1024:
++        return True
++    # Q4N N=3072 large-M (out_proj 3072x6144 1.07x, shared_down 3072x768 1.05x).
++    if n == 3072 and m >= 3072:
++        return True
++    # Large-N large-M projections:
++    # - Q38 in_proj_qkvz 16384x2560 M=4096 (1.27x; avoids 0.99x tie at M=2048)
++    # - Q38 attn_qkv 13312x2560 M=2048 (1.05x) / M=4096 (1.14x)
++    # - Q4 in_proj_qkvz 12288x2048 M=4096 (1.03x)
++    # - Q4N in_proj_qkvz 16384x3072 M=2048 (1.22x) / M=4096 (1.05x)
++    if n >= 12288 and m >= 3072:
++        return True
++    if n == 13312 and m >= 2048:
++        return True
++    if n >= 16384 and k >= 3072 and m >= 2048:
++        return True
++    return False
++
++
+ def _prefer_sm120_torch_rowwise_fp8(
+     mat_a: torch.Tensor,
+     mat_b: torch.Tensor,
+@@ -166,19 +205,28 @@ def _prefer_sm120_torch_rowwise_fp8(
+     out_dtype: torch.dtype,
+     bias: Optional[torch.Tensor],
+ ) -> bool:
+-    """Whether Torch's SM120 cuBLASLt kernel wins for this small-M rowwise shape."""
++    """Whether Torch's SM120 cuBLASLt kernel wins for this rowwise shape."""
+     if bias is not None or mat_a.ndim != 2 or mat_b.ndim != 2:
+         return False
+     m, k = mat_a.shape
+     n = mat_b.shape[1]
+-    if m <= 0 or m > 128 or k < 4096 or n < 1536:
++    if m <= 0:
++        return False
++
++    is_prefill = m > 128
++    if is_prefill:
++        if not _quasar_prefill_fp8_fusion_enabled():
++            return False
++        if not _prefer_sm120_prefill_torch_rowwise_fp8_shape(m, n, k):
++            return False
++    elif k < 4096 or n < 1536:
+         return False
+ 
+     dev = mat_a.device
+     if dev.type != "cuda":
+         return False
+     max_n = _sm120_torch_fp8_max_n(dev)
+-    if max_n <= 0 or n > max_n:
++    if max_n <= 0 or (not is_prefill and n > max_n):
+         return False
+ 
+     torch, batch_invariant_ops, runtime_context, has_scaled_mm = _get_sm120_rt_deps()
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index bdd197b..5d811e0 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import re
+ from enum import Enum
+ from functools import lru_cache, partial
+@@ -63,6 +64,7 @@ from sglang.srt.utils import (
+ )
+ from sglang.srt.utils.common import torch_release
+ from sglang.srt.utils.custom_op import register_custom_op
++from sglang.srt.utils.device import is_sm120
+ from sglang.srt.utils.log_utils import print_warning_once
+ 
+ if TYPE_CHECKING:
+@@ -3260,6 +3262,135 @@ def apply_fp8_linear_bmm_flashinfer(
+     return output.view(*output_shape)
+ 
+ 
++_QUASAR_PREFILL_FP8_FUSION_MOD: Optional[object] = None
++_QUASAR_PREFILL_FP8_FUSION_CHECKED = False
++
++
++def _quasar_prefill_fp8_fusion_enabled() -> bool:
++    return os.environ.get("QUASAR_PREFILL_FP8_FUSION", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _get_quasar_prefill_fp8_fusion_mod() -> Optional[object]:
++    global _QUASAR_PREFILL_FP8_FUSION_MOD, _QUASAR_PREFILL_FP8_FUSION_CHECKED
++    if not _QUASAR_PREFILL_FP8_FUSION_CHECKED:
++        _QUASAR_PREFILL_FP8_FUSION_CHECKED = True
++        try:
++            from quasar.kernels import prefill_fp8_fusion as _mod
++
++            _QUASAR_PREFILL_FP8_FUSION_MOD = _mod
++        except ImportError:
++            _QUASAR_PREFILL_FP8_FUSION_MOD = None
++    return _QUASAR_PREFILL_FP8_FUSION_MOD
++
++
++def _get_quasar_per_token_fp8_quant_1pass() -> Optional[Callable]:
++    mod = _get_quasar_prefill_fp8_fusion_mod()
++    return getattr(mod, "per_token_fp8_quant_1pass", None) if mod is not None else None
++
++
++def _get_quasar_fused_silu_mul_fp8() -> Optional[Callable]:
++    mod = _get_quasar_prefill_fp8_fusion_mod()
++    return (
++        getattr(mod, "fused_silu_mul_per_token_fp8_quant", None)
++        if mod is not None
++        else None
++    )
++
++
++def _get_quasar_fused_rms_norm_gated_fp8() -> Optional[Callable]:
++    mod = _get_quasar_prefill_fp8_fusion_mod()
++    return (
++        getattr(mod, "fused_rms_norm_gated_per_token_fp8_quant", None)
++        if mod is not None
++        else None
++    )
++
++
++def _should_use_quasar_1pass_fp8_quant(m: int, k: int) -> bool:
++    """Verified SM120 Cold-L2 gate for 1-pass per-token FP8 quant.
++
++    Non-power-of-two wide hidden dims (2560, 3072, 6144) win 1.07x-1.30x Cold-L2
++    at M >= 512, while power-of-two dims (2048, 4096) and narrow K stay on the
++    upstream kernel.
++    """
++    return (
++        m >= 512
++        and 2560 <= k <= 8192
++        and (k & (k - 1)) != 0
++        and _quasar_prefill_fp8_fusion_enabled()
++    )
++
++
++def is_sm120_dynamic_rowwise_fp8_row_linear(linear: torch.nn.Module) -> bool:
++    """Whether ``linear`` accepts pre-quantized ``(q_fp8, x_scale, out_dtype)``
++    dynamic per-token rowwise FP8 tuples on SM120.
++    """
++    if (
++        not _is_cuda
++        or not is_sm120()
++        or not _quasar_prefill_fp8_fusion_enabled()
++        or fp8_dtype is not torch.float8_e4m3fn
++        or torch.compiler.is_compiling()
++    ):
++        return False
++    if hasattr(linear, "base_layer") or not getattr(linear, "input_is_parallel", False):
++        return False
++    tp_group = getattr(linear, "tp_group", None)
++    if tp_group is not None and getattr(tp_group, "world_size", 1) > 1:
++        try:
++            from sglang.srt.runtime_context import get_forward
++
++            if get_forward().sp_active:
++                return False
++        except Exception:
++            return False
++    weight = getattr(linear, "weight", None)
++    weight_scale = getattr(linear, "weight_scale", None)
++    if (
++        weight is None
++        or weight_scale is None
++        or not weight.is_cuda
++        or weight.ndim != 2
++        or weight.dtype is not torch.float8_e4m3fn
++        or (weight.shape[0] & 15) != 0
++        or (weight.shape[1] & 15) != 0
++        or weight_scale.numel() != weight.shape[1]
++        or getattr(linear, "input_scale", None) is not None
++    ):
++        return False
++
++    quant_method = getattr(linear, "quant_method", None)
++    if quant_method is None:
++        return False
++
++    if (
++        getattr(quant_method, "cutlass_fp8_supported", False)
++        and not getattr(quant_method, "use_marlin", False)
++        and not getattr(quant_method, "block_quant", True)
++        and not getattr(quant_method, "use_mxfp8", False)
++        and not getattr(quant_method, "block_fp8_as_mxfp8", False)
++        and any(cls.__name__ == "Fp8LinearMethod" for cls in type(quant_method).__mro__)
++    ):
++        return True
++
++    scheme = getattr(linear, "scheme", None)
++    if (
++        scheme is not None
++        and type(scheme).__name__ == "CompressedTensorsW8A8Fp8"
++        and getattr(scheme, "weight_block_size", None) is None
++        and not getattr(scheme, "is_static_input_scheme", True)
++        and cutlass_fp8_supported()
++    ):
++        return True
++
++    return False
++
++
+ def apply_fp8_linear(
+     input: torch.Tensor,
+     weight: torch.Tensor,
+@@ -3354,6 +3485,23 @@ def apply_fp8_linear(
+                 .to(fp8_dtype)
+             )
+             x_scale = input_scale
++        elif (
++            _is_cuda
++            and input_scale is None
++            and use_per_token_if_dynamic
++            and not num_token_padding
++            and input_2d.dtype is torch.bfloat16
++            and input_2d.is_cuda
++            and _should_use_quasar_1pass_fp8_quant(
++                input_2d.shape[0], input_2d.shape[1]
++            )
++            and fp8_dtype is torch.float8_e4m3fn
++            and input_2d.stride(1) == 1
++            and is_sm120()
++            and not torch.compiler.is_compiling()
++            and (_q1p := _get_quasar_per_token_fp8_quant_1pass()) is not None
++        ):
++            qinput, x_scale = _q1p(input_2d)
+         else:
+             qinput, x_scale = scaled_fp8_quant(
+                 input_2d,
+@@ -3378,7 +3526,21 @@ def apply_fp8_linear(
+         else:
+             # default use per-token quantization if dynamic
+             if _is_cuda:
+-                qinput, x_scale = sglang_per_token_quant_fp8(input_2d)
++                if (
++                    input_2d.dtype is torch.bfloat16
++                    and input_2d.is_cuda
++                    and _should_use_quasar_1pass_fp8_quant(
++                        input_2d.shape[0], input_2d.shape[1]
++                    )
++                    and fp8_dtype is torch.float8_e4m3fn
++                    and input_2d.stride(1) == 1
++                    and is_sm120()
++                    and not torch.compiler.is_compiling()
++                    and (_q1p := _get_quasar_per_token_fp8_quant_1pass()) is not None
++                ):
++                    qinput, x_scale = _q1p(input_2d)
++                else:
++                    qinput, x_scale = sglang_per_token_quant_fp8(input_2d)
+             else:
+                 # TODO(kkhuang): temporarily enforce per-tensor activation scaling if weight is per-tensor scaling
+                 # final solution should be: 1. add support to per-tensor activation scaling.
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index bd41c2f..6d7fe2d 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -86,6 +86,10 @@ from sglang.srt.layers.moe.utils import (
+     uses_per_rank_fused_shared_slots,
+ )
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
++from sglang.srt.layers.quantization.fp8_utils import (
++    _get_quasar_fused_silu_mul_fp8,
++    is_sm120_dynamic_rowwise_fp8_row_linear,
++)
+ from sglang.srt.layers.radix_attention import RadixAttention
+ from sglang.srt.layers.rotary_embedding import get_rope
+ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+@@ -235,6 +239,20 @@ class Qwen2MoeMLP(nn.Module):
+         if can_run_silu_fp4_quant_fusion(self, gate_up):
+             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
+             return x
++        if (
++            isinstance(self.act_fn, SiluAndMul)
++            and gate_up.is_cuda
++            and gate_up.dtype is torch.bfloat16
++            and gate_up.ndim == 2
++            and gate_up.shape[0] >= 256
++            and (gate_up.shape[1] & 1) == 0
++            and is_sm120_dynamic_rowwise_fp8_row_linear(self.down_proj)
++            and gate_up.shape[1] // 2 == self.down_proj.weight.shape[0]
++            and (_fused_silu_fp8 := _get_quasar_fused_silu_mul_fp8()) is not None
++        ):
++            qx, xs = _fused_silu_fp8(gate_up)
++            x, _ = self.down_proj((qx, xs, torch.bfloat16))
++            return x
+         x = self.act_fn(gate_up)
+         x, _ = self.down_proj(x)
+         return x
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index a61fa71..1d09c47 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -94,6 +94,10 @@ from sglang.srt.layers.parameter import (
+     PerTensorScaleParameter,
+ )
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
++from sglang.srt.layers.quantization.fp8_utils import (
++    _get_quasar_fused_rms_norm_gated_fp8,
++    is_sm120_dynamic_rowwise_fp8_row_linear,
++)
+ from sglang.srt.layers.quantization.unquant import (
+     UnquantizedLinearMethod,
+     bf16_gemm_dispatch,
+@@ -1128,6 +1132,41 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+             )
+             return self.out_proj(fp8)[0]
+ 
++        if (
++            len(z_shape_og) == 3
++            and z_shape_og[0] >= 256
++            and z_shape_og[1] == nv
++            and z_shape_og[2] == self.head_v_dim
++            and core_attn_out.is_cuda
++            and core_attn_out.dtype is torch.bfloat16
++            and z.is_cuda
++            and z.dtype is torch.bfloat16
++            and self.norm.bias is None
++            and self.norm.group_size is None
++            and self.norm.activation in ("swish", "silu", "sigmoid")
++            and self.norm.weight is not None
++            and self.norm.weight.is_cuda
++            and is_sm120_dynamic_rowwise_fp8_row_linear(self.out_proj)
++            and nv * self.head_v_dim == self.out_proj.weight.shape[0]
++            and (_fused_norm_fp8 := _get_quasar_fused_rms_norm_gated_fp8()) is not None
++        ):
++            z_3d = (
++                z
++                if use_strided_prefill_z
++                else z.reshape(z_shape_og[0], nv, self.head_v_dim)
++            )
++            qx, xs = _fused_norm_fp8(
++                core_attn_out,
++                z_3d,
++                self.norm.weight,
++                eps=self.norm.eps,
++                group_size=self.head_v_dim,
++                norm_before_gate=self.norm.norm_before_gate,
++                activation=self.norm.activation,
++            )
++            output, _ = self.out_proj((qx, xs, torch.bfloat16))
++            return output
++
+         core_attn_out = self.norm(core_attn_out, z)
+         core_attn_out = core_attn_out.reshape(z_shape_og)
+         core_attn_out = core_attn_out.reshape(
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 7766167..5b7becc 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2935,6 +2935,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                     )
+ 
+                 def apply(self, layer, x, bias=None):
++                    if isinstance(x, tuple):
++                        return super().apply(layer, x, bias)
+                     if bias is None and self._w8a16_gemv_ok(layer, x):
+                         from quasar.kernels.w8a16_gemv import w8a16_gemv
+ 

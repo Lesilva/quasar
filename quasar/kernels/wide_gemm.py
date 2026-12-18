@@ -168,16 +168,17 @@ launch_fp8tc = _launch_fp8tc
 
 
 # ----------------------------------------------------------------------------------------------
-# family "tile"
+# family "tile" (supports optional SPLIT_K > 1 via zero-atomic L2-resident FP32 reduce)
 # ----------------------------------------------------------------------------------------------
 @triton.jit
 def _w8a16_mtile_kernel(
-    x_ptr, w_ptr, s_ptr, y_ptr, M, N, K, stride_xm, stride_wn, stride_ym,
+    x_ptr, w_ptr, s_ptr, y_ptr, ws_ptr, M, N, K, stride_xm, stride_wn, stride_ym, stride_pk,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, EVEN_K: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP16_MMA: tl.constexpr = False,
     EVICT_W: tl.constexpr = False,
     EVEN_M: tl.constexpr = False,
+    SPLIT_K: tl.constexpr = 1,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -189,9 +190,21 @@ def _w8a16_mtile_kernel(
     rows = tl.minimum(offs_n, N - 1)
     w_rows = w_ptr + rows.to(tl.int64)[:, None] * stride_wn
     x_rows = x_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
+    if SPLIT_K == 1:
+        k_start = 0
+        k_end = K
+    else:
+        pid_k = tl.program_id(2)
+        k_tiles = tl.cdiv(K, BLOCK_K)
+        base_tiles = k_tiles // SPLIT_K
+        rem_tiles = k_tiles % SPLIT_K
+        my_tiles = base_tiles + tl.where(pid_k < rem_tiles, 1, 0)
+        start_tile = pid_k * base_tiles + tl.minimum(pid_k, rem_tiles)
+        k_start = tl.minimum(start_tile * BLOCK_K, K)
+        k_end = tl.minimum((start_tile + my_tiles) * BLOCK_K, K)
     pdl_wait(USE_PDL)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, K, BLOCK_K):
+    for k0 in range(k_start, k_end, BLOCK_K):
         kk = k0 + offs_k
         if EVEN_K:
             if EVICT_W:
@@ -230,26 +243,117 @@ def _w8a16_mtile_kernel(
             acc = tl.dot(x_f16, tl.trans(w_f16), acc, out_dtype=tl.float32)
         else:
             acc = tl.dot(x, tl.trans(w.to(tl.bfloat16)), acc, out_dtype=tl.float32)
-    scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
-    out = (acc * scale[None, :]).to(tl.bfloat16)
-    tl.store(y_ptr + offs_m.to(tl.int64)[:, None] * stride_ym + offs_n[None, :], out,
-             mask=m_mask[:, None] & n_mask[None, :])
+    if SPLIT_K == 1:
+        scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
+        out = (acc * scale[None, :]).to(tl.bfloat16)
+        tl.store(y_ptr + offs_m.to(tl.int64)[:, None] * stride_ym + offs_n[None, :], out,
+                 mask=m_mask[:, None] & n_mask[None, :])
+    else:
+        pk64 = tl.program_id(2).to(tl.int64)
+        ws_dst = ws_ptr + pk64 * stride_pk + offs_m.to(tl.int64)[:, None] * N + offs_n[None, :]
+        if EVEN_M:
+            tl.store(ws_dst, acc, mask=n_mask[None, :])
+        else:
+            tl.store(ws_dst, acc, mask=m_mask[:, None] & n_mask[None, :])
     pdl_trigger(USE_PDL)
 
 
-def _launch_tile(x, w, s, y, cfg, *, fp16_mma=None, evict_w=None):
+@triton.jit
+def _splitk_reduce_kernel(
+    ws_ptr, s_ptr, y_ptr, M, N, stride_pk, stride_ym,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    """Zero-atomic L2-resident Split-K FP32 partial reduction + scale + BF16 store."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_N:
+        n_mask = offs_n < N
+    # Preload static per-channel scale before waiting on producer split-K GEMM via PDL.
+    if EVEN_N:
+        scale = tl.load(s_ptr + offs_n, eviction_policy="evict_last")
+    else:
+        scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0, eviction_policy="evict_last")
+    pdl_wait(USE_PDL)
+    m64 = offs_m.to(tl.int64)
+    base_off = m64[:, None] * N + offs_n[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for sk in tl.static_range(SPLIT_K):
+        p_ptr = ws_ptr + tl.full((), sk, tl.int64) * stride_pk + base_off
+        if EVEN_M and EVEN_N:
+            acc += tl.load(p_ptr, eviction_policy="evict_first")
+        elif EVEN_M:
+            acc += tl.load(p_ptr, mask=n_mask[None, :], other=0.0, eviction_policy="evict_first")
+        elif EVEN_N:
+            acc += tl.load(p_ptr, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+        else:
+            acc += tl.load(p_ptr, mask=m_mask[:, None] & n_mask[None, :], other=0.0, eviction_policy="evict_first")
+    out = (acc * scale[None, :]).to(tl.bfloat16)
+    y_dst = y_ptr + m64[:, None] * stride_ym + offs_n[None, :]
+    if EVEN_M and EVEN_N:
+        tl.store(y_dst, out)
+    elif EVEN_M:
+        tl.store(y_dst, out, mask=n_mask[None, :])
+    elif EVEN_N:
+        tl.store(y_dst, out, mask=m_mask[:, None])
+    else:
+        tl.store(y_dst, out, mask=m_mask[:, None] & n_mask[None, :])
+    pdl_trigger(USE_PDL)
+
+
+def _tile_splitk_fits(M: int, N: int, split_k: int) -> bool:
+    return split_k <= 1 or (split_k * M * N <= _WS_FLOATS)
+
+
+def _launch_tile(x, w, s, y, cfg, *, fp16_mma=None, evict_w=None, split_k=None):
     bm, bn, bk, warps, stages = cfg[1:6]
     use_evict_w = evict_w if evict_w is not None else (bool(cfg[6]) if len(cfg) >= 7 else evict_w_enabled())
     use_fp16_mma = fp16_mma if fp16_mma is not None else (bool(cfg[7]) if len(cfg) >= 8 else fp16_mma_enabled())
+    req_split_k = int(split_k) if split_k is not None else (int(cfg[8]) if len(cfg) >= 9 else 1)
     M, K = x.shape
     N = w.shape[0]
-    grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
-    _w8a16_mtile_kernel[grid](
-        x, w, s, y, M, N, K, x.stride(0), w.stride(0), y.stride(0),
-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
-        USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
-        launch_pdl=PDL, num_warps=warps, num_stages=stages,
-    )
+    eff_split_k = min(max(1, req_split_k), max(1, triton.cdiv(K, bk)))
+    if eff_split_k > 1 and not _tile_splitk_fits(M, N, eff_split_k):
+        eff_split_k = 1
+    if eff_split_k == 1:
+        grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
+        _w8a16_mtile_kernel[grid](
+            x, w, s, y, y, M, N, K, x.stride(0), w.stride(0), y.stride(0), 0,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
+            USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
+            SPLIT_K=1,
+            launch_pdl=PDL, num_warps=warps, num_stages=stages,
+        )
+    else:
+        from quasar.kernels import w8a16_gemv as g
+
+        ws, _ = _scratch(x.device, g._SLOT)
+        stride_pk = M * N
+        grid = (triton.cdiv(M, bm), triton.cdiv(N, bn), eff_split_k)
+        _w8a16_mtile_kernel[grid](
+            x, w, s, y, ws, M, N, K, x.stride(0), w.stride(0), y.stride(0), stride_pk,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
+            USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
+            SPLIT_K=eff_split_k,
+            launch_pdl=PDL, num_warps=warps, num_stages=stages,
+        )
+        red_bm = 16 if M >= 64 else 8
+        red_bn = 64
+        red_grid = (triton.cdiv(M, red_bm), triton.cdiv(N, red_bn))
+        _splitk_reduce_kernel[red_grid](
+            ws, s, y, M, N, stride_pk, y.stride(0),
+            SPLIT_K=eff_split_k, BLOCK_M=red_bm, BLOCK_N=red_bn,
+            EVEN_M=M % red_bm == 0, EVEN_N=N % red_bn == 0,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=2,
+        )
 
 
 # ----------------------------------------------------------------------------------------------
@@ -279,20 +383,23 @@ def prealloc(device) -> None:
         _scratch(device, slot)
 
 
-def _splitk_fits(N, cfg):
-    _, bn, bk, splits, warps, stages, m_pad = cfg
+def _splitk_fits(N, cfg, M=None):
+    bn, bk, splits, warps, stages = cfg[1:6]
+    m_pad = int(cfg[6]) if len(cfg) >= 7 else (max(16, triton.next_power_of_2(M)) if M is not None else 64)
     nb = triton.cdiv(N, bn)
     return splits == 1 or (nb <= _WS_COUNTERS and nb * splits * m_pad * bn <= _WS_FLOATS)
 
 
-def _launch_splitk(x, w, s, y, cfg):
+def _launch_splitk(x, w, s, y, cfg, *, fp16_mma=None):
     from quasar.kernels._pdl import PDL
     from quasar.kernels import w8a16_gemv as g
 
-    _, bn, bk, splits, warps, stages, m_pad = cfg
+    bn, bk, splits, warps, stages = cfg[1:6]
     M, K = x.shape
     N = w.shape[0]
-    assert M <= m_pad and _splitk_fits(N, cfg)
+    m_pad = int(cfg[6]) if len(cfg) >= 7 else max(16, triton.next_power_of_2(M))
+    use_fp16_mma = fp16_mma if fp16_mma is not None else (bool(cfg[7]) if len(cfg) >= 8 else fp16_mma_enabled())
+    assert M <= m_pad and _splitk_fits(N, cfg, M)
     ws, cnt = _scratch(x.device, g._SLOT)
     g._w8a16_gemv_kernel[(triton.cdiv(N, bn), splits)](
         x, w, s, y, y, ws, cnt, x, x, M, N, K,
@@ -300,7 +407,7 @@ def _launch_splitk(x, w, s, y, cfg):
         x.stride(0), 0.0,
         SPLIT_N=0, PER_CHANNEL=True, BLOCK_N=bn, BLOCK_K=bk, M_PAD=m_pad, SPLITS=splits,
         EVEN_K=K % bk == 0, W_KN=False, USE_DOT=True, USE_PDL=PDL, SEG_NB0=0, NORM_G=0,
-        NORM_SIGMOID=False, launch_pdl=PDL, num_warps=warps, num_stages=stages,
+        NORM_SIGMOID=False, FP16_MMA=use_fp16_mma, launch_pdl=PDL, num_warps=warps, num_stages=stages,
     )
 
 
@@ -320,44 +427,44 @@ def m_bucket(M: int) -> int:
 
 
 # (N, K, M bucket) -> cfg; filled from 200 MB cold-L2 sweeps on RTX PRO 6000 (SM120, 188 SMs).
-# tile cfg:   ("tile", BLOCK_M, BLOCK_N, BLOCK_K, warps, stages)
-# splitk cfg: ("splitk", BLOCK_N, BLOCK_K, SPLITS, warps, stages, M_PAD)
+# tile cfg:   ("tile", BLOCK_M, BLOCK_N, BLOCK_K, warps, stages[, evict_w[, fp16_mma[, split_k]]])
+# splitk cfg: ("splitk", BLOCK_N, BLOCK_K, SPLITS, warps, stages[, M_PAD[, fp16_mma]])
 TUNED = {
     # Qwen3.8 Flash-Next (H=2560) target head, FR-Spec hot head & Dynamic FR-Spec (99,328)
-    (248320, 2560, 32): ("tile", 32, 128, 256, 8, 3),         # 444.4 us (1.98x bf16, 1.17x prev)
-    (248320, 2560, 48): ("tile", 64, 128, 128, 8, 3),         # 534.5 us (1.65x bf16, 1.38x prev)
-    (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3),         # 563.2 us (1.58x bf16, 1.16x prev)
-    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),         # 497.7 us (exact W8A16 for target logits KL)
+    (248320, 2560, 32): ("tile", 32, 128, 256, 8, 3),         # 436.2 us (1.98x bf16, 1.17x prev)
+    (248320, 2560, 48): ("tile", 16, 64, 256, 4, 3, True, True),  # 442.4 us vs 456.7 us (1.03x tile_f16, exact W8A16)
+    (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3),         # 462.8 us (1.58x bf16, 1.16x prev)
+    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),         # 499.7 us (exact W8A16 for target logits KL)
     (248320, 2560, 128): ("tile", 64, 128, 128, 8, 2, True, True),  # 610.3 us vs 628.7 us (1.03x FP16-MMA, exact W8A16)
-    (98304, 2560, 32): ("tile", 32, 64, 128, 4, 3),
+    (98304, 2560, 32): ("tile", 32, 64, 256, 4, 2, False, True),  # 178.2 us vs 184.3 us (1.03x tile_f16)
     (98304, 2560, 48): ("tile", 64, 128, 128, 8, 3),
     (98304, 2560, 64): ("fp8tc",),                            # 202.8 us vs 208.9 us W8A16 (1.03x 1-pass)
     (98304, 2560, 96): ("fp8tc",),                            # 216.1 us vs 350.2 us W8A16 (1.62x!)
     (98304, 2560, 128): ("fp8tc",),                           # 216.1 us vs 395.3 us W8A16 (1.83x!)
-    (99328, 2560, 32): ("tile", 32, 64, 128, 4, 3),           # 184.3 us (1.99x bf16, 1.08x prev)
-    (99328, 2560, 48): ("tile", 64, 128, 128, 8, 3),          # 212.0 us (1.74x bf16, 1.29x prev)
+    (99328, 2560, 32): ("tile", 32, 64, 256, 4, 2, False, True),  # 178.2 us vs 184.3 us (1.03x tile_f16)
+    (99328, 2560, 48): ("tile", 64, 128, 128, 8, 3),          # 196.6 us (1.74x bf16, 1.29x prev)
     (99328, 2560, 64): ("fp8tc",),                            # 202.8 us vs 208.9 us W8A16 (1.03x 1-pass)
     (99328, 2560, 96): ("fp8tc",),                            # 216.1 us vs 350.2 us W8A16 (1.62x!)
     (99328, 2560, 128): ("fp8tc",),                           # 216.1 us vs 395.3 us W8A16 (1.83x!)
-    # Qwen3.8 Flash-Next (H=2560) dense backbone & DFlash2 draft (200 MB cold-L2 swept, v0.19.9 + v0.22.0)
-    (2560, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # GDN out_proj / attn o_proj  20.4 us (1.70x bf16)
-    (2560, 6144, 48): ("splitk", 64, 256, 4, 8, 3, 64),       #                             22.5 us (1.36x bf16)
-    (2560, 6144, 64): ("splitk", 64, 256, 4, 8, 3, 64),       #                             24.6 us (1.25x bf16)
-    (2560, 6144, 96): ("tile", 32, 64, 256, 8, 4, False, True),   # 26.6 us vs 32.8 us (1.23x FP16-MMA x 48L!)
-    (2560, 6144, 128): ("tile", 32, 64, 256, 8, 4, False, True),  # 28.7 us vs 34.8 us (1.21x FP16-MMA x 48L!)
+    # Qwen3.8 Flash-Next (H=2560) dense backbone & DFlash2 draft (200 MB cold-L2 swept, v0.31.0 Wave 1B)
+    (2560, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # GDN out_proj / attn o_proj  18.4 us
+    (2560, 6144, 48): ("tile", 16, 64, 128, 4, 3, True, True, 3),   # 18.4 us vs 22.5 us (1.22x tile_sk3 x 48L!)
+    (2560, 6144, 64): ("tile", 32, 128, 128, 4, 4, False, True, 3), # 18.4 us vs 22.5 us (1.22x tile_sk3 x 48L!)
+    (2560, 6144, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3), # 20.5 us vs 26.6 us (1.30x tile_sk3 x 48L!)
+    (2560, 6144, 128): ("tile", 32, 128, 128, 4, 3, False, True, 4), # 24.6 us vs 28.7 us (1.17x tile_sk4 x 48L!)
     (16384, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # GDN in_proj_qkvz            34.8 us (1.88x bf16)
-    (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3),           #                             36.9 us (1.78x bf16)
-    (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3),           #                             36.9 us (1.78x bf16)
+    (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3, False, True),  # 36.9 us vs 38.9 us (1.06x FP16-MMA x 36L)
+    (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3, False, True),  # 36.9 us vs 38.9 us (1.06x FP16-MMA x 36L)
     (16384, 2560, 96): ("fp8tc",),                            #                             41.0 us vs 52.3 us W8A16 (1.28x x 36L!)
     (16384, 2560, 128): ("fp8tc",),                           #                             41.0 us vs 53.2 us W8A16 (1.30x x 36L!)
     (13312, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # attention qkv               30.7 us (2.07x bf16)
-    (13312, 2560, 48): ("tile", 16, 64, 128, 4, 3, False, True),  # 30.7 us vs 32.7 us (1.07x FP16-MMA)
+    (13312, 2560, 48): ("tile", 16, 128, 256, 4, 2, True, True),  # 30.7 us vs 32.8 us (1.07x tile_f16 x 12L)
     (13312, 2560, 64): ("tile", 32, 64, 128, 4, 3),               # 32.8 us (1.69x bf16)
     (13312, 2560, 96): ("tile", 32, 128, 128, 4, 3, True, True),  # 32.8 us vs 36.9 us (1.12x FP16-MMA)
     (13312, 2560, 128): ("fp8tc",),                           #                             37.9 us vs 51.2 us W8A16 (1.35x x 12L!)
-    (10240, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # Qwen3.8 aux proj / flat_kv  24.6 us (1.08x prev)
-    (10240, 2560, 48): ("tile", 32, 128, 256, 8, 3),          #                             24.6 us (1.08x prev)
-    (10240, 2560, 64): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us (1.08x prev)
+    (10240, 2560, 32): ("tile", 16, 64, 128, 8, 4, False, True),  # Qwen3.8 aux proj 24.6 us vs 26.6 us (1.08x tile_f16)
+    (10240, 2560, 48): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us
+    (10240, 2560, 64): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us
     (10240, 2560, 96): ("fp8tc",),                            #                             29.7 us vs 32.8 us (1.10x)
     (10240, 2560, 128): ("fp8tc",),                           #                             28.7 us vs 31.7 us (1.11x)
     # Qwen3.8 DFlash2 0056 FP8 qkv_proj (6144x2560, 200 MB cold-L2 swept v0.24.0 Wave 3)
@@ -366,70 +473,70 @@ TUNED = {
     (6144, 2560, 64): ("tile", 32, 128, 256, 8, 3),           #                             20.5 us (1.30x prev)
     (6144, 2560, 96): ("tile", 32, 128, 256, 8, 3),           #                             20.5 us (1.40x prev)
     (6144, 2560, 128): ("fp8tc",),                            #                             23.6 us (1.22x prev)
-    (2560, 2560, 32): ("splitk", 32, 256, 4, 4, 3, 32),       # Qwen3.8 square proj         14.3 us (1.43x prev)
-    (2560, 2560, 48): ("tile", 16, 32, 256, 4, 3),            #                             16.4 us (1.38x prev)
-    (2560, 2560, 64): ("tile", 16, 32, 256, 4, 3),            #                             16.4 us (1.25x prev)
-    (2560, 2560, 96): ("tile", 16, 32, 256, 4, 3),            #                             18.4 us (1.22x prev)
-    (2560, 2560, 128): ("tile", 32, 64, 256, 4, 3),           #                             18.4 us (1.22x prev)
-    (640, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),        # DF/shared narrow            10.2 us (1.60x prev)
-    (640, 2560, 48): ("splitk", 16, 128, 4, 4, 3, 64),        #                             10.2 us (1.60x prev)
-    (640, 2560, 64): ("splitk", 16, 128, 4, 4, 3, 64),        #                             10.2 us (1.60x prev)
-    (640, 2560, 96): ("tile", 16, 32, 256, 4, 3),             #                             12.3 us (1.50x prev)
-    (640, 2560, 128): ("tile", 16, 32, 256, 4, 3),            #                             12.3 us (1.50x prev)
-    (1280, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),       # shared-expert gate_up        6.1 us
-    (1280, 2560, 48): ("splitk", 32, 128, 4, 4, 3, 64),
-    (1280, 2560, 64): ("tile", 16, 32, 256, 4, 4, False, True),   # 12.3 us vs 14.3 us (1.17x FP16-MMA x 48L!)
-    (1280, 2560, 96): ("tile", 16, 64, 256, 4, 4, False, True),   # 12.3 us vs 14.3 us (1.17x FP16-MMA x 48L!)
-    (1280, 2560, 128): ("tile", 16, 32, 256, 4, 3),               # 14.3 us
-    (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),                 # shared-expert down           3.4 us
+    (2560, 2560, 32): ("splitk", 64, 128, 4, 8, 3, 32, True),     # Qwen3.8 square proj 12.3 us vs 14.3 us (1.17x splitk_f16)
+    (2560, 2560, 48): ("tile", 16, 64, 256, 4, 4, False, True),   #                     12.3 us vs 16.4 us (1.33x tile_f16)
+    (2560, 2560, 64): ("tile", 32, 64, 128, 8, 4, False, True, 4), #                    12.3 us vs 14.3 us (1.17x tile_sk4)
+    (2560, 2560, 96): ("tile", 32, 64, 256, 8, 4, False, True),   #                     14.3 us vs 16.4 us (1.14x tile_f16)
+    (2560, 2560, 128): ("tile", 32, 128, 128, 4, 3, True, True, 4), #                   14.3 us vs 18.4 us (1.29x tile_sk4)
+    (640, 2560, 32): ("splitk", 16, 128, 8, 4, 3, 32, True),      # DF/shared narrow    8.2 us vs 10.2 us (1.25x splitk_f16)
+    (640, 2560, 48): ("tile", 16, 32, 256, 4, 4, False, True, 3), #                     8.2 us vs 10.2 us (1.25x tile_sk3)
+    (640, 2560, 64): ("splitk", 16, 128, 4, 4, 3, 64),        #                             10.2 us
+    (640, 2560, 96): ("tile", 16, 32, 256, 4, 4, False, True),    #                     10.2 us vs 12.3 us (1.20x tile_f16)
+    (640, 2560, 128): ("tile", 16, 32, 256, 4, 4, True, True),    #                     10.2 us vs 12.3 us (1.20x tile_f16)
+    (1280, 2560, 32): ("splitk", 16, 256, 4, 4, 3, 32, True),     # shared-expert gate_up 10.2 us vs 12.3 us (1.20x splitk_f16 x 48L)
+    (1280, 2560, 48): ("tile", 16, 128, 256, 4, 3, False, True, 4), #                     10.2 us vs 12.3 us (1.20x tile_sk4 x 48L)
+    (1280, 2560, 64): ("tile", 16, 64, 128, 4, 4, False, True, 4),  #                     10.2 us vs 12.3 us (1.20x tile_sk4 x 48L)
+    (1280, 2560, 96): ("tile", 32, 128, 128, 4, 4, True, True, 4),  #                     12.3 us vs 14.3 us (1.17x tile_sk4 x 48L)
+    (1280, 2560, 128): ("tile", 32, 64, 128, 4, 3, True, True, 4),  #                     12.3 us vs 14.3 us (1.17x tile_sk4 x 48L)
+    (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),                 # shared-expert down           8.2 us
     (2560, 640, 48): ("tile", 16, 64, 256, 4, 3),                 #                              8.2 us vs 10.2 us (1.25x x 48L!)
     (2560, 640, 64): ("tile", 16, 64, 256, 8, 3, False, True),    # 8.2 us vs 10.2 us (1.25x FP16-MMA x 48L!)
-    (2560, 640, 96): ("tile", 16, 32, 128, 4, 3),             #                             10.2 us
+    (2560, 640, 96): ("tile", 32, 64, 128, 8, 4, True, True),     # 8.2 us vs 10.2 us (1.25x tile_f16 x 48L!)
     (2560, 640, 128): ("tile", 16, 32, 128, 4, 3),            #                             10.2 us
     # Qwen3.8 DFlash2 5-layer draft backbone (H=2560, I=7680, o_proj=4096, fc=12800)
-    (2560, 4096, 32): ("splitk", 32, 256, 4, 4, 3, 32),       # draft o_proj                16.4 us (1.50x bf16, 1.87x prev)
-    (2560, 4096, 48): ("splitk", 32, 256, 2, 4, 3, 64),       #                             20.5 us (1.50x prev)
-    (2560, 4096, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                             20.5 us (1.50x prev)
-    (2560, 4096, 96): ("tile", 16, 32, 256, 4, 3),            #                             24.6 us (1.33x prev)
-    (2560, 4096, 128): ("tile", 32, 64, 256, 4, 3),           #                             24.6 us (1.33x prev)
-    (2560, 7680, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj             22.5 us (1.91x bf16, 2.18x prev)
-    (2560, 7680, 48): ("splitk", 64, 256, 4, 8, 3, 64),       #                             26.6 us (1.46x bf16, 1.92x prev)
-    (2560, 7680, 64): ("splitk", 64, 256, 4, 8, 3, 64),       #                             26.6 us (1.46x bf16, 1.92x prev)
-    (2560, 7680, 96): ("tile", 32, 64, 256, 8, 4, False, True),   # 32.8 us vs 38.9 us (1.19x FP16-MMA)
-    (2560, 7680, 128): ("tile", 32, 64, 256, 8, 4, False, True),  # 34.8 us vs 43.0 us (1.23x FP16-MMA)
-    (2560, 12800, 32): ("splitk", 64, 256, 4, 8, 3, 32),          # draft fc                    32.7 us (1.88x bf16, 2.07x prev)
-    (2560, 12800, 48): ("splitk", 64, 256, 4, 8, 3, 64),          #                             36.9 us (1.56x bf16, 1.83x prev)
-    (2560, 12800, 64): ("splitk", 64, 256, 4, 8, 3, 64),          #                             38.9 us (1.47x bf16, 1.74x prev)
-    (2560, 12800, 96): ("tile", 32, 64, 256, 8, 4, True, True),   # 51.2 us vs 61.4 us (1.20x FP16-MMA)
-    (2560, 12800, 128): ("tile", 32, 64, 256, 8, 4, False, True), # 53.2 us vs 61.4 us (1.15x FP16-MMA)
-    (15360, 2560, 32): ("tile", 32, 128, 256, 8, 3),              # draft gate_up_proj          32.8 us (1.94x bf16)
+    (2560, 4096, 32): ("splitk", 64, 128, 4, 8, 4, 32, True),     # draft o_proj 14.3 us vs 16.4 us (1.15x splitk_f16)
+    (2560, 4096, 48): ("tile", 32, 64, 128, 8, 4, True, True, 4), #              15.4 us vs 20.5 us (1.33x tile_sk4)
+    (2560, 4096, 64): ("tile", 32, 128, 128, 8, 4, True, True, 4), #             14.3 us vs 20.5 us (1.43x tile_sk4)
+    (2560, 4096, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3), #            16.4 us vs 22.5 us (1.38x tile_sk3)
+    (2560, 4096, 128): ("tile", 32, 64, 256, 8, 4, False, True),  #              20.5 us vs 22.5 us (1.10x tile_f16)
+    (2560, 7680, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj             20.5 us
+    (2560, 7680, 48): ("tile", 16, 128, 256, 4, 3, True, True, 3),  # 22.5 us vs 26.6 us (1.18x tile_sk3)
+    (2560, 7680, 64): ("tile", 16, 128, 128, 4, 3, True, True, 4),  # 22.5 us vs 26.6 us (1.18x tile_sk4)
+    (2560, 7680, 96): ("tile", 32, 128, 256, 4, 3, False, True, 3), # 24.6 us vs 32.8 us (1.33x tile_sk3)
+    (2560, 7680, 128): ("tile", 32, 128, 128, 4, 3, False, True, 4), # 28.7 us vs 34.8 us (1.21x tile_sk4)
+    (2560, 12800, 32): ("splitk", 64, 256, 4, 8, 3, 32, True),      # draft fc 30.7 us vs 32.7 us (1.07x splitk_f16)
+    (2560, 12800, 48): ("tile", 32, 128, 128, 4, 4, False, True, 4), #         30.7 us vs 36.9 us (1.20x tile_sk4)
+    (2560, 12800, 64): ("tile", 16, 128, 128, 4, 3, True, True, 4),  #         32.8 us vs 36.9 us (1.12x tile_sk4)
+    (2560, 12800, 96): ("tile", 32, 128, 256, 4, 3, False, True, 3), #         34.8 us vs 51.2 us (1.47x tile_sk3)
+    (2560, 12800, 128): ("tile", 32, 128, 128, 4, 3, False, True, 4), #        41.0 us vs 57.4 us (1.40x tile_sk4)
+    (15360, 2560, 32): ("tile", 32, 128, 256, 8, 3),              # draft gate_up_proj          34.8 us (1.94x bf16)
     (15360, 2560, 48): ("tile", 16, 128, 256, 8, 2, True, True),  # 32.8 us vs 34.8 us (1.06x FP16-MMA)
-    (15360, 2560, 64): ("tile", 32, 64, 128, 4, 3),               # 34.8 us (2.06x bf16, 1.44x prev)
+    (15360, 2560, 64): ("tile", 32, 64, 128, 4, 3),               # 36.9 us (2.06x bf16, 1.44x prev)
     (15360, 2560, 96): ("tile", 32, 128, 128, 4, 3, True, True),  # 34.8 us vs 38.9 us (1.12x FP16-MMA)
     (15360, 2560, 128): ("fp8tc",),                           #                             ~39 us vs 53.3 us W8A16
-    # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096; M=96/128 cold-L2 swept v0.22.0)
+    # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096; 200 MB cold-L2 swept v0.31.0 Wave 1B)
     (248320, 2048, 32): ("tile", 16, 64, 256, 4, 3),          # target lm_head
     (248320, 2048, 48): ("tile", 16, 64, 256, 4, 3),
     (248320, 2048, 64): ("tile", 32, 128, 256, 8, 3),
-    (248320, 2048, 96): ("tile", 32, 128, 128, 8, 3),         # 567.4 us vs 682.0 us prev (1.20x, exact W8A16)
-    (248320, 2048, 128): ("tile", 64, 128, 64, 4, 3),         # 743.5 us vs 856.1 us prev (1.15x, exact W8A16)
-    (98304, 2048, 32): ("tile", 32, 64, 128, 4, 3),           # FR-Spec hot head 149.5 us (1.04x prev)
-    (98304, 2048, 48): ("tile", 64, 128, 128, 8, 3),          #                  159.7 us (1.04x prev)
+    (248320, 2048, 96): ("tile", 32, 128, 128, 4, 3, True, True), # 708.6 us vs 743.5 us (1.05x tile_f16, exact W8A16)
+    (248320, 2048, 128): ("tile", 64, 128, 64, 4, 3),         # 557.1 us (exact W8A16)
+    (98304, 2048, 32): ("tile", 32, 128, 128, 4, 2, False, True), # FR-Spec hot head 143.4 us vs 149.5 us (1.04x tile_f16)
+    (98304, 2048, 48): ("tile", 32, 128, 128, 4, 2, True, True),  #                  149.5 us vs 165.9 us (1.11x tile_f16)
     (98304, 2048, 64): ("tile", 32, 128, 256, 8, 3),
     (98304, 2048, 96): ("fp8tc",),                            # 167.9 us vs 290.8 us W8A16 (1.73x!)
     (98304, 2048, 128): ("fp8tc",),                           # 176.2 us vs 378.9 us W8A16 (2.15x!)
-    (99328, 2048, 32): ("tile", 32, 64, 128, 4, 3),           # 96K + 1024 dynamic FR-Spec hot head
-    (99328, 2048, 48): ("tile", 64, 128, 128, 8, 3),
+    (99328, 2048, 32): ("tile", 32, 128, 128, 4, 2, False, True), # 96K+1024 FR-Spec 143.4 us vs 149.5 us (1.04x tile_f16)
+    (99328, 2048, 48): ("tile", 32, 128, 128, 4, 2, True, True),  #                  149.5 us vs 165.9 us (1.11x tile_f16)
     (99328, 2048, 64): ("tile", 32, 128, 256, 8, 3),
     (99328, 2048, 96): ("fp8tc",),                            # 167.9 us vs 290.8 us W8A16 (1.73x!)
     (99328, 2048, 128): ("fp8tc",),                           # 176.2 us vs 378.9 us W8A16 (2.15x!)
-    (2048, 4096, 32): ("tile", 16, 64, 256, 4, 4, False, True),   # GDN out_proj / attn o_proj 16.4 us vs 18.4 us (1.12x FP16-MMA x 40L!)
-    (2048, 4096, 48): ("tile", 16, 64, 256, 8, 4, False, True),   # 16.4 us vs 18.4 us (1.12x FP16-MMA x 40L!)
-    (2048, 4096, 64): ("splitk", 32, 256, 2, 4, 3, 64),
-    (2048, 4096, 96): ("tile", 32, 64, 256, 8, 4, True, True),    # 18.4 us vs 20.5 us (1.11x FP16-MMA x 40L!)
-    (2048, 4096, 128): ("tile", 32, 64, 256, 8, 4, False, True),  # 20.4 us vs 22.5 us (1.10x FP16-MMA x 40L!)
-    (12288, 2048, 32): ("tile", 16, 32, 256, 4, 2, False, True),  # GDN in_proj_qkvz 24.6 us vs 26.6 us (1.08x FP16-MMA x 30L!)
-    (12288, 2048, 48): ("tile", 16, 64, 256, 4, 2, True, True),   # 24.6 us vs 26.6 us (1.08x FP16-MMA x 30L!)
+    (2048, 4096, 32): ("tile", 16, 128, 128, 4, 4, False, True, 4), # GDN out_proj / o_proj 12.3 us vs 16.4 us (1.33x tile_sk4 x 40L!)
+    (2048, 4096, 48): ("tile", 16, 128, 128, 8, 4, False, True, 3), #                       14.3 us vs 16.4 us (1.14x tile_sk3 x 40L!)
+    (2048, 4096, 64): ("tile", 16, 128, 128, 4, 3, True, True, 4),  #                       14.3 us vs 20.5 us (1.43x tile_sk4 x 40L!)
+    (2048, 4096, 96): ("tile", 32, 64, 128, 8, 4, True, True, 3),   #                       16.4 us vs 18.4 us (1.12x tile_sk3 x 40L!)
+    (2048, 4096, 128): ("tile", 32, 64, 128, 8, 3, False, True, 4), #                       18.4 us vs 20.5 us (1.11x tile_sk4 x 40L!)
+    (12288, 2048, 32): ("tile", 32, 128, 128, 8, 4, False, True),   # GDN in_proj_qkvz 24.6 us vs 28.7 us (1.17x tile_f16 x 30L!)
+    (12288, 2048, 48): ("tile", 16, 64, 128, 4, 3, False, True),    #                  24.6 us vs 26.6 us (1.08x tile_f16 x 30L!)
     (12288, 2048, 64): ("tile", 32, 64, 128, 4, 3),
     (12288, 2048, 96): ("tile", 32, 128, 128, 4, 3, False, True), # 26.6 us vs 30.7 us (1.15x FP16-MMA x 30L!)
     (12288, 2048, 128): ("fp8tc",),                           # 29.7 us vs 41.0 us W8A16 (1.38x x 30L!)
@@ -438,33 +545,77 @@ TUNED = {
     (9216, 2048, 64): ("tile", 32, 128, 256, 8, 3),           # 20.5 us vs 28.7 us (1.40x x 10L!)
     (9216, 2048, 96): ("fp8tc",),                             # 23.6 us vs 28.7 us W8A16 (1.22x x 10L!)
     (9216, 2048, 128): ("fp8tc",),                            # 24.6 us vs 30.7 us W8A16 (1.25x x 10L!)
-    # Qwen4-35B DFlash2 0056 FP8 qkv_proj & flat_kv (2560x2048, 200 MB cold-L2 swept v0.24.0 Wave 3)
-    (2560, 2048, 32): ("splitk", 32, 256, 2, 4, 3, 64),       # draft qkv/flat_kv 12.3 us (1.50x prev!)
-    (2560, 2048, 48): ("splitk", 32, 256, 2, 4, 3, 64),       #                   14.3 us (1.29x prev!)
-    (2560, 2048, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   14.3 us (1.29x prev!)
-    (2560, 2048, 96): ("tile", 32, 128, 256, 8, 3),           #                   16.4 us (1.13x prev)
-    (2560, 2048, 128): ("tile", 32, 128, 256, 8, 3),          #                   16.4 us (1.13x prev)
-    (1024, 2048, 32): ("splitk", 16, 128, 4, 4, 3, 32),       # shared-expert gate_up
-    (1024, 2048, 48): ("splitk", 32, 128, 4, 4, 3, 64),
-    (1024, 2048, 64): ("tile", 16, 32, 256, 4, 4, False, True),   # 10.2 us vs 12.3 us (1.20x FP16-MMA x 40L!)
-    (1024, 2048, 96): ("tile", 16, 32, 256, 4, 4, False, True),   # 10.2 us vs 12.3 us (1.20x FP16-MMA x 40L!)
-    (1024, 2048, 128): ("tile", 16, 32, 256, 4, 3),           # 12.3 us
+    # Qwen4-35B DFlash2 0056 FP8 qkv_proj & flat_kv (2560x2048, 200 MB cold-L2 swept v0.31.0 Wave 1B)
+    (2560, 2048, 32): ("tile", 16, 32, 256, 4, 4, False, True, 2),  # draft qkv/flat_kv 10.2 us vs 14.3 us (1.40x tile_sk2)
+    (2560, 2048, 48): ("tile", 32, 64, 128, 8, 4, True, True, 4),   #                   10.2 us vs 14.3 us (1.40x tile_sk4)
+    (2560, 2048, 64): ("tile", 16, 32, 256, 4, 4, False, True),     #                   12.3 us vs 14.3 us (1.17x tile_f16)
+    (2560, 2048, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3), #                   12.3 us vs 16.4 us (1.33x tile_sk3)
+    (2560, 2048, 128): ("tile", 32, 64, 256, 4, 4, False, True),    #                   14.3 us vs 16.4 us (1.14x tile_f16)
+    (1024, 2048, 32): ("tile", 16, 64, 256, 8, 3, True, True, 4),   # shared-expert gate_up 8.2 us vs 10.2 us (1.25x tile_sk4 x 40L)
+    (1024, 2048, 48): ("tile", 32, 64, 256, 8, 4, True, True, 4),   #                       8.2 us vs 10.2 us (1.25x tile_sk4 x 40L)
+    (1024, 2048, 64): ("tile", 16, 32, 256, 4, 4, False, True),     # 10.2 us vs 12.3 us (1.20x FP16-MMA x 40L!)
+    (1024, 2048, 96): ("tile", 16, 64, 256, 4, 4, False, True),     # 10.2 us vs 12.3 us (1.20x tile_f16 x 40L!)
+    (1024, 2048, 128): ("tile", 32, 64, 256, 4, 4, False, True, 2), # 10.2 us vs 12.3 us (1.20x tile_sk2 x 40L!)
     (2048, 512, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down
     (2048, 512, 48): ("tile", 16, 32, 256, 4, 3),             #  8.2 us vs 10.2 us (1.25x x 40L!)
     (2048, 512, 64): ("tile", 16, 32, 128, 4, 3),
     (2048, 512, 96): ("tile", 16, 64, 256, 4, 3),             #  8.2 us vs 10.2 us (1.25x x 40L!)
     (2048, 512, 128): ("tile", 32, 64, 256, 4, 3),            #  8.2 us vs 10.2 us (1.25x x 40L!)
-    # Qwen4-35B DFlash2 5-layer draft backbone (cold-L2 swept on RTX PRO 6000 SM120, 200 MB L2 flush)
-    (2048, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft down_proj   16.4 us (1.75x vs BF16)
-    (2048, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   24.6 us (1.08x vs BF16)
-    (2048, 6144, 96): ("tile", 16, 32, 256, 4, 3),            #                   30.7 us vs 32.8 us (1.07x)
-    (2048, 6144, 128): ("tile", 16, 32, 256, 4, 3),           #                   32.8 us
-    (2048, 2048, 32): ("splitk", 64, 256, 4, 8, 3, 32),       # draft o_proj      10.2 us (1.40x vs BF16)
-    (2048, 2048, 64): ("splitk", 32, 256, 2, 4, 3, 64),       #                   12.3 us (1.17x vs BF16)
-    (2048, 10240, 32): ("splitk", 64, 256, 4, 8, 3, 32),      # draft fc          24.6 us (1.67x vs BF16)
-    (2048, 10240, 64): ("splitk", 32, 256, 4, 4, 3, 64),      #                   34.8 us (1.18x vs BF16)
-    (2048, 10240, 96): ("tile", 16, 32, 256, 4, 3),           #                   49.2 us
-    (2048, 10240, 128): ("tile", 32, 64, 256, 4, 3),          #                   51.2 us
+    # Qwen4-35B DFlash2 5-layer draft backbone (200 MB cold-L2 swept v0.31.0 Wave 1B)
+    (2048, 6144, 32): ("splitk", 64, 256, 4, 8, 3, 32, True),       # draft down_proj 16.4 us vs 18.4 us (1.12x splitk_f16)
+    (2048, 6144, 48): ("tile", 16, 64, 128, 4, 4, False, True, 3),  #                 16.4 us vs 24.6 us (1.50x tile_sk3)
+    (2048, 6144, 64): ("tile", 32, 128, 128, 4, 4, False, True, 4), #                 16.4 us vs 24.6 us (1.50x tile_sk4)
+    (2048, 6144, 96): ("tile", 32, 128, 128, 8, 4, True, True, 3),  #                 18.4 us vs 30.7 us (1.67x tile_sk3)
+    (2048, 6144, 128): ("tile", 32, 128, 128, 4, 3, False, True, 4), #                22.5 us vs 32.8 us (1.46x tile_sk4)
+    (2048, 2048, 32): ("splitk", 64, 256, 4, 8, 3, 32),             # draft o_proj    10.2 us
+    (2048, 2048, 48): ("tile", 16, 64, 128, 4, 3, False, True, 4),  #                 10.2 us vs 12.3 us (1.20x tile_sk4)
+    (2048, 2048, 64): ("tile", 32, 64, 128, 8, 4, False, True, 4),  #                 10.2 us vs 14.3 us (1.40x tile_sk4)
+    (2048, 10240, 32): ("splitk", 64, 256, 4, 8, 3, 32),            # draft fc        22.5 us
+    (2048, 10240, 48): ("tile", 16, 128, 256, 4, 3, True, True, 3), #                 22.5 us vs 34.8 us (1.54x tile_sk3)
+    (2048, 10240, 64): ("tile", 32, 128, 256, 4, 3, True, True, 4), #                 24.5 us vs 36.9 us (1.50x tile_sk4)
+    (2048, 10240, 96): ("tile", 32, 128, 256, 4, 3, True, True, 3), #                 26.6 us vs 47.1 us (1.77x tile_sk3)
+    (2048, 10240, 128): ("tile", 32, 64, 128, 8, 3, False, True, 4), #                32.8 us vs 51.2 us (1.56x tile_sk4)
+    # Qwen4-Next Day-1 readiness (H=3072, 200 MB cold-L2 swept v0.31.0 Wave 1B: 1.38x-1.59x step speedup!)
+    (3072, 6144, 32): ("splitk", 64, 256, 2, 8, 4, 32, True),       # out_proj 6k     20.5 us vs 45.1 us (2.20x splitk_f16)
+    (3072, 6144, 48): ("tile", 16, 128, 128, 4, 3, False, True, 3), #                 20.5 us vs 45.1 us (2.20x tile_sk3)
+    (3072, 6144, 64): ("tile", 32, 128, 128, 4, 4, False, True, 3), #                 20.5 us vs 45.1 us (2.20x tile_sk3)
+    (3072, 6144, 96): ("tile", 32, 128, 128, 4, 4, False, True, 2), #                 24.6 us vs 47.1 us (1.92x tile_sk2)
+    (3072, 6144, 128): ("tile", 32, 128, 128, 4, 3, False, True, 3), #                28.7 us vs 49.1 us (1.71x tile_sk3)
+    (3072, 8192, 32): ("splitk", 64, 256, 2, 8, 4, 32, True),       # out_proj 8k     24.6 us vs 49.1 us (2.00x splitk_f16)
+    (3072, 8192, 48): ("tile", 16, 128, 128, 4, 4, False, True, 2), #                 24.6 us vs 51.2 us (2.08x tile_sk2)
+    (3072, 8192, 64): ("tile", 32, 64, 128, 8, 4, False, True, 3),  #                 26.6 us vs 51.2 us (1.92x tile_sk3)
+    (3072, 8192, 96): ("tile", 32, 128, 128, 4, 4, False, True, 2), #                 30.7 us vs 53.2 us (1.73x tile_sk2)
+    (3072, 8192, 128): ("tile", 32, 128, 128, 4, 3, False, True, 3), #                36.9 us vs 61.5 us (1.67x tile_sk3)
+    (20480, 3072, 32): ("tile", 16, 128, 256, 4, 2, False, True),   # in_proj_qkvz    49.1 us vs 51.2 us (1.04x tile_f16)
+    (20480, 3072, 48): ("tile", 32, 128, 128, 4, 3, True, True),    #                 51.2 us vs 65.5 us (1.28x tile_f16)
+    (20480, 3072, 64): ("tile", 32, 128, 256, 4, 2, False, True),   #                 53.2 us vs 63.5 us (1.19x tile_f16)
+    (20480, 3072, 96): ("fp8tc",),                                  #                 55.3 us vs 67.6 us (1.22x fp8tc)
+    (20480, 3072, 128): ("fp8tc",),                                 #                 57.3 us vs 94.2 us (1.64x fp8tc)
+    (16384, 3072, 32): ("tile", 16, 64, 256, 4, 2, False, True),    # attn_qkv        41.0 us vs 43.0 us (1.05x tile_f16)
+    (16384, 3072, 48): ("fp8tc",),                                  #                 44.1 us vs 53.3 us (1.21x fp8tc)
+    (16384, 3072, 64): ("fp8tc",),                                  #                 45.1 us vs 67.7 us (1.50x fp8tc)
+    (16384, 3072, 96): ("fp8tc",),                                  #                 49.1 us vs 75.8 us (1.54x fp8tc)
+    (16384, 3072, 128): ("fp8tc",),                                 #                 48.2 us vs 86.0 us (1.79x fp8tc)
+    (1536, 3072, 32): ("tile", 16, 32, 256, 4, 3, False, True, 3),  # sh_gate_up      10.2 us vs 20.5 us (2.00x tile_sk3)
+    (1536, 3072, 48): ("tile", 16, 64, 128, 4, 4, False, True, 4),  #                 10.2 us vs 20.5 us (2.00x tile_sk4)
+    (1536, 3072, 64): ("tile", 16, 64, 128, 4, 4, False, True, 3),  #                 12.3 us vs 22.5 us (1.83x tile_sk3)
+    (1536, 3072, 96): ("tile", 32, 64, 128, 4, 3, True, True, 4),   #                 12.3 us vs 22.5 us (1.83x tile_sk4)
+    (1536, 3072, 128): ("tile", 32, 64, 128, 8, 4, False, True, 3), #                 14.3 us vs 24.6 us (1.71x tile_sk3)
+    (3072, 768, 32): ("splitk", 64, 128, 2, 8, 4, 32, True),        # sh_down          8.2 us vs 10.2 us (1.25x splitk_f16)
+    (3072, 768, 48): ("tile", 16, 64, 256, 4, 4, True, True),       #                  8.2 us vs 12.3 us (1.50x tile_f16)
+    (3072, 768, 96): ("tile", 16, 32, 128, 4, 4, True, True),       #                 10.2 us vs 12.3 us (1.20x tile_f16)
+    (248320, 3072, 48): ("tile", 64, 128, 128, 8, 3, False, True),  # lm_head        649.2 us vs 882.7 us (1.36x tile_f16)
+    (248320, 3072, 64): ("tile", 64, 128, 128, 8, 3, False, True),  #                686.1 us vs 1134.6 us (1.65x tile_f16)
+    (248320, 3072, 96): ("tile", 32, 128, 128, 4, 3, False, True),  #               1071.1 us vs 1230.9 us (1.15x tile_f16)
+    (248320, 3072, 128): ("tile", 64, 128, 128, 8, 3, False, True), #               1247.3 us vs 1603.6 us (1.29x tile_f16)
+    (98304, 3072, 48): ("fp8tc",),                                  # frspec 96K     243.7 us vs 303.1 us (1.24x fp8tc)
+    (98304, 3072, 64): ("fp8tc",),                                  #                245.8 us vs 434.2 us (1.77x fp8tc)
+    (98304, 3072, 96): ("fp8tc",),                                  #                251.9 us vs 475.2 us (1.89x fp8tc)
+    (98304, 3072, 128): ("fp8tc",),                                 #                258.1 us vs 623.6 us (2.42x fp8tc)
+    (99328, 3072, 48): ("fp8tc",),                                  # frspec 96K+1K  243.7 us vs 303.1 us (1.24x fp8tc)
+    (99328, 3072, 64): ("fp8tc",),                                  #                245.8 us vs 434.2 us (1.77x fp8tc)
+    (99328, 3072, 96): ("fp8tc",),                                  #                251.9 us vs 475.2 us (1.89x fp8tc)
+    (99328, 3072, 128): ("fp8tc",),                                 #                258.1 us vs 623.6 us (2.42x fp8tc)
 }
 
 
