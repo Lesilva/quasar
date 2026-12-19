@@ -901,11 +901,11 @@ index e3f0b5ec..5a09aa84 100644
  
  
 +def _skip_empty_graph_segments_enabled() -> bool:
-+    return os.environ.get("QUASAR_SKIP_EMPTY_GRAPH_SEGMENTS", "1").strip().lower() not in (
-+        "0",
-+        "false",
-+        "no",
-+        "off",
++    return os.environ.get("QUASAR_SKIP_EMPTY_GRAPH_SEGMENTS", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
 +    )
 +
 +

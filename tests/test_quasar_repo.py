@@ -3012,19 +3012,29 @@ def test_v032_wave1_and_wave2():
     moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
     assert moe_py.count("if sev is not None and so_c is not so:") >= 3, "moe.py missing so_c is not so guard"
 
-    # 5. cli.py: SGLANG_ENABLE_GRAPH_POOL_PRECARVE enabled in native runtime env
+    # 5. cli.py: keep SGLANG_ENABLE_GRAPH_POOL_PRECARVE off by default (moe.py guard alone recovers +1.04-1.14 GiB safely)
     cli_py = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
-    assert '"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"' in cli_py
-    sys.path.insert(0, REPO)
-    try:
-        from quasar.runtime.cli import _build_native_runtime_env
-        from quasar.runtime.hardware import detect_hardware
+    assert '"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"' not in cli_py
 
-        env_120 = _build_native_runtime_env(detect_hardware("96g"))
-        assert env_120.get("SGLANG_ENABLE_GRAPH_POOL_PRECARVE") == "1", env_120
-    finally:
-        if REPO in sys.path:
-            sys.path.remove(REPO)
+    # 5b. Wave 3: wide_gemm PLE/indexer Cold-L2 winners & qsa_sm120_fp4_verify C16 split-K tuning
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in (
+        '(8192, 2048, 32): ("tile", 16, 64, 256, 8, 3, False, True)',
+        '(8192, 2048, 96): ("fp8tc",)',
+        '(2048, 2048, 128): ("tile", 32, 64, 256, 8, 4, False, True)',
+        '(640, 2048, 64): ("tile", 16, 64, 256, 4, 3, False, True, 4)',
+        '(12288, 3072, 128): ("fp8tc",)',
+        '(3072, 3072, 64): ("tile", 32, 128, 128, 8, 4, False, True, 3)',
+        '(640, 3072, 48): ("tile", 16, 64, 256, 8, 4, False, True, 4)',
+    ):
+        assert tok in wg_py, f"wide_gemm.py missing Wave 3 entry {tok}"
+    qsa_v = open(os.path.join(REPO, "quasar/csrc/qsa_sm120_fp4_verify.cu"), encoding="utf-8").read()
+    for tok in (
+        "QUASAR_QSA_VERIFY_FORCE_SPLITS",
+        "else if (rows <= 96)",
+        "splits = (group <= 8) ? 6 : 4;",
+    ):
+        assert tok in qsa_v, f"qsa_sm120_fp4_verify.cu missing Wave 3 split logic {tok}"
 
     # 6. hc_mix_wide.py: FP16 MMA + empirical zero_atomic_enabled(rows, hs) auto threshold
     hc_wide_py = open(os.path.join(REPO, "quasar/kernels/hc_mix_wide.py"), encoding="utf-8").read()
@@ -3107,7 +3117,7 @@ def test_v032_wave1_and_wave2():
         if REPO in sys.path:
             sys.path.remove(REPO)
 
-    print("[PASS] Verified v0.32.0 Wave 1-2: 0103-0105, PLE tiled threshold, GDN 1-pass conv+QKV+L2Norm, ZenMoE DeferSharedOut, hc_mix_wide & moe.py guard")
+    print("[PASS] Verified v0.32.0 Wave 1-3: 0103-0105, PLE tiled threshold, GDN 1-pass conv+QKV+L2Norm, ZenMoE DeferSharedOut, wide_gemm PLE/indexer, QSA verify splits, hc_mix_wide & moe.py VRAM fix")
 
 
 if __name__ == "__main__":

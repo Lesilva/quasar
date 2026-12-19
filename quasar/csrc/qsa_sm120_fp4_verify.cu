@@ -758,10 +758,16 @@ int choose_num_splits(int rows, int heads_kv, int group, int topk, int sm_count)
     } else if (rows <= 32) {
         splits = std::min(8, (topk + 63) / 64);
     } else if (rows <= 64) {
-        splits = (group <= 8) ? std::min(6, (topk + 95) / 96)
-                              : std::min(4, (topk + 127) / 128);
+        // Cold-L2 RTX PRO 6000 sweep (208 MiB): s=8 wins on G<=8 (rows=48..64, -0.06ms),
+        // s=6 wins on G=12 (rows=48, 1.16x/-0.10ms; rows=64 ties s=4).
+        splits = (group <= 8) ? std::min(8, (topk + 63) / 64)
+                              : std::min(6, (topk + 95) / 96);
+    } else if (rows <= 96) {
+        // C16 W=6 (rows=96): G=12 s=4 beats old s=2 by 1.41x (98.3->69.7 us, -0.344 ms/12L).
+        splits = (group <= 8) ? 6 : 4;
     } else {
-        splits = (group <= 8) ? 6 : 2;
+        // C16 W=8 (rows=128): G=12 s=6 beats old s=2 by 1.27x (106.5->84.0 us, -0.270 ms/12L).
+        splits = 6;
     }
     if (const char* env_max = std::getenv("QUASAR_QSA_VERIFY_MAX_SPLITS")) {
         int cap = std::atoi(env_max);

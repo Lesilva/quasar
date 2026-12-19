@@ -348,7 +348,6 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY": "1",
         "SGLANG_OPT_FREEZE_ENV_READS": "1",
         "SGLANG_HICACHE_JIT_PREWARM": "1",
-        "SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1",
         "SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH": "0" if is_uma else "1",
         "SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS": "256" if is_sm12x else "0",
         "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
