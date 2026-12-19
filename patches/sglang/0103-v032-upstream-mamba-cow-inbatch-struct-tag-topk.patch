@@ -1,0 +1,1704 @@
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index 8be6e20..8a2ca88 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -936,6 +936,7 @@ class ChatCompletionRequest(PDRoutingFields):
+     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
+     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
++    _answer_or_tools_constrained: bool = PrivateAttr(default=False)
+     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+     _inline_reasoning_open: bool = PrivateAttr(default=False)
+     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
+@@ -1277,6 +1278,7 @@ class ChatCompletionRequest(PDRoutingFields):
+         model_generation_config: Dict[str, Any],
+         tool_call_constraint: Optional[ToolCallConstraint] = None,
+         renderer_handles_response_format: bool = False,
++        tool_call_constraint_covers_answer: bool = False,
+     ) -> Dict[str, Any]:
+         """
+         Convert request to sampling parameters.
+@@ -1343,6 +1345,8 @@ class ChatCompletionRequest(PDRoutingFields):
+             and response_format.type in ("json_object", "json_schema")
+         ):
+             response_format = None
++        if tool_call_constraint_covers_answer:
++            response_format = None
+ 
+         if response_format and response_format.type == "json_schema":
+             # strict=false may only go unconstrained when the renderer forwards
+@@ -2089,6 +2093,7 @@ class ResponsesRequest(PDRoutingFields):
+     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
+     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
++    _answer_or_tools_constrained: bool = PrivateAttr(default=False)
+     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+     _inline_reasoning_open: bool = PrivateAttr(default=False)
+ 
+@@ -2293,6 +2298,7 @@ class ResponsesRequest(PDRoutingFields):
+         default_params: Optional[Dict] = None,
+         stop: Optional[Union[str, List[str]]] = None,
+         tool_call_constraint: Optional[ToolCallConstraint] = None,
++        tool_call_constraint_covers_answer: bool = False,
+     ) -> Dict[str, Any]:
+         """Convert to sampling parameters for generation.
+ 
+@@ -2345,7 +2351,7 @@ class ResponsesRequest(PDRoutingFields):
+                 params[key] = value
+ 
+         json_schema = self._json_schema_from_text_format(self.text)
+-        if json_schema is not None:
++        if json_schema is not None and not tool_call_constraint_covers_answer:
+             params["json_schema"] = json_schema
+ 
+         has_existing_constraints = (
+@@ -2599,6 +2605,7 @@ class MessageProcessingResult:
+     modalities: List[str]
+     stop: List[str]
+     tool_call_constraint: Optional[ToolCallConstraint] = None
++    tool_call_constraint_covers_answer: bool = False
+     skip_special_tokens: bool = True
+     require_reasoning: bool = False
+     reasoning_end_token_ids: Optional[List[int]] = None
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 1e9ae44..8c6d84a 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -83,6 +83,7 @@ from sglang.srt.entrypoints.openai.protocol import (
+     ToolCallProcessingResult,
+     ToolChoice,
+     TopLogprob,
++    convert_json_schema_to_str,
+ )
+ from sglang.srt.entrypoints.openai.serving_base import (
+     OpenAIServingBase,
+@@ -1676,6 +1677,9 @@ class OpenAIServingChat(OpenAIServingBase):
+                 self._encoding_adapter is not None
+                 and self._encoding_adapter.renders_response_format
+             ),
++            tool_call_constraint_covers_answer=(
++                processed_messages.tool_call_constraint_covers_answer
++            ),
+         )
+         set_request_reasoning_end_token_ids(
+             sampling_params, processed_messages.reasoning_end_token_ids
+@@ -2212,12 +2216,69 @@ class OpenAIServingChat(OpenAIServingBase):
+             and issubclass(tool_detector, ResponseTemplateToolDetector)
+         )
+ 
++    def _answer_json_schema(self, request: ChatCompletionRequest) -> Optional[str]:
++        """The JSON schema string imposed by ``response_format``, or ``None``."""
++        response_format = request.response_format
++        if response_format is None or request.regex or request.ebnf:
++            return None
++        if response_format.type == "json_object":
++            return '{"type": "object"}'
++        if response_format.type != "json_schema":
++            return None
++        renderer_handles = (
++            self._encoding_adapter is not None
++            and self._encoding_adapter.renders_response_format
++        )
++        if response_format.json_schema.strict is False and renderer_handles:
++            return None
++        return convert_json_schema_to_str(response_format.json_schema.schema_)
++
++    def _build_answer_tool_call_constraint(
++        self,
++        request: ChatCompletionRequest,
++        parser: FunctionCallParser,
++        answer_json_schema: str,
++        *,
++        thinking_mode: bool,
++    ) -> Optional[ToolCallConstraint]:
++        """Compose ``OrFormat(json_answer, tool_calls)`` on xgrammar; skips
++        ``_tool_call_constraint_cache`` because ``GrammarManager`` caches
++        compiled grammars by the full serialized structural tag."""
++        if (
++            self.tokenizer_manager.config_value("grammar_backend") != "xgrammar"
++            or isinstance(parser.detector, ResponseTemplateToolDetector)
++            or isinstance(self._reasoning_detector, ResponseTemplateReasoningDetector)
++        ):
++            return None
++        serving = get_serving()
++        constraint = parser.get_answer_structure_constraint(
++            answer_json_schema,
++            parallel_tool_calls=request.parallel_tool_calls,
++            thinking_mode=thinking_mode,
++            any_whitespace=not serving.constrained_json_disable_any_whitespace,
++            max_whitespace_cnt=serving.constrained_json_max_whitespace_cnt,
++        )
++        if (
++            constraint is not None
++            and constraint[0] == "structural_tag"
++            and self._reasoning_detector is not None
++        ):
++            strip_structural_tag_excludes(
++                constraint[1],
++                (
++                    self._reasoning_detector.think_start_token,
++                    self._reasoning_detector.think_end_token,
++                ),
++            )
++        return constraint
++
+     def _process_messages(
+         self,
+         request: ChatCompletionRequest,
+         is_multimodal: bool,
+         *,
+         output_constrained: bool = False,
++        answer_json_schema: Optional[str] = None,
+     ) -> MessageProcessingResult:
+         """Process chat messages and apply chat template"""
+         self._apply_request_defaults(request)
+@@ -2282,9 +2343,12 @@ class OpenAIServingChat(OpenAIServingBase):
+             prompt_opens_reasoning if self.uses_qwen4_thinking_kwargs else thinking_mode
+         ) and (self.reasoning_parser is None)
+         tool_call_constraint = None
++        tool_call_constraint_covers_answer = False
+         template_tool_parser = None
+         tool_call_stop = None
+         required_parsed_natively = False
++        if answer_json_schema is None:
++            answer_json_schema = self._answer_json_schema(request)
+         kimi_k3_tool_grammar = (
+             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
+         )
+@@ -2295,24 +2359,71 @@ class OpenAIServingChat(OpenAIServingBase):
+                     self.tool_call_parser,
+                     tokenizer=self.tokenizer_manager.tokenizer,
+                 )
+-                if parser.uses_full_assistant_constraint():
+-                    enable_thinking = (request.chat_template_kwargs or {}).get(
+-                        "enable_thinking"
+-                    )
+-                    constraint_thinking_mode = (
+-                        True if enable_thinking is None else bool(enable_thinking)
++                if answer_json_schema is not None and request.tool_choice == "auto":
++                    answer_parser: Optional[FunctionCallParser] = parser
++                    if (
++                        request._drops_unlisted_tool_calls
++                        and request._template_tools is not None
++                    ):
++                        visible_names = {
++                            (tool.get("function") or {}).get("name")
++                            for tool in request._template_tools
++                            if isinstance(tool, dict)
++                        }
++                        visible_tools = [
++                            tool
++                            for tool in effective_tools
++                            if tool.function.name in visible_names
++                        ]
++                        answer_parser = (
++                            FunctionCallParser(
++                                visible_tools,
++                                self.tool_call_parser,
++                                tokenizer=self.tokenizer_manager.tokenizer,
++                            )
++                            if visible_tools
++                            else None
++                        )
++                    if answer_parser is not None:
++                        tool_call_constraint = self._build_answer_tool_call_constraint(
++                            request,
++                            answer_parser,
++                            answer_json_schema,
++                            thinking_mode=xgrammar_reasoning,
++                        )
++                    if tool_call_constraint is not None:
++                        tool_call_constraint_covers_answer = True
++                        # Enable the answer-branch output-parsing guard when text
++                        # reaching the tool parser starts at the OrFormat boundary.
++                        request._answer_or_tools_constrained = (
++                            not xgrammar_reasoning
++                            and (
++                                self.reasoning_parser is None
++                                or request.separate_reasoning
++                            )
++                        )
++                if tool_call_constraint is None:
++                    if parser.uses_full_assistant_constraint():
++                        enable_thinking = (request.chat_template_kwargs or {}).get(
++                            "enable_thinking"
++                        )
++                        constraint_thinking_mode = (
++                            True if enable_thinking is None else bool(enable_thinking)
++                        )
++                    else:
++                        constraint_thinking_mode = xgrammar_reasoning
++                    tool_call_constraint = self._tool_call_constraint(
++                        request,
++                        parser,
++                        thinking_mode=constraint_thinking_mode,
+                     )
+-                else:
+-                    constraint_thinking_mode = xgrammar_reasoning
+-                tool_call_constraint = self._tool_call_constraint(
+-                    request,
+-                    parser,
+-                    thinking_mode=constraint_thinking_mode,
+-                )
+                 required_parsed_natively = parser.detector.parses_required_natively()
+                 if isinstance(parser.detector, ResponseTemplateToolDetector):
+                     template_tool_parser = parser
+-                if self.chat_encoding_spec == "kimi_k3":
++                if (
++                    self.chat_encoding_spec == "kimi_k3"
++                    and not tool_call_constraint_covers_answer
++                ):
+                     tool_call_stop = parser.detector.eot_token
+             if (
+                 tool_call_constraint is None
+@@ -2330,14 +2441,32 @@ class OpenAIServingChat(OpenAIServingBase):
+                 )
+                 tool_call_constraint = ("json_schema", json_schema)
+         elif effective_tools and kimi_k3_tool_grammar:
+-            tool_call_constraint = (
+-                "structural_tag",
+-                KimiK3Detector().get_structural_tag(
+-                    effective_tools,
+-                    tool_choice="none",
++            if (
++                answer_json_schema is not None
++                and self.reasoning_parser == "kimi_k3"
++                and request.separate_reasoning
++            ):
++                none_parser = FunctionCallParser(
++                    [],
++                    self.tool_call_parser,
++                    tokenizer=self.tokenizer_manager.tokenizer,
++                )
++                tool_call_constraint = self._build_answer_tool_call_constraint(
++                    request,
++                    none_parser,
++                    answer_json_schema,
+                     thinking_mode=xgrammar_reasoning,
+-                ),
+-            )
++                )
++                tool_call_constraint_covers_answer = tool_call_constraint is not None
++            if tool_call_constraint is None:
++                tool_call_constraint = (
++                    "structural_tag",
++                    KimiK3Detector().get_structural_tag(
++                        effective_tools,
++                        tool_choice="none",
++                        thinking_mode=xgrammar_reasoning,
++                    ),
++                )
+ 
+         if tool_call_constraint is None and self._takes_turn_grammar(
+             request, output_constrained=output_constrained
+@@ -2375,6 +2504,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             configure_response_template_request(request)
+             result.uses_response_template = True
+         result.tool_call_constraint = tool_call_constraint
++        result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
+         result.require_reasoning = thinking_mode
+         if template_tool_parser is not None and result.uses_response_template:
+             self._record_template_tool_call_grammar(
+@@ -3605,6 +3735,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                             request._response_parser_grammar_start,
+                         ),
+                         stop_token_ids=request.stop_token_ids,
++                        answer_or_tools=request._answer_or_tools_constrained,
++                        strip_answer_framing=not (
++                            self.reasoning_parser == "kimi_k3"
++                            and request.separate_reasoning
++                        ),
+                     )
+                 except ToolCallParseError as e:
+                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
+@@ -3828,6 +3963,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         response_parser_prefix: str = "",
+         constrained: bool = False,
+         stop_token_ids: Sequence[int] | None = None,
++        answer_or_tools: bool = False,
++        strip_answer_framing: bool = True,
+     ) -> ToolCallProcessingResult:
+         """Process tool calls in the response"""
+ 
+@@ -3844,6 +3981,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                 tool_choice=tool_choice,
+                 prefix=response_parser_prefix,
+                 constrained=constrained,
++                answer_or_tools=answer_or_tools,
++                strip_answer_framing=strip_answer_framing,
+             )
+             detector_owns_format = parser.owns_tool_format()
+             should_try_parser = not is_required or detector_owns_format
+@@ -3892,6 +4031,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                 except Exception as e:
+                     logger.error(f"Tool call parsing error: {e}")
+                     return ToolCallProcessingResult(None, text, finish_reason)
++            elif answer_or_tools and should_try_parser:
++                text = parser.strip_answer_outer_markers(text)
+ 
+             if is_required and detector_owns_format:
+                 logger.warning(
+@@ -4357,6 +4498,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                     tokenizer=self.tokenizer_manager.tokenizer,
+                     prefix=request._response_parser_prefix,
+                     constrained=constrained,
++                    answer_or_tools=request._answer_or_tools_constrained,
++                    strip_answer_framing=not (
++                        self.reasoning_parser == "kimi_k3"
++                        and request.separate_reasoning
++                    ),
+                 )
+ 
+         parser = parser_dict[index]
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index 464323c..6d56313 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -694,6 +694,10 @@ class OpenAIServingResponses(OpenAIServingChat):
+                             if processed_messages
+                             else None
+                         ),
++                        tool_call_constraint_covers_answer=(
++                            processed_messages is not None
++                            and processed_messages.tool_call_constraint_covers_answer
++                        ),
+                     )
+                     if processed_messages is not None:
+                         set_request_reasoning_end_token_ids(
+@@ -975,7 +979,9 @@ class OpenAIServingResponses(OpenAIServingChat):
+             chat_request,
+             is_multimodal,
+             output_constrained=request.has_json_schema_constraint(),
++            answer_json_schema=request._json_schema_from_text_format(request.text),
+         )
++        request._answer_or_tools_constrained = chat_request._answer_or_tools_constrained
+         # ``_process_messages`` merges server defaults into the temporary Chat
+         # request before rendering. Response parsing happens later from the
+         # original request, so carry over the exact template kwargs that selected
+@@ -1442,6 +1448,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     request._response_parser_tool_grammar,
+                     request._response_parser_grammar_start,
+                 ),
++                answer_or_tools=request._answer_or_tools_constrained,
++                strip_answer_framing=self.reasoning_parser != "kimi_k3",
+             )
+             detector_owns_format = self._tool_parser_owns_format(parser)
+             should_try_native = not is_required or detector_owns_format
+@@ -1457,6 +1465,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     raise
+                 except Exception as e:
+                     logger.error("Tool call parsing error: %s", e)
++            elif request._answer_or_tools_constrained and should_try_native:
++                content = parser.strip_answer_outer_markers(content)
+ 
+         if (
+             content
+@@ -3221,6 +3231,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     request._response_parser_tool_grammar,
+                     request._response_parser_grammar_start,
+                 ),
++                answer_or_tools=request._answer_or_tools_constrained,
++                strip_answer_framing=self.reasoning_parser != "kimi_k3",
+             )
+         reasoning_parser_obj: Optional[ReasoningParser] = None
+         if token_stream is None and self.reasoning_parser:
+diff --git a/python/sglang/srt/function_call/base_format_detector.py b/python/sglang/srt/function_call/base_format_detector.py
+index c6b1aea..40c459c 100644
+--- a/python/sglang/srt/function_call/base_format_detector.py
++++ b/python/sglang/srt/function_call/base_format_detector.py
+@@ -500,3 +500,33 @@ class BaseFormatDetector(ABC):
+         to constrain only the payload after that token.
+         """
+         return None
++
++    def supports_json_answer_or_tools(self) -> bool:
++        """Whether this detector's tool calls can be combined with a JSON
++        ``response_format`` in an ``OrFormat(json_answer, tool_calls)`` grammar.
++
++        Detectors whose tool syntax collides with bare JSON (e.g. Llama 3.2),
++        use explicit answer channels without a custom override (e.g. Harmony),
++        or use token-ID framing override this to ``False``.
++        """
++        return True
++
++    def get_answer_structural_tag(
++        self,
++        tools: List[Tool],
++        answer_format: Any,
++        *,
++        thinking_mode: bool = False,
++        parallel_tool_calls: bool = True,
++        strict_arguments: bool = False,
++        any_whitespace: bool = True,
++        max_whitespace_cnt: Optional[int] = None,
++    ) -> Optional[StructuralTag]:
++        """Return a model-native structural tag for automatic tool choice that
++        admits either tool calls or a final answer matching ``answer_format``.
++
++        Detectors with explicit answer channels (e.g. Kimi-K3) override this;
++        standard detectors return ``None`` and use generic ``OrFormat``
++        composition in ``FunctionCallParser``.
++        """
++        return None
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+index 61e7d48..fa9446c 100644
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -1,6 +1,7 @@
+ import inspect
++import json
+ import logging
+-from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
++from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
+ 
+ from sglang.srt.arg_groups.choices import removed_choice_message
+ from sglang.srt.entrypoints.openai.protocol import (
+@@ -45,6 +46,14 @@ from sglang.srt.function_call.iquest_q1_detector import IQuestQ1Detector
+ from sglang.srt.function_call.k2_v3_detector import K2V3Detector
+ from sglang.srt.function_call.kimik2_detector import KimiK2Detector
+ from sglang.srt.function_call.kimik3_detector import KimiK3Detector
++from sglang.srt.function_call.kimik3_format import (
++    MESSAGE_CLOSE,
++    RESPONSE_CLOSE,
++    RESPONSE_OPEN,
++    TOOLS_OPEN,
++    partial_suffix_len,
++    strip_partial_marker_suffix,
++)
+ from sglang.srt.function_call.lfm2_detector import Lfm2Detector
+ from sglang.srt.function_call.ling3_detector import Ling3Detector
+ from sglang.srt.function_call.llama32_detector import Llama32Detector
+@@ -71,6 +80,92 @@ from sglang.srt.parser.response_template import ResponseTemplateToolDetector
+ 
+ logger = logging.getLogger(__name__)
+ 
++_JSON_PRIMITIVE_CHARS = frozenset("0123456789-+eE.truefalsn")
++
++
++class _KimiAnswerFramingTrimmer:
++    """Strips Kimi-K3 closing response/message framing strictly after the root
++    JSON answer value ends, leaving any marker text inside JSON strings intact."""
++
++    def __init__(self) -> None:
++        self._mode: Literal[
++            "leading_ws", "structured", "string", "primitive", "after_json"
++        ] = "leading_ws"
++        self._depth = 0
++        self._in_string = False
++        self._escape = False
++        self._tail_buf = ""
++
++    def _emit_after_json(self, tail: str, *, finished: bool) -> str:
++        buf = self._tail_buf + tail
++        buf = buf.replace(RESPONSE_CLOSE, "").replace(MESSAGE_CLOSE, "")
++        if finished:
++            self._tail_buf = ""
++            return strip_partial_marker_suffix(buf)
++        holdback = partial_suffix_len(buf, [RESPONSE_CLOSE, MESSAGE_CLOSE])
++        if holdback:
++            self._tail_buf = buf[-holdback:]
++            return buf[:-holdback]
++        self._tail_buf = ""
++        return buf
++
++    def feed(self, text: str, *, finished: bool = False) -> str:
++        if self._mode == "after_json":
++            return self._emit_after_json(text, finished=finished)
++
++        for idx, ch in enumerate(text):
++            if self._mode == "leading_ws":
++                if ch in " \t\r\n":
++                    continue
++                if ch in "{[":
++                    self._mode = "structured"
++                    self._depth = 1
++                elif ch == '"':
++                    self._mode = "string"
++                elif ch in _JSON_PRIMITIVE_CHARS:
++                    self._mode = "primitive"
++                else:
++                    self._mode = "after_json"
++                    return text[:idx] + self._emit_after_json(
++                        text[idx:], finished=finished
++                    )
++            elif self._mode == "structured":
++                if self._in_string:
++                    if self._escape:
++                        self._escape = False
++                    elif ch == "\\":
++                        self._escape = True
++                    elif ch == '"':
++                        self._in_string = False
++                elif ch == '"':
++                    self._in_string = True
++                elif ch in "{[":
++                    self._depth += 1
++                elif ch in "}]":
++                    self._depth -= 1
++                    if self._depth == 0:
++                        self._mode = "after_json"
++                        return text[: idx + 1] + self._emit_after_json(
++                            text[idx + 1 :], finished=finished
++                        )
++            elif self._mode == "string":
++                if self._escape:
++                    self._escape = False
++                elif ch == "\\":
++                    self._escape = True
++                elif ch == '"':
++                    self._mode = "after_json"
++                    return text[: idx + 1] + self._emit_after_json(
++                        text[idx + 1 :], finished=finished
++                    )
++            elif self._mode == "primitive":
++                if ch not in _JSON_PRIMITIVE_CHARS:
++                    self._mode = "after_json"
++                    return text[:idx] + self._emit_after_json(
++                        text[idx:], finished=finished
++                    )
++        return text
++
+ 
+ class FunctionCallParser:
+     """
+@@ -142,9 +237,17 @@ class FunctionCallParser:
+         tool_choice=None,
+         prefix: str = "",
+         constrained: bool = False,
++        answer_or_tools: bool = False,
++        strip_answer_framing: bool = True,
+     ):
+         self.tools = tools
+         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
++        self._answer_branch_state: Optional[Literal["undecided", "answer", "tools"]] = (
++            "undecided" if answer_or_tools else None
++        )
++        self._answer_branch_buf = ""
++        self._strip_answer_framing = strip_answer_framing
++        self._kimi_answer_trimmer: Optional[_KimiAnswerFramingTrimmer] = None
+         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
+         if detector_class:
+             kwargs = {}
+@@ -181,6 +284,59 @@ class FunctionCallParser:
+             or self.detector.parses_required_natively()
+         )
+ 
++    def _starts_as_json_answer(self, text: str) -> Optional[bool]:
++        """When an ``OrFormat(json_answer, tool_calls)`` grammar constrains the
++        turn, decide from the opening characters whether this turn is the JSON
++        answer branch (``True``), tool calls (``False``), or still undecided
++        (``None`` while only whitespace or a partial opener has arrived)."""
++        head = text.lstrip()
++        if not head:
++            return None
++        if isinstance(self.detector, KimiK3Detector):
++            if head.startswith(RESPONSE_OPEN):
++                body = head[len(RESPONSE_OPEN) :].lstrip()
++                if not body:
++                    return None
++                if body.startswith(RESPONSE_CLOSE):
++                    return False
++                if RESPONSE_CLOSE.startswith(body):
++                    return None
++                return True
++            if RESPONSE_OPEN.startswith(head):
++                return None
++            if head.startswith((TOOLS_OPEN, RESPONSE_CLOSE)):
++                return False
++            if TOOLS_OPEN.startswith(head) or RESPONSE_CLOSE.startswith(head):
++                return None
++            return head[0] in '{["-0123456789tfn'
++        return head[0] in '{["-0123456789tfn'
++
++    def strip_answer_outer_markers(self, text: str) -> str:
++        """Strip detector-specific outer response framing when the constrained
++        JSON-answer branch ran without a reasoning parser stripping it first."""
++        if (
++            self._answer_branch_state is not None
++            and self._strip_answer_framing
++            and isinstance(self.detector, KimiK3Detector)
++        ):
++            head = text.lstrip()
++            if head.startswith(RESPONSE_OPEN):
++                text = head[len(RESPONSE_OPEN) :]
++            return _KimiAnswerFramingTrimmer().feed(text, finished=True)
++        return text
++
++    def _emit_answer_chunk(self, text: str, *, finished: bool = False) -> str:
++        """Emit an answer-branch stream chunk, stripping Kimi-K3 outer closing
++        markers strictly after the JSON value ends when no reasoning parser
++        stripped them upstream."""
++        if not self._strip_answer_framing or not isinstance(
++            self.detector, KimiK3Detector
++        ):
++            return text
++        if self._kimi_answer_trimmer is None:
++            self._kimi_answer_trimmer = _KimiAnswerFramingTrimmer()
++        return self._kimi_answer_trimmer.feed(text, finished=finished)
++
+     def has_tool_call(self, text: str) -> bool:
+         """
+         Check if the given text contains a tool call in the format supported by this parser.
+@@ -194,6 +350,11 @@ class FunctionCallParser:
+         """
+         if not self.tools and not self.detector.parses_without_tools():
+             return False
++        if (
++            self._answer_branch_state is not None
++            and self._starts_as_json_answer(text) is True
++        ):
++            return False
+         return self.detector.has_tool_call(text)
+ 
+     def parse_non_stream(
+@@ -214,6 +375,11 @@ class FunctionCallParser:
+         """
+         if not self.tools and not self.detector.parses_without_tools():
+             return full_text, []
++        if (
++            self._answer_branch_state is not None
++            and self._starts_as_json_answer(full_text) is True
++        ):
++            return self.strip_answer_outer_markers(full_text), []
+         if preserve_incomplete and isinstance(
+             self.detector, ResponseTemplateToolDetector
+         ):
+@@ -251,6 +417,31 @@ class FunctionCallParser:
+         """
+         if not self.tools and not self.detector.parses_without_tools():
+             return [(chunk_text, [])]
++        if self._answer_branch_state == "answer":
++            return [(self._emit_answer_chunk(chunk_text, finished=finished), [])]
++        if self._answer_branch_state == "undecided":
++            self._answer_branch_buf += chunk_text
++            decision = self._starts_as_json_answer(self._answer_branch_buf)
++            if decision is None:
++                if finished:
++                    flushed = self._answer_branch_buf
++                    self._answer_branch_buf = ""
++                    self._answer_branch_state = "answer"
++                    return [(self.strip_answer_outer_markers(flushed), [])]
++                return [("", [])]
++            buffered = self._answer_branch_buf
++            self._answer_branch_buf = ""
++            if decision:
++                self._answer_branch_state = "answer"
++                if self._strip_answer_framing and isinstance(
++                    self.detector, KimiK3Detector
++                ):
++                    head = buffered.lstrip()
++                    if head.startswith(RESPONSE_OPEN):
++                        buffered = head[len(RESPONSE_OPEN) :]
++                return [(self._emit_answer_chunk(buffered, finished=finished), [])]
++            self._answer_branch_state = "tools"
++            chunk_text = buffered
+         results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+         if finished:
+             results.extend(self.detector.finish_streaming_segments(self.tools))
+@@ -289,6 +480,13 @@ class FunctionCallParser:
+         """
+         if not self.tools and not self.detector.parses_without_tools():
+             return "", []
++        if self._answer_branch_state == "answer":
++            return self._emit_answer_chunk("", finished=True), []
++        if self._answer_branch_state == "undecided":
++            flushed = self._answer_branch_buf
++            self._answer_branch_buf = ""
++            self._answer_branch_state = "answer"
++            return self.strip_answer_outer_markers(flushed), []
+         sp_result = self.detector.finish(self.tools)
+         return sp_result.normal_text, sp_result.calls
+ 
+@@ -502,3 +700,202 @@ class FunctionCallParser:
+         except Exception as e:
+             logger.error(f"Error getting structure constraint: {e}")
+             return None
++
++    def get_answer_structure_constraint(
++        self,
++        answer_json_schema: str,
++        *,
++        parallel_tool_calls: bool = True,
++        thinking_mode: bool = False,
++        any_whitespace: bool = True,
++        max_whitespace_cnt: Optional[int] = None,
++    ) -> Optional[ToolCallConstraint]:
++        """Build an ``OrFormat(json_answer, tool_calls)`` structural tag for
++        ``tool_choice="auto"`` combined with a JSON ``response_format``.
++
++        Returns ``None`` when the schema is invalid, the detector does not
++        support safe OR composition, or xgrammar is unavailable, letting the
++        caller fall back to the existing plain ``json_schema`` path.
++        """
++        if not self.detector.supports_json_answer_or_tools():
++            return None
++        if max_whitespace_cnt is not None and max_whitespace_cnt <= 0:
++            return None
++
++        from sglang.srt.constrained.base_grammar_backend import (
++            _grammar_key_contains_nul,
++        )
++        from sglang.srt.constrained.json_schema_validation import (
++            UnsupportedJSONSchemaFeature,
++            validate_xgrammar_json_schema,
++        )
++
++        if _grammar_key_contains_nul("json", answer_json_schema):
++            return None
++        try:
++            schema_obj = json.loads(answer_json_schema)
++            validate_xgrammar_json_schema(schema_obj)
++        except (UnsupportedJSONSchemaFeature, json.JSONDecodeError, ValueError):
++            return None
++
++        try:
++            from xgrammar import Grammar, StructuralTag
++            from xgrammar.structural_tag import (
++                AnyTextFormat,
++                ConstStringFormat,
++                GrammarFormat,
++                JSONSchemaFormat,
++                OrFormat,
++                RegexFormat,
++                SequenceFormat,
++                StarFormat,
++                TagFormat,
++                TriggeredTagsFormat,
++            )
++        except ImportError:
++            return None
++
++        try:
++            if any_whitespace:
++                answer_format: Any = JSONSchemaFormat(
++                    json_schema=schema_obj,
++                    style="json",
++                    max_whitespace_cnt=max_whitespace_cnt,
++                )
++            else:
++                answer_format = GrammarFormat(
++                    grammar=str(
++                        Grammar.from_json_schema(
++                            answer_json_schema,
++                            any_whitespace=False,
++                            max_whitespace_cnt=max_whitespace_cnt,
++                        )
++                    )
++                )
++
++            strict_arguments = self.constrains_auto_tool_choice()
++            tools_for_tag = (
++                self.structural_tag_tools() if strict_arguments else self.tools
++            )
++
++            # Path A: detector-native override (e.g. Kimi-K3 channel-framed answer/tools).
++            override = self.detector.get_answer_structural_tag(
++                tools=tools_for_tag,
++                answer_format=answer_format,
++                thinking_mode=thinking_mode,
++                parallel_tool_calls=parallel_tool_calls,
++                strict_arguments=strict_arguments,
++                any_whitespace=any_whitespace,
++                max_whitespace_cnt=max_whitespace_cnt,
++            )
++            if override is not None:
++                return ("structural_tag", override)
++
++            if not self.tools:
++                return None
++
++            if max_whitespace_cnt is not None:
++                ws_pattern = rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"
++            elif not any_whitespace:
++                ws_pattern = r"[ \t\r\n]{0,2}"
++            else:
++                ws_pattern = r"[ \t\r\n]*"
++            ws = RegexFormat(pattern=ws_pattern)
++
++            def _repeat_calls(call_tags: List[Any]) -> Any:
++                call_one = (
++                    call_tags[0]
++                    if len(call_tags) == 1
++                    else OrFormat(elements=call_tags)
++                )
++                if parallel_tool_calls:
++                    calls: Any = SequenceFormat(
++                        elements=[
++                            call_one,
++                            StarFormat(content=SequenceFormat(elements=[ws, call_one])),
++                        ]
++                    )
++                else:
++                    calls = call_one
++                return SequenceFormat(elements=[ws, calls])
++
++            # Path B: model-native required structural tag, normalized to forbid
++            # leading/inter-call prose while allowing optional leading whitespace.
++            tool_fmt: Any = None
++            native_tag = self.detector.get_structural_tag(
++                tools=tools_for_tag,
++                tool_choice="required",
++                thinking_mode=False,
++                parallel_tool_calls=parallel_tool_calls,
++            )
++            if native_tag is not None:
++                fmt = native_tag.format
++                if isinstance(fmt, TriggeredTagsFormat):
++                    tool_fmt = _repeat_calls(list(fmt.tags))
++                elif (
++                    isinstance(fmt, SequenceFormat)
++                    and fmt.elements
++                    and isinstance(fmt.elements[0], ConstStringFormat)
++                ):
++                    stripped = fmt.elements[0].value.lstrip(" \t\r\n")
++                    tool_fmt = SequenceFormat(
++                        elements=[
++                            ws,
++                            ConstStringFormat(value=stripped),
++                            *fmt.elements[1:],
++                        ]
++                    )
++                else:
++                    tool_fmt = fmt
++            # Path C: legacy structure_info() detectors (Hermes, Qwen2.5, etc.).
++            elif self.detector.supports_structural_tag():
++                get_structure_info = self.detector.structure_info()
++                call_tags = []
++                for tool in self.tools:
++                    function = tool.function
++                    name = function.name
++                    assert name is not None
++                    info = get_structure_info(name)
++                    if not self.detector.has_tool_call(info.begin):
++                        return None
++                    is_strict = (
++                        bool(function.strict)
++                        or self.tool_strict_level >= ToolStrictLevel.PARAMETER
++                    )
++                    schema: Any = (
++                        function.parameters
++                        if is_strict and function.parameters is not None
++                        else {"type": "object"}
++                    )
++                    call_tags.append(
++                        TagFormat(
++                            begin=info.begin,
++                            content=JSONSchemaFormat(json_schema=schema, style="json"),
++                            end=info.end,
++                        )
++                    )
++                tool_fmt = _repeat_calls(call_tags)
++
++            if tool_fmt is None:
++                return None
++
++            combined: Any = OrFormat(
++                elements=[SequenceFormat(elements=[ws, answer_format]), tool_fmt]
++            )
++            if thinking_mode:
++                # Only reachable when reasoning_parser is unset and the prompt
++                # opens inline reasoning (currently Qwen4, which closes with </think>).
++                combined = SequenceFormat(
++                    elements=[
++                        TagFormat(
++                            begin="",
++                            content=AnyTextFormat(excludes=["<think>", "</think>"]),
++                            end="</think>",
++                        ),
++                        combined,
++                    ]
++                )
++            return ("structural_tag", StructuralTag(format=combined))
++        except Exception as e:
++            logger.error(f"Error getting answer structure constraint: {e}")
++            return None
+diff --git a/python/sglang/srt/function_call/gpt_oss_detector.py b/python/sglang/srt/function_call/gpt_oss_detector.py
+index b723426..9821ef3 100644
+--- a/python/sglang/srt/function_call/gpt_oss_detector.py
++++ b/python/sglang/srt/function_call/gpt_oss_detector.py
+@@ -240,5 +240,10 @@ class GptOssDetector(BaseFormatDetector):
+     def structure_info(self) -> _GetInfoFunc:
+         raise NotImplementedError("structure_info not used with HarmonyParser")
+ 
++    def supports_json_answer_or_tools(self) -> bool:
++        # Harmony wraps final answers in <|channel|>final<|message|> and its xgrammar
++        # required tag uses at_least_one=False.
++        return False
++
+     def get_structural_tag_name(self) -> str:
+         return "harmony"
+diff --git a/python/sglang/srt/function_call/inkling_detector.py b/python/sglang/srt/function_call/inkling_detector.py
+index b453ca0..95733b4 100644
+--- a/python/sglang/srt/function_call/inkling_detector.py
++++ b/python/sglang/srt/function_call/inkling_detector.py
+@@ -237,6 +237,9 @@ class InklingDetector(BaseFormatDetector):
+ 
+         return info
+ 
++    def supports_json_answer_or_tools(self) -> bool:
++        return False
++
+     def get_auto_tool_call_structural_tag(
+         self,
+         tools: Optional[List[Tool]] = None,
+diff --git a/python/sglang/srt/function_call/kimik3_detector.py b/python/sglang/srt/function_call/kimik3_detector.py
+index 30ec94c..ffa90ff 100644
+--- a/python/sglang/srt/function_call/kimik3_detector.py
++++ b/python/sglang/srt/function_call/kimik3_detector.py
+@@ -1,7 +1,7 @@
+ import json
+ import logging
+ import re
+-from typing import List, Literal, Optional, Union
++from typing import Any, List, Literal, Optional, Union
+ 
+ from xgrammar import StructuralTag
+ 
+@@ -23,6 +23,7 @@ from sglang.srt.function_call.kimik3_format import (
+     strip_response_wrappers,
+ )
+ from sglang.srt.function_call.kimik3_structural_tag import (
++    get_kimik3_answer_structural_tag,
+     get_kimik3_auto_tool_call_structural_tag,
+     get_kimik3_structural_tag,
+ )
+@@ -108,6 +109,27 @@ class KimiK3Detector(BaseFormatDetector):
+             parallel_tool_calls=parallel_tool_calls,
+         )
+ 
++    def get_answer_structural_tag(
++        self,
++        tools: List[Tool],
++        answer_format: Any,
++        *,
++        thinking_mode: bool = False,
++        parallel_tool_calls: bool = True,
++        strict_arguments: bool = False,
++        any_whitespace: bool = True,
++        max_whitespace_cnt: Optional[int] = None,
++    ) -> Optional[StructuralTag]:
++        return get_kimik3_answer_structural_tag(
++            tools=tools,
++            answer_format=answer_format,
++            thinking_mode=thinking_mode,
++            parallel_tool_calls=parallel_tool_calls,
++            strict_arguments=strict_arguments,
++            any_whitespace=any_whitespace,
++            max_whitespace_cnt=max_whitespace_cnt,
++        )
++
+     def get_structural_tag(
+         self,
+         tools: Union[List[Tool], None] = None,
+diff --git a/python/sglang/srt/function_call/kimik3_structural_tag.py b/python/sglang/srt/function_call/kimik3_structural_tag.py
+index 3bd9748..59444d7 100644
+--- a/python/sglang/srt/function_call/kimik3_structural_tag.py
++++ b/python/sglang/srt/function_call/kimik3_structural_tag.py
+@@ -677,6 +677,52 @@ def get_kimik3_auto_tool_call_structural_tag(
+     return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
+ 
+ 
++def get_kimik3_answer_structural_tag(
++    tools: List[Tool],
++    answer_format: Format,
++    *,
++    thinking_mode: bool = False,
++    parallel_tool_calls: bool = True,
++    strict_arguments: bool = False,
++    any_whitespace: bool = True,
++    max_whitespace_cnt: Optional[int] = None,
++) -> StructuralTag:
++    """Kimi-K3 structural tag admitting either a JSON response channel or (when
++    ``tools`` is non-empty) a tool-calls section."""
++    if max_whitespace_cnt is not None:
++        ws_pattern = rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"
++    elif not any_whitespace:
++        ws_pattern = r"[ \t\r\n]{0,2}"
++    else:
++        ws_pattern = r"[ \t\r\n]*"
++    ws = RegexFormat(pattern=ws_pattern)
++    answer_branch = SequenceFormat(
++        elements=[
++            _response(SequenceFormat(elements=[ws, answer_format])),
++            _OPTIONAL_MESSAGE_CLOSE,
++        ]
++    )
++    if not tools:
++        return StructuralTag(format=_with_reasoning(answer_branch, thinking_mode))
++
++    call_tags = [
++        _tool_call_tag(
++            tool, None if strict_arguments else _auto_tool_arguments_format(tool)
++        )
++        for tool in tools
++    ]
++    tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
++    tools_branch = SequenceFormat(
++        elements=[
++            OptionalFormat(content=_response(ws)),
++            tools_tag,
++            _OPTIONAL_MESSAGE_CLOSE,
++        ]
++    )
++    suffix = OrFormat(elements=[answer_branch, tools_branch])
++    return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
++
++
+ def _select_tools(
+     tools: List[Tool],
+     tool_choice: Union[ToolChoice, Literal["auto", "required"]],
+diff --git a/python/sglang/srt/function_call/llama32_detector.py b/python/sglang/srt/function_call/llama32_detector.py
+index bc741d9..863f153 100644
+--- a/python/sglang/srt/function_call/llama32_detector.py
++++ b/python/sglang/srt/function_call/llama32_detector.py
+@@ -44,6 +44,10 @@ class Llama32Detector(BaseFormatDetector):
+             pass
+         return text
+ 
++    def supports_json_answer_or_tools(self) -> bool:
++        # has_tool_call() matches bare "{" without <|python_tag|>, colliding with JSON answers.
++        return False
++
+     def has_tool_call(self, text: str) -> bool:
+         """Check if the text contains a Llama 3.2 format tool call."""
+         # depending on the prompt format the Llama model may or may not
+diff --git a/python/sglang/srt/function_call/mistral_detector.py b/python/sglang/srt/function_call/mistral_detector.py
+index ed605b3..213e22a 100644
+--- a/python/sglang/srt/function_call/mistral_detector.py
++++ b/python/sglang/srt/function_call/mistral_detector.py
+@@ -47,6 +47,11 @@ class MistralDetector(BaseFormatDetector):
+         """Return True if the text contains either supported tool-call marker."""
+         return self._tool_calls_marker in text
+ 
++    def supports_json_answer_or_tools(self) -> bool:
++        # Parallel Mistral calls share one JSON array (`[TOOL_CALLS] [{a}, {b}]`),
++        # which cannot be composed by repeating per-call `structure_info()` blocks.
++        return False
++
+     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+         """
+         One-time parsing: Detects and parses tool calls in the provided text.
+diff --git a/python/sglang/srt/layers/logprob_processor.py b/python/sglang/srt/layers/logprob_processor.py
+index e0d4c6a..f051207 100644
+--- a/python/sglang/srt/layers/logprob_processor.py
++++ b/python/sglang/srt/layers/logprob_processor.py
+@@ -21,7 +21,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
+     graph_pool_borrow_largest_run,
+ )
+ from sglang.srt.runtime_context import get_exec
+-from sglang.srt.utils.device import async_d2h, is_pin_memory_available
++from sglang.srt.utils.device import async_d2h, async_h2d, is_pin_memory_available
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
+@@ -447,7 +447,8 @@ def get_token_ids_logprobs_chunk(
+                     val.extend(span.tolist())
+                 idx.extend(wanted)
+         elif token_ids is not None and available_len > 0:
+-            rows = logprobs[pt : pt + available_len, token_ids]
++            index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
++            rows = logprobs[pt : pt + available_len, index]
+             if log_normalizer is not None:
+                 rows = (
+                     rows.float() - row_max[pt : pt + available_len, None]
+diff --git a/python/sglang/srt/layers/logsumexp.py b/python/sglang/srt/layers/logsumexp.py
+index 0d195dc..bf27b39 100644
+--- a/python/sglang/srt/layers/logsumexp.py
++++ b/python/sglang/srt/layers/logsumexp.py
+@@ -24,21 +24,36 @@ import triton.language as tl
+ FUSED_TOPK_MAX_K = 8
+ 
+ 
++@triton.jit
++def _isnan_fp32_bits(x):
++    """Return boolean mask of IEEE-754 fp32 NaNs via bitmask (all NaN variants)."""
++    return (x.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
++
++
+ @triton.jit
+ def _accumulate_block_lse(x, m_i, l_i):
+     """Fold one block of fp32 values into the running (max, sum_exp).
+ 
+     Per-block max first: a single dominant logit stays exact instead of
+     being renormalized against a stale running max. A +/-inf block max
+-    makes exp(x - m_blk) nan; the true normalized sum_exp there is 1.
++    makes exp(x - m_blk) nan; the true normalized sum_exp there is 1 (unless
++    the block actually contained a NaN, which must stay NaN).
+     Shared by both kernels so their (max, log_sum) outputs are bitwise
+     identical by construction.
+     """
+     m_blk = tl.max(x)
+-    l_blk = tl.sum(tl.exp(x - m_blk))
+-    l_blk = tl.where((m_blk == float("inf")) | (m_blk == float("-inf")), 1.0, l_blk)
++    if (m_blk == float("inf")) | (m_blk == float("-inf")):
++        # Finite blocks cannot produce l_blk = NaN without an input NaN, so
++        # only the rare +/-inf block branch needs the explicit bitmask scan.
++        has_nan = tl.max(_isnan_fp32_bits(x).to(tl.int32)) > 0
++        m_blk = tl.where(has_nan, float("nan"), m_blk)
++        l_blk = tl.where(has_nan, float("nan"), 1.0)
++    else:
++        l_blk = tl.sum(tl.exp(x - m_blk))
++        has_nan = l_blk != l_blk
++        m_blk = tl.where(has_nan, float("nan"), m_blk)
+     m_i, l_i = _combine_lse(m_i, l_i, m_blk, l_blk)
+-    return m_i, l_i, m_blk
++    return m_i, l_i, m_blk, has_nan
+ 
+ 
+ @triton.jit
+@@ -46,9 +61,13 @@ def _combine_lse(m_a, l_a, m_b, l_b):
+     """Merge two (max, sum_exp) accumulators.
+ 
+     The tl.where guards keep fully -inf inputs nan-free: exp(-inf - -inf)
+-    would otherwise poison the sum.
++    would otherwise poison the sum, while any NaN input propagates as NaN.
+     """
+-    m_new = tl.maximum(m_a, m_b)
++    m_new = tl.where(
++        (m_a != m_a) | (m_b != m_b),
++        float("nan"),
++        tl.maximum(m_a, m_b),
++    )
+     l_new = l_a * tl.exp(tl.where(m_a == m_new, 0.0, m_a - m_new)) + l_b * tl.exp(
+         tl.where(m_b == m_new, 0.0, m_b - m_new)
+     )
+@@ -77,7 +96,7 @@ def _row_logsumexp_kernel(
+         x = tl.load(
+             row_ptr + offs * col_stride, mask=offs < num_cols, other=float("-inf")
+         ).to(tl.float32)
+-        m_i, l_i, _ = _accumulate_block_lse(x, m_i, l_i)
++        m_i, l_i, _, _ = _accumulate_block_lse(x, m_i, l_i)
+ 
+     tl.store(out_max_ptr + row, m_i)
+     tl.store(out_log_sum_ptr + row, tl.log(l_i))
+@@ -115,8 +134,10 @@ def _fpval_to_key(x):
+     """fp32 bits (as uint32) -> unsigned key with float order.
+ 
+     The standard sign-flip transform, specialized to 32-bit from
+-    kernels.ops.moe.gate_topk's generic helpers.
++    kernels.ops.moe.gate_topk's generic helpers. Normalizes -0.0 to +0.0
++    so both zeros share a single ranking key and break ties by lowest index.
+     """
++    x = tl.where(x == 0x80000000, 0, x)
+     return x ^ tl.where((x & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000)
+ 
+ 
+@@ -153,6 +174,123 @@ def _unpack_idx(keys):
+     return 2147483647 - (keys & 0x7FFFFFFF).to(tl.int32)
+ 
+ 
++@triton.jit
++def _insert_topk_k2(k0, k1, ck):
++    """Insert one packed key into sorted descending scalars ``k0 >= k1``."""
++    k1 = tl.maximum(k1, tl.minimum(k0, ck))
++    k0 = tl.maximum(k0, ck)
++    return k0, k1
++
++
++@triton.jit
++def _row_logsumexp_topk_small_kernel(
++    x_ptr,
++    out_max_ptr,
++    out_log_sum_ptr,
++    out_top_vals_ptr,
++    out_top_idx_ptr,
++    row_stride,
++    col_stride,
++    # int rather than tl.constexpr so triton does not unroll the loop
++    num_cols,
++    K: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    """Scalar top-1/top-2 fast path reusing ``m_blk`` without K_PADxSEG reshape."""
++    row = tl.program_id(0).to(tl.int64)
++    row_ptr = x_ptr + row * row_stride
++
++    m_i = float("-inf")
++    l_i = 0.0
++    empty_key = _pack_key(
++        tl.full((), float("-inf"), tl.float32),
++        tl.full((), 2147483647, tl.int32),
++    )
++    k0 = empty_key
++    k1 = empty_key
++
++    for start in range(0, num_cols, BLOCK_N):
++        offs = start + tl.arange(0, BLOCK_N)
++        avail = offs < num_cols
++        x = tl.load(row_ptr + offs * col_stride, mask=avail, other=float("-inf")).to(
++            tl.float32
++        )
++
++        m_i, l_i, m_blk, has_nan = _accumulate_block_lse(x, m_i, l_i)
++        thresh_key = k0 if K == 1 else k1
++        go = (start == 0) | (m_blk > _unpack_val(thresh_key)) | has_nan
++        if go:
++            if has_nan:
++                is_nan = _isnan_fp32_bits(x)
++                nan_const = tl.full((), float("nan"), tl.float32)
++                nan0 = tl.min(tl.where(avail & is_nan, offs, 2147483647))
++                ck0 = _pack_key(nan_const, nan0)
++                if K == 1:
++                    k0 = tl.maximum(k0, ck0)
++                else:
++                    k0, k1 = _insert_topk_k2(k0, k1, ck0)
++                    nan1 = tl.min(
++                        tl.where(avail & is_nan & (offs != nan0), offs, 2147483647)
++                    )
++                    ck1 = tl.where(
++                        nan1 < 2147483647,
++                        _pack_key(nan_const, nan1),
++                        empty_key,
++                    )
++                    k0, k1 = _insert_topk_k2(k0, k1, ck1)
++                    if nan1 == 2147483647:
++                        x_fin = tl.where(is_nan, float("-inf"), x)
++                        m_fin = tl.max(x_fin, axis=0)
++                        idx_fin = tl.min(
++                            tl.where(avail & (~is_nan) & (x == m_fin), offs, 2147483647)
++                        )
++                        k0, k1 = _insert_topk_k2(k0, k1, _pack_key(m_fin, idx_fin))
++            else:
++                idx0 = tl.min(tl.where(avail & (x == m_blk), offs, 2147483647))
++                ck0 = _pack_key(m_blk, idx0)
++                if K == 1:
++                    k0 = tl.maximum(k0, ck0)
++                else:
++                    k0, k1 = _insert_topk_k2(k0, k1, ck0)
++                    # ck0 is the block maximum, so if it did not displace k1
++                    # into slot 1, no other lane in this block can beat k1.
++                    if (start == 0) | (ck0 > k1):
++                        x_rem = tl.where(avail & (offs != idx0), x, float("-inf"))
++                        m2 = tl.max(x_rem, axis=0)
++                        idx1 = tl.min(
++                            tl.where(
++                                avail & (offs != idx0) & (x == m2), offs, 2147483647
++                            )
++                        )
++                        k0, k1 = _insert_topk_k2(k0, k1, _pack_key(m2, idx1))
++
++    tl.store(out_max_ptr + row, m_i)
++    tl.store(out_log_sum_ptr + row, tl.log(l_i))
++    out_v_base = out_top_vals_ptr + row * K
++    out_i_base = out_top_idx_ptr + row * K
++    tl.store(out_v_base, _unpack_val(k0))
++    tl.store(out_i_base, _unpack_idx(k0).to(tl.int64))
++    if K == 2:
++        tl.store(out_v_base + 1, _unpack_val(k1))
++        tl.store(out_i_base + 1, _unpack_idx(k1).to(tl.int64))
++
++
++@triton.jit
++def _merge_topk(run_keys, cand_keys, kth_key, slots, K: tl.constexpr):
++    """Merge a sorted-candidate batch into the running top-K register vector."""
++    go = tl.max(cand_keys) > kth_key
++    if go:
++        # Sorted-sequence merge: max(A, reverse(B)) holds exactly the
++        # top-K_PAD of the union (both inputs sorted descending, keys
++        # distinct), then re-sort. Compare-exchange networks only; no
++        # reductions.
++        cand_sorted = tl.sort(cand_keys, descending=True)
++        merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
++        run_keys = tl.sort(merged, descending=True)
++        kth_key = tl.max(tl.where(slots == K - 1, run_keys, -1))
++    return go, run_keys, kth_key
++
++
+ @triton.jit
+ def _row_logsumexp_topk_kernel(
+     x_ptr,
+@@ -191,47 +329,67 @@ def _row_logsumexp_topk_kernel(
+             row_ptr + offs * col_stride, mask=offs < num_cols, other=float("-inf")
+         ).to(tl.float32)
+ 
+-        m_i, l_i, m_blk = _accumulate_block_lse(x, m_i, l_i)
++        m_i, l_i, m_blk, has_nan = _accumulate_block_lse(x, m_i, l_i)
+ 
+         # Top-k maintenance. Blocks are visited in ascending column order and
+         # the wrapper guarantees the first block holds >= K in-row lanes, so
+         # after the first block every running slot carries a genuine index
+         # smaller than any later block's. A later block whose max does not
+-        # strictly beat the running k-th value therefore cannot contribute:
+-        # on equal values the running entry's lower index wins. The first
+-        # block must merge unconditionally to displace the sentinel slots.
++        # strictly beat the running k-th value (and has no NaN) therefore cannot
++        # contribute: on equal values the running entry's lower index wins. The
++        # first block must merge unconditionally to displace the sentinel slots.
+         # View the block as K_PAD contiguous segments of SEG lanes (a
+         # row-major reshape, so no data movement) and surface up to K_PAD
+-        # candidates per pass: the best available lane of each segment, via
+-        # minor-axis reductions. Random rows spread their top-K across
+-        # segments, so a contributing block usually needs one merge pass;
+-        # the worst case (all K in one segment) needs K.
++        # candidates per pass via exact int64 key max-reductions. Operating on
++        # canonicalized int64 keys avoids NaN == NaN misses in float comparisons
++        # that would otherwise fail to retire lanes and hang the loop.
+         SEG: tl.constexpr = BLOCK_N // K_PAD
+-        x2 = tl.reshape(x, (K_PAD, SEG))
+         i2 = start + tl.arange(0, K_PAD)[:, None] * SEG + tl.arange(0, SEG)[None, :]
+         avail2 = i2 < num_cols
+-        go = (start == 0) | (m_blk > _unpack_val(kth_key))
+-        while go:
+-            xa2 = tl.where(avail2, x2, float("-inf"))
+-            cand_vals = tl.max(xa2, axis=1)
+-            attain = avail2 & (xa2 == cand_vals[:, None])
+-            cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
+-            # Surfaced lanes are spent either way: winners enter the running
+-            # top-K and losers lost against a set that only ever improves,
+-            # so neither can matter again.
+-            avail2 = avail2 & (i2 != cand_idxs[:, None])
+-
+-            cand_keys = _pack_key(cand_vals, cand_idxs)
+-            go = tl.max(cand_keys) > kth_key
+-            if go:
+-                # Sorted-sequence merge: max(A, reverse(B)) holds exactly the
+-                # top-K_PAD of the union (both inputs sorted descending, keys
+-                # distinct), then re-sort. Compare-exchange networks only; no
+-                # reductions.
+-                cand_sorted = tl.sort(cand_keys, descending=True)
+-                merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
+-                run_keys = tl.sort(merged, descending=True)
+-                kth_key = tl.max(tl.where(slots == K - 1, run_keys, -1))
++        go = (start == 0) | (m_blk > _unpack_val(kth_key)) | has_nan
++        if go:
++            if has_nan:
++                x_bits2 = tl.reshape(x, (K_PAD, SEG)).to(tl.uint32, bitcast=True)
++                # Canonicalize all NaNs (+NaN/-NaN/sNaN) to +qNaN (0x7FC00000)
++                # and rank 32-bit unsigned keys so NaN > +inf without NaN == NaN
++                # misses or full-tile int64 reductions.
++                canon_bits2 = tl.where(
++                    (x_bits2 & 0x7FFFFFFF) > 0x7F800000,
++                    tl.full(x_bits2.shape, 0x7FC00000, tl.uint32),
++                    x_bits2,
++                )
++                sort2 = _fpval_to_key(canon_bits2)
++                # 0x007FFFFF is _fpval_to_key(-inf), matching the finite path's
++                # float("-inf") fill so empty masked segments unpack to -inf.
++                empty_sort = tl.full(sort2.shape, 0x007FFFFF, tl.uint32)
++                while go:
++                    sa2 = tl.where(avail2, sort2, empty_sort)
++                    cand_sort = tl.max(sa2, axis=1)
++                    attain = avail2 & (sa2 == cand_sort[:, None])
++                    cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
++                    avail2 = avail2 & (i2 != cand_idxs[:, None])
++
++                    cand_vals = _key_to_fpval(cand_sort).to(tl.float32, bitcast=True)
++                    cand_keys = _pack_key(cand_vals, cand_idxs)
++                    go, run_keys, kth_key = _merge_topk(
++                        run_keys, cand_keys, kth_key, slots, K
++                    )
++            else:
++                x2 = tl.reshape(x, (K_PAD, SEG))
++                while go:
++                    xa2 = tl.where(avail2, x2, float("-inf"))
++                    cand_vals = tl.max(xa2, axis=1)
++                    attain = avail2 & (xa2 == cand_vals[:, None])
++                    cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
++                    # Surfaced lanes are spent either way: winners enter the running
++                    # top-K and losers lost against a set that only ever improves,
++                    # so neither can matter again.
++                    avail2 = avail2 & (i2 != cand_idxs[:, None])
++
++                    cand_keys = _pack_key(cand_vals, cand_idxs)
++                    go, run_keys, kth_key = _merge_topk(
++                        run_keys, cand_keys, kth_key, slots, K
++                    )
+ 
+     tl.store(out_max_ptr + row, m_i)
+     tl.store(out_log_sum_ptr + row, tl.log(l_i))
+@@ -273,26 +431,40 @@ def row_logsumexp_topk(
+     if num_rows == 0:
+         return out_max, out_log_sum, top_vals, top_idx
+ 
+-    # Floor 2: K_PAD=1 would degenerate the kernel's [K_PAD, SEG] view
+-    # (and flip/sort of single-lane tensors).
+-    k_pad = max(2, triton.next_power_of_2(k))
+-    # next_power_of_2(num_cols) >= num_cols >= k when num_cols < 16384, and
+-    # 16384 > FUSED_TOPK_MAX_K otherwise: the kernel's first block always
+-    # sees at least k in-row lanes. The K_PAD floor keeps SEG =
+-    # BLOCK_N // K_PAD >= 1 for tiny vocabularies.
+-    BLOCK_N = max(triton.next_power_of_2(min(num_cols, 16384)), k_pad)
+-    _row_logsumexp_topk_kernel[(num_rows,)](
+-        x,
+-        out_max,
+-        out_log_sum,
+-        top_vals,
+-        top_idx,
+-        x.stride(0),
+-        x.stride(1),
+-        num_cols,
+-        K=k,
+-        K_PAD=k_pad,
+-        BLOCK_N=BLOCK_N,
+-        num_warps=8,
+-    )
++    if k <= 2:
++        BLOCK_N = max(triton.next_power_of_2(min(num_cols, 16384)), 2)
++        _row_logsumexp_topk_small_kernel[(num_rows,)](
++            x,
++            out_max,
++            out_log_sum,
++            top_vals,
++            top_idx,
++            x.stride(0),
++            x.stride(1),
++            num_cols,
++            K=k,
++            BLOCK_N=BLOCK_N,
++            num_warps=8,
++        )
++    else:
++        k_pad = triton.next_power_of_2(k)
++        # next_power_of_2(num_cols) >= num_cols >= k when num_cols < 16384, and
++        # 16384 > FUSED_TOPK_MAX_K otherwise: the kernel's first block always
++        # sees at least k in-row lanes. The k_pad floor keeps SEG =
++        # BLOCK_N // k_pad >= 1 for tiny vocabularies.
++        BLOCK_N = max(triton.next_power_of_2(min(num_cols, 16384)), k_pad)
++        _row_logsumexp_topk_kernel[(num_rows,)](
++            x,
++            out_max,
++            out_log_sum,
++            top_vals,
++            top_idx,
++            x.stride(0),
++            x.stride(1),
++            num_cols,
++            K=k,
++            K_PAD=k_pad,
++            BLOCK_N=BLOCK_N,
++            num_warps=8,
++        )
+     return out_max, out_log_sum, top_vals, top_idx
+diff --git a/python/sglang/srt/managers/schedule_policy.py b/python/sglang/srt/managers/schedule_policy.py
+index a236f91..56a0acd 100644
+--- a/python/sglang/srt/managers/schedule_policy.py
++++ b/python/sglang/srt/managers/schedule_policy.py
+@@ -59,8 +59,6 @@ from typing import (
+     Union,
+ )
+ 
+-import torch
+-
+ from sglang.srt.beam_search.batch_tail import beam_decode_budget
+ from sglang.srt.dllm.config import DllmConfig
+ from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
+@@ -75,9 +73,6 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
+ from sglang.srt.mem_cache.base_prefix_cache import (
+     BasePrefixCache,
+     InitLoadBackParams,
+-    InsertParams,
+-    MatchPrefixParams,
+-    zero_match_result,
+ )
+ from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+ from sglang.srt.mem_cache.common import (
+@@ -263,9 +258,6 @@ class SchedulePolicy:
+         self._shortest_prefill_calls = 0
+         self._waiting_prefix_refresh_calls = 0
+ 
+-        # It is used to find the matching prefix for in-batch prefix caching.
+-        self.waiting_queue_radix_tree = RadixCache.create_simulated()
+-
+         # UniBoost state; inert unless the schedule policy is "uniboost".
+         self.uniboost_gamma = uniboost_gamma
+         self.uniboost_alpha_s_per_token = (
+@@ -596,7 +588,6 @@ class SchedulePolicy:
+         self, waiting_queue: List[Req], policy: CacheAwarePolicy
+     ) -> Set[int]:
+         temporary_deprioritized: Set[int] = set()
+-        self.waiting_queue_radix_tree.reset()
+ 
+         # In-batch prefix caching: of the requests with almost nothing cached that
+         # share a prefix, only one runs, so the shared prefix is computed once.
+@@ -607,8 +598,7 @@ class SchedulePolicy:
+             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                 if is_mm_page_proof_namespace(r.cache_salt):
+-                    # the temporary tree compares single tokens, so require an
+-                    # entire cache page before counting a media match
++                    # Require an entire cache page before counting a media match.
+                     threshold = ceil_align(threshold, self.tree_cache.page_size)
+                 candidates.append((r, prefix_ids[:threshold], threshold))
+ 
+@@ -624,25 +614,17 @@ class SchedulePolicy:
+                 )
+             )
+ 
++        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
++        seen_in_batch_prefixes: Set[tuple] = set()
+         for r, key_ids, threshold in candidates:
+-            key = RadixKey.from_req(r, key_ids)
+-            match_result = self.waiting_queue_radix_tree.match_prefix(
+-                MatchPrefixParams(key=key)
+-            )
+-            if envs.SGLANG_RADIX_FORCE_MISS.get():
+-                match_result = zero_match_result(
+-                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
+-                )
+-            if match_result.device_prefix_len >= threshold:
++            if threshold <= 0:
+                 temporary_deprioritized.add(r.rid)
+-            else:
+-                # Insert with a dummy key
+-                self.waiting_queue_radix_tree.insert(
+-                    InsertParams(
+-                        key=key,
+-                        value=torch.empty(len(key_ids), dtype=torch.bool),
+-                    )
+-                )
++            elif not force_miss and len(key_ids) >= threshold:
++                in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
++                if in_batch_key in seen_in_batch_prefixes:
++                    temporary_deprioritized.add(r.rid)
++                else:
++                    seen_in_batch_prefixes.add(in_batch_key)
+         return temporary_deprioritized
+ 
+     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 697f24c..ecdbf1c 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5026,13 +5026,30 @@ class Scheduler(
+             f"picked-rids={picked_rids}{more}"
+         )
+ 
+-    def _drop_unadmitted_match(self, req: Req) -> None:
++    def _drop_unadmitted_match(
++        self,
++        req: Req,
++        *,
++        had_mamba_before: bool = False,
++        kv_before: Optional[object] = None,
++    ) -> None:
+         """Undo what the prefix match staged for a request this pass does not admit."""
+-        # init_next_round_input() may stage deferred Mamba COW/clear metadata,
+-        # and take a state slot a session does not own.
++        # init_next_round_input() may stage deferred Mamba COW/clear metadata
++        # and allocate a fresh device state slot before admission defers or
++        # rejects the request. Only roll back slots allocated in this round;
++        # preserve pre-existing slots and slots borrowed from a streaming
++        # session.
++        tree_session = getattr(self.tree_cache, "session", None)
++        borrowed_session_slot = (
++            tree_session.borrowed_slot(req) is not None
++            if tree_session is not None
++            else False
++        )
++        if borrowed_session_slot or (kv_before is not None and req.kv is not kv_before):
++            return
+         req.kv.mamba_cow_src_index = None
+         req.kv.mamba_needs_clear = False
+-        if req.kv.holds_mamba and req.session is None:
++        if req.kv.holds_mamba and not had_mamba_before:
+             kv_storage_of(
+                 self.req_to_token_pool, self.token_to_kv_pool_allocator
+             ).release_state_slot(req)
+@@ -5247,6 +5264,7 @@ class Scheduler(
+                 )
+ 
+         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
++        has_mamba_state = mamba_allocator is not None
+         if mamba_allocator is not None:
+             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+         buffer_pipeline = self.tree_cache.buffer_pipeline
+@@ -5368,20 +5386,31 @@ class Scheduler(
+                     # marks the staged span below once it is surfaced.
+                     req.host_hit_is_storage = False
+ 
++            if has_mamba_state:
++                kv_before = req.kv
++                had_mamba_before = bool(getattr(kv_before, "holds_mamba", False))
++            else:
++                kv_before = None
++                had_mamba_before = False
+             # On a shared memory the match takes no state slot: admission prices
+             # it, and the slot is bound with the row. A request this pass leaves
+-            # queued drops the copy its match staged.
++            # queued drops the copy (and any state slot taken when defer_cow_slot
++            # is False) its match staged.
+             defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
+             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+             if adder.should_defer(req):
+-                if defer_cow_slot:
+-                    self._drop_unadmitted_match(req)
++                if has_mamba_state:
++                    self._drop_unadmitted_match(
++                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
++                    )
+                 break
+             if self.enable_hicache_storage and (
+                 self._prefetch_after_device_hit_loss(req)
+             ):
+-                if defer_cow_slot:
+-                    self._drop_unadmitted_match(req)
++                if has_mamba_state:
++                    self._drop_unadmitted_match(
++                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
++                    )
+                 if bounded_active:
+                     self.policy.mark_admission_skipped(req)
+                 continue
+@@ -5389,8 +5418,10 @@ class Scheduler(
+                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
+                 req.time_stats.observe_storage_staging_ready(staging_ready)
+                 if not staging_ready:
+-                    if defer_cow_slot:
+-                        self._drop_unadmitted_match(req)
++                    if has_mamba_state:
++                        self._drop_unadmitted_match(
++                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
++                        )
+                     if bounded_active:
+                         self.policy.mark_admission_skipped(req)
+                     continue
+@@ -5414,7 +5445,10 @@ class Scheduler(
+                 # lifecycle and freeing them here causes double-free.
+                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
+                 if not added:
+-                    self._drop_unadmitted_match(req)
++                    if has_mamba_state:
++                        self._drop_unadmitted_match(
++                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
++                        )
+                     if res == AddReqResult.NO_TOKEN:
+                         self.prefill_admission_no_token = True
+                 if res == AddReqResult.UNSCHEDULABLE and not added:
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index f41d524..88b9114 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -132,6 +132,19 @@ class RadixKey:
+             req.media_prefix_identity,
+         )
+ 
++    @classmethod
++    def prefix_hash_key_from_req(cls, req: Req, token_ids: array[int]) -> tuple:
++        """Hashable prefix key for exact in-batch prefix deduplication.
++        Keep in sync with ``from_req`` and ``child_key_at`` namespacing."""
++        if is_mm_page_proof_namespace(req.cache_salt):
++            token_ids = req.cache_key_token_ids(token_ids)
++        return (
++            tuple(token_ids),
++            req.extra_key,
++            req.cache_salt or None,
++            req.media_prefix_identity.slice(0, len(token_ids)).boundaries,
++        )
++
+     def _raw_len(self) -> int:
+         n = len(self.token_ids)
+         if self.limit is not None and self.limit < n:
+diff --git a/python/sglang/srt/parser/response_template.py b/python/sglang/srt/parser/response_template.py
+index 6629add..c54cb41 100644
+--- a/python/sglang/srt/parser/response_template.py
++++ b/python/sglang/srt/parser/response_template.py
+@@ -985,6 +985,9 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
+     def supports_structural_tag(self) -> bool:
+         return False
+ 
++    def supports_json_answer_or_tools(self) -> bool:
++        return False
++
+     def open_call_closer(self, text: str) -> str | None:
+         """The closer for a call that `text` leaves open at its end."""
+         if not self.tool_close_literals:

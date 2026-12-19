@@ -378,7 +378,13 @@ def try_quasar_gated_fp4_moe(
             ):
                 so_c = so.contiguous()
                 sgw_c = sgw.contiguous()
-                if sev is not None:
+                # When so_c is so (the contiguous down_proj output), forward_normal_dual_stream
+                # already runs current_stream.wait_stream(self.alt_stream) before dropping
+                # shared_output. Calling record_stream(alt_stream) on so during CUDA graph
+                # capture prevents the caching allocator from reusing the 20 MiB block across
+                # layers (pinning 48 x 20 MiB = ~960 MiB). Only a fresh .contiguous() copy
+                # needs record_stream so current_stream cannot reclaim it before alt_stream finishes.
+                if sev is not None and so_c is not so:
                     so_c.record_stream(torch.cuda.current_stream())
                 ev_handle = int(sev.cuda_event) if sev is not None else 0
                 try:
@@ -457,7 +463,10 @@ def try_quasar_gated_fp4_moe(
             ):
                 so_c = so.contiguous()
                 sgw_c = sgw.contiguous()
-                if sev is not None:
+                # When so_c is so, forward_normal_dual_stream already runs
+                # current_stream.wait_stream(self.alt_stream) before dropping shared_output;
+                # skip record_stream to avoid pinning per-layer blocks during graph capture.
+                if sev is not None and so_c is not so:
                     so_c.record_stream(torch.cuda.current_stream())
                 ev_handle = int(sev.cuda_event) if sev is not None else 0
                 try:
@@ -498,7 +507,10 @@ def try_quasar_gated_fp4_moe(
             ):
                 so_c = so.contiguous()
                 sgw_c = sgw.contiguous()
-                if sev is not None:
+                # When so_c is so, forward_normal_dual_stream already runs
+                # current_stream.wait_stream(self.alt_stream) before dropping shared_output;
+                # skip record_stream to avoid pinning per-layer blocks during graph capture.
+                if sev is not None and so_c is not so:
                     so_c.record_stream(torch.cuda.current_stream())
                 ev_handle = int(sev.cuda_event) if sev is not None else 0
                 try:

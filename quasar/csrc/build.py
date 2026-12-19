@@ -32,6 +32,7 @@ load(
         d + "/qsa_sm120_fp4_verify.cu",
         d + "/hc_boundary_fp8_sm120.cu",
         d + "/qf_pdl_gemv.cu",
+        d + "/qf_gdn_prefill_conv_qkv.cu",
     ],
     build_directory=bd,
     verbose=True,

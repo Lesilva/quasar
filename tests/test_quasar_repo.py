@@ -35,6 +35,7 @@ def test_csrc_present():
         "qf_moe.cu",
         "qf_moe_tc.cu",
         "qf_moe_zen_prefill.cu",
+        "qf_gdn_prefill_conv_qkv.cu",
         "qsa_sm120_fp4_verify.cu",
         "mc_topk.cuh",
         "bind.cpp",
@@ -42,7 +43,7 @@ def test_csrc_present():
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 7 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 8 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -2957,6 +2958,158 @@ def test_v031_wave2_prewarm_multibucket_zen_shared_and_0102():
     print("[PASS] Verified v0.31.0 Wave 2: 0101 prewarm+multibucket, ZenMoE fused shared-gate & 0102 GDN split-L2Norm / dual-stream clone skip")
 
 
+def test_v032_wave1_and_wave2():
+    # 1. Patch 0103: upstream Mamba COW, in-batch structural tags, top-k logprobs, scheduler fixes
+    p0103 = open(
+        os.path.join(REPO, "patches/sglang/0103-v032-upstream-mamba-cow-inbatch-struct-tag-topk.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "python/sglang/srt/mem_cache/radix_cache.py",
+        "python/sglang/srt/managers/scheduler.py",
+        "python/sglang/srt/layers/logprob_processor.py",
+        "python/sglang/srt/function_call/kimik3_structural_tag.py",
+        "python/sglang/srt/parser/response_template.py",
+    ):
+        assert tok in p0103, f"0103 missing {tok}"
+
+    # 2. Patch 0104: breakable empty-graph skip, tightened PLE tiled conv + outer residual, QSA indexer hoisting
+    p0104 = open(
+        os.path.join(REPO, "patches/sglang/0104-v032-breakable-empty-skip-ple-tiled-conv-qsa-indexer.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "QUASAR_SKIP_EMPTY_GRAPH_SEGMENTS",
+        "_cuda_graph_node_count",
+        "_release_deferred_empty_graphs",
+        "_qwen4_varlen_conv_tiled_kernel",
+        "HAS_OUTER_RESIDUAL",
+        "ple_prefill_tiled_conv_enabled",
+        "num_tokens >= 4096 or (num_tokens >= 2048 and x.shape[1] <= 8192)",
+        "QUASAR_QSA_PREFILL_BF16_LOGITS",
+        "qsa_scoring_dtype",
+    ):
+        assert tok in p0104, f"0104 missing {tok}"
+
+    # 3. Patch 0105: SM120 1-pass GDN prefill conv1d + SiLU + QKV split + Q/K L2Norm wiring
+    p0105 = open(
+        os.path.join(REPO, "patches/sglang/0105-v032-gdn-prefill-1pass-conv-qkv-l2norm.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "try_gdn_prefill_conv_qkv",
+        "_try_quasar_1pass_prefill_conv_qkv",
+        "supports_pre_normalized_qkv",
+        "qk_pre_normalized",
+        "use_qk_l2norm_in_kernel=not qk_pre_normalized",
+        "gdn_flashinfer.py",
+        "gdn_triton.py",
+        "gdn_backend.py",
+    ):
+        assert tok in p0105, f"0105 missing {tok}"
+
+    # 4. moe.py: so_c is not so record_stream guard prevents pinning 48 x 20 MiB during graph capture
+    moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    assert moe_py.count("if sev is not None and so_c is not so:") >= 3, "moe.py missing so_c is not so guard"
+
+    # 5. cli.py: SGLANG_ENABLE_GRAPH_POOL_PRECARVE enabled in native runtime env
+    cli_py = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
+    assert '"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"' in cli_py
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.cli import _build_native_runtime_env
+        from quasar.runtime.hardware import detect_hardware
+
+        env_120 = _build_native_runtime_env(detect_hardware("96g"))
+        assert env_120.get("SGLANG_ENABLE_GRAPH_POOL_PRECARVE") == "1", env_120
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    # 6. hc_mix_wide.py: FP16 MMA + empirical zero_atomic_enabled(rows, hs) auto threshold
+    hc_wide_py = open(os.path.join(REPO, "quasar/kernels/hc_mix_wide.py"), encoding="utf-8").read()
+    for tok in (
+        "def fp16_mma_enabled() -> bool:",
+        "QUASAR_HC_WIDE_FP16_MMA",
+        "def zero_atomic_enabled(rows: int = 0, hs: int = 0) -> bool:",
+        "QUASAR_HC_WIDE_ZERO_ATOMIC",
+        "return rows >= 192 and hs >= 2560",
+    ):
+        assert tok in hc_wide_py, f"hc_mix_wide.py missing {tok}"
+
+    # 7. qf_moe_zen_prefill.cu: honest DeferSharedOut = (H <= 2048) gating
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    for tok in (
+        "constexpr bool DeferSharedOut = (H <= 2048);",
+        "zen_init_shared_gated_out_kernel",
+        "if constexpr (SharedGateMode != 0 && DeferSharedOut)",
+        "if constexpr (SharedGateMode != 0 && !DeferSharedOut)",
+        "if constexpr (!DeferSharedOut)",
+        "if constexpr (DeferSharedOut)",
+    ):
+        assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
+
+    # 8. gdn_prefill.py + bind.cpp + build.py + CPU threshold & fallback unit tests
+    gdn_py = open(os.path.join(REPO, "quasar/runtime/gdn_prefill.py"), encoding="utf-8").read()
+    for tok in (
+        "QUASAR_GDN_1PASS_CONV_QKV",
+        "QUASAR_GDN_1PASS_CONV_QKV_MIN_T",
+        "def min_tokens(d_total: int) -> int:",
+        "def try_gdn_prefill_conv_qkv(",
+        "qf_gdn_prefill_conv_qkv",
+    ):
+        assert tok in gdn_py, f"gdn_prefill.py missing {tok}"
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'm.def("qf_gdn_prefill_conv_qkv"' in bind_cpp
+    build_py = open(os.path.join(REPO, "quasar/csrc/build.py"), encoding="utf-8").read()
+    assert "qf_gdn_prefill_conv_qkv.cu" in build_py
+
+    sys.path.insert(0, REPO)
+    old_gdn_env = {
+        k: os.environ.get(k)
+        for k in ("QUASAR_GDN_1PASS_CONV_QKV", "QUASAR_GDN_FUSED_CONV_QKV", "QUASAR_GDN_1PASS_CONV_QKV_MIN_T")
+    }
+    try:
+        try:
+            import torch
+            from quasar.runtime import gdn_prefill
+        except ImportError:
+            gdn_prefill = None
+        if gdn_prefill is not None:
+            for k in old_gdn_env:
+                os.environ.pop(k, None)
+            assert gdn_prefill.enabled() is True
+            assert gdn_prefill.min_tokens(8192) == 768
+            assert gdn_prefill.min_tokens(10240) == 768
+            assert gdn_prefill.min_tokens(12288) == 512
+            assert gdn_prefill.min_tokens(16384) == 512
+            os.environ["QUASAR_GDN_1PASS_CONV_QKV_MIN_T"] = "1024"
+            assert gdn_prefill.min_tokens(8192) == 1024
+            assert gdn_prefill.min_tokens(12288) == 1024
+            os.environ["QUASAR_GDN_1PASS_CONV_QKV"] = "0"
+            assert gdn_prefill.enabled() is False
+            os.environ["QUASAR_GDN_1PASS_CONV_QKV"] = "1"
+            os.environ.pop("QUASAR_GDN_1PASS_CONV_QKV_MIN_T", None)
+            # Clean None fallback on CPU tensors and below-threshold T
+            x_cpu = torch.zeros((1024, 8192), dtype=torch.bfloat16)
+            w_cpu = torch.zeros((8192, 4), dtype=torch.bfloat16)
+            qsl_cpu = torch.tensor([0, 1024], dtype=torch.int32)
+            assert gdn_prefill.try_gdn_prefill_conv_qkv(x_cpu, w_cpu, qsl_cpu, 16, 32, 128) is None
+            x_small = torch.zeros((512, 8192), dtype=torch.bfloat16)
+            qsl_small = torch.tensor([0, 512], dtype=torch.int32)
+            assert gdn_prefill.try_gdn_prefill_conv_qkv(x_small, w_cpu, qsl_small, 16, 32, 128) is None
+    finally:
+        for k, v in old_gdn_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    print("[PASS] Verified v0.32.0 Wave 1-2: 0103-0105, PLE tiled threshold, GDN 1-pass conv+QKV+L2Norm, ZenMoE DeferSharedOut, hc_mix_wide & moe.py guard")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -2993,5 +3146,6 @@ if __name__ == "__main__":
     test_v030_wave3_zen_prefill_pdl_and_upstream_0097()
     test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8()
     test_v031_wave2_prewarm_multibucket_zen_shared_and_0102()
+    test_v032_wave1_and_wave2()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

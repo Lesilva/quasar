@@ -1,0 +1,1378 @@
+diff --git a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+index 555061b9..a99cc62c 100644
+--- a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
++++ b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+ 
++import os
++
+ import torch
+ import triton
+ import triton.language as tl
+@@ -12,6 +14,25 @@ _IS_NVIDIA_CUDA = torch.version.cuda is not None and torch.version.hip is None
+ _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
+ 
+ 
++def ple_prefill_tiled_conv_enabled() -> bool:
++    return os.environ.get("QUASAR_PLE_PREFILL_TILED_CONV", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _tensors_do_not_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
++    a_nbytes = a.numel() * a.element_size()
++    b_nbytes = b.numel() * b.element_size()
++    if a_nbytes == 0 or b_nbytes == 0:
++        return True
++    a_start = a.data_ptr()
++    b_start = b.data_ptr()
++    return a_start + a_nbytes <= b_start or b_start + b_nbytes <= a_start
++
++
+ @triton.jit
+ def _round_bf16(x):
+     """Hardware RNE round fp32 -> bf16 -> fp32 (preserves NaN bit patterns)."""
+@@ -409,6 +430,7 @@ def _qwen4_varlen_conv_kernel(
+     req_indices_ptr,
+     token_offsets_ptr,
+     residual_ptr,
++    outer_residual_ptr,
+     valid_ptr,
+     output_ptr,
+     num_tokens,
+@@ -422,6 +444,7 @@ def _qwen4_varlen_conv_kernel(
+     STATE_LEN: tl.constexpr,
+     APPLY_SILU: tl.constexpr,
+     HAS_RESIDUAL: tl.constexpr,
++    HAS_OUTER_RESIDUAL: tl.constexpr,
+     HAS_VALID: tl.constexpr,
+     BLOCK_CHANNELS: tl.constexpr,
+ ):
+@@ -488,9 +511,339 @@ def _qwen4_varlen_conv_kernel(
+     if HAS_VALID:
+         valid = tl.load(valid_ptr + token, mask=token < num_tokens, other=0)
+         out = tl.where(valid, out, 0.0)
++    if HAS_OUTER_RESIDUAL:
++        out = _round_bf16(out)
++        outer = tl.load(
++            outer_residual_ptr + token * CHANNELS + channel, mask=mask, other=0.0
++        ).to(tl.float32)
++        out = outer + out
+     tl.store(output_ptr + token * CHANNELS + channel, out, mask=mask)
+ 
+ 
++@triton.jit
++def _load_varlen_tap(
++    x_ptr,
++    state_ptr,
++    seq_start,
++    state_index,
++    state_read_valid,
++    source_col,
++    channel,
++    ch_mask,
++    state_stride0,
++    state_stride1,
++    state_stride2,
++    CHANNELS: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
++):
++    if source_col >= 0:
++        val = tl.load(
++            x_ptr + (seq_start + source_col) * CHANNELS + channel,
++            mask=ch_mask,
++            other=0.0,
++        ).to(tl.float32)
++    else:
++        if STATE_LEN > 0:
++            val = (
++                tl.load(
++                    state_ptr
++                    + state_index * state_stride0
++                    + channel * state_stride1
++                    + (STATE_LEN + source_col) * state_stride2,
++                    mask=ch_mask & state_read_valid,
++                    other=0.0,
++                )
++                .to(x_ptr.dtype.element_ty)
++                .to(tl.float32)
++            )
++        else:
++            val = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++    return val
++
++
++@triton.jit
++def _store_varlen_conv_out(
++    acc,
++    token,
++    channel,
++    ch_mask,
++    residual_ptr,
++    outer_residual_ptr,
++    valid_ptr,
++    output_ptr,
++    CHANNELS: tl.constexpr,
++    APPLY_SILU: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    HAS_OUTER_RESIDUAL: tl.constexpr,
++    HAS_VALID: tl.constexpr,
++):
++    out = _round_bf16(acc)
++    if APPLY_SILU:
++        out = _silu_bf16(out)
++    if HAS_RESIDUAL:
++        res = tl.load(
++            residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
++        ).to(tl.float32)
++        out = out + res
++    if HAS_VALID:
++        valid = tl.load(valid_ptr + token)
++        out = tl.where(valid, out, 0.0)
++    if HAS_OUTER_RESIDUAL:
++        out = _round_bf16(out)
++        outer = tl.load(
++            outer_residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
++        ).to(tl.float32)
++        out = outer + out
++    tl.store(output_ptr + token * CHANNELS + channel, out, mask=ch_mask)
++
++
++@triton.jit
++def _qwen4_varlen_conv_tiled_kernel(
++    x_ptr,
++    weight_ptr,
++    state_ptr,
++    state_indices_ptr,
++    query_start_loc_ptr,
++    req_indices_ptr,
++    token_offsets_ptr,
++    residual_ptr,
++    outer_residual_ptr,
++    valid_ptr,
++    output_ptr,
++    num_tokens,
++    num_slots,
++    state_stride0,
++    state_stride1,
++    state_stride2,
++    CHANNELS: tl.constexpr,
++    DILATION: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    APPLY_SILU: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    HAS_OUTER_RESIDUAL: tl.constexpr,
++    HAS_VALID: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
++):
++    """Token-tiled 4-tap shift-register varlen short-conv + optional outer residual.
++
++    Loads the 4 conv weights once per CTA. When the token tile stays within a
++    single contiguous sequence, iterates over the ``DILATION`` independent tap
++    phases with a 4-register shift window so each token ``x[t]`` is read once
++    instead of 4 times. Tiles straddling sequence boundaries fall back to the
++    exact per-token tap lookup while still reusing the loaded weights.
++    """
++    t_base = tl.program_id(0).to(tl.int64) * BLOCK_T
++    channel = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(
++        0, BLOCK_CHANNELS
++    )
++    ch_mask = channel < CHANNELS
++    tile_len = tl.minimum(tl.full((), BLOCK_T, tl.int64), num_tokens - t_base).to(
++        tl.int32
++    )
++    tile_len_i64 = tile_len.to(tl.int64)
++    t_last = t_base + tile_len_i64 - 1
++
++    w0 = (
++        tl.load(weight_ptr + channel * 4 + 0, mask=ch_mask, other=0.0)
++        .to(x_ptr.dtype.element_ty)
++        .to(tl.float32)
++    )
++    w1 = (
++        tl.load(weight_ptr + channel * 4 + 1, mask=ch_mask, other=0.0)
++        .to(x_ptr.dtype.element_ty)
++        .to(tl.float32)
++    )
++    w2 = (
++        tl.load(weight_ptr + channel * 4 + 2, mask=ch_mask, other=0.0)
++        .to(x_ptr.dtype.element_ty)
++        .to(tl.float32)
++    )
++    w3 = (
++        tl.load(weight_ptr + channel * 4 + 3, mask=ch_mask, other=0.0)
++        .to(x_ptr.dtype.element_ty)
++        .to(tl.float32)
++    )
++
++    req_first = tl.load(req_indices_ptr + t_base).to(tl.int64)
++    req_last = tl.load(req_indices_ptr + t_last).to(tl.int64)
++    off_first = tl.load(token_offsets_ptr + t_base).to(tl.int64)
++    off_last = tl.load(token_offsets_ptr + t_last).to(tl.int64)
++    seq_start = tl.load(query_start_loc_ptr + req_first).to(tl.int64)
++    is_contiguous_seq = (
++        (req_first == req_last)
++        & (off_last == off_first + (tile_len_i64 - 1))
++        & (seq_start + off_first == t_base)
++    )
++
++    if is_contiguous_seq:
++        state_index = tl.load(state_indices_ptr + req_first).to(tl.int64)
++        state_read_valid = (state_index >= 0) & (state_index < num_slots)
++        for p in range(0, DILATION):
++            if p < tile_len:
++                p_i64 = p.to(tl.int64)
++                off_p = off_first + p_i64
++                s0 = _load_varlen_tap(
++                    x_ptr,
++                    state_ptr,
++                    seq_start,
++                    state_index,
++                    state_read_valid,
++                    off_p - 3 * DILATION,
++                    channel,
++                    ch_mask,
++                    state_stride0,
++                    state_stride1,
++                    state_stride2,
++                    CHANNELS=CHANNELS,
++                    STATE_LEN=STATE_LEN,
++                    BLOCK_CHANNELS=BLOCK_CHANNELS,
++                )
++                s1 = _load_varlen_tap(
++                    x_ptr,
++                    state_ptr,
++                    seq_start,
++                    state_index,
++                    state_read_valid,
++                    off_p - 2 * DILATION,
++                    channel,
++                    ch_mask,
++                    state_stride0,
++                    state_stride1,
++                    state_stride2,
++                    CHANNELS=CHANNELS,
++                    STATE_LEN=STATE_LEN,
++                    BLOCK_CHANNELS=BLOCK_CHANNELS,
++                )
++                s2 = _load_varlen_tap(
++                    x_ptr,
++                    state_ptr,
++                    seq_start,
++                    state_index,
++                    state_read_valid,
++                    off_p - DILATION,
++                    channel,
++                    ch_mask,
++                    state_stride0,
++                    state_stride1,
++                    state_stride2,
++                    CHANNELS=CHANNELS,
++                    STATE_LEN=STATE_LEN,
++                    BLOCK_CHANNELS=BLOCK_CHANNELS,
++                )
++                num_steps = (tile_len - p + DILATION - 1) // DILATION
++                for step in range(0, num_steps):
++                    t = t_base + (p + step * DILATION).to(tl.int64)
++                    s3 = tl.load(
++                        x_ptr + t * CHANNELS + channel, mask=ch_mask, other=0.0
++                    ).to(tl.float32)
++                    acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++                    acc = acc + s0 * w0
++                    acc = acc + s1 * w1
++                    acc = acc + s2 * w2
++                    acc = acc + s3 * w3
++                    _store_varlen_conv_out(
++                        acc,
++                        t,
++                        channel,
++                        ch_mask,
++                        residual_ptr,
++                        outer_residual_ptr,
++                        valid_ptr,
++                        output_ptr,
++                        CHANNELS=CHANNELS,
++                        APPLY_SILU=APPLY_SILU,
++                        HAS_RESIDUAL=HAS_RESIDUAL,
++                        HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                        HAS_VALID=HAS_VALID,
++                    )
++                    s0 = s1
++                    s1 = s2
++                    s2 = s3
++    else:
++        for dt in range(0, tile_len):
++            t = t_base + dt.to(tl.int64)
++            req = tl.load(req_indices_ptr + t).to(tl.int64)
++            token_offset = tl.load(token_offsets_ptr + t).to(tl.int64)
++            seq_start_t = tl.load(query_start_loc_ptr + req).to(tl.int64)
++            state_index_t = tl.load(state_indices_ptr + req).to(tl.int64)
++            state_read_valid_t = (state_index_t >= 0) & (state_index_t < num_slots)
++            t0 = _load_varlen_tap(
++                x_ptr,
++                state_ptr,
++                seq_start_t,
++                state_index_t,
++                state_read_valid_t,
++                token_offset - 3 * DILATION,
++                channel,
++                ch_mask,
++                state_stride0,
++                state_stride1,
++                state_stride2,
++                CHANNELS=CHANNELS,
++                STATE_LEN=STATE_LEN,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
++            )
++            t1 = _load_varlen_tap(
++                x_ptr,
++                state_ptr,
++                seq_start_t,
++                state_index_t,
++                state_read_valid_t,
++                token_offset - 2 * DILATION,
++                channel,
++                ch_mask,
++                state_stride0,
++                state_stride1,
++                state_stride2,
++                CHANNELS=CHANNELS,
++                STATE_LEN=STATE_LEN,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
++            )
++            t2 = _load_varlen_tap(
++                x_ptr,
++                state_ptr,
++                seq_start_t,
++                state_index_t,
++                state_read_valid_t,
++                token_offset - DILATION,
++                channel,
++                ch_mask,
++                state_stride0,
++                state_stride1,
++                state_stride2,
++                CHANNELS=CHANNELS,
++                STATE_LEN=STATE_LEN,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
++            )
++            t3 = tl.load(
++                x_ptr + (seq_start_t + token_offset) * CHANNELS + channel,
++                mask=ch_mask,
++                other=0.0,
++            ).to(tl.float32)
++            acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++            acc = acc + t0 * w0
++            acc = acc + t1 * w1
++            acc = acc + t2 * w2
++            acc = acc + t3 * w3
++            _store_varlen_conv_out(
++                acc,
++                t,
++                channel,
++                ch_mask,
++                residual_ptr,
++                outer_residual_ptr,
++                valid_ptr,
++                output_ptr,
++                CHANNELS=CHANNELS,
++                APPLY_SILU=APPLY_SILU,
++                HAS_RESIDUAL=HAS_RESIDUAL,
++                HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                HAS_VALID=HAS_VALID,
++            )
++
++
+ @triton.jit
+ def _qwen4_varlen_state_writeback_kernel(
+     x_ptr,
+@@ -600,6 +953,8 @@ def can_fuse_qwen4_varlen_conv(
+     track_offsets: torch.Tensor | None = None,
+     residual: torch.Tensor | None = None,
+     valid_tokens: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+ ) -> bool:
+     """Return whether ordinary PLE prefill can use the packed CUDA path.
+ 
+@@ -684,6 +1039,25 @@ def can_fuse_qwen4_varlen_conv(
+                 and valid_tokens.is_contiguous()
+             )
+         )
++        and (
++            outer_residual is None
++            or (
++                outer_residual.device == x.device
++                and outer_residual.dtype == x.dtype
++                and outer_residual.shape == x.shape
++                and outer_residual.is_contiguous()
++            )
++        )
++        and (
++            out is None
++            or (
++                out.device == x.device
++                and out.dtype == x.dtype
++                and out.shape == x.shape
++                and out.is_contiguous()
++                and _tensors_do_not_overlap(out, x)
++            )
++        )
+     )
+ 
+ 
+@@ -702,6 +1076,8 @@ def fused_qwen4_varlen_conv(
+     apply_silu: bool = False,
+     residual: torch.Tensor | None = None,
+     valid_tokens: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Compute packed PLE convolution and update main/radix state slots.
+ 
+@@ -734,40 +1110,85 @@ def fused_qwen4_varlen_conv(
+         track_offsets=track_offsets,
+         residual=residual,
+         valid_tokens=valid_tokens,
++        outer_residual=outer_residual,
++        out=out,
+     ):
+         raise ValueError("unsupported input for Qwen4 packed-varlen convolution")
+     has_track = track_indices is not None
+ 
+-    output = torch.empty_like(x)
++    output = out if out is not None else torch.empty_like(x)
+     block_channels = 128
+     state_len = state.shape[2]
+-    if x.shape[0]:
+-        _qwen4_varlen_conv_kernel[
+-            (x.shape[0], triton.cdiv(x.shape[1], block_channels))
+-        ](
+-            x,
+-            weight,
+-            state,
+-            state_indices,
+-            query_start_loc,
+-            req_indices,
+-            token_offsets,
+-            residual if residual is not None else x,
+-            valid_tokens if valid_tokens is not None else x,
+-            output,
+-            x.shape[0],
+-            state.shape[0],
+-            *state.stride(),
+-            CHANNELS=x.shape[1],
+-            KERNEL_SIZE=weight.shape[2],
+-            DILATION=dilation,
+-            STATE_LEN=state_len,
+-            APPLY_SILU=apply_silu,
+-            HAS_RESIDUAL=residual is not None,
+-            HAS_VALID=valid_tokens is not None,
+-            BLOCK_CHANNELS=block_channels,
+-            enable_fp_fusion=False,
++    num_tokens = x.shape[0]
++    if num_tokens:
++        use_tiled = (
++            ple_prefill_tiled_conv_enabled()
++            and weight.shape[2] == 4
++            and (num_tokens >= 4096 or (num_tokens >= 2048 and x.shape[1] <= 8192))
+         )
++        if use_tiled:
++            block_t = 64
++            _qwen4_varlen_conv_tiled_kernel[
++                (
++                    triton.cdiv(num_tokens, block_t),
++                    triton.cdiv(x.shape[1], block_channels),
++                )
++            ](
++                x,
++                weight,
++                state,
++                state_indices,
++                query_start_loc,
++                req_indices,
++                token_offsets,
++                residual if residual is not None else x,
++                outer_residual if outer_residual is not None else x,
++                valid_tokens if valid_tokens is not None else x,
++                output,
++                num_tokens,
++                state.shape[0],
++                *state.stride(),
++                CHANNELS=x.shape[1],
++                DILATION=dilation,
++                STATE_LEN=state_len,
++                APPLY_SILU=apply_silu,
++                HAS_RESIDUAL=residual is not None,
++                HAS_OUTER_RESIDUAL=outer_residual is not None,
++                HAS_VALID=valid_tokens is not None,
++                BLOCK_T=block_t,
++                BLOCK_CHANNELS=block_channels,
++                num_warps=4,
++                enable_fp_fusion=False,
++            )
++        else:
++            _qwen4_varlen_conv_kernel[
++                (num_tokens, triton.cdiv(x.shape[1], block_channels))
++            ](
++                x,
++                weight,
++                state,
++                state_indices,
++                query_start_loc,
++                req_indices,
++                token_offsets,
++                residual if residual is not None else x,
++                outer_residual if outer_residual is not None else x,
++                valid_tokens if valid_tokens is not None else x,
++                output,
++                num_tokens,
++                state.shape[0],
++                *state.stride(),
++                CHANNELS=x.shape[1],
++                KERNEL_SIZE=weight.shape[2],
++                DILATION=dilation,
++                STATE_LEN=state_len,
++                APPLY_SILU=apply_silu,
++                HAS_RESIDUAL=residual is not None,
++                HAS_OUTER_RESIDUAL=outer_residual is not None,
++                HAS_VALID=valid_tokens is not None,
++                BLOCK_CHANNELS=block_channels,
++                enable_fp_fusion=False,
++            )
+ 
+     requests = state_indices.shape[0]
+     if requests and state_len > 0:
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 34d052a7..10262df8 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -131,11 +131,16 @@ def torch_qsa_mqa_decode(
+     return logits[:, :max_model_len]
+ 
+ 
+-# TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
++# TileLang dtype names of the scoring-kernel operands. The logits default to fp32
++# with optional opt-in bf16 for relative prefill scoring.
+ _TILELANG_DTYPES = {
+     torch.bfloat16: "bfloat16",
+     torch.float8_e4m3fn: "float8_e4m3fn",
+ }
++_TILELANG_LOGITS_DTYPES = {
++    torch.float32: "float32",
++    torch.bfloat16: "bfloat16",
++}
+ 
+ 
+ # gfx942 (MI300X/MI325X) has 64 KiB of LDS per workgroup; gfx950 has 160 KiB.
+@@ -170,6 +175,9 @@ def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
+     return torch.bfloat16
+ 
+ 
++qsa_scoring_dtype = _scoring_dtype
++
++
+ if HAS_TILELANG:
+ 
+     @tilelang.jit(
+@@ -255,6 +263,7 @@ if HAS_TILELANG:
+         threads: int = 512,
+         key_splits: int = 1,
+         dtype: str = "bfloat16",
++        logits_dtype: str = "float32",
+     ):
+         """The packed prefill kernel with request-relative columns: row r's score
+         for key ``Starts[r] + j`` lands in ``Logits[r, j]``, so the workspace is
+@@ -269,7 +278,7 @@ if HAS_TILELANG:
+         def kernel(
+             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
+             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
+-            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
++            Logits: T.Tensor([rows, width], logits_dtype),  # type: ignore
+             Starts: T.Tensor([rows], T.int32),  # type: ignore
+             Ends: T.Tensor([rows], T.int32),  # type: ignore
+             InvScale: T.float32,
+@@ -317,7 +326,12 @@ if HAS_TILELANG:
+                         # its own window.
+                         if column >= 0:
+                             if column < width:
+-                                Logits[row_base + qi, column] = reduced[n, qi] * InvScale
++                                score_val = reduced[n, qi] * InvScale
++                                Logits[row_base + qi, column] = (
++                                    score_val
++                                    if logits_dtype == "float32"
++                                    else T.Cast(logits_dtype, score_val)
++                                )
+ 
+         return kernel
+ 
+@@ -632,7 +646,14 @@ def tilelang_qsa_mqa_prefill(
+     # doubling the dominant prefill buffer; allocate pre-padded instead.
+     logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
+     scoring_dtype = _scoring_dtype(q, k)
+-    q_padded = q.to(scoring_dtype).contiguous()
++    q_padded = (
++        q
++        if q.dtype == scoring_dtype and q.is_contiguous()
++        else q.to(scoring_dtype).contiguous()
++    )
++    k_2d = k[:, 0]
++    if k_2d.dtype != scoring_dtype or not k_2d.is_contiguous():
++        k_2d = k_2d.to(scoring_dtype).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+     if padding:
+@@ -648,7 +669,7 @@ def tilelang_qsa_mqa_prefill(
+         dtype=_TILELANG_DTYPES[scoring_dtype],
+     )(
+         q_padded.reshape(-1, head_dim),
+-        k[:, 0].to(scoring_dtype).contiguous(),
++        k_2d,
+         logits,
+         starts,
+         ends,
+@@ -682,6 +703,8 @@ def torch_qsa_mqa_prefill_relative(
+     row_ends: torch.Tensor,
+     width: int,
+     score_scale: Optional[float] = None,
++    *,
++    logits_dtype: torch.dtype = torch.float32,
+ ) -> torch.Tensor:
+     """Reference for the request-relative layout: ``out[r, j]`` is row r's
+     score for key ``row_starts[r] + j`` for ``j < row_ends[r] - row_starts[r]``,
+@@ -692,7 +715,8 @@ def torch_qsa_mqa_prefill_relative(
+     )
+     valid = columns < row_ends.to(q.device).long().reshape(-1, 1)
+     gathered = full.gather(1, columns.clamp(max=max(k.shape[0] - 1, 0)))
+-    return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
++    out = gathered.masked_fill_(~valid, -float("inf"))[:, :width]
++    return out if logits_dtype == torch.float32 else out.to(logits_dtype)
+ 
+ 
+ def tilelang_qsa_mqa_prefill_relative(
+@@ -702,11 +726,13 @@ def tilelang_qsa_mqa_prefill_relative(
+     row_ends: torch.Tensor,
+     width: int,
+     score_scale: Optional[float] = None,
++    *,
++    logits_dtype: torch.dtype = torch.float32,
+ ) -> torch.Tensor:
+     """Packed prefill scoring into request-relative columns.
+ 
+-    Returns fp32 [rows, width] where ``[r, :row_ends[r] - row_starts[r]]`` holds
+-    the same values ``tilelang_qsa_mqa_prefill`` puts at
++    Returns ``logits_dtype`` [rows, width] where ``[r, :row_ends[r] - row_starts[r]]``
++    holds the same values ``tilelang_qsa_mqa_prefill`` puts at
+     ``[r, row_starts[r]:row_ends[r]]``. Columns past a row's length are left
+     undefined: callers must read only each row's own section (the fast top-k
+     reads ``[start, start + length)``). ``width`` must cover the longest row
+@@ -714,6 +740,11 @@ def tilelang_qsa_mqa_prefill_relative(
+ 
+     if not HAS_TILELANG:
+         raise RuntimeError("TileLang is unavailable")
++    if logits_dtype not in _TILELANG_LOGITS_DTYPES:
++        raise ValueError(
++            f"Unsupported QSA prefill logits_dtype: {logits_dtype}; "
++            f"expected one of {tuple(_TILELANG_LOGITS_DTYPES)}"
++        )
+     _validate_q(q)
+     _validate_k(k)
+     rows, keys = q.shape[0], k.shape[0]
+@@ -721,7 +752,7 @@ def tilelang_qsa_mqa_prefill_relative(
+     padded_width = qsa_logits_width(width)
+     if not rows or not keys:
+         return torch.full(
+-            (rows, padded_width), -float("inf"), dtype=torch.float32, device=q.device
++            (rows, padded_width), -float("inf"), dtype=logits_dtype, device=q.device
+         )[:, :width]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+@@ -729,10 +760,17 @@ def tilelang_qsa_mqa_prefill_relative(
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+     logits = torch.empty(
+-        (padded_rows, padded_width), dtype=torch.float32, device=q.device
++        (padded_rows, padded_width), dtype=logits_dtype, device=q.device
+     )
+     scoring_dtype = _scoring_dtype(q, k)
+-    q_padded = q.to(scoring_dtype).contiguous()
++    q_padded = (
++        q
++        if q.dtype == scoring_dtype and q.is_contiguous()
++        else q.to(scoring_dtype).contiguous()
++    )
++    k_2d = k[:, 0]
++    if k_2d.dtype != scoring_dtype or not k_2d.is_contiguous():
++        k_2d = k_2d.to(scoring_dtype).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+     if padding:
+@@ -752,9 +790,10 @@ def tilelang_qsa_mqa_prefill_relative(
+             block_q, heads, block_n, head_dim, scoring_dtype
+         ),
+         dtype=_TILELANG_DTYPES[scoring_dtype],
++        logits_dtype=_TILELANG_LOGITS_DTYPES[logits_dtype],
+     )(
+         q_padded.reshape(-1, head_dim),
+-        k[:, 0].to(scoring_dtype).contiguous(),
++        k_2d,
+         logits,
+         starts,
+         ends,
+@@ -1002,14 +1041,28 @@ def qsa_mqa_prefill_relative(
+     row_ends: torch.Tensor,
+     width: int,
+     score_scale: Optional[float] = None,
++    *,
++    logits_dtype: torch.dtype = torch.float32,
+ ) -> torch.Tensor:
+     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
+     if q.is_cuda and HAS_TILELANG:
+         return tilelang_qsa_mqa_prefill_relative(
+-            q, k, row_starts, row_ends, width, score_scale
++            q,
++            k,
++            row_starts,
++            row_ends,
++            width,
++            score_scale,
++            logits_dtype=logits_dtype,
+         )
+     return torch_qsa_mqa_prefill_relative(
+-        q, k, row_starts, row_ends, width, score_scale
++        q,
++        k,
++        row_starts,
++        row_ends,
++        width,
++        score_scale,
++        logits_dtype=logits_dtype,
+     )
+ 
+ 
+@@ -1054,6 +1107,7 @@ __all__ = [
+     "qsa_mqa_decode",
+     "qsa_mqa_prefill",
+     "qsa_mqa_prefill_relative",
++    "qsa_scoring_dtype",
+     "tilelang_qsa_mqa_decode",
+     "tilelang_qsa_mqa_prefill",
+     "tilelang_qsa_mqa_prefill_relative",
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index d2da8f6d..42c5285a 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from typing import Optional, Tuple
+ 
+ import torch
+@@ -29,6 +30,7 @@ from sglang.srt.layers.attention.qsa.mqa import (
+     qsa_mqa_decode,
+     qsa_mqa_prefill,
+     qsa_mqa_prefill_relative,
++    qsa_scoring_dtype,
+ )
+ from sglang.srt.layers.attention.qsa.tp_shard import qsa_all_to_all
+ from sglang.srt.layers.cp.utils import (
+@@ -54,11 +56,25 @@ _is_npu = is_npu()
+ _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+ 
+ 
+-def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
++def _qsa_prefill_bf16_logits_enabled() -> bool:
++    return os.environ.get("QUASAR_QSA_PREFILL_BF16_LOGITS", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
++def _qsa_prefill_row_chunk_size(
++    rows: int,
++    keys: int,
++    heads: int,
++    logits_dtype: torch.dtype = torch.float32,
++) -> int:
+     if rows <= 0 or keys <= 0:
+         return max(rows, 1)
+     block_q = max(1, 128 // heads)
+-    bytes_per_row = qsa_logits_width(keys) * torch.float32.itemsize
++    bytes_per_row = qsa_logits_width(keys) * logits_dtype.itemsize
+     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
+     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
+     return min(rows, max_padded_rows)
+@@ -582,10 +598,42 @@ class QSAIndexer(MultiPlatformOp):
+             and q.is_cuda
+             and HAS_TILELANG
+         )
++        use_bf16_logits = (
++            relative
++            and _qsa_prefill_bf16_logits_enabled()
++            and _qsa_topk_v2_enabled()
++            and 0 < self.block_topk <= 2048
++            and not is_batch_invariant_mode_enabled()
++        )
++        logits_dtype = torch.bfloat16 if use_bf16_logits else torch.float32
+         row_chunk_size = _qsa_prefill_row_chunk_size(
+             rows,
+             max_row_keys if relative else compressed_keys.shape[0],
+             q.shape[1],
++            logits_dtype=logits_dtype,
++        )
++        # Hoist loop-invariant K/Q scoring-dtype casts outside the row-chunk loop
++        # so multi-chunk prefills (128K-386K+) do not re-cast compressed_keys.
++        q_for_scoring = q
++        k_for_scoring = compressed_keys
++        if (
++            not _is_npu
++            and q.is_cuda
++            and HAS_TILELANG
++            and compressed_keys.shape[0] > 0
++        ):
++            scoring_dtype = qsa_scoring_dtype(q, compressed_keys)
++            if (
++                compressed_keys.dtype != scoring_dtype
++                or not compressed_keys.is_contiguous()
++            ):
++                k_for_scoring = compressed_keys.to(scoring_dtype).contiguous()
++            if q.dtype != scoring_dtype or not q.is_contiguous():
++                q_for_scoring = q.to(scoring_dtype).contiguous()
++        zero_starts = (
++            torch.zeros(row_chunk_size, dtype=torch.int32, device=q.device)
++            if relative and compressed_keys.shape[0] > 0
++            else None
+         )
+         for row_start in range(0, rows, row_chunk_size):
+             row_end = min(row_start + row_chunk_size, rows)
+@@ -602,22 +650,23 @@ class QSAIndexer(MultiPlatformOp):
+                 chunk_starts = row_starts[chunk_slice]
+                 chunk_lengths = row_ends[chunk_slice] - chunk_starts
+                 logits = qsa_mqa_prefill_relative(
+-                    q[chunk_slice],
+-                    compressed_keys,
++                    q_for_scoring[chunk_slice],
++                    k_for_scoring,
+                     chunk_starts,
+                     row_ends[chunk_slice],
+                     max_row_keys,
++                    logits_dtype=logits_dtype,
+                 )
+                 block_indices = qsa_fast_topk(
+                     logits,
+-                    torch.zeros_like(chunk_starts),
++                    zero_starts[: row_end - row_start],
+                     chunk_lengths,
+                     topk=self.block_topk,
+                 )
+             else:
+                 logits = qsa_mqa_prefill(
+-                    q[chunk_slice],
+-                    compressed_keys,
++                    q_for_scoring[chunk_slice],
++                    k_for_scoring,
+                     row_starts[chunk_slice],
+                     row_ends[chunk_slice],
+                 )
+diff --git a/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py b/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
+index e3f0b5ec..5a09aa84 100644
+--- a/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
++++ b/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
+@@ -23,6 +23,7 @@ captured region needs no other owner.
+ """
+ 
+ import functools
++import os
+ import threading
+ import warnings
+ from contextlib import AbstractContextManager, contextmanager
+@@ -129,6 +130,32 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
+     )
+ 
+ 
++def _skip_empty_graph_segments_enabled() -> bool:
++    return os.environ.get("QUASAR_SKIP_EMPTY_GRAPH_SEGMENTS", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _cuda_graph_node_count(graph) -> int | None:
++    """Return the node count of a captured raw CUDA graph, or None if unavailable."""
++    if rt is None or is_npu() or is_hip() or is_musa() or _is_xpu or _is_mlu:
++        return None
++    raw_fn = getattr(graph, "raw_cuda_graph", None)
++    if raw_fn is None:
++        return None
++    try:
++        raw = raw_fn()
++        if not raw:
++            return None
++        _, count = checkCudaErrors(rt.cudaGraphGetNodes(raw, 0))
++        return int(count)
++    except Exception:
++        return None
++
++
+ def _device_graph_cls():
+     if _is_mlu:
+         return torch.mlu.MLUGraph
+@@ -379,6 +406,7 @@ class BreakableCUDAGraph:
+         self._deduped_cuda_graph = deduped_cuda_graph
+         self._hicache_graph_events = hicache_graph_events
+         self._hicache_wait_nodes = []
++        self._pool_keeper: Any = None
+ 
+     def replay(self) -> None:
+         stream = get_device_module().current_stream()
+@@ -389,16 +417,22 @@ class BreakableCUDAGraph:
+                     self._segments, self._hicache_wait_nodes
+                 )
+             for i, seg in enumerate(self._segments):
+-                seg.replay()
++                if seg is not None:
++                    seg.replay()
+                 if i < len(self._break_fns):
+                     self._break_fns[i]()
+         finally:
+             _current_stream_var.reset(token)
+ 
+-    def _append_segment(self, graph, needs_instantiate: bool) -> None:
++    def _append_segment(self, graph, needs_instantiate: bool) -> bool:
++        if _skip_empty_graph_segments_enabled() and _cuda_graph_node_count(graph) == 0:
++            self._segments.append(None)
++            if self._hicache_graph_events is not None:
++                self._hicache_wait_nodes.append([])
++            return True
+         if self._deduped_cuda_graph is not None:
+             self._segments.append(self._deduped_cuda_graph.register(graph))
+-            return
++            return False
+         if needs_instantiate:
+             graph.instantiate()
+         self._segments.append(graph)
+@@ -406,6 +440,7 @@ class BreakableCUDAGraph:
+             self._hicache_wait_nodes.append(
+                 self._hicache_graph_events.find_wait_nodes(graph)
+             )
++        return False
+ 
+ 
+ class BreakableCUDAGraphCapture:
+@@ -445,6 +480,7 @@ class BreakableCUDAGraphCapture:
+         self._forked_token = None
+         self._current_graph = None
+         self._current_graph_needs_instantiate = False
++        self._deferred_empty_graphs: list[Any] = []
+ 
+     def __enter__(self):
+         _install_wait_stream_hook()
+@@ -464,6 +500,7 @@ class BreakableCUDAGraphCapture:
+         try:
+             self._end_current_segment()
+         finally:
++            self._release_deferred_empty_graphs()
+             _forked_streams_var.reset(self._forked_token)
+             _current_stream_var.reset(self._stream_token)
+             self._capture_recorder_ctx.__exit__(*args)
+@@ -486,15 +523,39 @@ class BreakableCUDAGraphCapture:
+     def retain_for_replay(self, value: Any) -> Any:
+         return _weak_ref_if_tensor(value)
+ 
++    def _release_deferred_empty_graphs(self) -> None:
++        if not self._deferred_empty_graphs:
++            return
++        empty_graphs = self._deferred_empty_graphs
++        self._deferred_empty_graphs = []
++        has_live_segment = any(seg is not None for seg in self.cuda_graph._segments)
++        keep_start = 0
++        if not has_live_segment and self.cuda_graph._pool_keeper is None:
++            # Keep one un-instantiated empty graph alive to pin the shared mempool
++            # when a BreakableCUDAGraph contains zero non-empty segments.
++            self.cuda_graph._pool_keeper = empty_graphs[0]
++            keep_start = 1
++        for g in empty_graphs[keep_start:]:
++            reset_fn = getattr(g, "reset", None)
++            if reset_fn is not None:
++                try:
++                    reset_fn()
++                except Exception:
++                    pass
++
+     def _begin_new_segment(self) -> None:
+         graph_cls = _device_graph_cls()
+-        # keep_graph retains the raw graph for dedup; skip it on the plain path.
+-        # Dedup is CUDA-only (it introspects the raw graph via cuda-python), so
+-        # XPU always takes the plain path below.
++        # keep_graph retains the raw graph for dedup, HiCache event binding, and
++        # 0-node empty-segment detection before instantiation.
+         if self.cuda_graph._hicache_graph_events is not None:
+             graph = graph_cls(keep_graph=True)
+             self._current_graph_needs_instantiate = True
+-        elif self.cuda_graph._deduped_cuda_graph is not None:
++        elif self.cuda_graph._deduped_cuda_graph is not None or (
++            _skip_empty_graph_segments_enabled()
++            and self._segment_capture is None
++            and rt is not None
++            and not (is_npu() or is_hip() or is_musa() or _is_xpu or _is_mlu)
++        ):
+             try:
+                 graph = graph_cls(keep_graph=True)
+                 self._current_graph_needs_instantiate = True
+@@ -544,7 +605,11 @@ class BreakableCUDAGraphCapture:
+                 segment_ctx.__exit__(None, None, None)
+             else:
+                 graph.capture_end()
+-        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
++        skipped_empty = self.cuda_graph._append_segment(
++            graph, self._current_graph_needs_instantiate
++        )
++        if skipped_empty:
++            self._deferred_empty_graphs.append(graph)
+         self._current_graph = None
+         self._current_graph_needs_instantiate = False
+ 
+diff --git a/python/sglang/srt/model_executor/runner_backend_utils/hicache_graph_events.py b/python/sglang/srt/model_executor/runner_backend_utils/hicache_graph_events.py
+index 3e13524b..46d83fa9 100644
+--- a/python/sglang/srt/model_executor/runner_backend_utils/hicache_graph_events.py
++++ b/python/sglang/srt/model_executor/runner_backend_utils/hicache_graph_events.py
+@@ -110,6 +110,8 @@ class HiCacheGraphEvents:
+                 # CPU futures can complete independently and run layer callbacks.
+                 wait_for_layer_loads(self.pool)
+         for graph, waits in zip(segments, bindings, strict=True):
++            if graph is None or not waits:
++                continue
+             for wait in waits:
+                 handle = int(events[wait.layer].cuda_event)
+                 if handle != wait.event_handle:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index fd2dab83..0ded99e2 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -35,6 +35,7 @@ from sglang.kernels.ops.mamba.qwen4_short_conv import (
+     fused_qwen4_short_conv_state,
+     fused_qwen4_varlen_conv,
+     fused_qwen4_verify_conv,
++    ple_prefill_tiled_conv_enabled,
+ )
+ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+ from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -350,6 +351,25 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
+         output.copy_(hidden_states)
+         return
+     layout = batch.batch
++    if (
++        ple_prefill_tiled_conv_enabled()
++        and hidden_states.shape[0] == layout.physical_tokens
++        and output.shape == hidden_states.shape
++        and layout.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
++        and not layout.mode.is_target_verify()
++        and not layout.use_decode_fast_path
++        and getattr(forward_batch, "attn_cp_metadata", None) is None
++        and not layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++    ):
++        ple(
++            hidden_states=hidden_states,
++            forward_batch=forward_batch,
++            batch=layout,
++            pad_output=True,
++            add_residual=True,
++            out=output,
++        )
++        return
+     use_live_rows = (
+         0 < layout.processed_tokens < layout.physical_tokens
+         and hidden_states.shape[0] == layout.physical_tokens
+@@ -703,6 +723,8 @@ def _use_qwen4_varlen_prefill(
+     track_offsets: torch.Tensor | None = None,
+     residual: torch.Tensor | None = None,
+     valid_tokens: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+ ) -> bool:
+     if (
+         not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
+@@ -728,9 +750,40 @@ def _use_qwen4_varlen_prefill(
+         track_offsets=track_offsets,
+         residual=residual,
+         valid_tokens=valid_tokens,
++        outer_residual=outer_residual,
++        out=out,
+     )
+ 
+ 
++def _finalize_ple_output(
++    rows: torch.Tensor,
++    full_hidden_states: torch.Tensor,
++    physical_tokens: int,
++    *,
++    pad_output: bool,
++    add_residual: bool,
++    out: Optional[torch.Tensor],
++) -> torch.Tensor:
++    if not add_residual:
++        return _pad_token_rows(rows, physical_tokens) if pad_output else rows
++    n = rows.shape[0]
++    if out is not None:
++        if n < full_hidden_states.shape[0]:
++            if n > 0:
++                torch.add(full_hidden_states[:n], rows, out=out[:n])
++            torch.add(full_hidden_states[n:], 0, out=out[n:])
++        else:
++            torch.add(full_hidden_states, rows, out=out)
++        return out
++    if n < full_hidden_states.shape[0]:
++        result = torch.empty_like(full_hidden_states)
++        if n > 0:
++            torch.add(full_hidden_states[:n], rows, out=result[:n])
++        torch.add(full_hidden_states[n:], 0, out=result[n:])
++        return result
++    return full_hidden_states + rows
++
++
+ def _is_standard_ple_norm(
+     norm: Optional[nn.Module], hidden_size: int, hc_count: int
+ ) -> bool:
+@@ -1792,7 +1845,10 @@ class Qwen4ExpPLELayer(nn.Module):
+         residual: torch.Tensor,
+         forward_batch: ForwardBatch,
+         batch: _PLEBatch,
+-    ) -> Optional[torch.Tensor]:
++        *,
++        outer_residual: Optional[torch.Tensor] = None,
++        out: Optional[torch.Tensor] = None,
++    ) -> Optional[Tuple[torch.Tensor, bool]]:
+         if not (_is_cuda and x.is_cuda and _ple_fusion_enabled(self) and x.shape[0]):
+             return None
+         short_conv = get_token_to_kv_pool().layer_router.read(
+@@ -1811,14 +1867,17 @@ class Qwen4ExpPLELayer(nn.Module):
+                 residual=residual,
+                 track_indices=track_indices,
+             ):
+-                return fused_qwen4_decode_conv(
+-                    x,
+-                    self.conv1d.weight,
+-                    conv_state,
+-                    batch.state_indices,
+-                    self.short_conv_dilation,
+-                    residual=residual,
+-                    track_indices=track_indices,
++                return (
++                    fused_qwen4_decode_conv(
++                        x,
++                        self.conv1d.weight,
++                        conv_state,
++                        batch.state_indices,
++                        self.short_conv_dilation,
++                        residual=residual,
++                        track_indices=track_indices,
++                    ),
++                    False,
+                 )
+             return None
+         if (
+@@ -1828,6 +1887,43 @@ class Qwen4ExpPLELayer(nn.Module):
+             return None
+         track = _ple_track_targets(forward_batch, batch)
+         track_indices, track_offsets = track if track is not None else (None, None)
++        if outer_residual is not None and _use_qwen4_varlen_prefill(
++            batch.mode,
++            batch.query_start_loc,
++            x,
++            self.conv1d.weight,
++            conv_state,
++            batch.state_indices,
++            batch.req_indices,
++            batch.token_offsets,
++            self.short_conv_dilation,
++            track_indices=track_indices,
++            track_offsets=track_offsets,
++            residual=residual,
++            valid_tokens=batch.valid_tokens,
++            outer_residual=outer_residual,
++            out=out,
++        ):
++            return (
++                fused_qwen4_varlen_conv(
++                    x,
++                    self.conv1d.weight,
++                    conv_state,
++                    batch.state_indices,
++                    batch.query_start_loc,
++                    batch.req_indices,
++                    batch.token_offsets,
++                    self.short_conv_dilation,
++                    track_indices=track_indices,
++                    track_offsets=track_offsets,
++                    apply_silu=True,
++                    residual=residual,
++                    valid_tokens=batch.valid_tokens,
++                    outer_residual=outer_residual,
++                    out=out,
++                ),
++                True,
++            )
+         if _use_qwen4_varlen_prefill(
+             batch.mode,
+             batch.query_start_loc,
+@@ -1843,20 +1939,23 @@ class Qwen4ExpPLELayer(nn.Module):
+             residual=residual,
+             valid_tokens=batch.valid_tokens,
+         ):
+-            return fused_qwen4_varlen_conv(
+-                x,
+-                self.conv1d.weight,
+-                conv_state,
+-                batch.state_indices,
+-                batch.query_start_loc,
+-                batch.req_indices,
+-                batch.token_offsets,
+-                self.short_conv_dilation,
+-                track_indices=track_indices,
+-                track_offsets=track_offsets,
+-                apply_silu=True,
+-                residual=residual,
+-                valid_tokens=batch.valid_tokens,
++            return (
++                fused_qwen4_varlen_conv(
++                    x,
++                    self.conv1d.weight,
++                    conv_state,
++                    batch.state_indices,
++                    batch.query_start_loc,
++                    batch.req_indices,
++                    batch.token_offsets,
++                    self.short_conv_dilation,
++                    track_indices=track_indices,
++                    track_offsets=track_offsets,
++                    apply_silu=True,
++                    residual=residual,
++                    valid_tokens=batch.valid_tokens,
++                ),
++                False,
+             )
+         return None
+ 
+@@ -1867,8 +1966,11 @@ class Qwen4ExpPLELayer(nn.Module):
+         batch: _PLEBatch,
+         *,
+         pad_output: bool = True,
++        add_residual: bool = False,
++        out: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++        full_hidden_states = hidden_states
+         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
+         hidden_states = hidden_states[:hidden_rows]
+         if self._prefetch_state is not None:
+@@ -2002,24 +2104,66 @@ class Qwen4ExpPLELayer(nn.Module):
+                     *conv_args,
+                     intermediate_state_indices=batch.intermediate_state_indices,
+                 )
+-                if not pad_output:
+-                    return output
+-                return _pad_token_rows(output, batch.physical_tokens)
+-        fused_output = self._try_fused_decode_or_varlen_conv_residual(
+-            gated_value_normed, gated_value, forward_batch, batch
+-        )
+-        if fused_output is not None:
+-            if not pad_output:
++                return _finalize_ple_output(
++                    output,
++                    full_hidden_states,
++                    batch.physical_tokens,
++                    pad_output=pad_output,
++                    add_residual=add_residual,
++                    out=out,
++                )
++        live_out = out[:hidden_rows] if (add_residual and out is not None) else None
++        fused_res = self._try_fused_decode_or_varlen_conv_residual(
++            gated_value_normed,
++            gated_value,
++            forward_batch,
++            batch,
++            outer_residual=hidden_states if add_residual else None,
++            out=live_out,
++        )
++        if fused_res is not None:
++            fused_output, outer_fused = fused_res
++            if outer_fused:
++                if out is not None:
++                    if pad_output and hidden_rows < full_hidden_states.shape[0]:
++                        # Match residual + zero on the tail, including signed zeros.
++                        torch.add(
++                            full_hidden_states[hidden_rows:],
++                            0,
++                            out=out[hidden_rows:],
++                        )
++                    return out if pad_output else fused_output
++                if pad_output and hidden_rows < full_hidden_states.shape[0]:
++                    result = torch.empty_like(full_hidden_states)
++                    result[:hidden_rows].copy_(fused_output)
++                    torch.add(
++                        full_hidden_states[hidden_rows:],
++                        0,
++                        out=result[hidden_rows:],
++                    )
++                    return result
+                 return fused_output
+-            return _pad_token_rows(fused_output, batch.physical_tokens)
++            return _finalize_ple_output(
++                fused_output,
++                full_hidden_states,
++                batch.physical_tokens,
++                pad_output=pad_output,
++                add_residual=add_residual,
++                out=out,
++            )
+         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
+         output = gated_value + conv_output
+         if not batch.use_decode_fast_path:
+             # Multiplication would leave NaNs in invalid rows containing NaN or Inf.
+             output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
+-        if not pad_output:
+-            return output
+-        return _pad_token_rows(output, batch.physical_tokens)
++        return _finalize_ple_output(
++            output,
++            full_hidden_states,
++            batch.physical_tokens,
++            pad_output=pad_output,
++            add_residual=add_residual,
++            out=out,
++        )
+ 
+ 
+ class _MixStreams:
+@@ -2311,6 +2455,19 @@ class Qwen4ExpLayerExtensionMixin:
+             full_rows = cp_gather_after_forward(residual, forward_batch)
+             embedding = self.ple(full_rows, forward_batch, ple_batch)
+             return residual + cp_shard_hidden_states(embedding, forward_batch)
++        if (
++            ple_prefill_tiled_conv_enabled()
++            and ple_batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
++            and not ple_batch.mode.is_target_verify()
++            and not ple_batch.use_decode_fast_path
++            and not layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++        ):
++            return self.ple(
++                residual,
++                forward_batch,
++                ple_batch,
++                add_residual=True,
++            )
+         return residual + self.ple(residual, forward_batch, ple_batch)
+ 
+     def _prepare_attn_stage(

@@ -92,6 +92,23 @@ at::Tensor qf_pdl_fp8_gemv(
     bool pdl,
     int64_t variant);
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_gdn_prefill_conv_qkv(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const c10::optional<at::Tensor>& bias,
+    const c10::optional<at::Tensor>& conv_states,
+    const at::Tensor& query_start_loc,
+    const c10::optional<at::Tensor>& cache_indices,
+    const c10::optional<at::Tensor>& has_initial_state,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_dim,
+    double eps,
+    int64_t pad_slot_id,
+    bool silu,
+    bool pdl,
+    int64_t variant);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -150,6 +167,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "SM120 AOT CUDA PDL Rowwise-FP8 W8A16 GEMV (M=1..16, any K%64==0, zero global atomics)",
           py::arg("x"), py::arg("w"), py::arg("scale"),
           py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true,
+          py::arg("variant") = 0);
+    m.def("qf_gdn_prefill_conv_qkv", &qf_gdn_prefill_conv_qkv,
+          "SM120 AOT CUDA 1-pass fused GDN prefill causal_conv1d (W=4) + SiLU + conv_state + QKV split + Q/K L2Norm",
+          py::arg("x"), py::arg("weight"),
+          py::arg("bias") = c10::nullopt,
+          py::arg("conv_states") = c10::nullopt,
+          py::arg("query_start_loc"),
+          py::arg("cache_indices") = c10::nullopt,
+          py::arg("has_initial_state") = c10::nullopt,
+          py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("head_dim"),
+          py::arg("eps") = 1e-6,
+          py::arg("pad_slot_id") = -1,
+          py::arg("silu") = true,
           py::arg("pdl") = true,
           py::arg("variant") = 0);
 }

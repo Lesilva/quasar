@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace qsa_verify {
 
@@ -745,13 +746,28 @@ void launch_pdl(
 
 int choose_num_splits(int rows, int heads_kv, int group, int topk, int sm_count) {
     if (topk <= 32) return 1;
-    if (sm_count <= 0) sm_count = 188;
-    // Empirically tuned on RTX PRO 6000 Blackwell (188 SMs, 200 MiB Cold-L2 CUDA-Graph sweep):
-    if (rows <= 8)  return std::min(16, (topk + 31) / 32);
-    if (rows <= 32) return std::min(8,  (topk + 63) / 64);
-    if (rows <= 64) return (group <= 8) ? std::min(6, (topk + 95) / 96)
-                                        : std::min(4, (topk + 127) / 128);
-    return (group <= 8) ? 6 : 2;
+    if (const char* env_force = std::getenv("QUASAR_QSA_VERIFY_FORCE_SPLITS")) {
+        int forced = std::atoi(env_force);
+        if (forced > 0) return forced;
+    }
+    (void)heads_kv;
+    (void)sm_count;
+    int splits;
+    if (rows <= 8) {
+        splits = std::min(16, (topk + 31) / 32);
+    } else if (rows <= 32) {
+        splits = std::min(8, (topk + 63) / 64);
+    } else if (rows <= 64) {
+        splits = (group <= 8) ? std::min(6, (topk + 95) / 96)
+                              : std::min(4, (topk + 127) / 128);
+    } else {
+        splits = (group <= 8) ? 6 : 2;
+    }
+    if (const char* env_max = std::getenv("QUASAR_QSA_VERIFY_MAX_SPLITS")) {
+        int cap = std::atoi(env_max);
+        if (cap > 0) splits = std::min(splits, cap);
+    }
+    return std::max(1, splits);
 }
 
 bool ensure_verify_ws(const at::Tensor& like, int64_t req_partials) {

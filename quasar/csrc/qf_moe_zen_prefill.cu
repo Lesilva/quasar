@@ -287,6 +287,7 @@ struct PrefillParams {
   const __nv_bfloat16* shared_out;
   const __nv_bfloat16* shared_gate_w_bf16;
   const float* shared_gate_w_f32;
+  float* shared_g;
 
   int T;
   int max_m_tiles;
@@ -297,8 +298,12 @@ struct PrefillParams {
 
 // ============================================================================
 // Kernel 1: Overlapped 32-CTA Routing Histogram + Dynamic Activation Quant + Output Init
-// (Zeroes `out` when SharedGateMode==0, or fuses `sigmoid(dot(x, w_sg)) * shared_out`
-//  directly into `out` when SharedGateMode==1 (bf16 w_sg) or 2 (fp32 w_sg).)
+// (Zeroes `out` when SharedGateMode==0; when SharedGateMode==1 (bf16 w_sg) or 2 (fp32 w_sg):
+//  - H <= 2048 (DeferSharedOut=true, e.g. Qwen4-35B): computes `shared_g[t] = sigmoid(dot(x[t], w_sg))`
+//    into workspace and skips zeroing `out` so K1+K2+K3 overlap with shared_expert before K3.5
+//    (`zen_init_shared_gated_out_kernel`) initializes `out = shared_g * shared_out` right before K4.
+//  - H >= 2560 (DeferSharedOut=false, e.g. Qwen3.8): waits on shared_expert before K1 and fuses
+//    `sigmoid(dot(x, w_sg)) * shared_out` directly into `out` inside K1 to preserve K3->K4 PDL.)
 // Generalized for arbitrary E <= 1024 (strided over E), TopK, and H % 512 == 0.
 // ============================================================================
 
@@ -307,6 +312,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
   static_assert(E > 0 && E <= 1024, "E must be in (0, 1024]");
   static_assert(H % 512 == 0, "H must be a multiple of 512");
   static_assert(SharedGateMode >= 0 && SharedGateMode <= 2, "SharedGateMode must be 0, 1, or 2");
+  constexpr bool DeferSharedOut = (H <= 2048);
 
   const int tid = threadIdx.x;
 
@@ -350,6 +356,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
 
   const __nv_bfloat16* x_row = p.x + static_cast<size_t>(t) * H;
   __nv_bfloat16* out_row = p.out + static_cast<size_t>(t) * H;
+  (void)out_row;
   uint8_t* dst_q0 = p.xq0 + static_cast<size_t>(t) * (H / 2);
   uint8_t* dst_sf0 = p.xsf0 + static_cast<size_t>(t) * (H / 16);
   uint8_t* dst_q1 = TwoLimb ? (p.xq1 + static_cast<size_t>(t) * (H / 2)) : nullptr;
@@ -470,6 +477,11 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       }
     }
     const float shared_g = (SharedGateMode != 0) ? (1.0f / (1.0f + expf(-row_dot))) : 0.0f;
+    if constexpr (SharedGateMode != 0 && DeferSharedOut) {
+      if (lane == 0) {
+        p.shared_g[t] = shared_g;
+      }
+    }
     (void)row_dot;
     (void)shared_g;
     const float gs = (row_amax > 1e-12f) ? ((448.0f * 6.0f) * rcp_approx(row_amax)) : 1.0f;
@@ -509,7 +521,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       uint32_t q0_lo = fp32x8_to_e2m1x8(s0_lo);
       uint32_t q0_hi = fp32x8_to_e2m1x8(s0_hi);
 
-      if constexpr (SharedGateMode == 0) {
+      if constexpr (SharedGateMode == 0 || DeferSharedOut) {
         if (b == kBPL - 1) {
           pdl_trigger<UsePDL>();
         }
@@ -554,7 +566,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       }
     }
 
-    if constexpr (SharedGateMode != 0) {
+    if constexpr (SharedGateMode != 0 && !DeferSharedOut) {
       // raw0/raw1 are now dead: stream coalesced 512B/warp uint4 chunks from shared_out
       // and initialize out_row with sigmoid(dot(x, w_sg)) * shared_out before GEMM2 red.add.
       constexpr int kSharedIters = H / 256;
@@ -637,6 +649,11 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
     }
   }
   const float shared_g = (SharedGateMode != 0) ? (1.0f / (1.0f + expf(-row_dot))) : 0.0f;
+  if constexpr (SharedGateMode != 0 && DeferSharedOut) {
+    if (lane == 0) {
+      p.shared_g[t] = shared_g;
+    }
+  }
   (void)row_dot;
   (void)shared_g;
   const float gs = (row_amax > 1e-12f) ? ((448.0f * 6.0f) * rcp_approx(row_amax)) : 1.0f;
@@ -705,7 +722,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
     }
   }
 
-  if constexpr (SharedGateMode != 0) {
+  if constexpr (SharedGateMode != 0 && !DeferSharedOut) {
     constexpr int kSharedIters = H / 256;
     const __nv_bfloat16* shared_row = p.shared_out + static_cast<size_t>(t) * H;
 #pragma unroll
@@ -1326,6 +1343,47 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm1_swiglu_quant_kernel
 }
 
 // ============================================================================
+// Kernel 3.5 (SharedGateMode != 0): Initialize `out = bf16(shared_g * shared_out)`
+// Runs after K3 + cudaStreamWaitEvent(shared_event) and right before K4 so that
+// shared_expert (on current_stream) overlaps 100% with K1+K2+K3 (on alt_stream),
+// while keeping total out writes = 1x (K1 skips zeroing out) and shared_out reads = 1x.
+// ============================================================================
+
+template <int H, bool UsePDL>
+__global__ void __launch_bounds__(64) zen_init_shared_gated_out_kernel(PrefillParams p) {
+  static_assert(H % 512 == 0, "H must be a multiple of 512");
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int kIters = H / 512;  // 4 for H=2048, 5 for H=2560
+
+  // shared_g[t] was written by K1 (retired strictly before K3); use L2-coherent
+  // ld.global.cg so pre-wait execution never reads a stale L1 line from a prior layer.
+  const float shared_g = ld_global_cg_f32(p.shared_g + t);
+  const __nv_bfloat16* shared_row = p.shared_out + static_cast<size_t>(t) * H;
+  __nv_bfloat16* out_row = p.out + static_cast<size_t>(t) * H;
+
+#pragma unroll
+  for (int iter = 0; iter < kIters; ++iter) {
+    const int col = iter * 512 + tid * 8;
+    const uint4 sraw = *reinterpret_cast<const uint4*>(shared_row + col);
+    const __nv_bfloat162* sh2 = reinterpret_cast<const __nv_bfloat162*>(&sraw);
+    __nv_bfloat162 out2[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 sf = __bfloat1622float2(sh2[i]);
+      out2[i] = __floats2bfloat162_rn(sf.x * shared_g, sf.y * shared_g);
+    }
+    if (iter == kIters - 1) {
+      // Ensure K3 (gemm1_swiglu_quant) has fully retired before waking K4, so K4's
+      // pdl_wait guarantees both K3 (aq0/asf0) and this kernel (out) are globally visible.
+      pdl_wait<UsePDL>();
+      pdl_trigger<UsePDL>();
+    }
+    *reinterpret_cast<uint4*>(out_row + col) = *reinterpret_cast<const uint4*>(out2);
+  }
+}
+
+// ============================================================================
 // Kernel 4: Fused GEMM2 + Vectorized red.global.add.noftz.bf16x2 Scatter-Reduce
 // ============================================================================
 
@@ -1556,7 +1614,7 @@ void launch_prefill_impl(
       align256(TR * (I / 2)) +
       align256(TR * (I / 16)));
   const int64_t need_i32 = static_cast<int64_t>(kRouteChunks + 2) * E + TR + max_m_tiles + 1;
-  const int64_t need_f32 = TR + T;
+  const int64_t need_f32 = TR + 2 * static_cast<int64_t>(T);
 
   TORCH_CHECK(ws_u8.numel() >= need_u8, "ws_u8 too small: ", ws_u8.numel(), " < ", need_u8);
   TORCH_CHECK(ws_i32.numel() >= need_i32, "ws_i32 too small: ", ws_i32.numel(), " < ", need_i32);
@@ -1611,10 +1669,19 @@ void launch_prefill_impl(
   float* f32 = ws_f32.data_ptr<float>();
   p.slot_weight = f32;
   p.x_inv_gs = f32 + TR;
+  p.shared_g = f32 + TR + T;
+
+  // Cold-L2 RTX PRO 6000 A/B:
+  //   H <= 2048 (Qwen4-35B): deferred K3.5 shared_out overlap wins -1.22 ms/40L (1.048x) at T=4096.
+  //   H >= 2560 (Qwen3.8):   K3 saturates all 188 SMs; waiting before K1 + fusing shared_out into K1
+  //                          preserves K3->K4 PDL and avoids the +0.98 ms/48L regression.
+  constexpr bool DeferSharedOut = (H <= 2048);
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
-  if (shared_gate_mode != 0 && shared_event_handle != 0) {
-    C10_CUDA_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0));
+  if constexpr (!DeferSharedOut) {
+    if (shared_gate_mode != 0 && shared_event_handle != 0) {
+      C10_CUDA_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0));
+    }
   }
   const uint32_t p1_blocks = static_cast<uint32_t>(kRouteChunks + (T + 7) / 8);
   constexpr uint32_t smem_bytes = static_cast<uint32_t>(StageLayout<BM, Stages, TwoLimb>::kSmemBytes);
@@ -1641,6 +1708,20 @@ void launch_prefill_impl(
   launch_zen_kernel<UsePDL>(
       stream, g1_grid, dim3(kThreads), smem_bytes,
       gemm1_swiglu_quant_kernel<E, H, I, BM, Stages, TwoLimb, MinBlocks, UsePDL, OptMainloop, SwappedGrid>, p);
+  if constexpr (DeferSharedOut) {
+    if (shared_gate_mode != 0) {
+      // Wait for shared_expert (on current_stream) only right before K4: by the time K1+K2+K3
+      // finish (~600-800 us), shared_expert (~120 us) has already completed -> zero dual-stream stall.
+      if (shared_event_handle != 0) {
+        C10_CUDA_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0));
+      }
+      if (T > 0) {
+        launch_zen_kernel<UsePDL>(
+            stream, dim3(static_cast<uint32_t>(T)), dim3(64), 0,
+            zen_init_shared_gated_out_kernel<H, UsePDL>, p);
+      }
+    }
+  }
   launch_zen_kernel<UsePDL>(
       stream, g2_grid, dim3(kThreads), smem_bytes,
       gemm2_reduce_kernel<E, H, I, BM, Stages, TwoLimb, MinBlocks, UsePDL, OptMainloop, SwappedGrid>, p);
@@ -1741,7 +1822,7 @@ void ensure_zen_workspace(
       zen_align256(TR * (I / 2)) +
       zen_align256(TR * (I / 16)));
   const int64_t need_i32 = static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_m_tiles + 1;
-  const int64_t need_f32 = TR + max_t;
+  const int64_t need_f32 = TR + 2 * max_t;
 
   const bool reset = (ws.device != dev);
   if (reset || !ws.ws_u8.defined() || ws.ws_u8.numel() < need_u8) {
@@ -1843,7 +1924,7 @@ at::Tensor nvfp4_moe_zen_prefill(
       zen_align256(TR * (I / 2)) +
       zen_align256(TR * (I / 16)));
   const int64_t need_i32 = static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_m_tiles + 1;
-  const int64_t need_f32 = TR + T;
+  const int64_t need_f32 = TR + 2 * T;
   if (!ws.smem_inited || ws.device != x.get_device() ||
       !ws.ws_u8.defined() || ws.ws_u8.numel() < need_u8 ||
       !ws.ws_i32.defined() || ws.ws_i32.numel() < need_i32 ||
