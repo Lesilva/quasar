@@ -4,6 +4,58 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.31.0] - 2026-12-19
+
+### Highlights
+- **First 18K+ `Qwen3.8` Long-Context Prefill, `9.9×` Multi-Agent Cache Speedup & New `Qwen4-35B` Records**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen3.8 Flash-Next (85B-A10B)`** crosses **18,000 tok/s** on `128K` diverse needle prefill for the first time (**`18,000.4 tok/s`**, `7.12 s`, **`+608 tok/s`** over `v0.30.0`), pushes `184K` to **`17,390.4 tok/s`** (`10.61 s`, **`+550 tok/s`**) and `386K` to **`16,544.9 tok/s`** (`23.49 s`, **`+294 tok/s`**), lifts `C16` streaming throughput to **`1,296.0 tok/s`** (`T=0.0`, **`+13.7%`**) and **`1,216.1 tok/s`** (`T=0.7`), cuts `C4/C8` TTFT by **`4.2×–4.4×`** (`239.5 → 57.1 ms`, `335.7 → 75.8 ms`), and slashes cold-boot `16K` multi-turn Agent `T3` TTFT by **`2.2×–2.4×`** (**`C4 T3 145.1 ms` / `9.90×` cache**; **`C8 T3 152.6 ms` / `9.14×` cache**, zero cold-boot JIT spike, `eval-kl` **`96.88%` Top-1**, `6/6` PASS). **`Qwen4-35B-A3B-NVFP4` (`8.0M` KV)** climbs to **`31,830.6 tok/s`** at `128K` (`4.03 s`, **`1.55 ms` TPOT = `645 tok/s`!**), **`2,500.4 tok/s`** at `C16 T=0.0`, **`1,183.5 / 2,376.4 tok/s`** at `C4/C16 T=0.7`, and **`C8 T2 1,492.0 tok/s` (`126.5 ms` TTFT, `3.71 ms` TPOT)** on `16K` Agent (`eval-kl` **`98.18%` Top-1**, `6/6` PASS, `0` errors).
+- **Multi-Bucket Prefill CUDA Graphs, 2× Padding Guard & Zero-Spike Startup Prewarm**: Extended `--prefill-cuda-graph-bs` to capture arbitrary bucket lists (e.g. `512,1024,2048,4096` in `~8 s`), added an automatic 2× padding guard (`QUASAR_PREFILL_GRAPH_PAD_GUARD=1`) for single-bucket deployments so short prefills never waste 3–8× compute, and added startup Triton prewarming across both `M % 16 == 0` and `M % 16 != 0` specializations (`0.72 s` warm cache) to eliminate first-request cold-boot JIT stalls.
+- **`ZenMoE-SM120` Fused Shared-Gate Prologue & Single-Pass GDN QKV Split + L2Norm**: Fused shared-expert gating (`sigmoid(dot(x, w_sg)) * shared_out`) directly into the `ZenMoE-SM120` prefill prologue (zero register spills across all 18 variants, saving **`1.23 ms/4K chunk`** on `Qwen3.8` 48L and **`0.57 ms/4K chunk`** on `Qwen4-35B` 40L), fused GDN QKV split + L2 normalization into a single prefill prepare pass while preserving CUDA `causal_conv1d_fn` (**`1.20×` / `-0.89 ms/4K`** on `Qwen3.8`, **`1.13×` / `-0.37 ms/4K`** on `Qwen4-35B`), and skipped dead residual clones in dual-stream forward (**`-48` / `-40` memcpy nodes/step**).
+- **SM120 Prefill FP8 Fusion Suite & Wide-GEMM Split-K / FP16-MMA Expansion**: Added fused Triton `RMSNormGated + Per-Token FP8 Quant` (**`1.30×–1.49×`**), `SiLU-Mul + Per-Token FP8 Quant` (**`1.19×–1.50×`**), single-pass non-power-of-two quantization (`K ∈ {2560, 3072, 6144}`, **`1.07×–1.30×`**), and shape-aware SM120 prefill FP8 GEMM dispatch; upgraded `wide_gemm` with `FP16-MMA` Split-K and zero-atomic PDL Split-K across **105** empirically verified RTX PRO 6000 Cold-L2 winners (**`-0.35` to `-0.58 ms/step`** on `Qwen3.8`, **`-0.24` to `-0.41 ms/step`** on `Qwen4-35B`, **`-1.87` to `-3.98 ms/step`** Day-0 on `H=3072`).
+- **Adaptive GDN Verify Conv, Fused GDN Gating & Upstream Runtime Hardening**: Extended CUDA `gdn_verify_conv` to adaptive widths `(4, 6, 8, 12)` (**`1.91×–2.95×`**, 0-bit diff), fused `exp(g)` into `fused_gdn_gating` (**`1.09×–1.34×`**), and integrated 8 upstream SGLang runtime/correctness improvements covering FP8 Triton decode `num_stages` tuning, `fast_file` HiCache metadata durability & concurrency guards, `QSA` ragged-index safety, and speculative verification edge cases.
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.30.0` | **`v0.31.0`** |
+|---|---|---:|---:|
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` Diverse Needle HIT (`TTFT` / `TPOT`) | `17,392 tok/s` (`7.36 s`) | **`18,000 tok/s`** (**`7.12 s` / `2.55 ms`, `+608 tok/s`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `184K` / `386K` Diverse Needle HIT (`TTFT`) | `16,841` (`10.95 s`) / `16,251` (`23.92 s`) | **`17,390`** (**`10.61 s`**) / **`16,545 tok/s`** (**`23.49 s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C4` / `C8` `T=0.0` TTFT (`Agg`) | `239.5 ms` (`676`) / `335.7 ms` (`790`) | **`57.1 ms`** (**`674.7`**, `4.2×` TTFT) / **`75.8 ms`** (**`953.2`**, `4.4×` TTFT!) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C16 T=0.0` / `C16 T=0.7` Agg (`ITL95`) | `1,140.3` / `1,127.0 tok/s` | **`1,296.0`** (**`+13.7%`**, `29.6 ms`) / **`1,216.1 tok/s`** (`29.4 ms`) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C4 T3` / `C8 T3` TTFT (`Cache`) | `340.6 ms` / `338.8 ms` | **`145.1 ms`** (**`9.90×`, `606 tok/s`**) / **`152.6 ms`** (**`9.14×`, `603 tok/s`**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `eval-kl` (`v0.29`→`v0.31`) / Functional Gates | `96.09%` / `5/5 PASS` | **`96.88%` Top-1 PASS** (`Sym-KL 0.0200`) / **`5/5 PASS`** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT (`TTFT` / `TPOT`) | `31,498 tok/s` (`4.07 s` / `1.74 ms`) | **`31,831 tok/s`** (**`4.03 s` / `1.55 ms` = `645 tok/s`!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C4 T=0.7` / `C16 T=0.0` / `C16 T=0.7` Agg | `1,152.2` / `2,476` / `2,314.7 tok/s` | **`1,183.5`** / **`2,500.4`** / **`2,376.4 tok/s`** (`+61.7 tok/s`) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C8 T2` (`TTFT` / `TPOT`) / `eval-kl` | `1,388.4 tok/s` / — | **`1,492.0 tok/s`** (**`126.5 ms` / `3.71 ms`**) / **`98.18%` PASS** |
+
+### New Features & Improvements
+- **Prefill Graphs & Zero-Spike Startup**:
+  - **Multi-Bucket Prefill CUDA Graphs**: `--prefill-cuda-graph-bs` accepts comma-separated bucket lists (e.g. `512,1024,2048,4096`), eliminating 4K-bucket padding overhead on short/medium prompts and multi-turn agent follow-ups.
+  - **Single-Bucket 2× Padding Guard (`QUASAR_PREFILL_GRAPH_PAD_GUARD=1`)**: Automatically falls back to eager prefill when a single-bucket graph would pad tokens by more than 2×.
+  - **Startup Triton Prewarm**: Prewarms both `M % 16 == 0` and `M % 16 != 0` specializations across prefill FP8 fusion kernels and `129` deduplicated `wide_gemm` shapes in `0.72 s` (warm cache), removing cold-boot JIT latency spikes on the first request.
+- **Blackwell SM12x Prefill & Decode Kernels**:
+  - **`ZenMoE-SM120` Fused Shared-Gate Prologue**: Fuses shared-expert sigmoid gating directly into `prologue_hist_and_quant_kernel` across all 18 tile variants with zero register spills (`-1.23 ms/4K` on `Qwen3.8` 48L, `-0.57 ms/4K` on `Qwen4-35B` 40L).
+  - **Single-Pass GDN QKV Split + L2Norm & Dual-Stream Clone Skip**: Fuses QKV split and L2 normalization inside `gdn_prefill_qkv_prepare_kernel` while retaining CUDA `causal_conv1d_fn` (`1.20×` / `-0.89 ms/4K` on `Qwen3.8`, `1.13×` / `-0.37 ms/4K` on `Qwen4-35B`) and eliminates dead `hidden_states.clone()` memcpy nodes (`-48` / `-40` nodes/step).
+  - **Prefill FP8 Fusion & Shape-Aware GEMM Dispatch**: Added `fused_rms_norm_gated_per_token_fp8_quant` (`1.30×–1.49×`, strided 3D `z` + `sigmoid`/`swish`), `fused_silu_mul_per_token_fp8_quant` (`1.19×–1.50×`), single-pass non-power-of-two quantization (`K ∈ {2560, 3072, 6144}`, `1.07×–1.30×`), and shape-aware SM120 `torch._scaled_mm(use_fast_accum=False)` dispatch.
+  - **Wide-GEMM `FP16-MMA` Split-K & Zero-Atomic PDL Split-K**: Expanded `wide_gemm` and `quasar tune-gemm` with `FP16-MMA` Split-K and zero-atomic PDL Split-K, locking `105` RTX PRO 6000 Cold-L2 winners across `Qwen3.8`, `Qwen4-35B`, and future `H=3072` models (`-1.87` to `-3.98 ms/step` Day-0).
+  - **Adaptive-Width GDN Verify Conv & Fused GDN Gating**: Extended CUDA `gdn_verify_conv` to widths `(4, 6, 8, 12)` (`1.91×–2.95×`, 0-bit diff) and fused `exp(g)` computation into `fused_gdn_gating(return_exp_g=True)` (`1.09×–1.34×`).
+- **Upstream Runtime Integration**:
+  - Integrated 8 upstream SGLang improvements covering SM12x FP8 Triton decode staging, HiCache `fast_file` metadata persistence & lock safety, QSA ragged-index guards, and speculative verification hardening.
+
+### Bug Fixes
+- **Rowwise-FP8 Linear 3-Tuple Passthrough**: Fixed `QuasarOnlineRowwiseFp8LinearMethod.apply` to forward pre-quantized `(q, scale, orig_shape)` 3-tuples cleanly without redundant re-quantization.
+- **Adaptive GDN Verify Conv Strided Windows**: Fixed strided window indexing in CUDA `gdn_verify_conv` across adaptive speculative widths `(4, 6, 8, 12)`.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.31.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.30.0] - 2026-12-18
 
 ### Highlights
