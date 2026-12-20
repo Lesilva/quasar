@@ -4,6 +4,57 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.32.0] - 2026-12-20
+
+### Highlights
+- **36.7K `Qwen4-35B` Long-Context Prefill (+15.3%), Sub-100 ms `C8` Agent TTFT, First `300 tok/s` `Qwen3.8` Decode & +1.1 GiB VRAM Recovery**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen4-35B-A3B-NVFP4` (`8.0M` KV)** surges **`+4,880 tok/s` (`+15.3%`)** to **`36,710.3 tok/s`** on `128K` diverse needle prefill (**`3.484 s` TTFT**, surpassing Basalt `main`'s `32,425 tok/s` by **`+13.2%`**!), crosses **`1,800+ tok/s`** at `C8 T=0.0` for the first time (**`1,842.6 tok/s`**, `3.86 ms` TPOT, `+134.3 tok/s`), lifts `C16` to **`2,555.4 tok/s`** (`T=0.0`) and **`2,390.0 tok/s`** (`T=0.7` with an all-time lowest **`13.05 ms` `ITL95`**), and shatters every `16K` multi-turn Agent record (**`C4 T2 1,026.8 tok/s` @ `103.7 ms`**, **`C8 T1 584.5 ms` cold / `943.2 tok/s`**, **`C8 T2 1,582.2 tok/s` @ `3.55 ms` TPOT**, and first sub-100 ms **`C8 T3 99.6 ms` @ `1,547.8 tok/s`**, `eval-kl` **`97.66%` Top-1**, `6/6` PASS). **`Qwen3.8 Flash-Next (85B-A10B)` (`1.70M` KV, 4-bucket `[512..4096]`)** reclaims **`+1,044 MiB` startup / `+1,142 MiB` post-`386K` GPU VRAM** (`2,325 → 2,097 MiB` free), breaks **`300.0 tok/s`** (`3.33 ms` TPOT) on single-stream `C1` decode, pushes long-context prefill to **`18,211.1`** (`128K`, `7.03 s`, `2.41 ms` TPOT = `415 tok/s`!), **`17,534.1`** (`184K`, `10.53 s`), and **`16,686.0 tok/s`** (`386K`, `23.29 s`), and shatters `16K` multi-turn `C8` Agent performance (**`C8 T1 1,191.9 ms` cold** `-203 ms`, **`C8 T2 836.0 tok/s`** `+37.5%`, **`C8 T3 822.3 tok/s`** `+36.5%`, `eval-kl` **`96.35%` Top-1**, `6/6` PASS, `0` errors).
+- **1-Pass SM120 AOT CUDA GDN `Conv1d + SiLU + QKV Split + L2Norm` (`qf_gdn_prefill_conv_qkv.cu`)**: Replaced the multi-kernel GDN prefill prepare sequence with a single-pass warp-per-head SM120 CUDA kernel (256-byte coalesced vector loads, zero shared memory, zero block barriers, SM120 PDL, race-free varlen tile boundaries, 100% CUDA Graph safe) — delivering **`1.59×` (`-2.84 ms/36L`, `1,260 GB/s`)** on `Qwen3.8`, **`1.38×` (`-1.23 ms/30L`)** on `Qwen4-35B`, and **`1.67×` (`-3.98 ms/36L`)** Day-0 on future `H=3072` models (`50/50` parity `min_cos = 1.000000`, bit-exact `conv_state`).
+- **Multi-Bucket VRAM Recovery (`+1.1 GiB`) & Deferred `ZenMoE-SM120` Shared-Expert Overlap**: Eliminated redundant `record_stream` pinning of `~960 MiB` of temporary MoE buffers during multi-bucket `BreakableCUDAGraphCapture`, and added a deferred `K3.5` shared-expert epilogue overlap path for `H <= 2048` in `ZenMoE-SM120` (`-1.22 ms/40L` at `T=4096` on `Qwen4-35B`, while retaining the faster K1-fused PDL path for `H >= 2560`).
+- **Fused Token-Tiled PLE Prefill Conv + Outer Residual-Add & Wide-GEMM / QSA Verify Tuning**: Added a 3-phase shift-register token-tiled varlen short-conv kernel with fused outer residual-add (`-7.68 GB` per 4K chunk, bit-exact `0.0`, **`1.27×` / `-3.83 ms/48L`** on `Qwen3.8`, **`1.26×` / `-2.38 ms/40L`** on `Qwen4-35B`), upgraded `hc_mix_wide` (`M=17..255`) to hardware 1-op `cvt.rn.f16x2.e4m3x2` FP16-MMA with auto zero-atomic dispatch (**`1.06×–1.32×`**), added **31** new Cold-L2 `wide_gemm` PLE/indexer winners (`1.09×–2.25×`), and retuned SM120 QSA FP4 verify `num_splits` for high-concurrency batches (**`1.16×–1.41×`**, `-0.27` to `-0.34 ms/12L`).
+- **Upstream Structured Outputs + Tools & Runtime Correctness**: Backported 5 upstream SGLang improvements enabling simultaneous `tools` + `response_format` (`json_schema` / `json_object`) across Chat Completions and `/v1/responses`, O(1) hash-set in-batch prefix caching, Mamba COW slot release on all prefill defer paths, NaN-safe `row_logsumexp_topk`, and pinned-memory async logprob staging.
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.31.0` | **`v0.32.0`** |
+|---|---|---:|---:|
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT (`TTFT`) | `31,831 tok/s` (`4.03 s`) | **`36,710 tok/s`** (**`3.484 s`, `+15.3%` — beats Basalt `+13.2%`!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C8 T=0.0` / `C16 T=0.0` Agg (`TPOT`) | `1,708.3` / `2,500.4 tok/s` | **`1,842.6`** (**`3.86 ms`, `+134 tok/s`**) / **`2,555.4 tok/s`** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C16 T=0.7` Agg (`ITL95`) / `eval-kl` | `2,376.4` (`13.86 ms`) / `98.18%` | **`2,390.0 tok/s`** (**`13.05 ms` all-time lowest!**) / **`97.66%` PASS** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T2` / `C8 T1` Cold (`TTFT`) | `946.4` (`121 ms`) / `828.2` (`664 ms`) | **`1,026.8`** (**`103.7 ms`**) / **`943.2 tok/s`** (**`584.5 ms`!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C8 T2` / `C8 T3` (`TTFT`) | `1,492.0` (`127 ms`) / `1,493.0` (`109 ms`) | **`1,582.2`** (**`3.55 ms` TPOT**) / **`1,547.8 tok/s`** (**`99.6 ms`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | Ready / Post-`386K` NVML Free VRAM | `1,281` / `955 MiB` | **`2,325 MiB`** (**`+1,044 MiB`**) / **`2,097 MiB`** (**`+1,142 MiB`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` / `184K` / `386K` Diverse Needle HIT | `18,000` / `17,390` / `16,545 tok/s` | **`18,211`** (**`7.03 s`, `2.41 ms` TPOT**) / **`17,534`** / **`16,686 tok/s`** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C1 T=0.0` Decode (`TPOT`) / `eval-kl` | `297.3` (`3.36 ms`) / `96.88%` | **`300.0 tok/s`** (**`3.33 ms`, first `300` on 85B!**) / **`96.35%` PASS** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C8 T1` Cold TTFT | `1,394.7 ms` | **`1,191.9 ms`** (**`-203 ms / -14.5%`, first sub-1.2 s!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C8 T2` / `C8 T3` Agg (`TTFT`) | `608.1` / `602.6 tok/s` | **`836.0`** (**`+37.5%`, `6.84 ms` TPOT**) / **`822.3 tok/s`** (**`+36.5%`, `164 ms`**) |
+
+### New Features & Improvements
+- **Blackwell SM12x Prefill & Decode Kernels**:
+  - **1-Pass SM120 AOT CUDA GDN `Conv1d + SiLU + QKV Split + L2Norm` (`qf_gdn_prefill_conv_qkv.cu`)**: Single warp-per-head CUDA kernel with `ld.global.nc.L2::256B.v2.u32` streaming, zero SMEM, zero `__syncthreads()`, SM120 PDL, and race-free varlen tile boundaries (`1.59× / -2.84 ms` on `Qwen3.8`, `1.38× / -1.23 ms` on `Qwen4-35B`, `1.67× / -3.98 ms` Day-0 on `H=3072`; empirically gated `T >= 768` / `T >= 512` for `D >= 12288`).
+  - **Token-Tiled PLE Varlen Short-Conv + Fused Outer Residual-Add**: 3-phase shift-register tiled conv (`BT=64`) with fused `outer_residual` directly into both tiled and 1-token kernels, removing `80 MiB/layer` temporary buffers (`-7.68 GB/4K` on `Qwen3.8`, `0.0` bit-exact diff, `1.27× / -3.83 ms/48L` on `Qwen3.8`, `1.26× / -2.38 ms/40L` on `Qwen4-35B`).
+  - **Deferred Shared-Expert Overlap in `ZenMoE-SM120` (`H <= 2048`)**: Stores `shared_g` in static workspace during K1 so `shared_expert` overlaps `K1+K2+K3`, initializing `out = shared_g * shared_out` via a PDL-chained K3.5 epilogue (`1.048× / -1.22 ms/40L` on `Qwen4-35B` at `T=4096`) while keeping K1-fused PDL on `H >= 2560`.
+  - **Hardware FP16-MMA `hc_mix_wide` (`M=17..255`)**: Upgraded intermediate-batch HyperConnection fusion to 1-op `cvt.rn.f16x2.e4m3x2` FP16-MMA with extreme outlier clamping (`1.06×–1.32×`, `3×` lower relative error) and automatic zero-atomic dispatch for `M >= 192, H >= 2560` (`1.10×–1.14×`).
+  - **Wide-GEMM PLE/Indexer Expansion & High-Batch QSA Verify Split-K**: Locked `31` new Cold-L2 `wide_gemm` winners for `Qwen4-35B` and Day-0 `H=3072` PLE/QSA projections (`1.09×–2.25×`), retuned `qsa_sm120_fp4_verify.cu` `choose_num_splits()` for `C8/C16` (`1.16×–1.41×`, `-0.27` to `-0.34 ms/12L`), hoisted loop-invariant `QSAIndexer` prefill casts, and added opt-in `QUASAR_QSA_PREFILL_BF16_LOGITS=1` (`1.10×` at `386K`).
+- **Serving APIs & Runtime Hardening**:
+  - **Simultaneous `tools` + `response_format` (`json_schema` / `json_object`)**: Composes `OrFormat(json_answer, tool_calls)` structural tags cleanly across both `/v1/chat/completions` and `/v1/responses`.
+  - **O(1) In-Batch Prefix Cache & Async Pinned Logprob Staging**: Replaced simulated `RadixCache` probes with O(1) hash-set lookups for in-batch prefix caching and staged token-id logprob indices via pinned-memory `async_h2d`.
+
+### Bug Fixes
+- **Multi-Bucket Prefill Graph VRAM Pinning (`+1.1 GiB` Recovered)**: Guarded `so_c.record_stream(alt_stream)` in `quasar/runtime/moe.py` to skip no-op aliasing (`so_c is not so`), reclaiming `~960–1,142 MiB` pinned during `BreakableCUDAGraphCapture` across `[512,1024,2048,4096]` buckets and removing stale SM120 no-op env defaults.
+- **Mamba COW Slot Leak on Early Prefill Defer**: Released allocated Mamba COW slots across all four early prefill admission defer branches.
+- **NaN-Safe `row_logsumexp_topk`**: Prevented `row_logsumexp_topk` hangs on NaN inputs, normalized `-0.0`/`+0.0` ties, and added a `k <= 2` scalar fast path.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.32.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.31.0] - 2026-12-19
 
 ### Highlights

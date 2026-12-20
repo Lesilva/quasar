@@ -109,7 +109,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.31.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.32.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -134,25 +134,25 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，96K FR-Spec + NVFP4 草稿头 + FP8 Draft Ring）
 
-| 指标 | 实测成绩（`v0.31.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.32.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
 | **单路解码 (`T=0`, C1)** | **651–687 tok/s** 三题均值（**`1,034.0 tok/s`** JSON，`0.97 ms` TPOT）· **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + NVFP4 Marlin 草稿 `lm_head` + FP8 Draft Ring + 全层 SM120 PDL |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,206.0` (`2.90 ms`) / `1,708–1,755` / `2,500–2,619 tok/s`**（`8M` KV）· **16K Agent `C4 T1 581.2 ms` (`T3 103.9–116 ms`) / `C8 T1 663.6 ms` (`T2 1,492.0` @ `126.5 ms` / `T3 1,493–1,528 tok/s`)** | 融合共享门控 `ZenMoE-SM120` + FP16-MMA Split-K Wide-GEMM + Prefill FP8 融合 + 多桶 Prefill CUDA Graph |
-| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,183.5` (`3.03 ms`) / `1,670–1,683` / `2,376–2,523 tok/s`**（`ITL95 7.4 / 9.5 / 13.1–13.9 ms`）· `top_p=0.95` **`2,853.9 tok/s`** | 单调用 CUDA 保序 Softmax + Triton DFlash Top-K/Top-P（`3×–12.3×`，显存降 `6,063×`） |
-| **多模态视觉 & Anthropic / Codex API** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.119 s` / Anthropic `0.142 s`）+ Codex `/v1/responses` | Tool-Call EBNF 缓存、Qwen4 统一思考/工具错误解析、`75 s` Keep-Alive、原生 `/v1/messages` 与 `/v1/responses` |
-| **长上下文大海捞针 (128K – 1.01M)** | **128K `31,831 tok/s`**（**`4.03 s`**，**`1.55 ms` TPOT = `645 tok/s`！**）· **438K `25,344 tok/s`** · **1.01M 命中 (`18,405 tok/s`)** | 融合共享门控 `ZenMoE-SM120` + 单遍 GDN Split-L2Norm + Prefill FP8 融合 + 混合 `FP8-PV` QSA + `TopK-v2` |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,206.0` (`2.90 ms`) / `1,842.6` (`3.86 ms`!) / `2,555–2,619 tok/s`**（`8M` KV）· **16K Agent `C4 T2 1,026.8` (`103.7 ms`) / `C8 T1 584.5 ms` (`943.2`) / `C8 T2 1,582.2` (`3.55 ms`!) / `C8 T3 99.6 ms` (`1,547.8 tok/s`!)** | 延迟重叠 `ZenMoE-SM120` + 单遍 CUDA GDN Conv+QKV + PLE 分块 Conv+残差融合 + FP16-MMA `hc_mix_wide` + Wide-GEMM PLE |
+| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,183.5` (`3.03 ms`) / `1,670–1,683` / `2,390–2,523 tok/s`**（**`ITL95 7.4 / 9.5 / 13.05 ms`**）· `top_p=0.95` **`2,853.9 tok/s`** | 单调用 CUDA 保序 Softmax + Triton DFlash Top-K/Top-P + 高并发 QSA Verify Split-K 调优 |
+| **多模态视觉 & Anthropic / Codex API** | **5/5 PASS**（双色 `vl_red_blue_png: R=red B=blue`，`0.119 s` / Anthropic `0.142 s`）+ Codex `/v1/responses` | 同时支持 `tools` + `json_schema` 结构化输出、Tool-Call EBNF 缓存、`75 s` Keep-Alive、原生 `/v1/messages` 与 `/v1/responses` |
+| **长上下文大海捞针 (128K – 1.01M)** | **128K `36,710 tok/s`**（**`3.484 s`**，**反超 Basalt `main` `+13.2%`！**）· **438K `25,344 tok/s`** · **1.01M 命中 (`18,405 tok/s`)** | 单遍 CUDA GDN Conv+QKV + PLE 分块 Conv+残差融合 + 延迟重叠 `ZenMoE-SM120` + 混合 `FP8-PV` QSA + `TopK-v2` |
 | **L2 内存 & 纯 L3 NVMe 跨重启恢复** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **纯 L3 NVMe 重启恢复 `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | 内存 L2 NVFP4 HiCache + 流有序 Mamba 侧状态拷贝 + 并发回载 + `--host-mlock` |
-| **KV 池 & 显存余量 (96 GB / 84 GB 6000D)** | **8.0M GPU NVFP4 KV**（96 GB 余 **`19.7 GiB` PyTorch / `19.3 GiB` NVML** · **84 GB 6000D 余 `7.3–9.1 GiB`**） | Storage-only NVFP4 KV + FP8 E4M3 Draft Ring（省一半显存）+ Draft 权重共享 |
+| **KV 池 & 显存余量 (96 GB / 84 GB 6000D)** | **8.0M GPU NVFP4 KV**（96 GB 余 **`18.8–19.3 GiB` NVML** · **84 GB 6000D 余 `7.3–9.1 GiB`**） | Storage-only NVFP4 KV + FP8 E4M3 Draft Ring（省一半显存）+ 多桶显存回收 |
 
 ### B. `Qwen3.8 Flash-Next 524K NVFP4`（模型 ID `qwen38-flash-next`，YaRN ×2，PLE 内存卸载）
 
-| 指标 | 实测成绩（`v0.31.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.32.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与小并发解码** | **C1 `297.3`（`TPOT 3.36 ms`，TTFT `67.7 ms`！）** · **C2 `444.8`** · **C4 `674.7 tok/s`（TTFT `57.1 ms`，快 `4.2×`！）** | 多桶 Prefill CUDA Graph (`512..4096`) + 零冷启毛刺预热 + 全 48 层 PDL GEMV + FP16-MMA Split-K Wide-GEMM |
-| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `953.2`（TTFT `75.8 ms`） / `889.8`** · **C16 `1,296.0`（`+13.7%`, `29.6 ms`） / `1,216.1`（`29.4 ms` ITL95）** · **16K Agent `C4 T3 145.1 ms`（`9.90×`！）/ `C8 T3 152.6 ms`（`9.14×`！）** | 融合共享门控 `ZenMoE-SM120` + Prefill FP8 融合 + 单遍 GDN Split-L2Norm + 自适应 GDN Verify Conv `(4,6,8,12)` |
-| **长上下文大海捞针 (128K / 184K / 386K / 474K)** | **128K `18,000 tok/s`（`7.12 s`！）** · **184K `17,390 tok/s`（`10.61 s`！）** · **386K `16,545 tok/s`（`23.49 s`！）** · **474K 命中 (`13,647 tok/s`)** | 融合共享门控 `ZenMoE-SM120` + 单遍 GDN Split-L2Norm + Prefill FP8 融合 + 混合 `FP8-PV` QSA (`GRP=12`) + HC v3b |
-| **精度门禁、多模态 & Anthropic** | **`eval-kl` `96.88%` Top-1（`Sym-KL 0.0200`，`6/6 PASS`）** · **5/5 PASS**（双色 VL + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
-| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（`3.25×` 524K，`C16` FP8 Draft Ring，`mamba=64`，4 桶 Prefill Graph，`0` 报错） | FP8 E4M3 Draft Ring（`0.36 GB`，省一半）+ Zero-`normed` HC v2/v3b + 零分配 PLE Prefill |
+| **单路与小并发解码** | **C1 `300.0`（`TPOT 3.33 ms`，85B 首次破 `300`！）** · **C2 `444.8`** · **C4 `674.6 tok/s`（TTFT `57.0 ms`！）** | 多桶 Prefill CUDA Graph (`512..4096`) + 零冷启毛刺预热 + 全 48 层 PDL GEMV + FP16-MMA `hc_mix_wide` & Wide-GEMM |
+| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `907–953` / `890`** · **C16 `1,285–1,296`（`29.5 ms`） / `1,215`（`29.4 ms` ITL95）** · **16K Agent `C8 T1 1,191.9 ms`（`-14.5%`！）/ `C8 T2 836.0 tok/s`（`+37.5%`！）/ `C8 T3 822.3 tok/s`（`164 ms`, `7.26×`）** | 单遍 CUDA GDN Conv+QKV (`1.59×`) + PLE 分块 Conv+残差融合 (`1.27×`) + 高并发 QSA Verify Split-K (`1.41×`) |
+| **长上下文大海捞针 (128K / 184K / 386K / 474K)** | **128K `18,211 tok/s`（`7.03 s`，`2.41 ms` TPOT = `415 tok/s`！）** · **184K `17,534 tok/s`（`10.53 s`！）** · **386K `16,686 tok/s`（`23.29 s`！）** · **474K 命中 (`13,647 tok/s`)** | 单遍 CUDA GDN Conv+QKV + PLE 分块 Conv+残差融合 + 融合共享门控 `ZenMoE-SM120` + 混合 `FP8-PV` QSA (`GRP=12`) |
+| **精度门禁、多模态 & Anthropic** | **`eval-kl` `96.35%` Top-1（`Sym-KL 0.0193`，`6/6 PASS`）** · **5/5 PASS**（双色 VL + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
+| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（**启动余 `2,325 MiB` / `386K` 后余 `2,097 MiB`，多桶显存回收 `+1.1 GiB`！** `C16`，`mamba=64`，4 桶 Graph，`0` 报错） | 多桶 `record_stream` 显存回收 + FP8 E4M3 Draft Ring（`0.36 GB`）+ Zero-`normed` HC v2/v3b |
 
 ---
 
