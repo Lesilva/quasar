@@ -1,0 +1,3549 @@
+diff --git a/python/sglang/kernels/ops/elementwise/qwen4_gate.py b/python/sglang/kernels/ops/elementwise/qwen4_gate.py
+index c1291e87..63d7b503 100644
+--- a/python/sglang/kernels/ops/elementwise/qwen4_gate.py
++++ b/python/sglang/kernels/ops/elementwise/qwen4_gate.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import math
++import os
+ 
+ import torch
+ import triton
+@@ -20,6 +21,53 @@ _QWEN4_HC_COUNT = 4
+ _QWEN4_HIDDEN_SIZE = 2560
+ _QWEN4_MAX_HIDDEN_SIZE = 8192
+ 
++try:
++    from sglang.kernels.jit.utils import is_arch_support_pdl as _is_arch_support_pdl
++except Exception:
++
++    def _is_arch_support_pdl() -> bool:
++        return False
++
++
++try:
++    from triton.language.extra.cuda import (
++        gdc_launch_dependents as _gdc_launch_dependents,
++    )
++    from triton.language.extra.cuda import gdc_wait as _gdc_wait
++
++    _HAS_TRITON_GDC = True
++except Exception:
++    _HAS_TRITON_GDC = False
++
++
++def _use_pdl() -> bool:
++    if not (_IS_NVIDIA_CUDA and _HAS_TRITON_GDC):
++        return False
++    if os.environ.get("QUASAR_PLE_PDL", "1").strip().lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    try:
++        return bool(_is_arch_support_pdl())
++    except Exception:
++        return False
++
++
++def _is_valid_hc_post(post: torch.Tensor, num_tokens: int, hc_count: int) -> bool:
++    if not (post.is_cuda and post.dtype == torch.float32 and post.is_contiguous()):
++        return False
++    if post.ndim == 3:
++        return post.shape == (num_tokens, hc_count, hc_count)
++    if post.ndim == 2:
++        return post.shape == (num_tokens, hc_count) or post.shape == (
++            num_tokens,
++            hc_count * hc_count,
++        )
++    return False
++
+ 
+ @triton.jit
+ def _round_bf16(x):
+@@ -239,6 +287,33 @@ def fused_qwen4_gate_reduce(
+     return _launch_qwen4_gate_reduce(key, query, value)
+ 
+ 
++@triton.jit
++def _hc_combine_branch(
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
++    token,
++    hc,
++    group_base,
++    token_base,
++    hidden,
++    mask,
++    HC_COUNT: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++):
++    res = tl.load(hc_res_ptr + group_base + hidden, mask=mask, other=0.0).to(tl.float32)
++    mlp = tl.load(hc_mlp_ptr + token_base + hidden, mask=mask, other=0.0).to(tl.float32)
++    if GATE_PARTIAL:
++        g_base = token * (HC_COUNT * HC_COUNT) + hc
++        g_dot = tl.full((), 0.0, dtype=tl.float32)
++        for b in tl.static_range(0, HC_COUNT):
++            g_dot = g_dot + tl.load(hc_post_ptr + g_base + b * HC_COUNT).to(tl.float32)
++    else:
++        g_dot = tl.load(hc_post_ptr + token * HC_COUNT + hc).to(tl.float32)
++    a = 2.0 * tl.sigmoid(g_dot * (1.0 / HC_COUNT))
++    return _round_bf16(res + a * mlp)
++
++
+ @triton.jit
+ def _qwen4_norm_gate_norm_kernel(
+     key_ptr,
+@@ -249,6 +324,10 @@ def _qwen4_norm_gate_norm_kernel(
+     conv_weight_ptr,
+     gated_value_ptr,
+     gated_value_normed_ptr,
++    activated_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
+     KEY_EPS: tl.constexpr,
+     QUERY_EPS: tl.constexpr,
+     CONV_EPS: tl.constexpr,
+@@ -256,6 +335,10 @@ def _qwen4_norm_gate_norm_kernel(
+     SQRT_HIDDEN_SIZE: tl.constexpr,
+     HC_COUNT: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
++    RETURN_ACTIVATED_ONLY: tl.constexpr = False,
++    DEFERRED_HC: tl.constexpr = False,
++    GATE_PARTIAL: tl.constexpr = True,
++    USE_PDL: tl.constexpr = False,
+ ):
+     group = tl.program_id(0).to(tl.int64)
+     token = group // HC_COUNT
+@@ -266,19 +349,39 @@ def _qwen4_norm_gate_norm_kernel(
+     hidden = tl.arange(0, BLOCK_SIZE)
+     mask = hidden < HIDDEN_SIZE
+ 
++    # Preload static key norm weights before the PDL fence so they overlap the
++    # previous kernel's drain.
++    w_key = tl.load(key_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
++        tl.float32
++    )
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++
+     # Load and consume each norm's inputs before moving to the next phase so
+     # w_key / key can be retired before loading query / w_query, and
+     # key_normed / query_normed before loading value / w_conv.
+     key = tl.load(key_ptr + group_base + hidden, mask=mask, other=0.0).to(tl.float32)
+-    w_key = tl.load(key_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
+-        tl.float32
+-    )
+     key_var = div_rn_f32(tl.sum(key * key, axis=0), float(HIDDEN_SIZE))
+     key_normed = _round_bf16(key * cuda_rsqrtf(key_var + KEY_EPS) * (w_key + 1.0))
+ 
+-    query = tl.load(query_ptr + group_base + hidden, mask=mask, other=0.0).to(
+-        tl.float32
+-    )
++    if DEFERRED_HC:
++        query = _hc_combine_branch(
++            hc_res_ptr,
++            hc_mlp_ptr,
++            hc_post_ptr,
++            token,
++            hc,
++            group_base,
++            token_base,
++            hidden,
++            mask,
++            HC_COUNT=HC_COUNT,
++            GATE_PARTIAL=GATE_PARTIAL,
++        )
++    else:
++        query = tl.load(query_ptr + group_base + hidden, mask=mask, other=0.0).to(
++            tl.float32
++        )
+     w_query = tl.load(query_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
+         tl.float32
+     )
+@@ -295,7 +398,10 @@ def _qwen4_norm_gate_norm_kernel(
+         tl.float32
+     )
+     gated_value = _round_bf16(activated * value)
+-    tl.store(gated_value_ptr + group_base + hidden, gated_value, mask=mask)
++    if RETURN_ACTIVATED_ONLY:
++        tl.store(activated_ptr + group, activated)
++    else:
++        tl.store(gated_value_ptr + group_base + hidden, gated_value, mask=mask)
+ 
+     w_conv = tl.load(conv_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
+         tl.float32
+@@ -305,18 +411,155 @@ def _qwen4_norm_gate_norm_kernel(
+     tl.store(
+         gated_value_normed_ptr + group_base + hidden, gated_value_normed, mask=mask
+     )
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++@triton.jit
++def _qwen4_norm_gate_norm_token_kernel(
++    key_ptr,
++    query_ptr,
++    value_ptr,
++    key_weight_ptr,
++    query_weight_ptr,
++    conv_weight_ptr,
++    gated_value_ptr,
++    gated_value_normed_ptr,
++    activated_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
++    aux_mean_out_ptr,
++    aux_out_stride0,
++    KEY_EPS: tl.constexpr,
++    QUERY_EPS: tl.constexpr,
++    CONV_EPS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    SQRT_HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    RETURN_ACTIVATED_ONLY: tl.constexpr = False,
++    DEFERRED_HC: tl.constexpr = False,
++    GATE_PARTIAL: tl.constexpr = True,
++    SAVE_AUX_MEAN: tl.constexpr = False,
++    USE_PDL: tl.constexpr = False,
++):
++    """Per-token kernel loading shared value (and deferred HC mlp) once across all HC branches.
++
++    Also accumulates exact FP32 stream-mean into ``aux_mean_out_ptr`` in registers
++    when ``SAVE_AUX_MEAN`` is enabled (zero atomics, zero extra launch).
++    """
++    token = tl.program_id(0).to(tl.int64)
++    token_base = token * HIDDEN_SIZE
++    hidden = tl.arange(0, BLOCK_SIZE)
++    mask = hidden < HIDDEN_SIZE
++
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++
++    value_bf16 = tl.load(value_ptr + token_base + hidden, mask=mask, other=0.0)
++    if DEFERRED_HC:
++        mlp_bf16 = tl.load(hc_mlp_ptr + token_base + hidden, mask=mask, other=0.0)
++    if SAVE_AUX_MEAN:
++        aux_sum = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
++
++    for hc in tl.static_range(0, HC_COUNT):
++        group = token * HC_COUNT + hc
++        group_base = group * HIDDEN_SIZE
++        weight_base = hc * HIDDEN_SIZE
++
++        key = tl.load(key_ptr + group_base + hidden, mask=mask, other=0.0).to(
++            tl.float32
++        )
++        w_key = tl.load(key_weight_ptr + weight_base + hidden, mask=mask, other=0.0).to(
++            tl.float32
++        )
++        key_var = div_rn_f32(tl.sum(key * key, axis=0), float(HIDDEN_SIZE))
++        key_normed = _round_bf16(
++            key * cuda_rsqrtf(key_var + KEY_EPS) * (w_key + 1.0)
++        )
++
++        if DEFERRED_HC:
++            res = tl.load(hc_res_ptr + group_base + hidden, mask=mask, other=0.0).to(
++                tl.float32
++            )
++            if GATE_PARTIAL:
++                g_base = token * (HC_COUNT * HC_COUNT) + hc
++                g_dot = tl.full((), 0.0, dtype=tl.float32)
++                for b in tl.static_range(0, HC_COUNT):
++                    g_dot = g_dot + tl.load(hc_post_ptr + g_base + b * HC_COUNT).to(
++                        tl.float32
++                    )
++            else:
++                g_dot = tl.load(hc_post_ptr + token * HC_COUNT + hc).to(tl.float32)
++            a = 2.0 * tl.sigmoid(g_dot * (1.0 / HC_COUNT))
++            query = _round_bf16(res + a * mlp_bf16.to(tl.float32))
++        else:
++            query = tl.load(query_ptr + group_base + hidden, mask=mask, other=0.0).to(
++                tl.float32
++            )
++
++        if SAVE_AUX_MEAN:
++            aux_sum = aux_sum + query
++
++        w_query = tl.load(
++            query_weight_ptr + weight_base + hidden, mask=mask, other=0.0
++        ).to(tl.float32)
++        query_var = div_rn_f32(tl.sum(query * query, axis=0), float(HIDDEN_SIZE))
++        query_normed = _round_bf16(
++            query * cuda_rsqrtf(query_var + QUERY_EPS) * (w_query + 1.0)
++        )
++
++        product = _round_bf16(key_normed * query_normed)
++        gate = _round_bf16(tl.sum(product, axis=0))
++        activated = _qwen4_gate_activate(gate, SQRT_HIDDEN_SIZE, True)
++
++        gated_value = _round_bf16(activated * value_bf16.to(tl.float32))
++        if RETURN_ACTIVATED_ONLY:
++            tl.store(activated_ptr + group, activated)
++        else:
++            tl.store(gated_value_ptr + group_base + hidden, gated_value, mask=mask)
++
++        w_conv = tl.load(
++            conv_weight_ptr + weight_base + hidden, mask=mask, other=0.0
++        ).to(tl.float32)
++        conv_var = div_rn_f32(
++            tl.sum(gated_value * gated_value, axis=0), float(HIDDEN_SIZE)
++        )
++        gated_value_normed = (
++            gated_value * cuda_rsqrtf(conv_var + CONV_EPS) * (w_conv + 1.0)
++        )
++        tl.store(
++            gated_value_normed_ptr + group_base + hidden, gated_value_normed, mask=mask
++        )
++
++    if SAVE_AUX_MEAN:
++        aux_mean = (aux_sum * (1.0 / HC_COUNT)).to(aux_mean_out_ptr.dtype.element_ty)
++        tl.store(
++            aux_mean_out_ptr + token * aux_out_stride0 + hidden, aux_mean, mask=mask
++        )
++
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
+ 
+ 
+ def can_fuse_qwen4_norm_gate_norm(
+     key: torch.Tensor,
+-    query: torch.Tensor,
++    query: torch.Tensor | None,
+     value: torch.Tensor,
+     key_weight: torch.Tensor,
+     query_weight: torch.Tensor,
+     conv_weight: torch.Tensor,
++    *,
++    return_activated_only: bool = False,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    save_aux_mean_out: torch.Tensor | None = None,
+ ) -> bool:
+     """Return whether ``norm_key + norm_query + gate_reduce + norm_conv`` can fuse."""
+ 
++    del return_activated_only
+     if not (
+         _IS_NVIDIA_CUDA
+         and key.is_cuda
+@@ -325,17 +568,62 @@ def can_fuse_qwen4_norm_gate_norm(
+         and key.shape[1] > 0
+         and 0 < key.shape[2] <= _QWEN4_MAX_HIDDEN_SIZE
+         and key.is_contiguous()
+-        and query.shape == key.shape
+-        and query.dtype == key.dtype
+-        and query.device == key.device
+-        and query.is_contiguous()
+         and value.shape == (key.shape[0], key.shape[2])
+         and value.dtype == key.dtype
+         and value.device == key.device
+         and value.is_contiguous()
+     ):
+         return False
+-    weight_len = key.shape[1] * key.shape[2]
++    num_tokens, hc_count, hidden_size = key.shape
++    has_deferred = (
++        deferred_hc_res is not None
++        or deferred_hc_mlp is not None
++        or deferred_hc_post is not None
++    )
++    if has_deferred:
++        if (
++            deferred_hc_res is None
++            or deferred_hc_mlp is None
++            or deferred_hc_post is None
++        ):
++            return False
++        if not (
++            deferred_hc_res.is_cuda
++            and deferred_hc_res.device == key.device
++            and deferred_hc_res.dtype == key.dtype
++            and deferred_hc_res.is_contiguous()
++            and deferred_hc_res.shape
++            in ((num_tokens, hc_count * hidden_size), (num_tokens, hc_count, hidden_size))
++            and deferred_hc_mlp.is_cuda
++            and deferred_hc_mlp.device == key.device
++            and deferred_hc_mlp.dtype == key.dtype
++            and deferred_hc_mlp.is_contiguous()
++            and deferred_hc_mlp.shape == (num_tokens, hidden_size)
++            and deferred_hc_post.device == key.device
++            and _is_valid_hc_post(deferred_hc_post, num_tokens, hc_count)
++        ):
++            return False
++    else:
++        if not (
++            query is not None
++            and query.shape == key.shape
++            and query.dtype == key.dtype
++            and query.device == key.device
++            and query.is_contiguous()
++        ):
++            return False
++    if save_aux_mean_out is not None:
++        if not (
++            save_aux_mean_out.is_cuda
++            and save_aux_mean_out.device == key.device
++            and save_aux_mean_out.dtype == key.dtype
++            and save_aux_mean_out.ndim == 2
++            and save_aux_mean_out.shape == (num_tokens, hidden_size)
++            and save_aux_mean_out.stride(1) == 1
++            and (num_tokens <= 1 or save_aux_mean_out.stride(0) >= hidden_size)
++        ):
++            return False
++    weight_len = hc_count * hidden_size
+     for weight in (key_weight, query_weight, conv_weight):
+         if not (
+             weight.is_cuda
+@@ -351,7 +639,7 @@ def can_fuse_qwen4_norm_gate_norm(
+ 
+ def _launch_qwen4_norm_gate_norm(
+     key: torch.Tensor,
+-    query: torch.Tensor,
++    query: torch.Tensor | None,
+     value: torch.Tensor,
+     key_weight: torch.Tensor,
+     query_weight: torch.Tensor,
+@@ -360,37 +648,103 @@ def _launch_qwen4_norm_gate_norm(
+     key_eps: float = 1e-6,
+     query_eps: float = 1e-6,
+     conv_eps: float = 1e-6,
++    return_activated_only: bool = False,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    save_aux_mean_out: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    gated_value = torch.empty_like(key)
++    num_tokens, hc_count, hidden_size = key.shape
+     gated_value_normed = torch.empty_like(key)
+-    if key.shape[0]:
+-        hc_count, hidden_size = key.shape[1], key.shape[2]
++    if return_activated_only:
++        activated = torch.empty(
++            (num_tokens, hc_count), dtype=torch.float32, device=key.device
++        )
++        gated_value = None
++    else:
++        gated_value = torch.empty_like(key)
++        activated = None
++
++    if num_tokens:
+         block_size = triton.next_power_of_2(hidden_size)
+-        _qwen4_norm_gate_norm_kernel[(key.shape[0] * hc_count,)](
+-            key,
+-            query,
+-            value,
+-            key_weight,
+-            query_weight,
+-            conv_weight,
+-            gated_value,
+-            gated_value_normed,
+-            KEY_EPS=key_eps,
+-            QUERY_EPS=query_eps,
+-            CONV_EPS=conv_eps,
+-            HIDDEN_SIZE=hidden_size,
+-            SQRT_HIDDEN_SIZE=math.sqrt(hidden_size),
+-            HC_COUNT=hc_count,
+-            BLOCK_SIZE=block_size,
+-            num_warps=_gate_num_warps(block_size),
+-            enable_fp_fusion=False,
++        has_deferred = deferred_hc_res is not None
++        gate_partial = (
++            has_deferred
++            and (
++                deferred_hc_post.ndim == 3
++                or deferred_hc_post.shape[1] == hc_count * hc_count
++            )
+         )
++        save_aux = save_aux_mean_out is not None
++        pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if _use_pdl() else {}
++        use_token_kernel = save_aux or (num_tokens >= 256 and hc_count > 1)
++        if use_token_kernel:
++            _qwen4_norm_gate_norm_token_kernel[(num_tokens,)](
++                key,
++                query if query is not None else key,
++                value,
++                key_weight,
++                query_weight,
++                conv_weight,
++                gated_value if gated_value is not None else gated_value_normed,
++                gated_value_normed,
++                activated if activated is not None else value,
++                deferred_hc_res if has_deferred else key,
++                deferred_hc_mlp if has_deferred else value,
++                deferred_hc_post if has_deferred else value,
++                save_aux_mean_out if save_aux else value,
++                save_aux_mean_out.stride(0) if save_aux else hidden_size,
++                KEY_EPS=key_eps,
++                QUERY_EPS=query_eps,
++                CONV_EPS=conv_eps,
++                HIDDEN_SIZE=hidden_size,
++                SQRT_HIDDEN_SIZE=math.sqrt(hidden_size),
++                HC_COUNT=hc_count,
++                BLOCK_SIZE=block_size,
++                RETURN_ACTIVATED_ONLY=return_activated_only,
++                DEFERRED_HC=has_deferred,
++                GATE_PARTIAL=gate_partial,
++                SAVE_AUX_MEAN=save_aux,
++                num_warps=_gate_num_warps(block_size),
++                enable_fp_fusion=False,
++                **pdl_kwargs,
++            )
++        else:
++            _qwen4_norm_gate_norm_kernel[(num_tokens * hc_count,)](
++                key,
++                query if query is not None else key,
++                value,
++                key_weight,
++                query_weight,
++                conv_weight,
++                gated_value if gated_value is not None else gated_value_normed,
++                gated_value_normed,
++                activated if activated is not None else value,
++                deferred_hc_res if has_deferred else key,
++                deferred_hc_mlp if has_deferred else value,
++                deferred_hc_post if has_deferred else value,
++                KEY_EPS=key_eps,
++                QUERY_EPS=query_eps,
++                CONV_EPS=conv_eps,
++                HIDDEN_SIZE=hidden_size,
++                SQRT_HIDDEN_SIZE=math.sqrt(hidden_size),
++                HC_COUNT=hc_count,
++                BLOCK_SIZE=block_size,
++                RETURN_ACTIVATED_ONLY=return_activated_only,
++                DEFERRED_HC=has_deferred,
++                GATE_PARTIAL=gate_partial,
++                num_warps=_gate_num_warps(block_size),
++                enable_fp_fusion=False,
++                **pdl_kwargs,
++            )
++    if return_activated_only:
++        return gated_value_normed, activated
+     return gated_value, gated_value_normed
+ 
+ 
+ def fused_qwen4_norm_gate_norm(
+     key: torch.Tensor,
+-    query: torch.Tensor,
++    query: torch.Tensor | None,
+     value: torch.Tensor,
+     key_weight: torch.Tensor,
+     query_weight: torch.Tensor,
+@@ -400,17 +754,33 @@ def fused_qwen4_norm_gate_norm(
+     query_eps: float = 1e-6,
+     conv_eps: float = 1e-6,
+     validate: bool = True,
++    return_activated_only: bool = False,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    save_aux_mean_out: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Fuse Qwen4 PLE ``norm_key``, ``norm_query``, ``gate_reduce``, and ``norm_conv``.
+ 
+-    Matches the unfused CUDA eager / ``grouped_gemma_rmsnorm`` chain to within
+-    2 bf16 ULP (from fp32 reduction summation tree order amplified through
+-    ``sqrt(|gate|)``; unary/division ops match CUDA libdevice via
+-    ``sglang.kernels.numerics``).
++    When ``return_activated_only=True``, returns ``(gated_value_normed [T, HC, H],
++    activated_f32 [T, HC])`` and skips materializing the ``[T, HC, H]``
++    ``gated_value`` buffer. When ``deferred_hc_*`` tensors are supplied, fuses
++    ``mlp_hc.combine`` in registers (and optionally writes ``mean(h, dim=1)``
++    into ``save_aux_mean_out``).
+     """
+ 
+     if validate and not can_fuse_qwen4_norm_gate_norm(
+-        key, query, value, key_weight, query_weight, conv_weight
++        key,
++        query,
++        value,
++        key_weight,
++        query_weight,
++        conv_weight,
++        return_activated_only=return_activated_only,
++        deferred_hc_res=deferred_hc_res,
++        deferred_hc_mlp=deferred_hc_mlp,
++        deferred_hc_post=deferred_hc_post,
++        save_aux_mean_out=save_aux_mean_out,
+     ):
+         raise ValueError("unsupported input for Qwen4 PLE norm_gate_norm")
+     return _launch_qwen4_norm_gate_norm(
+@@ -423,4 +793,9 @@ def fused_qwen4_norm_gate_norm(
+         key_eps=key_eps,
+         query_eps=query_eps,
+         conv_eps=conv_eps,
++        return_activated_only=return_activated_only,
++        deferred_hc_res=deferred_hc_res,
++        deferred_hc_mlp=deferred_hc_mlp,
++        deferred_hc_post=deferred_hc_post,
++        save_aux_mean_out=save_aux_mean_out,
+     )
+diff --git a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+index a99cc62c..13b9bf74 100644
+--- a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
++++ b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+@@ -23,6 +23,201 @@ def ple_prefill_tiled_conv_enabled() -> bool:
+     )
+ 
+ 
++def ple_hc_fusion_enabled() -> bool:
++    return os.environ.get("QUASAR_PLE_HC_FUSION", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++try:
++    from sglang.kernels.jit.utils import is_arch_support_pdl as _is_arch_support_pdl
++except Exception:
++
++    def _is_arch_support_pdl() -> bool:
++        return False
++
++
++try:
++    from triton.language.extra.cuda import (
++        gdc_launch_dependents as _gdc_launch_dependents,
++    )
++    from triton.language.extra.cuda import gdc_wait as _gdc_wait
++
++    _HAS_TRITON_GDC = True
++except Exception:
++    _HAS_TRITON_GDC = False
++
++
++def _use_pdl() -> bool:
++    if not (_IS_NVIDIA_CUDA and _HAS_TRITON_GDC):
++        return False
++    if os.environ.get("QUASAR_PLE_PDL", "1").strip().lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    try:
++        return bool(_is_arch_support_pdl())
++    except Exception:
++        return False
++
++
++def _is_valid_hc_post(post: torch.Tensor, num_tokens: int, hc_count: int) -> bool:
++    if not (post.is_cuda and post.dtype == torch.float32 and post.is_contiguous()):
++        return False
++    if post.ndim == 3:
++        return post.shape == (num_tokens, hc_count, hc_count)
++    if post.ndim == 2:
++        return post.shape == (num_tokens, hc_count) or post.shape == (
++            num_tokens,
++            hc_count * hc_count,
++        )
++    return False
++
++
++def _validate_ple_conv_extras(
++    x: torch.Tensor,
++    *,
++    residual: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
++    require_residual: bool = False,
++) -> bool:
++    num_tokens, channels = x.shape
++    has_gv_pair = value is not None or activated is not None
++    if has_gv_pair and residual is not None:
++        return False
++    inferred_hidden: int | None = None
++    if has_gv_pair:
++        if value is None or activated is None:
++            return False
++        if not (
++            value.is_cuda
++            and value.device == x.device
++            and value.dtype == x.dtype
++            and value.ndim == 2
++            and value.shape[0] == num_tokens
++            and value.shape[1] > 0
++            and channels % value.shape[1] == 0
++            and value.is_contiguous()
++        ):
++            return False
++        inferred_hidden = value.shape[1]
++        hc_count = channels // inferred_hidden
++        if not (
++            activated.is_cuda
++            and activated.device == x.device
++            and activated.dtype == torch.float32
++            and activated.ndim == 2
++            and activated.shape == (num_tokens, hc_count)
++            and activated.is_contiguous()
++        ):
++            return False
++    elif residual is not None:
++        if not (
++            residual.device == x.device
++            and residual.dtype == x.dtype
++            and residual.shape == x.shape
++            and residual.is_contiguous()
++        ):
++            return False
++    elif require_residual:
++        return False
++
++    has_deferred = (
++        deferred_hc_res is not None
++        or deferred_hc_mlp is not None
++        or deferred_hc_post is not None
++    )
++    if has_deferred and outer_residual is not None:
++        return False
++    if has_deferred:
++        if (
++            deferred_hc_res is None
++            or deferred_hc_mlp is None
++            or deferred_hc_post is None
++        ):
++            return False
++        if not (
++            deferred_hc_mlp.is_cuda
++            and deferred_hc_mlp.device == x.device
++            and deferred_hc_mlp.dtype == x.dtype
++            and deferred_hc_mlp.ndim == 2
++            and deferred_hc_mlp.shape[0] == num_tokens
++            and deferred_hc_mlp.shape[1] > 0
++            and channels % deferred_hc_mlp.shape[1] == 0
++            and deferred_hc_mlp.is_contiguous()
++        ):
++            return False
++        hc_hidden = deferred_hc_mlp.shape[1]
++        if inferred_hidden is not None and hc_hidden != inferred_hidden:
++            return False
++        hc_count = channels // hc_hidden
++        if not (
++            deferred_hc_res.is_cuda
++            and deferred_hc_res.device == x.device
++            and deferred_hc_res.dtype == x.dtype
++            and deferred_hc_res.is_contiguous()
++            and deferred_hc_res.shape
++            in ((num_tokens, channels), (num_tokens, hc_count, hc_hidden))
++            and deferred_hc_post.device == x.device
++            and _is_valid_hc_post(deferred_hc_post, num_tokens, hc_count)
++        ):
++            return False
++    elif outer_residual is not None:
++        if not (
++            outer_residual.device == x.device
++            and outer_residual.dtype == x.dtype
++            and outer_residual.shape == x.shape
++            and outer_residual.is_contiguous()
++        ):
++            return False
++
++    if out is not None:
++        if not (
++            out.device == x.device
++            and out.dtype == x.dtype
++            and out.shape == x.shape
++            and out.is_contiguous()
++            and _tensors_do_not_overlap(out, x)
++        ):
++            return False
++    return True
++
++
++def _resolve_ple_conv_hc_meta(
++    channels: int,
++    value: torch.Tensor | None,
++    deferred_hc_mlp: torch.Tensor | None,
++    deferred_hc_post: torch.Tensor | None,
++) -> tuple[int, int, bool]:
++    if value is not None:
++        hidden_size = value.shape[1]
++    elif deferred_hc_mlp is not None:
++        hidden_size = deferred_hc_mlp.shape[1]
++    else:
++        hidden_size = channels
++    hc_count = channels // hidden_size
++    gate_partial = (
++        deferred_hc_post is not None
++        and (
++            deferred_hc_post.ndim == 3
++            or deferred_hc_post.shape[1] == hc_count * hc_count
++        )
++    )
++    return hidden_size, hc_count, gate_partial
++
++
+ def _tensors_do_not_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+     a_nbytes = a.numel() * a.element_size()
+     b_nbytes = b.numel() * b.element_size()
+@@ -48,6 +243,105 @@ def _silu_bf16(x):
+     return tl.where((x != x) | (x == float("-inf")), float("nan"), out)
+ 
+ 
++@triton.jit
++def _load_gated_value_residual(
++    token,
++    channel,
++    ch_mask,
++    residual_ptr,
++    value_ptr,
++    activated_ptr,
++    hc_scalar,
++    d_idx,
++    CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
++):
++    if RECONSTRUCT_GV:
++        if ALIGNED_HC:
++            act = tl.load(activated_ptr + token * HC_COUNT + hc_scalar).to(tl.float32)
++            val = tl.load(
++                value_ptr + token * HIDDEN_SIZE + d_idx, mask=ch_mask, other=0.0
++            ).to(tl.float32)
++        else:
++            hc_vec = channel // HIDDEN_SIZE
++            d_vec = channel - hc_vec * HIDDEN_SIZE
++            act = tl.load(
++                activated_ptr + token * HC_COUNT + hc_vec, mask=ch_mask, other=0.0
++            ).to(tl.float32)
++            val = tl.load(
++                value_ptr + token * HIDDEN_SIZE + d_vec, mask=ch_mask, other=0.0
++            ).to(tl.float32)
++        return _round_bf16(act * val)
++    return tl.load(
++        residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
++    ).to(tl.float32)
++
++
++@triton.jit
++def _load_outer_residual(
++    token,
++    channel,
++    ch_mask,
++    outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
++    hc_scalar,
++    d_idx,
++    CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
++):
++    if DEFERRED_HC:
++        res = tl.load(
++            hc_res_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
++        ).to(tl.float32)
++        if ALIGNED_HC:
++            mlp = tl.load(
++                hc_mlp_ptr + token * HIDDEN_SIZE + d_idx, mask=ch_mask, other=0.0
++            ).to(tl.float32)
++            if GATE_PARTIAL:
++                g_base = token * (HC_COUNT * HC_COUNT) + hc_scalar
++                g_dot = tl.full((), 0.0, dtype=tl.float32)
++                for b in tl.static_range(0, HC_COUNT):
++                    g_dot = g_dot + tl.load(hc_post_ptr + g_base + b * HC_COUNT).to(
++                        tl.float32
++                    )
++            else:
++                g_dot = tl.load(hc_post_ptr + token * HC_COUNT + hc_scalar).to(
++                    tl.float32
++                )
++        else:
++            hc_vec = channel // HIDDEN_SIZE
++            d_vec = channel - hc_vec * HIDDEN_SIZE
++            mlp = tl.load(
++                hc_mlp_ptr + token * HIDDEN_SIZE + d_vec, mask=ch_mask, other=0.0
++            ).to(tl.float32)
++            if GATE_PARTIAL:
++                g_base = token * (HC_COUNT * HC_COUNT) + hc_vec
++                g_dot = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++                for b in tl.static_range(0, HC_COUNT):
++                    g_dot = g_dot + tl.load(
++                        hc_post_ptr + g_base + b * HC_COUNT, mask=ch_mask, other=0.0
++                    ).to(tl.float32)
++            else:
++                g_dot = tl.load(
++                    hc_post_ptr + token * HC_COUNT + hc_vec, mask=ch_mask, other=0.0
++                ).to(tl.float32)
++        a = 2.0 * tl.sigmoid(g_dot * (1.0 / HC_COUNT))
++        return _round_bf16(res + a * mlp)
++    return tl.load(
++        outer_residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
++    ).to(tl.float32)
++
++
+ def _has_valid_state_strides(state: torch.Tensor) -> bool:
+     """Return whether 3D ``[slots, channels, state_len]`` state has non-overlapping strides."""
+     if state.shape[2] == 0:
+@@ -185,6 +479,12 @@ def _qwen4_decode_conv_kernel(
+     state_ptr,
+     state_indices_ptr,
+     residual_ptr,
++    value_ptr,
++    activated_ptr,
++    outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
+     track_indices_ptr,
+     output_ptr,
+     num_slots,
+@@ -192,19 +492,55 @@ def _qwen4_decode_conv_kernel(
+     state_stride1,
+     state_stride2,
+     CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
+     KERNEL_SIZE: tl.constexpr,
+     DILATION: tl.constexpr,
+     STATE_LEN: tl.constexpr,
+     HAS_RESIDUAL: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
++    HAS_OUTER_RESIDUAL: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
+     HAS_TRACK: tl.constexpr,
+     BLOCK_CHANNELS: tl.constexpr,
+     BLOCK_STATE_LEN: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     token = tl.program_id(0).to(tl.int64)
+-    channel = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(
+-        0, BLOCK_CHANNELS
+-    )
++    ch_block_start = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS
++    channel = ch_block_start + tl.arange(0, BLOCK_CHANNELS)
+     channel_mask = channel < CHANNELS
++    hc_scalar = ch_block_start // HIDDEN_SIZE
++    d_idx = (ch_block_start % HIDDEN_SIZE) + tl.arange(0, BLOCK_CHANNELS)
++
++    # Hoist static conv weights before the PDL fence when KERNEL_SIZE == 4.
++    if KERNEL_SIZE == 4:
++        w0 = (
++            tl.load(weight_ptr + channel * 4 + 0, mask=channel_mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w1 = (
++            tl.load(weight_ptr + channel * 4 + 1, mask=channel_mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w2 = (
++            tl.load(weight_ptr + channel * 4 + 2, mask=channel_mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w3 = (
++            tl.load(weight_ptr + channel * 4 + 3, mask=channel_mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++
+     state_index = tl.load(state_indices_ptr + token).to(tl.int64)
+     state_read_valid = (state_index >= 0) & (state_index < num_slots)
+     state_write_valid = (state_index > 0) & (state_index < num_slots)
+@@ -215,29 +551,70 @@ def _qwen4_decode_conv_kernel(
+     acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+     if STATE_LEN > 0:
+         state_base = state_index * state_stride0
+-        for k in tl.static_range(0, KERNEL_SIZE - 1):
+-            s_val = (
++        if KERNEL_SIZE == 4:
++            s0 = (
+                 tl.load(
+                     state_ptr
+                     + state_base
+                     + channel * state_stride1
+-                    + (k * DILATION) * state_stride2,
++                    + 0 * state_stride2,
+                     mask=channel_mask & state_read_valid,
+                     other=0.0,
+                 )
+                 .to(x_ptr.dtype.element_ty)
+                 .to(tl.float32)
+             )
+-            w_val = (
++            s1 = (
+                 tl.load(
+-                    weight_ptr + channel * KERNEL_SIZE + k,
+-                    mask=channel_mask,
++                    state_ptr
++                    + state_base
++                    + channel * state_stride1
++                    + DILATION * state_stride2,
++                    mask=channel_mask & state_read_valid,
+                     other=0.0,
+                 )
+                 .to(x_ptr.dtype.element_ty)
+                 .to(tl.float32)
+             )
+-            acc += s_val * w_val
++            s2 = (
++                tl.load(
++                    state_ptr
++                    + state_base
++                    + channel * state_stride1
++                    + (2 * DILATION) * state_stride2,
++                    mask=channel_mask & state_read_valid,
++                    other=0.0,
++                )
++                .to(x_ptr.dtype.element_ty)
++                .to(tl.float32)
++            )
++            acc += s0 * w0
++            acc += s1 * w1
++            acc += s2 * w2
++        else:
++            for k in tl.static_range(0, KERNEL_SIZE - 1):
++                s_val = (
++                    tl.load(
++                        state_ptr
++                        + state_base
++                        + channel * state_stride1
++                        + (k * DILATION) * state_stride2,
++                        mask=channel_mask & state_read_valid,
++                        other=0.0,
++                    )
++                    .to(x_ptr.dtype.element_ty)
++                    .to(tl.float32)
++                )
++                w_val = (
++                    tl.load(
++                        weight_ptr + channel * KERNEL_SIZE + k,
++                        mask=channel_mask,
++                        other=0.0,
++                    )
++                    .to(x_ptr.dtype.element_ty)
++                    .to(tl.float32)
++                )
++                acc += s_val * w_val
+ 
+         state_col = tl.arange(0, BLOCK_STATE_LEN)[None, :]
+         state_mask = channel_mask[:, None] & (state_col < STATE_LEN)
+@@ -274,25 +651,63 @@ def _qwen4_decode_conv_kernel(
+                 mask=state_mask & track_write_valid,
+             )
+ 
+-    w_last = (
+-        tl.load(
+-            weight_ptr + channel * KERNEL_SIZE + (KERNEL_SIZE - 1),
+-            mask=channel_mask,
+-            other=0.0,
++    if KERNEL_SIZE == 4:
++        acc += x_f32 * w3
++    else:
++        w_last = (
++            tl.load(
++                weight_ptr + channel * KERNEL_SIZE + (KERNEL_SIZE - 1),
++                mask=channel_mask,
++                other=0.0,
++            )
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
+         )
+-        .to(x_ptr.dtype.element_ty)
+-        .to(tl.float32)
+-    )
+-    acc += x_f32 * w_last
++        acc += x_f32 * w_last
+ 
+     conv = _round_bf16(acc)
+     out = _silu_bf16(conv)
+-    if HAS_RESIDUAL:
+-        res = tl.load(
+-            residual_ptr + token * CHANNELS + channel, mask=channel_mask, other=0.0
+-        ).to(tl.float32)
++    if HAS_RESIDUAL or RECONSTRUCT_GV:
++        res = _load_gated_value_residual(
++            token,
++            channel,
++            channel_mask,
++            residual_ptr,
++            value_ptr,
++            activated_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            RECONSTRUCT_GV=RECONSTRUCT_GV,
++            ALIGNED_HC=ALIGNED_HC,
++        )
+         out = out + res
++    if HAS_OUTER_RESIDUAL or DEFERRED_HC:
++        out = _round_bf16(out)
++        outer = _load_outer_residual(
++            token,
++            channel,
++            channel_mask,
++            outer_residual_ptr,
++            hc_res_ptr,
++            hc_mlp_ptr,
++            hc_post_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            DEFERRED_HC=DEFERRED_HC,
++            GATE_PARTIAL=GATE_PARTIAL,
++            ALIGNED_HC=ALIGNED_HC,
++            BLOCK_CHANNELS=BLOCK_CHANNELS,
++        )
++        out = outer + out
+     tl.store(output_ptr + token * CHANNELS + channel, out, mask=channel_mask)
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
+ 
+ 
+ def can_fuse_qwen4_decode_conv(
+@@ -303,9 +718,16 @@ def can_fuse_qwen4_decode_conv(
+     dilation: int,
+     *,
+     residual: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+     track_indices: torch.Tensor | None = None,
+ ) -> bool:
+-    """Return whether decode short-conv + SiLU (+ residual) can use one kernel.
++    """Return whether decode short-conv + SiLU (+ residual + outer/HC) can use one kernel.
+ 
+     ``float32`` weights and states are cast to ``x.dtype`` (``bfloat16``), matching
+     the native PyTorch fallback. Callers pass valid slot indices in
+@@ -341,14 +763,17 @@ def can_fuse_qwen4_decode_conv(
+         and state_indices.ndim == 1
+         and state_indices.shape[0] == x.shape[0]
+         and state_indices.is_contiguous()
+-        and (
+-            residual is None
+-            or (
+-                residual.device == x.device
+-                and residual.dtype == x.dtype
+-                and residual.shape == x.shape
+-                and residual.is_contiguous()
+-            )
++        and _validate_ple_conv_extras(
++            x,
++            residual=residual,
++            value=value,
++            activated=activated,
++            outer_residual=outer_residual,
++            deferred_hc_res=deferred_hc_res,
++            deferred_hc_mlp=deferred_hc_mlp,
++            deferred_hc_post=deferred_hc_post,
++            out=out,
++            require_residual=False,
+         )
+         and (
+             track_indices is None
+@@ -371,9 +796,16 @@ def fused_qwen4_decode_conv(
+     dilation: int,
+     *,
+     residual: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+     track_indices: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    """Run decode short-conv, state update, SiLU, and optional residual in one launch.
++    """Run decode short-conv, state update, SiLU, and optional residuals/HC in one launch.
+ 
+     The caller must guarantee that nonzero slots in ``state_indices`` are unique,
+     nonzero slots in ``track_indices`` are unique, and the two sets of nonzero
+@@ -388,34 +820,62 @@ def fused_qwen4_decode_conv(
+         state_indices,
+         dilation,
+         residual=residual,
++        value=value,
++        activated=activated,
++        outer_residual=outer_residual,
++        deferred_hc_res=deferred_hc_res,
++        deferred_hc_mlp=deferred_hc_mlp,
++        deferred_hc_post=deferred_hc_post,
++        out=out,
+         track_indices=track_indices,
+     ):
+         raise ValueError("unsupported input for fused Qwen4 decode convolution")
+-    output = torch.empty_like(x)
++    output = out if out is not None else torch.empty_like(x)
+     if x.shape[0] == 0:
+         return output
+     state_len = state.shape[2]
+     block_channels = 64
+-    _qwen4_decode_conv_kernel[(x.shape[0], triton.cdiv(x.shape[1], block_channels))](
++    channels = x.shape[1]
++    hidden_size, hc_count, gate_partial = _resolve_ple_conv_hc_meta(
++        channels, value, deferred_hc_mlp, deferred_hc_post
++    )
++    reconstruct_gv = value is not None
++    has_deferred = deferred_hc_res is not None
++    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if _use_pdl() else {}
++    _qwen4_decode_conv_kernel[(x.shape[0], triton.cdiv(channels, block_channels))](
+         x,
+         weight,
+         state,
+         state_indices,
+         residual if residual is not None else x,
++        value if reconstruct_gv else x,
++        activated if reconstruct_gv else x,
++        outer_residual if outer_residual is not None else x,
++        deferred_hc_res if has_deferred else x,
++        deferred_hc_mlp if has_deferred else x,
++        deferred_hc_post if has_deferred else x,
+         track_indices if track_indices is not None else state_indices,
+         output,
+         state.shape[0],
+         *state.stride(),
+-        CHANNELS=x.shape[1],
++        CHANNELS=channels,
++        HIDDEN_SIZE=hidden_size,
++        HC_COUNT=hc_count,
+         KERNEL_SIZE=weight.shape[2],
+         DILATION=dilation,
+         STATE_LEN=state_len,
+         HAS_RESIDUAL=residual is not None,
++        RECONSTRUCT_GV=reconstruct_gv,
++        HAS_OUTER_RESIDUAL=outer_residual is not None,
++        DEFERRED_HC=has_deferred,
++        GATE_PARTIAL=gate_partial,
++        ALIGNED_HC=(hidden_size % block_channels == 0),
+         HAS_TRACK=track_indices is not None,
+         BLOCK_CHANNELS=block_channels,
+         BLOCK_STATE_LEN=max(1, triton.next_power_of_2(state_len)),
+         num_warps=4,
+         enable_fp_fusion=False,
++        **pdl_kwargs,
+     )
+     return output
+ 
+@@ -430,7 +890,12 @@ def _qwen4_varlen_conv_kernel(
+     req_indices_ptr,
+     token_offsets_ptr,
+     residual_ptr,
++    value_ptr,
++    activated_ptr,
+     outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
+     valid_ptr,
+     output_ptr,
+     num_tokens,
+@@ -439,20 +904,54 @@ def _qwen4_varlen_conv_kernel(
+     state_stride1,
+     state_stride2,
+     CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
+     KERNEL_SIZE: tl.constexpr,
+     DILATION: tl.constexpr,
+     STATE_LEN: tl.constexpr,
+     APPLY_SILU: tl.constexpr,
+     HAS_RESIDUAL: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
+     HAS_OUTER_RESIDUAL: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
+     HAS_VALID: tl.constexpr,
+     BLOCK_CHANNELS: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     token = tl.program_id(0).to(tl.int64)
+-    channel = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(
+-        0, BLOCK_CHANNELS
+-    )
++    ch_block_start = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS
++    channel = ch_block_start + tl.arange(0, BLOCK_CHANNELS)
+     mask = (token < num_tokens) & (channel < CHANNELS)
++    hc_scalar = ch_block_start // HIDDEN_SIZE
++    d_idx = (ch_block_start % HIDDEN_SIZE) + tl.arange(0, BLOCK_CHANNELS)
++
++    if KERNEL_SIZE == 4:
++        w0 = (
++            tl.load(weight_ptr + channel * 4 + 0, mask=mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w1 = (
++            tl.load(weight_ptr + channel * 4 + 1, mask=mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w2 = (
++            tl.load(weight_ptr + channel * 4 + 2, mask=mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w3 = (
++            tl.load(weight_ptr + channel * 4 + 3, mask=mask, other=0.0)
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++
+     req = tl.load(req_indices_ptr + token, mask=token < num_tokens, other=0).to(
+         tl.int64
+     )
+@@ -490,34 +989,73 @@ def _qwen4_varlen_conv_kernel(
+             )
+         else:
+             state_value = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+-        weight = (
+-            tl.load(
+-                weight_ptr + channel * KERNEL_SIZE + weight_col,
+-                mask=mask,
+-                other=0.0,
++        if KERNEL_SIZE == 4:
++            if weight_col == 0:
++                weight = w0
++            elif weight_col == 1:
++                weight = w1
++            elif weight_col == 2:
++                weight = w2
++            else:
++                weight = w3
++        else:
++            weight = (
++                tl.load(
++                    weight_ptr + channel * KERNEL_SIZE + weight_col,
++                    mask=mask,
++                    other=0.0,
++                )
++                .to(x_ptr.dtype.element_ty)
++                .to(tl.float32)
+             )
+-            .to(x_ptr.dtype.element_ty)
+-            .to(tl.float32)
+-        )
+         acc += tl.where(from_tokens, token_value, state_value) * weight
+     out = _round_bf16(acc)
+     if APPLY_SILU:
+         out = _silu_bf16(out)
+-    if HAS_RESIDUAL:
+-        res = tl.load(
+-            residual_ptr + token * CHANNELS + channel, mask=mask, other=0.0
+-        ).to(tl.float32)
++    if HAS_RESIDUAL or RECONSTRUCT_GV:
++        res = _load_gated_value_residual(
++            token,
++            channel,
++            mask,
++            residual_ptr,
++            value_ptr,
++            activated_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            RECONSTRUCT_GV=RECONSTRUCT_GV,
++            ALIGNED_HC=ALIGNED_HC,
++        )
+         out = out + res
+     if HAS_VALID:
+         valid = tl.load(valid_ptr + token, mask=token < num_tokens, other=0)
+         out = tl.where(valid, out, 0.0)
+-    if HAS_OUTER_RESIDUAL:
++    if HAS_OUTER_RESIDUAL or DEFERRED_HC:
+         out = _round_bf16(out)
+-        outer = tl.load(
+-            outer_residual_ptr + token * CHANNELS + channel, mask=mask, other=0.0
+-        ).to(tl.float32)
++        outer = _load_outer_residual(
++            token,
++            channel,
++            mask,
++            outer_residual_ptr,
++            hc_res_ptr,
++            hc_mlp_ptr,
++            hc_post_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            DEFERRED_HC=DEFERRED_HC,
++            GATE_PARTIAL=GATE_PARTIAL,
++            ALIGNED_HC=ALIGNED_HC,
++            BLOCK_CHANNELS=BLOCK_CHANNELS,
++        )
+         out = outer + out
+     tl.store(output_ptr + token * CHANNELS + channel, out, mask=mask)
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
+ 
+ 
+ @triton.jit
+@@ -568,32 +1106,73 @@ def _store_varlen_conv_out(
+     token,
+     channel,
+     ch_mask,
++    hc_scalar,
++    d_idx,
+     residual_ptr,
++    value_ptr,
++    activated_ptr,
+     outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
+     valid_ptr,
+     output_ptr,
+     CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
+     APPLY_SILU: tl.constexpr,
+     HAS_RESIDUAL: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
+     HAS_OUTER_RESIDUAL: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
+     HAS_VALID: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
+ ):
+     out = _round_bf16(acc)
+     if APPLY_SILU:
+         out = _silu_bf16(out)
+-    if HAS_RESIDUAL:
+-        res = tl.load(
+-            residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
+-        ).to(tl.float32)
++    if HAS_RESIDUAL or RECONSTRUCT_GV:
++        res = _load_gated_value_residual(
++            token,
++            channel,
++            ch_mask,
++            residual_ptr,
++            value_ptr,
++            activated_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            RECONSTRUCT_GV=RECONSTRUCT_GV,
++            ALIGNED_HC=ALIGNED_HC,
++        )
+         out = out + res
+     if HAS_VALID:
+         valid = tl.load(valid_ptr + token)
+         out = tl.where(valid, out, 0.0)
+-    if HAS_OUTER_RESIDUAL:
++    if HAS_OUTER_RESIDUAL or DEFERRED_HC:
+         out = _round_bf16(out)
+-        outer = tl.load(
+-            outer_residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
+-        ).to(tl.float32)
++        outer = _load_outer_residual(
++            token,
++            channel,
++            ch_mask,
++            outer_residual_ptr,
++            hc_res_ptr,
++            hc_mlp_ptr,
++            hc_post_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            DEFERRED_HC=DEFERRED_HC,
++            GATE_PARTIAL=GATE_PARTIAL,
++            ALIGNED_HC=ALIGNED_HC,
++            BLOCK_CHANNELS=BLOCK_CHANNELS,
++        )
+         out = outer + out
+     tl.store(output_ptr + token * CHANNELS + channel, out, mask=ch_mask)
+ 
+@@ -608,7 +1187,12 @@ def _qwen4_varlen_conv_tiled_kernel(
+     req_indices_ptr,
+     token_offsets_ptr,
+     residual_ptr,
++    value_ptr,
++    activated_ptr,
+     outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
+     valid_ptr,
+     output_ptr,
+     num_tokens,
+@@ -617,16 +1201,23 @@ def _qwen4_varlen_conv_tiled_kernel(
+     state_stride1,
+     state_stride2,
+     CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
+     DILATION: tl.constexpr,
+     STATE_LEN: tl.constexpr,
+     APPLY_SILU: tl.constexpr,
+     HAS_RESIDUAL: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
+     HAS_OUTER_RESIDUAL: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
+     HAS_VALID: tl.constexpr,
+     BLOCK_T: tl.constexpr,
+     BLOCK_CHANNELS: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+-    """Token-tiled 4-tap shift-register varlen short-conv + optional outer residual.
++    """Token-tiled 4-tap shift-register varlen short-conv + optional outer/HC residual.
+ 
+     Loads the 4 conv weights once per CTA. When the token tile stays within a
+     single contiguous sequence, iterates over the ``DILATION`` independent tap
+@@ -635,10 +1226,11 @@ def _qwen4_varlen_conv_tiled_kernel(
+     exact per-token tap lookup while still reusing the loaded weights.
+     """
+     t_base = tl.program_id(0).to(tl.int64) * BLOCK_T
+-    channel = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(
+-        0, BLOCK_CHANNELS
+-    )
++    ch_block_start = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS
++    channel = ch_block_start + tl.arange(0, BLOCK_CHANNELS)
+     ch_mask = channel < CHANNELS
++    hc_scalar = ch_block_start // HIDDEN_SIZE
++    d_idx = (ch_block_start % HIDDEN_SIZE) + tl.arange(0, BLOCK_CHANNELS)
+     tile_len = tl.minimum(tl.full((), BLOCK_T, tl.int64), num_tokens - t_base).to(
+         tl.int32
+     )
+@@ -666,6 +1258,9 @@ def _qwen4_varlen_conv_tiled_kernel(
+         .to(tl.float32)
+     )
+ 
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++
+     req_first = tl.load(req_indices_ptr + t_base).to(tl.int64)
+     req_last = tl.load(req_indices_ptr + t_last).to(tl.int64)
+     off_first = tl.load(token_offsets_ptr + t_base).to(tl.int64)
+@@ -748,15 +1343,29 @@ def _qwen4_varlen_conv_tiled_kernel(
+                         t,
+                         channel,
+                         ch_mask,
++                        hc_scalar,
++                        d_idx,
+                         residual_ptr,
++                        value_ptr,
++                        activated_ptr,
+                         outer_residual_ptr,
++                        hc_res_ptr,
++                        hc_mlp_ptr,
++                        hc_post_ptr,
+                         valid_ptr,
+                         output_ptr,
+                         CHANNELS=CHANNELS,
++                        HIDDEN_SIZE=HIDDEN_SIZE,
++                        HC_COUNT=HC_COUNT,
+                         APPLY_SILU=APPLY_SILU,
+                         HAS_RESIDUAL=HAS_RESIDUAL,
++                        RECONSTRUCT_GV=RECONSTRUCT_GV,
+                         HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                        DEFERRED_HC=DEFERRED_HC,
++                        GATE_PARTIAL=GATE_PARTIAL,
++                        ALIGNED_HC=ALIGNED_HC,
+                         HAS_VALID=HAS_VALID,
++                        BLOCK_CHANNELS=BLOCK_CHANNELS,
+                     )
+                     s0 = s1
+                     s1 = s2
+@@ -832,17 +1441,34 @@ def _qwen4_varlen_conv_tiled_kernel(
+                 t,
+                 channel,
+                 ch_mask,
++                hc_scalar,
++                d_idx,
+                 residual_ptr,
++                value_ptr,
++                activated_ptr,
+                 outer_residual_ptr,
++                hc_res_ptr,
++                hc_mlp_ptr,
++                hc_post_ptr,
+                 valid_ptr,
+                 output_ptr,
+                 CHANNELS=CHANNELS,
++                HIDDEN_SIZE=HIDDEN_SIZE,
++                HC_COUNT=HC_COUNT,
+                 APPLY_SILU=APPLY_SILU,
+                 HAS_RESIDUAL=HAS_RESIDUAL,
++                RECONSTRUCT_GV=RECONSTRUCT_GV,
+                 HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                DEFERRED_HC=DEFERRED_HC,
++                GATE_PARTIAL=GATE_PARTIAL,
++                ALIGNED_HC=ALIGNED_HC,
+                 HAS_VALID=HAS_VALID,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
+             )
+ 
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
++
+ 
+ @triton.jit
+ def _qwen4_varlen_state_writeback_kernel(
+@@ -861,6 +1487,7 @@ def _qwen4_varlen_state_writeback_kernel(
+     HAS_TRACK: tl.constexpr,
+     BLOCK_CHANNELS: tl.constexpr,
+     BLOCK_STATE_LEN: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     req = tl.program_id(0).to(tl.int64)
+     channel_1d = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(
+@@ -871,6 +1498,8 @@ def _qwen4_varlen_state_writeback_kernel(
+     channel_mask_1d = channel_1d < CHANNELS
+     channel_mask = channel_mask_1d[:, None]
+     state_mask = channel_mask & (state_col < STATE_LEN)
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
+     state_index = tl.load(state_indices_ptr + req).to(tl.int64)
+     state_read_valid = (state_index >= 0) & (state_index < num_slots)
+     state_write_valid = (state_index > 0) & (state_index < num_slots)
+@@ -938,6 +1567,9 @@ def _qwen4_varlen_state_writeback_kernel(
+                 mask=channel_mask_1d & (length > 0) & track_write_valid,
+             )
+ 
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
++
+ 
+ def can_fuse_qwen4_varlen_conv(
+     x: torch.Tensor,
+@@ -952,8 +1584,13 @@ def can_fuse_qwen4_varlen_conv(
+     track_indices: torch.Tensor | None = None,
+     track_offsets: torch.Tensor | None = None,
+     residual: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
+     valid_tokens: torch.Tensor | None = None,
+     outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
+     out: torch.Tensor | None = None,
+ ) -> bool:
+     """Return whether ordinary PLE prefill can use the packed CUDA path.
+@@ -1021,14 +1658,17 @@ def can_fuse_qwen4_varlen_conv(
+                 and track_offsets.is_contiguous()
+             )
+         )
+-        and (
+-            residual is None
+-            or (
+-                residual.device == x.device
+-                and residual.dtype == x.dtype
+-                and residual.shape == x.shape
+-                and residual.is_contiguous()
+-            )
++        and _validate_ple_conv_extras(
++            x,
++            residual=residual,
++            value=value,
++            activated=activated,
++            outer_residual=outer_residual,
++            deferred_hc_res=deferred_hc_res,
++            deferred_hc_mlp=deferred_hc_mlp,
++            deferred_hc_post=deferred_hc_post,
++            out=out,
++            require_residual=False,
+         )
+         and (
+             valid_tokens is None
+@@ -1039,25 +1679,6 @@ def can_fuse_qwen4_varlen_conv(
+                 and valid_tokens.is_contiguous()
+             )
+         )
+-        and (
+-            outer_residual is None
+-            or (
+-                outer_residual.device == x.device
+-                and outer_residual.dtype == x.dtype
+-                and outer_residual.shape == x.shape
+-                and outer_residual.is_contiguous()
+-            )
+-        )
+-        and (
+-            out is None
+-            or (
+-                out.device == x.device
+-                and out.dtype == x.dtype
+-                and out.shape == x.shape
+-                and out.is_contiguous()
+-                and _tensors_do_not_overlap(out, x)
+-            )
+-        )
+     )
+ 
+ 
+@@ -1075,8 +1696,13 @@ def fused_qwen4_varlen_conv(
+     track_offsets: torch.Tensor | None = None,
+     apply_silu: bool = False,
+     residual: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
+     valid_tokens: torch.Tensor | None = None,
+     outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
+     out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Compute packed PLE convolution and update main/radix state slots.
+@@ -1109,8 +1735,13 @@ def fused_qwen4_varlen_conv(
+         track_indices=track_indices,
+         track_offsets=track_offsets,
+         residual=residual,
++        value=value,
++        activated=activated,
+         valid_tokens=valid_tokens,
+         outer_residual=outer_residual,
++        deferred_hc_res=deferred_hc_res,
++        deferred_hc_mlp=deferred_hc_mlp,
++        deferred_hc_post=deferred_hc_post,
+         out=out,
+     ):
+         raise ValueError("unsupported input for Qwen4 packed-varlen convolution")
+@@ -1119,19 +1750,25 @@ def fused_qwen4_varlen_conv(
+     output = out if out is not None else torch.empty_like(x)
+     block_channels = 128
+     state_len = state.shape[2]
+-    num_tokens = x.shape[0]
++    num_tokens, channels = x.shape
++    hidden_size, hc_count, gate_partial = _resolve_ple_conv_hc_meta(
++        channels, value, deferred_hc_mlp, deferred_hc_post
++    )
++    reconstruct_gv = value is not None
++    has_deferred = deferred_hc_res is not None
++    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if _use_pdl() else {}
+     if num_tokens:
+         use_tiled = (
+             ple_prefill_tiled_conv_enabled()
+             and weight.shape[2] == 4
+-            and (num_tokens >= 4096 or (num_tokens >= 2048 and x.shape[1] <= 8192))
++            and (num_tokens >= 4096 or (num_tokens >= 2048 and channels <= 8192))
+         )
+         if use_tiled:
+             block_t = 64
+             _qwen4_varlen_conv_tiled_kernel[
+                 (
+                     triton.cdiv(num_tokens, block_t),
+-                    triton.cdiv(x.shape[1], block_channels),
++                    triton.cdiv(channels, block_channels),
+                 )
+             ](
+                 x,
+@@ -1142,27 +1779,39 @@ def fused_qwen4_varlen_conv(
+                 req_indices,
+                 token_offsets,
+                 residual if residual is not None else x,
++                value if reconstruct_gv else x,
++                activated if reconstruct_gv else x,
+                 outer_residual if outer_residual is not None else x,
++                deferred_hc_res if has_deferred else x,
++                deferred_hc_mlp if has_deferred else x,
++                deferred_hc_post if has_deferred else x,
+                 valid_tokens if valid_tokens is not None else x,
+                 output,
+                 num_tokens,
+                 state.shape[0],
+                 *state.stride(),
+-                CHANNELS=x.shape[1],
++                CHANNELS=channels,
++                HIDDEN_SIZE=hidden_size,
++                HC_COUNT=hc_count,
+                 DILATION=dilation,
+                 STATE_LEN=state_len,
+                 APPLY_SILU=apply_silu,
+                 HAS_RESIDUAL=residual is not None,
++                RECONSTRUCT_GV=reconstruct_gv,
+                 HAS_OUTER_RESIDUAL=outer_residual is not None,
++                DEFERRED_HC=has_deferred,
++                GATE_PARTIAL=gate_partial,
++                ALIGNED_HC=(hidden_size % block_channels == 0),
+                 HAS_VALID=valid_tokens is not None,
+                 BLOCK_T=block_t,
+                 BLOCK_CHANNELS=block_channels,
+                 num_warps=4,
+                 enable_fp_fusion=False,
++                **pdl_kwargs,
+             )
+         else:
+             _qwen4_varlen_conv_kernel[
+-                (num_tokens, triton.cdiv(x.shape[1], block_channels))
++                (num_tokens, triton.cdiv(channels, block_channels))
+             ](
+                 x,
+                 weight,
+@@ -1172,29 +1821,41 @@ def fused_qwen4_varlen_conv(
+                 req_indices,
+                 token_offsets,
+                 residual if residual is not None else x,
++                value if reconstruct_gv else x,
++                activated if reconstruct_gv else x,
+                 outer_residual if outer_residual is not None else x,
++                deferred_hc_res if has_deferred else x,
++                deferred_hc_mlp if has_deferred else x,
++                deferred_hc_post if has_deferred else x,
+                 valid_tokens if valid_tokens is not None else x,
+                 output,
+                 num_tokens,
+                 state.shape[0],
+                 *state.stride(),
+-                CHANNELS=x.shape[1],
++                CHANNELS=channels,
++                HIDDEN_SIZE=hidden_size,
++                HC_COUNT=hc_count,
+                 KERNEL_SIZE=weight.shape[2],
+                 DILATION=dilation,
+                 STATE_LEN=state_len,
+                 APPLY_SILU=apply_silu,
+                 HAS_RESIDUAL=residual is not None,
++                RECONSTRUCT_GV=reconstruct_gv,
+                 HAS_OUTER_RESIDUAL=outer_residual is not None,
++                DEFERRED_HC=has_deferred,
++                GATE_PARTIAL=gate_partial,
++                ALIGNED_HC=(hidden_size % block_channels == 0),
+                 HAS_VALID=valid_tokens is not None,
+                 BLOCK_CHANNELS=block_channels,
+                 enable_fp_fusion=False,
++                **pdl_kwargs,
+             )
+ 
+     requests = state_indices.shape[0]
+     if requests and state_len > 0:
+         writeback_channels = 64
+         _qwen4_varlen_state_writeback_kernel[
+-            (requests, triton.cdiv(x.shape[1], writeback_channels))
++            (requests, triton.cdiv(channels, writeback_channels))
+         ](
+             x,
+             state,
+@@ -1204,19 +1865,95 @@ def fused_qwen4_varlen_conv(
+             track_offsets if has_track else state_indices,
+             state.shape[0],
+             *state.stride(),
+-            CHANNELS=x.shape[1],
++            CHANNELS=channels,
+             STATE_LEN=state_len,
+             HAS_TRACK=has_track,
+             BLOCK_CHANNELS=writeback_channels,
+             BLOCK_STATE_LEN=max(1, triton.next_power_of_2(state_len)),
++            **pdl_kwargs,
+         )
+     return output
+ 
+ 
++@triton.jit
++def _store_verify_conv_out(
++    acc,
++    v,
++    token,
++    ch,
++    ch_mask,
++    hc_scalar,
++    d_idx,
++    residual_ptr,
++    value_ptr,
++    activated_ptr,
++    outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
++    output_ptr,
++    CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
++    HAS_OUTER_RESIDUAL: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
++):
++    conv = _round_bf16(acc)
++    activated = _silu_bf16(conv)
++    res = _load_gated_value_residual(
++        token,
++        ch,
++        ch_mask,
++        residual_ptr,
++        value_ptr,
++        activated_ptr,
++        hc_scalar,
++        d_idx,
++        CHANNELS=CHANNELS,
++        HIDDEN_SIZE=HIDDEN_SIZE,
++        HC_COUNT=HC_COUNT,
++        RECONSTRUCT_GV=RECONSTRUCT_GV,
++        ALIGNED_HC=ALIGNED_HC,
++    )
++    out = tl.where(v, activated + res, 0.0)
++    if HAS_OUTER_RESIDUAL or DEFERRED_HC:
++        out = _round_bf16(out)
++        outer = _load_outer_residual(
++            token,
++            ch,
++            ch_mask,
++            outer_residual_ptr,
++            hc_res_ptr,
++            hc_mlp_ptr,
++            hc_post_ptr,
++            hc_scalar,
++            d_idx,
++            CHANNELS=CHANNELS,
++            HIDDEN_SIZE=HIDDEN_SIZE,
++            HC_COUNT=HC_COUNT,
++            DEFERRED_HC=DEFERRED_HC,
++            GATE_PARTIAL=GATE_PARTIAL,
++            ALIGNED_HC=ALIGNED_HC,
++            BLOCK_CHANNELS=BLOCK_CHANNELS,
++        )
++        out = outer + out
++    tl.store(output_ptr + token * CHANNELS + ch, out, mask=ch_mask)
++
++
+ @triton.jit
+ def _qwen4_verify_conv_kernel(
+     x_ptr,
+     residual_ptr,
++    value_ptr,
++    activated_ptr,
++    outer_residual_ptr,
++    hc_res_ptr,
++    hc_mlp_ptr,
++    hc_post_ptr,
+     weight_ptr,
+     state_ptr,
+     indices_ptr,
+@@ -1238,18 +1975,72 @@ def _qwen4_verify_conv_kernel(
+     cache_stride2,
+     cache_stride3,
+     CHANNELS: tl.constexpr,
++    HIDDEN_SIZE: tl.constexpr,
++    HC_COUNT: tl.constexpr,
+     WIDTH: tl.constexpr,
+     KERNEL_SIZE: tl.constexpr,
+     DILATION: tl.constexpr,
+     STATE_LEN: tl.constexpr,
++    RECONSTRUCT_GV: tl.constexpr,
++    HAS_OUTER_RESIDUAL: tl.constexpr,
++    DEFERRED_HC: tl.constexpr,
++    GATE_PARTIAL: tl.constexpr,
++    ALIGNED_HC: tl.constexpr,
+     HAS_INTERMEDIATE: tl.constexpr,
+     HAS_INTERMEDIATE_INDICES: tl.constexpr,
+     BLOCK_CHANNELS: tl.constexpr,
+     BLOCK_STATE_LEN: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     req = tl.program_id(0).to(tl.int64)
+-    ch = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
++    ch_block_start = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS
++    ch = ch_block_start + tl.arange(0, BLOCK_CHANNELS)
+     ch_mask = ch < CHANNELS
++    hc_scalar = ch_block_start // HIDDEN_SIZE
++    d_idx = (ch_block_start % HIDDEN_SIZE) + tl.arange(0, BLOCK_CHANNELS)
++
++    # Hoist static conv weights outside the step loop (and before gdc_wait for PDL).
++    if KERNEL_SIZE == 4:
++        w0 = (
++            tl.load(
++                weight_ptr + ch * weight_stride0 + 0 * weight_stride2,
++                mask=ch_mask,
++                other=0.0,
++            )
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w1 = (
++            tl.load(
++                weight_ptr + ch * weight_stride0 + 1 * weight_stride2,
++                mask=ch_mask,
++                other=0.0,
++            )
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w2 = (
++            tl.load(
++                weight_ptr + ch * weight_stride0 + 2 * weight_stride2,
++                mask=ch_mask,
++                other=0.0,
++            )
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++        w3 = (
++            tl.load(
++                weight_ptr + ch * weight_stride0 + 3 * weight_stride2,
++                mask=ch_mask,
++                other=0.0,
++            )
++            .to(x_ptr.dtype.element_ty)
++            .to(tl.float32)
++        )
++
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++
+     slot = tl.load(indices_ptr + req * index_stride).to(tl.int64)
+     state_read_valid = (slot >= 0) & (slot < num_slots)
+ 
+@@ -1261,89 +2052,422 @@ def _qwen4_verify_conv_kernel(
+                 intermediate_indices_ptr + req * intermediate_index_stride
+             ).to(tl.int64)
+             cache_write_valid = (cache_row >= 0) & (cache_row < num_cache_rows)
+-        state_col = tl.arange(0, BLOCK_STATE_LEN)[None, :]
+-        sc_mask = ch_mask[:, None] & (state_col < STATE_LEN) & cache_write_valid
+-
+-    for step in range(0, WIDTH):
+-        token = req * WIDTH + step
+-        v = tl.load(valid_ptr + token)
+-        acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+-        for k in tl.static_range(0, KERNEL_SIZE):
+-            col = step + k * DILATION
+-            from_state = col < STATE_LEN
+-            if STATE_LEN > 0:
+-                s_val = (
+-                    tl.load(
+-                        state_ptr
+-                        + slot * state_stride0
+-                        + ch * state_stride1
+-                        + col * state_stride2,
+-                        mask=ch_mask & from_state & state_read_valid,
+-                        other=0.0,
+-                    )
+-                    .to(x_ptr.dtype.element_ty)
+-                    .to(tl.float32)
++
++    if KERNEL_SIZE == 4 and DILATION == 3:
++        # Qwen3.8 / Qwen4 standard 4-tap dilation-3 verify: hold the 9-slot
++        # state window in registers and shift per step (zero state/x re-reads).
++        s_base = slot * state_stride0 + ch * state_stride1
++        s_mask = ch_mask & state_read_valid
++        s0 = tl.load(state_ptr + s_base + 0 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s1 = tl.load(state_ptr + s_base + 1 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s2 = tl.load(state_ptr + s_base + 2 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s3 = tl.load(state_ptr + s_base + 3 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s4 = tl.load(state_ptr + s_base + 4 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s5 = tl.load(state_ptr + s_base + 5 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s6 = tl.load(state_ptr + s_base + 6 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s7 = tl.load(state_ptr + s_base + 7 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s8 = tl.load(state_ptr + s_base + 8 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        z_native = tl.zeros((BLOCK_CHANNELS,), dtype=x_ptr.dtype.element_ty)
++        i_mask = ch_mask & cache_write_valid
++        for step in range(0, WIDTH):
++            token = req * WIDTH + step
++            v = tl.load(valid_ptr + token)
++            x_cur = tl.load(x_ptr + token * CHANNELS + ch, mask=ch_mask, other=0.0)
++            acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++            acc = acc + s0.to(tl.float32) * w0
++            acc = acc + s3.to(tl.float32) * w1
++            acc = acc + s6.to(tl.float32) * w2
++            acc = acc + x_cur.to(tl.float32) * w3
++            _store_verify_conv_out(
++                acc,
++                v,
++                token,
++                ch,
++                ch_mask,
++                hc_scalar,
++                d_idx,
++                residual_ptr,
++                value_ptr,
++                activated_ptr,
++                outer_residual_ptr,
++                hc_res_ptr,
++                hc_mlp_ptr,
++                hc_post_ptr,
++                output_ptr,
++                CHANNELS=CHANNELS,
++                HIDDEN_SIZE=HIDDEN_SIZE,
++                HC_COUNT=HC_COUNT,
++                RECONSTRUCT_GV=RECONSTRUCT_GV,
++                HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                DEFERRED_HC=DEFERRED_HC,
++                GATE_PARTIAL=GATE_PARTIAL,
++                ALIGNED_HC=ALIGNED_HC,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
++            )
++            s0 = s1
++            s1 = s2
++            s2 = s3
++            s3 = s4
++            s4 = s5
++            s5 = s6
++            s6 = s7
++            s7 = s8
++            s8 = x_cur
++            if HAS_INTERMEDIATE:
++                i_base = (
++                    cache_row * cache_stride0
++                    + tl.full((), step, tl.int64) * cache_stride1
++                    + ch * cache_stride2
+                 )
+-            else:
+-                s_val = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+-            x_val = tl.load(
+-                x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + ch,
+-                mask=ch_mask & ~from_state,
+-                other=0.0,
+-            ).to(tl.float32)
+-            w_val = (
+-                tl.load(
+-                    weight_ptr + ch * weight_stride0 + k * weight_stride2,
+-                    mask=ch_mask,
+-                    other=0.0,
++                tl.store(
++                    intermediate_ptr + i_base + 0 * cache_stride3,
++                    tl.where(v, s0, z_native),
++                    mask=i_mask,
+                 )
+-                .to(x_ptr.dtype.element_ty)
+-                .to(tl.float32)
++                tl.store(
++                    intermediate_ptr + i_base + 1 * cache_stride3,
++                    tl.where(v, s1, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 2 * cache_stride3,
++                    tl.where(v, s2, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 3 * cache_stride3,
++                    tl.where(v, s3, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 4 * cache_stride3,
++                    tl.where(v, s4, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 5 * cache_stride3,
++                    tl.where(v, s5, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 6 * cache_stride3,
++                    tl.where(v, s6, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 7 * cache_stride3,
++                    tl.where(v, s7, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 8 * cache_stride3,
++                    tl.where(v, s8, z_native),
++                    mask=i_mask,
++                )
++    elif KERNEL_SIZE == 4 and DILATION == 2:
++        s_base = slot * state_stride0 + ch * state_stride1
++        s_mask = ch_mask & state_read_valid
++        s0 = tl.load(state_ptr + s_base + 0 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s1 = tl.load(state_ptr + s_base + 1 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s2 = tl.load(state_ptr + s_base + 2 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s3 = tl.load(state_ptr + s_base + 3 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s4 = tl.load(state_ptr + s_base + 4 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        s5 = tl.load(state_ptr + s_base + 5 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        z_native = tl.zeros((BLOCK_CHANNELS,), dtype=x_ptr.dtype.element_ty)
++        i_mask = ch_mask & cache_write_valid
++        for step in range(0, WIDTH):
++            token = req * WIDTH + step
++            v = tl.load(valid_ptr + token)
++            x_cur = tl.load(x_ptr + token * CHANNELS + ch, mask=ch_mask, other=0.0)
++            acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++            acc = acc + s0.to(tl.float32) * w0
++            acc = acc + s2.to(tl.float32) * w1
++            acc = acc + s4.to(tl.float32) * w2
++            acc = acc + x_cur.to(tl.float32) * w3
++            _store_verify_conv_out(
++                acc,
++                v,
++                token,
++                ch,
++                ch_mask,
++                hc_scalar,
++                d_idx,
++                residual_ptr,
++                value_ptr,
++                activated_ptr,
++                outer_residual_ptr,
++                hc_res_ptr,
++                hc_mlp_ptr,
++                hc_post_ptr,
++                output_ptr,
++                CHANNELS=CHANNELS,
++                HIDDEN_SIZE=HIDDEN_SIZE,
++                HC_COUNT=HC_COUNT,
++                RECONSTRUCT_GV=RECONSTRUCT_GV,
++                HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                DEFERRED_HC=DEFERRED_HC,
++                GATE_PARTIAL=GATE_PARTIAL,
++                ALIGNED_HC=ALIGNED_HC,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
+             )
+-            acc += tl.where(from_state, s_val, x_val) * w_val
+-
+-        conv = _round_bf16(acc)
+-        activated = _silu_bf16(conv)
+-        res = tl.load(residual_ptr + token * CHANNELS + ch, mask=ch_mask, other=0.0).to(
+-            tl.float32
++            s0 = s1
++            s1 = s2
++            s2 = s3
++            s3 = s4
++            s4 = s5
++            s5 = x_cur
++            if HAS_INTERMEDIATE:
++                i_base = (
++                    cache_row * cache_stride0
++                    + tl.full((), step, tl.int64) * cache_stride1
++                    + ch * cache_stride2
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 0 * cache_stride3,
++                    tl.where(v, s0, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 1 * cache_stride3,
++                    tl.where(v, s1, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 2 * cache_stride3,
++                    tl.where(v, s2, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 3 * cache_stride3,
++                    tl.where(v, s3, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 4 * cache_stride3,
++                    tl.where(v, s4, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 5 * cache_stride3,
++                    tl.where(v, s5, z_native),
++                    mask=i_mask,
++                )
++    elif KERNEL_SIZE == 4 and DILATION == 1:
++        s_base = slot * state_stride0 + ch * state_stride1
++        s_mask = ch_mask & state_read_valid
++        s0 = tl.load(state_ptr + s_base + 0 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
+         )
+-        tl.store(
+-            output_ptr + token * CHANNELS + ch,
+-            tl.where(v, activated + res, 0.0),
+-            mask=ch_mask,
++        s1 = tl.load(state_ptr + s_base + 1 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
+         )
+-
+-        if HAS_INTERMEDIATE and STATE_LEN > 0:
+-            col_2d = step + 1 + state_col
+-            from_state_2d = col_2d < STATE_LEN
+-            s_2d = tl.load(
+-                state_ptr
+-                + slot * state_stride0
+-                + ch[:, None] * state_stride1
+-                + col_2d * state_stride2,
+-                mask=sc_mask & from_state_2d & state_read_valid,
+-                other=0.0,
+-            ).to(x_ptr.dtype.element_ty)
+-            x_2d = tl.load(
+-                x_ptr + (req * WIDTH + col_2d - STATE_LEN) * CHANNELS + ch[:, None],
+-                mask=sc_mask & ~from_state_2d,
+-                other=0.0,
++        s2 = tl.load(state_ptr + s_base + 2 * state_stride2, mask=s_mask, other=0.0).to(
++            x_ptr.dtype.element_ty
++        )
++        z_native = tl.zeros((BLOCK_CHANNELS,), dtype=x_ptr.dtype.element_ty)
++        i_mask = ch_mask & cache_write_valid
++        for step in range(0, WIDTH):
++            token = req * WIDTH + step
++            v = tl.load(valid_ptr + token)
++            x_cur = tl.load(x_ptr + token * CHANNELS + ch, mask=ch_mask, other=0.0)
++            acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++            acc = acc + s0.to(tl.float32) * w0
++            acc = acc + s1.to(tl.float32) * w1
++            acc = acc + s2.to(tl.float32) * w2
++            acc = acc + x_cur.to(tl.float32) * w3
++            _store_verify_conv_out(
++                acc,
++                v,
++                token,
++                ch,
++                ch_mask,
++                hc_scalar,
++                d_idx,
++                residual_ptr,
++                value_ptr,
++                activated_ptr,
++                outer_residual_ptr,
++                hc_res_ptr,
++                hc_mlp_ptr,
++                hc_post_ptr,
++                output_ptr,
++                CHANNELS=CHANNELS,
++                HIDDEN_SIZE=HIDDEN_SIZE,
++                HC_COUNT=HC_COUNT,
++                RECONSTRUCT_GV=RECONSTRUCT_GV,
++                HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                DEFERRED_HC=DEFERRED_HC,
++                GATE_PARTIAL=GATE_PARTIAL,
++                ALIGNED_HC=ALIGNED_HC,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
+             )
+-            win = tl.where(v, tl.where(from_state_2d, s_2d, x_2d), 0)
+-            tl.store(
+-                intermediate_ptr
+-                + cache_row * cache_stride0
+-                + tl.full((), step, tl.int64) * cache_stride1
+-                + ch[:, None] * cache_stride2
+-                + state_col * cache_stride3,
+-                win,
+-                mask=sc_mask,
++            s0 = s1
++            s1 = s2
++            s2 = x_cur
++            if HAS_INTERMEDIATE:
++                i_base = (
++                    cache_row * cache_stride0
++                    + tl.full((), step, tl.int64) * cache_stride1
++                    + ch * cache_stride2
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 0 * cache_stride3,
++                    tl.where(v, s0, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 1 * cache_stride3,
++                    tl.where(v, s1, z_native),
++                    mask=i_mask,
++                )
++                tl.store(
++                    intermediate_ptr + i_base + 2 * cache_stride3,
++                    tl.where(v, s2, z_native),
++                    mask=i_mask,
++                )
++    else:
++        if HAS_INTERMEDIATE and STATE_LEN > 0:
++            state_col = tl.arange(0, BLOCK_STATE_LEN)[None, :]
++            sc_mask = ch_mask[:, None] & (state_col < STATE_LEN) & cache_write_valid
++        for step in range(0, WIDTH):
++            token = req * WIDTH + step
++            v = tl.load(valid_ptr + token)
++            acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++            for k in tl.static_range(0, KERNEL_SIZE):
++                col = step + k * DILATION
++                from_state = col < STATE_LEN
++                if STATE_LEN > 0:
++                    s_val = (
++                        tl.load(
++                            state_ptr
++                            + slot * state_stride0
++                            + ch * state_stride1
++                            + col * state_stride2,
++                            mask=ch_mask & from_state & state_read_valid,
++                            other=0.0,
++                        )
++                        .to(x_ptr.dtype.element_ty)
++                        .to(tl.float32)
++                    )
++                else:
++                    s_val = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++                x_val = tl.load(
++                    x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + ch,
++                    mask=ch_mask & ~from_state,
++                    other=0.0,
++                ).to(tl.float32)
++                if KERNEL_SIZE == 4:
++                    if k == 0:
++                        w_val = w0
++                    elif k == 1:
++                        w_val = w1
++                    elif k == 2:
++                        w_val = w2
++                    else:
++                        w_val = w3
++                else:
++                    w_val = (
++                        tl.load(
++                            weight_ptr + ch * weight_stride0 + k * weight_stride2,
++                            mask=ch_mask,
++                            other=0.0,
++                        )
++                        .to(x_ptr.dtype.element_ty)
++                        .to(tl.float32)
++                    )
++                acc += tl.where(from_state, s_val, x_val) * w_val
++
++            _store_verify_conv_out(
++                acc,
++                v,
++                token,
++                ch,
++                ch_mask,
++                hc_scalar,
++                d_idx,
++                residual_ptr,
++                value_ptr,
++                activated_ptr,
++                outer_residual_ptr,
++                hc_res_ptr,
++                hc_mlp_ptr,
++                hc_post_ptr,
++                output_ptr,
++                CHANNELS=CHANNELS,
++                HIDDEN_SIZE=HIDDEN_SIZE,
++                HC_COUNT=HC_COUNT,
++                RECONSTRUCT_GV=RECONSTRUCT_GV,
++                HAS_OUTER_RESIDUAL=HAS_OUTER_RESIDUAL,
++                DEFERRED_HC=DEFERRED_HC,
++                GATE_PARTIAL=GATE_PARTIAL,
++                ALIGNED_HC=ALIGNED_HC,
++                BLOCK_CHANNELS=BLOCK_CHANNELS,
+             )
+ 
++            if HAS_INTERMEDIATE and STATE_LEN > 0:
++                col_2d = step + 1 + state_col
++                from_state_2d = col_2d < STATE_LEN
++                s_2d = tl.load(
++                    state_ptr
++                    + slot * state_stride0
++                    + ch[:, None] * state_stride1
++                    + col_2d * state_stride2,
++                    mask=sc_mask & from_state_2d & state_read_valid,
++                    other=0.0,
++                ).to(x_ptr.dtype.element_ty)
++                x_2d = tl.load(
++                    x_ptr + (req * WIDTH + col_2d - STATE_LEN) * CHANNELS + ch[:, None],
++                    mask=sc_mask & ~from_state_2d,
++                    other=0.0,
++                )
++                win = tl.where(v, tl.where(from_state_2d, s_2d, x_2d), 0)
++                tl.store(
++                    intermediate_ptr
++                    + cache_row * cache_stride0
++                    + tl.full((), step, tl.int64) * cache_stride1
++                    + ch[:, None] * cache_stride2
++                    + state_col * cache_stride3,
++                    win,
++                    mask=sc_mask,
++                )
++
++    if USE_PDL:
++        tl.extra.cuda.gdc_launch_dependents()
++
+ 
+ def can_fuse_qwen4_verify_conv(
+     x: torch.Tensor,
+-    residual: torch.Tensor,
++    residual: torch.Tensor | None,
+     weight: torch.Tensor,
+     state: torch.Tensor,
+     state_indices: torch.Tensor,
+@@ -1353,8 +2477,15 @@ def can_fuse_qwen4_verify_conv(
+     intermediate: torch.Tensor | None,
+     *,
+     intermediate_state_indices: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+ ) -> bool:
+-    """Return whether target-verify conv + SiLU + residual + window save can fuse.
++    """Return whether target-verify conv + SiLU + residual (+ outer/HC) + window save can fuse.
+ 
+     ``float32`` weights and states are cast to ``x.dtype`` (``bfloat16``), matching
+     the native PyTorch fallback. Callers pass valid slot indices in
+@@ -1369,10 +2500,18 @@ def can_fuse_qwen4_verify_conv(
+         and x.ndim == 2
+         and x.shape[1] > 0
+         and x.is_contiguous()
+-        and residual.shape == x.shape
+-        and residual.dtype == x.dtype
+-        and residual.device == x.device
+-        and residual.is_contiguous()
++        and _validate_ple_conv_extras(
++            x,
++            residual=residual,
++            value=value,
++            activated=activated,
++            outer_residual=outer_residual,
++            deferred_hc_res=deferred_hc_res,
++            deferred_hc_mlp=deferred_hc_mlp,
++            deferred_hc_post=deferred_hc_post,
++            out=out,
++            require_residual=True,
++        )
+         and isinstance(width, int)
+         and 0 < width <= 32
+         and x.shape[0] == state_indices.numel() * width
+@@ -1424,7 +2563,7 @@ def can_fuse_qwen4_verify_conv(
+ 
+ def fused_qwen4_verify_conv(
+     x: torch.Tensor,
+-    residual: torch.Tensor,
++    residual: torch.Tensor | None,
+     weight: torch.Tensor,
+     state: torch.Tensor,
+     state_indices: torch.Tensor,
+@@ -1434,8 +2573,15 @@ def fused_qwen4_verify_conv(
+     intermediate: torch.Tensor | None,
+     *,
+     intermediate_state_indices: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
++    outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    """Verify a draft block, fuse SiLU + residual, and save step windows in one launch."""
++    """Verify a draft block, fuse SiLU + residuals/HC, and save step windows in one launch."""
+     if not can_fuse_qwen4_verify_conv(
+         x,
+         residual,
+@@ -1447,17 +2593,36 @@ def fused_qwen4_verify_conv(
+         dilation,
+         intermediate,
+         intermediate_state_indices=intermediate_state_indices,
++        value=value,
++        activated=activated,
++        outer_residual=outer_residual,
++        deferred_hc_res=deferred_hc_res,
++        deferred_hc_mlp=deferred_hc_mlp,
++        deferred_hc_post=deferred_hc_post,
++        out=out,
+     ):
+         raise ValueError("unsupported input for Qwen4 PLE verify convolution")
+-    output = torch.empty_like(x)
++    output = out if out is not None else torch.empty_like(x)
+     if x.shape[0] == 0:
+         return output
+     requests = state_indices.numel()
+     channels, state_len = state.shape[1:]
+     block_channels = 64
++    hidden_size, hc_count, gate_partial = _resolve_ple_conv_hc_meta(
++        channels, value, deferred_hc_mlp, deferred_hc_post
++    )
++    reconstruct_gv = value is not None
++    has_deferred = deferred_hc_res is not None
++    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if _use_pdl() else {}
+     _qwen4_verify_conv_kernel[(requests, triton.cdiv(channels, block_channels))](
+         x,
+-        residual,
++        residual if residual is not None else x,
++        value if reconstruct_gv else x,
++        activated if reconstruct_gv else x,
++        outer_residual if outer_residual is not None else x,
++        deferred_hc_res if has_deferred else x,
++        deferred_hc_mlp if has_deferred else x,
++        deferred_hc_post if has_deferred else x,
+         weight,
+         state,
+         state_indices,
+@@ -1478,15 +2643,23 @@ def fused_qwen4_verify_conv(
+         else 0,
+         *(intermediate.stride() if intermediate is not None else (0, 0, 0, 0)),
+         CHANNELS=channels,
++        HIDDEN_SIZE=hidden_size,
++        HC_COUNT=hc_count,
+         WIDTH=width,
+         KERNEL_SIZE=weight.shape[2],
+         DILATION=dilation,
+         STATE_LEN=state_len,
++        RECONSTRUCT_GV=reconstruct_gv,
++        HAS_OUTER_RESIDUAL=outer_residual is not None,
++        DEFERRED_HC=has_deferred,
++        GATE_PARTIAL=gate_partial,
++        ALIGNED_HC=(hidden_size % block_channels == 0),
+         HAS_INTERMEDIATE=intermediate is not None,
+         HAS_INTERMEDIATE_INDICES=intermediate_state_indices is not None,
+         BLOCK_CHANNELS=block_channels,
+         BLOCK_STATE_LEN=max(1, triton.next_power_of_2(state_len)),
+         num_warps=4,
+         enable_fp_fusion=False,
++        **pdl_kwargs,
+     )
+     return output
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 0ded99e2..7c9b5a08 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -6,7 +6,7 @@ import re
+ from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+ from functools import partial
+-from typing import Any, Iterable, Optional, Set, Tuple, Union
++from typing import Any, Iterable, NamedTuple, Optional, Set, Tuple, Union
+ 
+ import msgspec
+ import sympy
+@@ -35,6 +35,7 @@ from sglang.kernels.ops.mamba.qwen4_short_conv import (
+     fused_qwen4_short_conv_state,
+     fused_qwen4_varlen_conv,
+     fused_qwen4_verify_conv,
++    ple_hc_fusion_enabled,
+     ple_prefill_tiled_conv_enabled,
+ )
+ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+@@ -75,6 +76,7 @@ from sglang.srt.layers.hyperconnection import (
+     GatedResidual,
+     GroupedGemmaRMSNorm,
+     HyperConnectionConfig,
++    _QuasarGate,
+ )
+ from sglang.srt.layers.layer_boundary import (
+     GatedResidualState,
+@@ -342,17 +344,131 @@ def _breakable_ple_prefetch(ple, batch):
+     )
+ 
+ 
++class _QuasarPLEPendingCombine(NamedTuple):
++    """Deferred MLP HC combine fused into the next layer's PLE."""
++
++    block_output: torch.Tensor
++    residual: torch.Tensor
++    gate_parts: torch.Tensor
++    aux_mean_out: Optional[torch.Tensor] = None
++
++
++def _materialize_ple_pending_combine(
++    pending: _QuasarPLEPendingCombine,
++    hc_count: int,
++    hidden_size: int,
++    *,
++    out: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    from quasar.kernels.hc_mix2_triton import hc_boundary_apply
++
++    combined = hc_boundary_apply(
++        pending.block_output,
++        pending.residual,
++        pending.gate_parts,
++        hc_count,
++        hidden_size,
++        out=out,
++    )
++    if pending.aux_mean_out is not None:
++        hc_view = combined.unflatten(-1, (hc_count, hidden_size))
++        torch.mean(hc_view, dim=-2, out=pending.aux_mean_out)
++    return combined
++
++
++def _finalize_fused_outer_ple_output(
++    fused_output: torch.Tensor,
++    full_hidden_states: torch.Tensor,
++    hidden_rows: int,
++    *,
++    pad_output: bool,
++    out: Optional[torch.Tensor],
++    pending_hc: Optional[_QuasarPLEPendingCombine],
++    hc_count: int,
++    hidden_size: int,
++) -> torch.Tensor:
++    total_rows = full_hidden_states.shape[0]
++    if out is not None:
++        if pad_output and hidden_rows < total_rows:
++            if pending_hc is not None:
++                tail_pending = _QuasarPLEPendingCombine(
++                    pending_hc.block_output[hidden_rows:],
++                    pending_hc.residual[hidden_rows:],
++                    pending_hc.gate_parts[hidden_rows:],
++                    (
++                        pending_hc.aux_mean_out[hidden_rows:]
++                        if pending_hc.aux_mean_out is not None
++                        else None
++                    ),
++                )
++                _materialize_ple_pending_combine(
++                    tail_pending, hc_count, hidden_size, out=out[hidden_rows:]
++                )
++            else:
++                # Match residual + zero on the tail, including signed zeros.
++                torch.add(
++                    full_hidden_states[hidden_rows:],
++                    0,
++                    out=out[hidden_rows:],
++                )
++        return out if pad_output else fused_output
++    if pad_output and hidden_rows < total_rows:
++        result = torch.empty_like(full_hidden_states)
++        result[:hidden_rows].copy_(fused_output)
++        if pending_hc is not None:
++            tail_pending = _QuasarPLEPendingCombine(
++                pending_hc.block_output[hidden_rows:],
++                pending_hc.residual[hidden_rows:],
++                pending_hc.gate_parts[hidden_rows:],
++                (
++                    pending_hc.aux_mean_out[hidden_rows:]
++                    if pending_hc.aux_mean_out is not None
++                    else None
++                ),
++            )
++            _materialize_ple_pending_combine(
++                tail_pending, hc_count, hidden_size, out=result[hidden_rows:]
++            )
++        else:
++            torch.add(
++                full_hidden_states[hidden_rows:],
++                0,
++                out=result[hidden_rows:],
++            )
++        return result
++    return fused_output
++
++
+ @eager_on_graph(True)
+-def _breakable_ple_forward(ple, hidden_states, batch, output):
++def _breakable_ple_forward(
++    ple,
++    hidden_states,
++    batch,
++    output,
++    hc_res=None,
++    hc_mlp=None,
++    hc_post=None,
++    aux_mean_out=None,
++):
+     forward_batch = get_tc_piecewise_forward_context().forward_batch
++    pending_hc = (
++        _QuasarPLEPendingCombine(hc_mlp, hc_res, hc_post, aux_mean_out)
++        if hc_res is not None
++        else None
++    )
+     if batch.batch is None:
+         # Idle batch replayed as a dummy extend: join the collective, add nothing.
+         ple.forward_idle(forward_batch)
+-        output.copy_(hidden_states)
++        if pending_hc is not None:
++            _materialize_ple_pending_combine(
++                pending_hc, ple.hc_count, ple.hidden_size, out=output
++            )
++        else:
++            output.copy_(hidden_states)
+         return
+     layout = batch.batch
+     if (
+-        ple_prefill_tiled_conv_enabled()
++        (ple_hc_fusion_enabled() or ple_prefill_tiled_conv_enabled())
+         and hidden_states.shape[0] == layout.physical_tokens
+         and output.shape == hidden_states.shape
+         and layout.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+@@ -368,8 +484,13 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
+             pad_output=True,
+             add_residual=True,
+             out=output,
++            pending_hc=pending_hc,
+         )
+         return
++    if pending_hc is not None:
++        hidden_states = _materialize_ple_pending_combine(
++            pending_hc, ple.hc_count, ple.hidden_size
++        )
+     use_live_rows = (
+         0 < layout.processed_tokens < layout.physical_tokens
+         and hidden_states.shape[0] == layout.physical_tokens
+@@ -722,8 +843,13 @@ def _use_qwen4_varlen_prefill(
+     track_indices: torch.Tensor | None = None,
+     track_offsets: torch.Tensor | None = None,
+     residual: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++    activated: torch.Tensor | None = None,
+     valid_tokens: torch.Tensor | None = None,
+     outer_residual: torch.Tensor | None = None,
++    deferred_hc_res: torch.Tensor | None = None,
++    deferred_hc_mlp: torch.Tensor | None = None,
++    deferred_hc_post: torch.Tensor | None = None,
+     out: torch.Tensor | None = None,
+ ) -> bool:
+     if (
+@@ -749,8 +875,13 @@ def _use_qwen4_varlen_prefill(
+         track_indices=track_indices,
+         track_offsets=track_offsets,
+         residual=residual,
++        value=value,
++        activated=activated,
+         valid_tokens=valid_tokens,
+         outer_residual=outer_residual,
++        deferred_hc_res=deferred_hc_res,
++        deferred_hc_mlp=deferred_hc_mlp,
++        deferred_hc_post=deferred_hc_post,
+         out=out,
+     )
+ 
+@@ -1842,11 +1973,16 @@ class Qwen4ExpPLELayer(nn.Module):
+     def _try_fused_decode_or_varlen_conv_residual(
+         self,
+         x: torch.Tensor,
+-        residual: torch.Tensor,
++        residual: Optional[torch.Tensor],
+         forward_batch: ForwardBatch,
+         batch: _PLEBatch,
+         *,
++        value: Optional[torch.Tensor] = None,
++        activated: Optional[torch.Tensor] = None,
+         outer_residual: Optional[torch.Tensor] = None,
++        deferred_hc_res: Optional[torch.Tensor] = None,
++        deferred_hc_mlp: Optional[torch.Tensor] = None,
++        deferred_hc_post: Optional[torch.Tensor] = None,
+         out: Optional[torch.Tensor] = None,
+     ) -> Optional[Tuple[torch.Tensor, bool]]:
+         if not (_is_cuda and x.is_cuda and _ple_fusion_enabled(self) and x.shape[0]):
+@@ -1855,9 +1991,45 @@ class Qwen4ExpPLELayer(nn.Module):
+             self.layer_id, SHORT_CONV_PART
+         )
+         conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
++        has_outer = outer_residual is not None or deferred_hc_res is not None
+         if batch.use_decode_fast_path:
+             track = _ple_track_targets(forward_batch, batch)
+             track_indices = track[0] if track is not None else None
++            if has_outer and can_fuse_qwen4_decode_conv(
++                x,
++                self.conv1d.weight,
++                conv_state,
++                batch.state_indices,
++                self.short_conv_dilation,
++                residual=residual,
++                value=value,
++                activated=activated,
++                outer_residual=outer_residual,
++                deferred_hc_res=deferred_hc_res,
++                deferred_hc_mlp=deferred_hc_mlp,
++                deferred_hc_post=deferred_hc_post,
++                out=out,
++                track_indices=track_indices,
++            ):
++                return (
++                    fused_qwen4_decode_conv(
++                        x,
++                        self.conv1d.weight,
++                        conv_state,
++                        batch.state_indices,
++                        self.short_conv_dilation,
++                        residual=residual,
++                        value=value,
++                        activated=activated,
++                        outer_residual=outer_residual,
++                        deferred_hc_res=deferred_hc_res,
++                        deferred_hc_mlp=deferred_hc_mlp,
++                        deferred_hc_post=deferred_hc_post,
++                        out=out,
++                        track_indices=track_indices,
++                    ),
++                    True,
++                )
+             if can_fuse_qwen4_decode_conv(
+                 x,
+                 self.conv1d.weight,
+@@ -1865,6 +2037,8 @@ class Qwen4ExpPLELayer(nn.Module):
+                 batch.state_indices,
+                 self.short_conv_dilation,
+                 residual=residual,
++                value=value,
++                activated=activated,
+                 track_indices=track_indices,
+             ):
+                 return (
+@@ -1875,6 +2049,8 @@ class Qwen4ExpPLELayer(nn.Module):
+                         batch.state_indices,
+                         self.short_conv_dilation,
+                         residual=residual,
++                        value=value,
++                        activated=activated,
+                         track_indices=track_indices,
+                     ),
+                     False,
+@@ -1887,7 +2063,7 @@ class Qwen4ExpPLELayer(nn.Module):
+             return None
+         track = _ple_track_targets(forward_batch, batch)
+         track_indices, track_offsets = track if track is not None else (None, None)
+-        if outer_residual is not None and _use_qwen4_varlen_prefill(
++        if has_outer and _use_qwen4_varlen_prefill(
+             batch.mode,
+             batch.query_start_loc,
+             x,
+@@ -1900,8 +2076,13 @@ class Qwen4ExpPLELayer(nn.Module):
+             track_indices=track_indices,
+             track_offsets=track_offsets,
+             residual=residual,
++            value=value,
++            activated=activated,
+             valid_tokens=batch.valid_tokens,
+             outer_residual=outer_residual,
++            deferred_hc_res=deferred_hc_res,
++            deferred_hc_mlp=deferred_hc_mlp,
++            deferred_hc_post=deferred_hc_post,
+             out=out,
+         ):
+             return (
+@@ -1918,8 +2099,13 @@ class Qwen4ExpPLELayer(nn.Module):
+                     track_offsets=track_offsets,
+                     apply_silu=True,
+                     residual=residual,
++                    value=value,
++                    activated=activated,
+                     valid_tokens=batch.valid_tokens,
+                     outer_residual=outer_residual,
++                    deferred_hc_res=deferred_hc_res,
++                    deferred_hc_mlp=deferred_hc_mlp,
++                    deferred_hc_post=deferred_hc_post,
+                     out=out,
+                 ),
+                 True,
+@@ -1937,6 +2123,8 @@ class Qwen4ExpPLELayer(nn.Module):
+             track_indices=track_indices,
+             track_offsets=track_offsets,
+             residual=residual,
++            value=value,
++            activated=activated,
+             valid_tokens=batch.valid_tokens,
+         ):
+             return (
+@@ -1953,6 +2141,8 @@ class Qwen4ExpPLELayer(nn.Module):
+                     track_offsets=track_offsets,
+                     apply_silu=True,
+                     residual=residual,
++                    value=value,
++                    activated=activated,
+                     valid_tokens=batch.valid_tokens,
+                 ),
+                 False,
+@@ -1968,8 +2158,14 @@ class Qwen4ExpPLELayer(nn.Module):
+         pad_output: bool = True,
+         add_residual: bool = False,
+         out: Optional[torch.Tensor] = None,
++        pending_hc: Optional[_QuasarPLEPendingCombine] = None,
+     ) -> torch.Tensor:
+         sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++        if sp_active and pending_hc is not None:
++            hidden_states = _materialize_ple_pending_combine(
++                pending_hc, self.hc_count, self.hidden_size
++            )
++            pending_hc = None
+         full_hidden_states = hidden_states
+         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
+         hidden_states = hidden_states[:hidden_rows]
+@@ -1993,25 +2189,54 @@ class Qwen4ExpPLELayer(nn.Module):
+                 f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
+             )
+         key = key.reshape(token_count, hc_count, hidden_size)
+-        query = hidden_states.reshape(token_count, hc_count, hidden_size)
+-        if (
++        use_ple_hc_fusion = (
+             _is_cuda
+             and self.ple_embedding.enable_ple_fusion
++            and ple_hc_fusion_enabled()
++            and not sp_active
++        )
++        live_hc_res = (
++            pending_hc.residual[:hidden_rows] if pending_hc is not None else None
++        )
++        live_hc_mlp = (
++            pending_hc.block_output[:hidden_rows] if pending_hc is not None else None
++        )
++        live_hc_post = (
++            pending_hc.gate_parts[:hidden_rows] if pending_hc is not None else None
++        )
++        live_aux_out = (
++            pending_hc.aux_mean_out[:hidden_rows]
++            if (pending_hc is not None and pending_hc.aux_mean_out is not None)
++            else None
++        )
++        gated_value: Optional[torch.Tensor] = None
++        activated_f32: Optional[torch.Tensor] = None
++        if (
++            use_ple_hc_fusion
+             and _is_standard_ple_norm(self.norm_key, hidden_size, hc_count)
+             and _is_standard_ple_norm(self.norm_query, hidden_size, hc_count)
+             and _is_standard_ple_norm(self.norm_conv, hidden_size, hc_count)
+             and can_fuse_qwen4_norm_gate_norm(
+                 key,
+-                query,
++                None
++                if pending_hc is not None
++                else hidden_states.reshape(token_count, hc_count, hidden_size),
+                 value,
+                 self.norm_key.weight,
+                 self.norm_query.weight,
+                 self.norm_conv.weight,
++                return_activated_only=True,
++                deferred_hc_res=live_hc_res,
++                deferred_hc_mlp=live_hc_mlp,
++                deferred_hc_post=live_hc_post,
++                save_aux_mean_out=live_aux_out,
+             )
+         ):
+-            gated_value, gated_value_normed = fused_qwen4_norm_gate_norm(
++            gated_value_normed, activated_f32 = fused_qwen4_norm_gate_norm(
+                 key,
+-                query,
++                None
++                if pending_hc is not None
++                else hidden_states.reshape(token_count, hc_count, hidden_size),
+                 value,
+                 self.norm_key.weight,
+                 self.norm_query.weight,
+@@ -2020,33 +2245,76 @@ class Qwen4ExpPLELayer(nn.Module):
+                 query_eps=self.norm_query.eps,
+                 conv_eps=self.norm_conv.eps,
+                 validate=False,
++                return_activated_only=True,
++                deferred_hc_res=live_hc_res,
++                deferred_hc_mlp=live_hc_mlp,
++                deferred_hc_post=live_hc_post,
++                save_aux_mean_out=live_aux_out,
+             )
+         else:
+-            key_normed = self._apply_ple_norm(self.norm_key, key)
+-            query_normed = self._apply_ple_norm(self.norm_query, query)
++            if pending_hc is not None:
++                full_hidden_states = _materialize_ple_pending_combine(
++                    pending_hc, hc_count, hidden_size
++                )
++                hidden_states = full_hidden_states[:hidden_rows]
++                pending_hc = None
++                live_hc_res = live_hc_mlp = live_hc_post = live_aux_out = None
++            query = hidden_states.reshape(token_count, hc_count, hidden_size)
+             if (
+-                self.ple_embedding.enable_ple_fusion
+-                and (_is_cuda or batch.mode.is_target_verify())
+-                and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
++                _is_cuda
++                and self.ple_embedding.enable_ple_fusion
++                and _is_standard_ple_norm(self.norm_key, hidden_size, hc_count)
++                and _is_standard_ple_norm(self.norm_query, hidden_size, hc_count)
++                and _is_standard_ple_norm(self.norm_conv, hidden_size, hc_count)
++                and can_fuse_qwen4_norm_gate_norm(
++                    key,
++                    query,
++                    value,
++                    self.norm_key.weight,
++                    self.norm_query.weight,
++                    self.norm_conv.weight,
++                )
+             ):
+-                gated_value = fused_qwen4_gate_reduce(
+-                    key_normed, query_normed, value, validate=False
++                gated_value, gated_value_normed = fused_qwen4_norm_gate_norm(
++                    key,
++                    query,
++                    value,
++                    self.norm_key.weight,
++                    self.norm_query.weight,
++                    self.norm_conv.weight,
++                    key_eps=self.norm_key.eps,
++                    query_eps=self.norm_query.eps,
++                    conv_eps=self.norm_conv.eps,
++                    validate=False,
+                 )
+             else:
+-                gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+-                gate = gate / math.sqrt(hidden_size)
++                key_normed = self._apply_ple_norm(self.norm_key, key)
++                query_normed = self._apply_ple_norm(self.norm_query, query)
+                 if (
+                     self.ple_embedding.enable_ple_fusion
+-                    and batch.use_decode_fast_path
+-                    and can_fuse_qwen4_gate_value(gate, value)
++                    and (_is_cuda or batch.mode.is_target_verify())
++                    and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+                 ):
+-                    gated_value = fused_qwen4_gate_value(gate, value, validate=False)
++                    gated_value = fused_qwen4_gate_reduce(
++                        key_normed, query_normed, value, validate=False
++                    )
+                 else:
+-                    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+-                    gate = torch.sigmoid(gate)
+-                    gated_value = gate * value.unsqueeze(-2)
+-            gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
+-        gated_value = gated_value.flatten(-2)
++                    gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
++                    gate = gate / math.sqrt(hidden_size)
++                    if (
++                        self.ple_embedding.enable_ple_fusion
++                        and batch.use_decode_fast_path
++                        and can_fuse_qwen4_gate_value(gate, value)
++                    ):
++                        gated_value = fused_qwen4_gate_value(
++                            gate, value, validate=False
++                        )
++                    else:
++                        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++                        gate = torch.sigmoid(gate)
++                        gated_value = gate * value.unsqueeze(-2)
++                gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
++            gated_value = gated_value.flatten(-2)
+         gated_value_normed = gated_value_normed.flatten(-2)
+         if sp_active:
+             full_conv_input = layernorm_sp.all_gather_token_rows(
+@@ -2073,6 +2341,10 @@ class Qwen4ExpPLELayer(nn.Module):
+                     torch.zeros_like(output),
+                 )
+             return output
++        live_out = out[:hidden_rows] if (add_residual and out is not None) else None
++        gv_value = value if gated_value is None else None
++        use_deferred_outer = add_residual and pending_hc is not None
++        use_plain_outer = add_residual and pending_hc is None
+         if (
+             _is_cuda
+             and self.ple_embedding.enable_ple_fusion
+@@ -2085,6 +2357,10 @@ class Qwen4ExpPLELayer(nn.Module):
+             intermediate_cache = short_conv.view.layer_intermediate_cache(
+                 short_conv.view_layer_id
+             )
++            verify_outer = (
++                hidden_states if (use_plain_outer and use_ple_hc_fusion) else None
++            )
++            verify_fuse_outer = use_deferred_outer or (verify_outer is not None)
+             conv_args = (
+                 gated_value_normed,
+                 gated_value,
+@@ -2096,14 +2372,29 @@ class Qwen4ExpPLELayer(nn.Module):
+                 self.short_conv_dilation,
+                 intermediate_cache,
+             )
+-            if can_fuse_qwen4_verify_conv(
+-                *conv_args,
++            verify_kwargs = dict(
+                 intermediate_state_indices=batch.intermediate_state_indices,
+-            ):
+-                output = fused_qwen4_verify_conv(
+-                    *conv_args,
+-                    intermediate_state_indices=batch.intermediate_state_indices,
+-                )
++                value=gv_value,
++                activated=activated_f32,
++                outer_residual=verify_outer,
++                deferred_hc_res=live_hc_res if use_deferred_outer else None,
++                deferred_hc_mlp=live_hc_mlp if use_deferred_outer else None,
++                deferred_hc_post=live_hc_post if use_deferred_outer else None,
++                out=live_out if verify_fuse_outer else None,
++            )
++            if can_fuse_qwen4_verify_conv(*conv_args, **verify_kwargs):
++                output = fused_qwen4_verify_conv(*conv_args, **verify_kwargs)
++                if verify_fuse_outer:
++                    return _finalize_fused_outer_ple_output(
++                        output,
++                        full_hidden_states,
++                        hidden_rows,
++                        pad_output=pad_output,
++                        out=out,
++                        pending_hc=pending_hc,
++                        hc_count=hc_count,
++                        hidden_size=hidden_size,
++                    )
+                 return _finalize_ple_output(
+                     output,
+                     full_hidden_states,
+@@ -2112,37 +2403,57 @@ class Qwen4ExpPLELayer(nn.Module):
+                     add_residual=add_residual,
+                     out=out,
+                 )
+-        live_out = out[:hidden_rows] if (add_residual and out is not None) else None
+         fused_res = self._try_fused_decode_or_varlen_conv_residual(
+             gated_value_normed,
+             gated_value,
+             forward_batch,
+             batch,
+-            outer_residual=hidden_states if add_residual else None,
++            value=gv_value,
++            activated=activated_f32,
++            outer_residual=(
++                hidden_states
++                if (
++                    use_plain_outer
++                    and (use_ple_hc_fusion or not batch.use_decode_fast_path)
++                )
++                else None
++            ),
++            deferred_hc_res=live_hc_res if use_deferred_outer else None,
++            deferred_hc_mlp=live_hc_mlp if use_deferred_outer else None,
++            deferred_hc_post=live_hc_post if use_deferred_outer else None,
+             out=live_out,
+         )
+         if fused_res is not None:
+             fused_output, outer_fused = fused_res
+             if outer_fused:
+-                if out is not None:
+-                    if pad_output and hidden_rows < full_hidden_states.shape[0]:
+-                        # Match residual + zero on the tail, including signed zeros.
+-                        torch.add(
+-                            full_hidden_states[hidden_rows:],
+-                            0,
+-                            out=out[hidden_rows:],
+-                        )
+-                    return out if pad_output else fused_output
+-                if pad_output and hidden_rows < full_hidden_states.shape[0]:
+-                    result = torch.empty_like(full_hidden_states)
+-                    result[:hidden_rows].copy_(fused_output)
+-                    torch.add(
+-                        full_hidden_states[hidden_rows:],
+-                        0,
+-                        out=result[hidden_rows:],
++                return _finalize_fused_outer_ple_output(
++                    fused_output,
++                    full_hidden_states,
++                    hidden_rows,
++                    pad_output=pad_output,
++                    out=out,
++                    pending_hc=pending_hc,
++                    hc_count=hc_count,
++                    hidden_size=hidden_size,
++                )
++            if pending_hc is not None:
++                # norm_gate_norm already wrote live_aux_out[:hidden_rows] when
++                # hidden_rows > 0; materialize full_hidden_states and any tail aux.
++                full_hidden_states = _materialize_ple_pending_combine(
++                    pending_hc._replace(aux_mean_out=None),
++                    hc_count,
++                    hidden_size,
++                )
++                if (
++                    pending_hc.aux_mean_out is not None
++                    and hidden_rows < full_hidden_states.shape[0]
++                ):
++                    hc_view = full_hidden_states[hidden_rows:].unflatten(
++                        -1, (hc_count, hidden_size)
++                    )
++                    torch.mean(
++                        hc_view, dim=-2, out=pending_hc.aux_mean_out[hidden_rows:]
+                     )
+-                    return result
+-                return fused_output
+             return _finalize_ple_output(
+                 fused_output,
+                 full_hidden_states,
+@@ -2151,6 +2462,24 @@ class Qwen4ExpPLELayer(nn.Module):
+                 add_residual=add_residual,
+                 out=out,
+             )
++        if gated_value is None:
++            gated_value = (
++                activated_f32.to(value.dtype).unsqueeze(-1) * value.unsqueeze(-2)
++            ).flatten(-2)
++        if pending_hc is not None:
++            full_hidden_states = _materialize_ple_pending_combine(
++                pending_hc._replace(aux_mean_out=None),
++                hc_count,
++                hidden_size,
++            )
++            if (
++                pending_hc.aux_mean_out is not None
++                and hidden_rows < full_hidden_states.shape[0]
++            ):
++                hc_view = full_hidden_states[hidden_rows:].unflatten(
++                    -1, (hc_count, hidden_size)
++                )
++                torch.mean(hc_view, dim=-2, out=pending_hc.aux_mean_out[hidden_rows:])
+         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
+         output = gated_value + conv_output
+         if not batch.use_decode_fast_path:
+@@ -2184,10 +2513,11 @@ class _MixStreams:
+ class _HCNorms:
+     """Prepared norms for one layer invocation; never carried across PLE or PP."""
+ 
+-    attn_input: Optional[torch.Tensor]
++    attn_input: Optional[Any]
+     next_norm: Optional[GroupedGemmaRMSNorm]
++    defer_to_ple: bool = False
+     ffn_input: Optional[torch.Tensor] = None
+-    output: Optional[torch.Tensor] = None
++    output: Optional[Any] = None
+ 
+ 
+ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
+@@ -2374,8 +2704,8 @@ class Qwen4ExpLayerExtensionMixin:
+         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
+ 
+     @contextmanager
+-    def hc_norms(self, prepared_norm, next_norm):
+-        norms = _HCNorms(prepared_norm, next_norm)
++    def hc_norms(self, prepared_norm, next_norm, *, defer_to_ple: bool = False):
++        norms = _HCNorms(prepared_norm, next_norm, defer_to_ple=defer_to_ple)
+         # A prepared norm can only follow its residual without row movement.
+         self._hc_norms = (
+             norms
+@@ -2403,8 +2733,23 @@ class Qwen4ExpLayerExtensionMixin:
+     def _attn_mix(self, residual: torch.Tensor):
+         """The attention stage's read. A PLE layer's embedding is this layer's
+         own contribution to the streams and joins them before the read."""
++        pending_hc = (
++            self._hc_norms.attn_input
++            if (
++                self._hc_norms is not None
++                and isinstance(self._hc_norms.attn_input, _QuasarPLEPendingCombine)
++            )
++            else None
++        )
+         if self.ple is not None:
+-            residual = self._add_ple_embedding(residual)
++            residual = self._add_ple_embedding(residual, pending_hc=pending_hc)
++            if pending_hc is not None:
++                self._hc_norms.attn_input = None
++        elif pending_hc is not None:
++            residual = _materialize_ple_pending_combine(
++                pending_hc, self.hc_count, self.hidden_size
++            )
++            self._hc_norms.attn_input = None
+         prepared_norm = (
+             self._hc_norms.attn_input
+             if self._hc_norms is not None and self.ple is None
+@@ -2429,6 +2774,27 @@ class Qwen4ExpLayerExtensionMixin:
+     def _ffn_combine(self, hidden_states, residuals):
+         if self._hc_norms is None:
+             return self.mlp_hyper_connection.combine(hidden_states, residuals)
++        if self._hc_norms.defer_to_ple:
++            hyper_input, _, partials = residuals
++            if (
++                isinstance(partials, _QuasarGate)
++                and hidden_states.is_cuda
++                and hyper_input.is_cuda
++                and hidden_states.shape[0] > 0
++                and hidden_states.dtype == torch.bfloat16
++                and hyper_input.dtype == torch.bfloat16
++                and hidden_states.is_contiguous()
++                and hyper_input.is_contiguous()
++                and partials.parts.is_cuda
++                and partials.parts.dtype == torch.float32
++                and partials.parts.is_contiguous()
++            ):
++                self._hc_norms.output = _QuasarPLEPendingCombine(
++                    hidden_states, hyper_input, partials.parts
++                )
++                return hyper_input
++            self._hc_norms.output = None
++            return self.mlp_hyper_connection.combine(hidden_states, residuals)
+         hidden_states, self._hc_norms.output = (
+             self.mlp_hyper_connection.combine_and_normalize(
+                 hidden_states, residuals, self._hc_norms.next_norm
+@@ -2436,37 +2802,70 @@ class Qwen4ExpLayerExtensionMixin:
+         )
+         return hidden_states
+ 
+-    def _add_ple_embedding(self, residual: torch.Tensor) -> torch.Tensor:
++    def _add_ple_embedding(
++        self,
++        residual: torch.Tensor,
++        *,
++        pending_hc: Optional[_QuasarPLEPendingCombine] = None,
++    ) -> torch.Tensor:
+         forward_batch, ple_batch = self._ple_forward_batch, self._ple_batch
+         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
+             output = torch.empty_like(residual)
+-            _breakable_ple_forward(
+-                ple=self.ple, hidden_states=residual, batch=ple_batch, output=output
+-            )
++            if pending_hc is not None:
++                _breakable_ple_forward(
++                    ple=self.ple,
++                    hidden_states=residual,
++                    batch=ple_batch,
++                    output=output,
++                    hc_res=pending_hc.residual,
++                    hc_mlp=pending_hc.block_output,
++                    hc_post=pending_hc.gate_parts,
++                    aux_mean_out=pending_hc.aux_mean_out,
++                )
++            else:
++                _breakable_ple_forward(
++                    ple=self.ple, hidden_states=residual, batch=ple_batch, output=output
++                )
+             return output
+         if ple_batch is None:
+             if not _get_ple_forward_mode(forward_batch).is_idle():
+                 raise RuntimeError("non-idle Qwen4 PLE forward is missing its batch")
++            if pending_hc is not None:
++                residual = _materialize_ple_pending_combine(
++                    pending_hc, self.hc_count, self.hidden_size
++                )
+             self.ple.forward_idle(forward_batch)
+             return residual
+         if _shards_rows_over_cp(forward_batch):
++            if pending_hc is not None:
++                residual = _materialize_ple_pending_combine(
++                    pending_hc, self.hc_count, self.hidden_size
++                )
+             # The n-gram window and the short conv read the sequence in global
+             # token order: run on the gathered rows, keep this rank's rows.
+             full_rows = cp_gather_after_forward(residual, forward_batch)
+             embedding = self.ple(full_rows, forward_batch, ple_batch)
+             return residual + cp_shard_hidden_states(embedding, forward_batch)
+-        if (
+-            ple_prefill_tiled_conv_enabled()
+-            and ple_batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+-            and not ple_batch.mode.is_target_verify()
+-            and not ple_batch.use_decode_fast_path
+-            and not layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
++        if not sp_active and (
++            ple_hc_fusion_enabled()
++            or (
++                ple_prefill_tiled_conv_enabled()
++                and ple_batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
++                and not ple_batch.mode.is_target_verify()
++                and not ple_batch.use_decode_fast_path
++            )
+         ):
+             return self.ple(
+                 residual,
+                 forward_batch,
+                 ple_batch,
+                 add_residual=True,
++                pending_hc=pending_hc,
++            )
++        if pending_hc is not None:
++            residual = _materialize_ple_pending_combine(
++                pending_hc, self.hc_count, self.hidden_size
+             )
+         return residual + self.ple(residual, forward_batch, ple_batch)
+ 
+@@ -3253,6 +3652,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                                 batch=ple_batch, forward_batch=forward_batch
+                             )
+                 next_norm = None
++                defer_to_ple = False
+                 if i + 1 < self.end_layer:
+                     next_layer = self.layers[i + 1]
+                     if (
+@@ -3261,13 +3661,27 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                         and i not in getattr(self, "_dflash_completed_layer_ids", ())
+                     ):
+                         next_norm = next_layer.attn_hyper_connection.hc_norm
++                    elif (
++                        next_layer.ple is not None
++                        and _is_cuda
++                        and ple_hc_fusion_enabled()
++                        and _ple_fusion_enabled(next_layer.ple)
++                        and not shards_rows
++                        and not layernorm_sp.runs_sp(
++                            _get_ple_forward_mode(forward_batch)
++                        )
++                        and (breakable_ple or ple_batch is not None)
++                    ):
++                        defer_to_ple = True
+                 elif self.pp_group.is_last_rank and i not in getattr(
+                     self, "_dflash_completed_layer_ids", ()
+                 ):
+                     next_norm = self.hyper_connection_mixer.hc_norm
+                 with (
+                     get_global_expert_distribution_recorder().with_current_layer(i),
+-                    layer.hc_norms(prepared_norm, next_norm) as norms,
++                    layer.hc_norms(
++                        prepared_norm, next_norm, defer_to_ple=defer_to_ple
++                    ) as norms,
+                 ):
+                     hidden_states = layer(
+                         positions=positions,
+@@ -3297,11 +3711,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                     hc_view = hidden_states.unflatten(
+                         -1, (self.hc_count, self.hidden_size)
+                     )
+-                    torch.mean(
+-                        hc_view,
+-                        dim=-2,
+-                        out=aux_hidden_states.slot(hc_view[..., 0, :]),
+-                    )
++                    aux_slot = aux_hidden_states.slot(hc_view[..., 0, :])
++                    if isinstance(prepared_norm, _QuasarPLEPendingCombine):
++                        prepared_norm = prepared_norm._replace(aux_mean_out=aux_slot)
++                    else:
++                        torch.mean(
++                            hc_view,
++                            dim=-2,
++                            out=aux_slot,
++                        )
+         except Exception:
+             # Callers may catch a failed forward and reuse the model.
+             for i in range(self.start_layer, self.end_layer):

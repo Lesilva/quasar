@@ -1,0 +1,27 @@
+diff --git a/python/sglang/kernels/ops/gemm/__init__.py b/python/sglang/kernels/ops/gemm/__init__.py
+index a622243..7b3c9e1 100644
+--- a/python/sglang/kernels/ops/gemm/__init__.py
++++ b/python/sglang/kernels/ops/gemm/__init__.py
+@@ -177,11 +177,20 @@ def _prefer_sm120_prefill_torch_rowwise_fp8_shape(m: int, n: int, k: int) -> boo
+     if m <= 128 or (m & 15) != 0 or (n & 15) != 0 or (k & 15) != 0:
+         return False
+     # Narrow-N medium-M (Q38/Q4/Q4N out_proj, shared_gate_up, shared_down): 1.00x-1.40x.
++    # Cold-L2 pruned H=3072 shared_down (3072x768) @ M=1024 (0.901x vs CUTLASS).
+     if n <= 3072 and m <= 1024:
++        if n == 3072 and k == 768 and m == 1024:
++            return False
+         return True
+-    # Q4N N=3072 large-M (out_proj 3072x6144 1.07x, shared_down 3072x768 1.05x).
+-    if n == 3072 and m >= 3072:
++    # Q4N N=3072 large-M (out_proj 3072x6144 1.07x; prune PLE val 3072x3072 @ M=4096 0.973x).
++    if n == 3072 and m >= 3072 and k != 3072:
+         return True
++    # Empirically verified v0.33.0 Cold-L2 M=4096 winners:
++    # - Q38 PLE key (10240x2560, 1.047x / -0.87 ms/48L)
++    # - Q4-35B PLE key (8192x2048, 1.032x / -0.26 ms/40L)
++    # - Q4-35B shared_down (2048x512, 1.094x / -0.08 ms/40L)
++    if m >= 3072 and ((n == 10240 and k == 2560) or (n == 8192 and k == 2048) or (n == 2048 and k == 512)):
++        return True
+     # Large-N large-M projections:
+     # - Q38 in_proj_qkvz 16384x2560 M=4096 (1.27x; avoids 0.99x tie at M=2048)
+     # - Q38 attn_qkv 13312x2560 M=2048 (1.05x) / M=4096 (1.14x)

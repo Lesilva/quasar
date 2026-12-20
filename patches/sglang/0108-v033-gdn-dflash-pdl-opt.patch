@@ -1,0 +1,708 @@
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+index fc3baedf..2969e4b9 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+@@ -61,6 +61,41 @@ _IS_SM120 = (
+ _QUASAR_GDN_REPLAYSSM_SM120_TUNE = os.environ.get(
+     "QUASAR_GDN_REPLAYSSM_SM120_TUNE", "1"
+ ).lower() not in ("0", "false", "no", "off")
++_HAS_TRITON_GDC = (
++    hasattr(getattr(tl, "extra", None), "cuda")
++    and hasattr(tl.extra.cuda, "gdc_wait")
++    and hasattr(tl.extra.cuda, "gdc_launch_dependents")
++)
++
++
++def _use_sm120_pdl() -> bool:
++    if not (_IS_SM120 and _HAS_TRITON_GDC and torch.version.hip is None):
++        return False
++    return os.environ.get(
++        "SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", "1")
++    ).strip().lower() in ("1", "true", "yes", "on")
++
++
++def _quasar_gdn_replayssm_c1_bv() -> int:
++    raw = os.environ.get("QUASAR_GDN_REPLAYSSM_C1_BV", "32").strip()
++    try:
++        v = int(raw)
++        if v in (16, 32, 64, 128):
++            return v
++    except ValueError:
++        pass
++    return 32
++
++
++def _quasar_gdn_replayssm_c1_warps() -> int:
++    raw = os.environ.get("QUASAR_GDN_REPLAYSSM_C1_WARPS", "1").strip()
++    try:
++        v = int(raw)
++        if v in (1, 2, 4):
++            return v
++    except ValueError:
++        pass
++    return 1
+ 
+ _TILED_COMMIT_BV = 32
+ _TILED_COMMIT_HEADS_PER_PROGRAM = 4
+@@ -160,12 +195,17 @@ def gdn_replayssm_spec_circular_kernel(
+     STRIDE_WP: tl.constexpr = 1,
+     STRIDE_CB: tl.constexpr = 1,
+     STRIDE_FL: tl.constexpr = 1,
++    USE_PDL: tl.constexpr = False,
+ ):
+     i_v = tl.program_id(0)
+     i_n = tl.program_id(1)
+     i_hv = tl.program_id(2)
+     i_h = i_hv // (HV // H)
+ 
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
++
+     o_v = i_v * BV + tl.arange(0, BV)
+     o_s = tl.arange(0, BS)
+     o_c = tl.arange(0, BC)
+@@ -1560,6 +1600,11 @@ def _launch_gdn_spec(
+     beta_buf = beta_cache if beta_cache is not None else g_cache
+ 
+     grid = (triton.cdiv(V, BV), B, HV)
++    pdl_kwargs = (
++        {"USE_PDL": True, "launch_pdl": True}
++        if _use_sm120_pdl() and q.is_cuda
++        else {}
++    )
+     gdn_replayssm_spec_circular_kernel[grid](
+         q,
+         k,
+@@ -1624,6 +1669,7 @@ def _launch_gdn_spec(
+         STRIDE_WP=write_pos.stride(0),
+         STRIDE_CB=cache_base.stride(0),
+         STRIDE_FL=is_flush.stride(0),
++        **pdl_kwargs,
+     )
+ 
+ 
+@@ -1779,8 +1825,15 @@ def gdn_replayssm_spec_decode(
+                 block_v, num_warps, num_stages, nk = 128, 1, 1, 2
+             elif batch_size >= 6:
+                 block_v, num_warps, num_stages, nk = 64, 2, 2, 2
+-            elif batch_size >= 2:
++            elif batch_size >= 3:
+                 block_v, num_warps, num_stages, nk = 16, 1, 2, 4
++            else:
++                # batch_size <= 2 (C1/C2): block_v=32 launches 192 CTAs at B=1
++                # (HV=48, V=128) across 188 SM120 SMs with 0-spill safety.
++                block_v = _quasar_gdn_replayssm_c1_bv()
++                num_warps = _quasar_gdn_replayssm_c1_warps()
++                num_stages = 2
++                nk = 2
+         elif _hv <= 32:
+             if batch_size == 1:
+                 block_v, num_warps, num_stages, nk = 32, 4, 2, 1
+diff --git a/python/sglang/kernels/ops/speculative/dflash.py b/python/sglang/kernels/ops/speculative/dflash.py
+index 9bc9bcfa..9bc0a222 100644
+--- a/python/sglang/kernels/ops/speculative/dflash.py
++++ b/python/sglang/kernels/ops/speculative/dflash.py
+@@ -1,9 +1,30 @@
++import os
+ from typing import Optional, Tuple
+ 
+ import torch
+ import triton
+ import triton.language as tl
+ 
++_HAS_TRITON_GDC = (
++    hasattr(getattr(tl, "extra", None), "cuda")
++    and hasattr(tl.extra.cuda, "gdc_wait")
++    and hasattr(tl.extra.cuda, "gdc_launch_dependents")
++)
++_IS_SM120_PDL = (
++    _HAS_TRITON_GDC
++    and torch.cuda.is_available()
++    and torch.version.hip is None
++    and torch.cuda.get_device_capability() == (12, 0)
++)
++
++
++def _use_sm120_pdl() -> bool:
++    if not _IS_SM120_PDL:
++        return False
++    return os.environ.get(
++        "SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", "1")
++    ).strip().lower() in ("1", "true", "yes", "on")
++
+ 
+ @triton.jit
+ def _prepare_dflash_mamba_commit_kernel(
+@@ -545,6 +566,7 @@ def _lazy_selector_walk_kernel(
+     TOKENS_OUT_ptr,
+     Q_OUT_ptr,
+     WALKED_SCORES_ptr,
++    CAND_OUT_ptr,
+     pred_stride_v,
+     succ_stride_v,
+     SLOTS: tl.constexpr,
+@@ -555,6 +577,8 @@ def _lazy_selector_walk_kernel(
+     EVEN_K: tl.constexpr,
+     EVEN_R: tl.constexpr,
+     WRITE_WALKED_SCORES: tl.constexpr,
++    WRITE_CAND_OUT: tl.constexpr = False,
++    USE_PDL: tl.constexpr = False,
+ ):
+     """Single-launch lazy on-path DFlash2 candidate selector walk.
+ 
+@@ -568,6 +592,10 @@ def _lazy_selector_walk_kernel(
+     k_mask = k_offs < TOP_K
+     r_mask = r_offs < R
+ 
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
++
+     temp = tl.load(TEMPS_ptr + b).to(tl.float32)
+     greedy = tl.load(GREEDY_ptr + b) != 0
+     prev_tok = tl.load(ANCHOR_ptr + b).to(tl.int64)
+@@ -605,6 +633,12 @@ def _lazy_selector_walk_kernel(
+                 other=-float("inf"),
+             ).to(tl.float32)
+ 
++        if WRITE_CAND_OUT:
++            if EVEN_K:
++                tl.store(CAND_OUT_ptr + cand_base + k_offs, cand_ids)
++            else:
++                tl.store(CAND_OUT_ptr + cand_base + k_offs, cand_ids, mask=k_mask)
++
+         if EVEN_K and EVEN_R:
+             keys = tl.load(
+                 SUCC_CB_ptr + cand_ids[:, None] * succ_stride_v + r_offs[None, :]
+@@ -666,12 +700,17 @@ def lazy_selector_walk_triton(
+     temperatures: torch.Tensor,
+     greedy_mask: torch.Tensor,
+     return_walked_scores: bool = False,
++    out: Optional[torch.Tensor] = None,
++    candidate_out: Optional[torch.Tensor] = None,
++    q_out: Optional[torch.Tensor] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+     """Single-launch lazy on-path DFlash2 candidate selector walk.
+ 
+     Deterministic (no autotuner variance across TP ranks), zero host syncs,
+-    CUDA-graph safe, and optionally returns ``walked_scores [B, slots, K]`` for
+-    ``OnlineAcceptanceEstimator``.
++    CUDA-graph safe, and optionally writes directly into caller-owned ``out``,
++    ``candidate_out``, and ``q_out`` buffers (eliminating post-walk ``.copy_()``
++    nodes inside the draft CUDA graph) as well as returning
++    ``walked_scores [B, slots, K]`` for ``OnlineAcceptanceEstimator``.
+     """
+     batch, slots, top_k = (
+         int(candidate_ids.shape[0]),
+@@ -681,36 +720,76 @@ def lazy_selector_walk_triton(
+     state_rank = int(predecessor_codebook.shape[1])
+     device = candidate_ids.device
+ 
+-    tokens_out = torch.empty((batch, slots), dtype=torch.int64, device=device)
+-    q_out = torch.empty((batch, slots, top_k), dtype=torch.float32, device=device)
++    if (
++        out is not None
++        and out.device == device
++        and out.dtype == torch.int64
++        and out.is_contiguous()
++        and (
++            tuple(out.shape) == (batch, slots)
++            or (out.ndim == 1 and out.numel() == batch * slots)
++        )
++    ):
++        tokens_out = out.view(batch, slots)
++    else:
++        tokens_out = torch.empty((batch, slots), dtype=torch.int64, device=device)
++
++    if (
++        q_out is not None
++        and q_out.device == device
++        and q_out.dtype == torch.float32
++        and q_out.is_contiguous()
++        and tuple(q_out.shape) == (batch, slots, top_k)
++    ):
++        q_buf = q_out
++    else:
++        q_buf = torch.empty((batch, slots, top_k), dtype=torch.float32, device=device)
++
++    cand_in = candidate_ids.contiguous()
++    write_cand_out = (
++        candidate_out is not None
++        and candidate_out.device == device
++        and candidate_out.dtype == torch.int64
++        and candidate_out.is_contiguous()
++        and tuple(candidate_out.shape) == (batch, slots, top_k)
++        and candidate_out.data_ptr() != cand_in.data_ptr()
++    )
++    cand_out_ptr = candidate_out if write_cand_out else cand_in
++
+     walked_scores_out: Optional[torch.Tensor] = (
+         torch.empty((batch, slots, top_k), dtype=torch.float32, device=device)
+         if return_walked_scores
+         else None
+     )
+     if batch == 0 or slots == 0:
+-        return tokens_out, q_out, walked_scores_out
++        return tokens_out, q_buf, walked_scores_out
+ 
+     block_k = triton.next_power_of_2(top_k)
+     block_r = triton.next_power_of_2(state_rank)
+     num_warps = 4 if (block_k * block_r) >= 2048 else 2
+ 
+-    # Pass q_out as dummy pointer when WRITE_WALKED_SCORES=False (never dereferenced).
+-    walked_ptr = walked_scores_out if walked_scores_out is not None else q_out
++    # Pass q_buf as dummy pointer when WRITE_WALKED_SCORES=False (never dereferenced).
++    walked_ptr = walked_scores_out if walked_scores_out is not None else q_buf
++    pdl_kwargs = (
++        {"USE_PDL": True, "launch_pdl": True}
++        if _use_sm120_pdl() and cand_in.is_cuda
++        else {}
++    )
+ 
+     _lazy_selector_walk_kernel[(batch,)](
+         h_proj.contiguous(),
+         predecessor_codebook,
+         successor_codebook,
+-        candidate_ids.contiguous(),
++        cand_in,
+         unary_logits.contiguous(),
+         anchor_token_ids.contiguous(),
+         uniforms.contiguous(),
+         temperatures.contiguous(),
+         greedy_mask.contiguous(),
+         tokens_out,
+-        q_out,
++        q_buf,
+         walked_ptr,
++        cand_out_ptr,
+         predecessor_codebook.stride(0),
+         successor_codebook.stride(0),
+         SLOTS=slots,
+@@ -721,9 +800,11 @@ def lazy_selector_walk_triton(
+         EVEN_K=(block_k == top_k),
+         EVEN_R=(block_r == state_rank),
+         WRITE_WALKED_SCORES=return_walked_scores,
++        WRITE_CAND_OUT=write_cand_out,
+         num_warps=num_warps,
++        **pdl_kwargs,
+     )
+-    return tokens_out, q_out, walked_scores_out
++    return tokens_out, q_buf, walked_scores_out
+ 
+ 
+ @triton.jit
+diff --git a/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py b/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
+index 1c8c44cd..c9374179 100644
+--- a/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
++++ b/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
+@@ -13,12 +13,33 @@ Products and sums run in FP32 and round once, as the inductor-compiled reference
+ rounded to BF16 before the residual add, where the reference materializes it.
+ """
+ 
++import os
+ from typing import Tuple
+ 
+ import torch
+ import triton
+ import triton.language as tl
+ 
++_HAS_TRITON_GDC = (
++    hasattr(getattr(tl, "extra", None), "cuda")
++    and hasattr(tl.extra.cuda, "gdc_wait")
++    and hasattr(tl.extra.cuda, "gdc_launch_dependents")
++)
++_IS_SM120_PDL = (
++    _HAS_TRITON_GDC
++    and torch.cuda.is_available()
++    and torch.version.hip is None
++    and torch.cuda.get_device_capability() == (12, 0)
++)
++
++
++def _use_sm120_pdl() -> bool:
++    if not _IS_SM120_PDL:
++        return False
++    return os.environ.get(
++        "SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", "1")
++    ).strip().lower() in ("1", "true", "yes", "on")
++
+ 
+ @triton.jit
+ def _delta(C, t, col, M, NC: tl.constexpr, SK: tl.constexpr):
+@@ -269,6 +290,7 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+     GS: tl.constexpr,
+     TAPS: tl.constexpr,
+     EVEN_G: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     """Fused side-1 grouped depthwise conv + residual add + plain BF16 RMSNorm.
+ 
+@@ -283,6 +305,10 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+     c = g[:, None] * GS + tl.arange(0, GS)[None, :]
+     pos = t % block_size
+ 
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
++
+     # Tap 0 is always in-block (no branch; masked only for non-pow2 G).
+     if EVEN_G:
+         d0 = tl.load(D1_ptr + t * d1_stride_t + g).to(tl.float32)
+@@ -376,6 +402,11 @@ def dflash_grouped_conv_finish_add_rmsnorm(
+     group_size = h // num_groups
+     g_pad = triton.next_power_of_2(num_groups)
+     num_warps = 4 if (g_pad * group_size) <= 2048 else 8
++    pdl_kwargs = (
++        {"USE_PDL": True, "launch_pdl": True}
++        if _use_sm120_pdl() and hidden_states.is_cuda
++        else {}
++    )
+     _dflash_grouped_conv_finish_add_rmsnorm_kernel[(m,)](
+         hidden_states,
+         deltas,
+@@ -398,5 +429,6 @@ def dflash_grouped_conv_finish_add_rmsnorm(
+         TAPS=taps,
+         EVEN_G=(g_pad == num_groups),
+         num_warps=num_warps,
++        **pdl_kwargs,
+     )
+     return out, residual_out
+diff --git a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+index 7b79a3ae..654d20eb 100644
+--- a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
++++ b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+@@ -17,6 +17,7 @@ Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
+ """
+ 
+ import math
++import os
+ from typing import Callable, List, Optional, Tuple
+ 
+ import msgspec
+@@ -31,6 +32,25 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+ from sglang.srt.utils import is_hip
+ 
+ _is_hip = is_hip()
++_HAS_TRITON_GDC = (
++    hasattr(getattr(tl, "extra", None), "cuda")
++    and hasattr(tl.extra.cuda, "gdc_wait")
++    and hasattr(tl.extra.cuda, "gdc_launch_dependents")
++)
++_IS_SM120_PDL = (
++    not _is_hip
++    and _HAS_TRITON_GDC
++    and torch.cuda.is_available()
++    and torch.cuda.get_device_capability() == (12, 0)
++)
++
++
++def _use_sm120_pdl() -> bool:
++    if not _IS_SM120_PDL:
++        return False
++    return os.environ.get(
++        "SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", "1")
++    ).strip().lower() in ("1", "true", "yes", "on")
+ 
+ 
+ class FusedKVCache(msgspec.Struct, frozen=True, kw_only=True):
+@@ -257,6 +277,7 @@ def _fused_norm_rope_store_stacked_kernel(
+     HAS_COMMIT: tl.constexpr,
+     STORE_FP8: tl.constexpr = False,
+     HAS_KV_SCALES: tl.constexpr = False,
++    USE_PDL: tl.constexpr = False,
+ ):
+     """_fused_norm_rope_kernel_stacked storing into each layer's cache at its slot,
+     HND ([pages, heads, PAGE, head_dim]) when PAGE > 1; with HAS_COMMIT only each
+@@ -265,6 +286,9 @@ def _fused_norm_rope_store_stacked_kernel(
+     ctx_id = tl.program_id(0)
+     head_id = tl.program_id(1)
+     layer_id = tl.program_id(2)
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
+     if ctx_id >= total_ctx or layer_id >= n_layers:
+         return
+     if HAS_COMMIT:
+@@ -895,6 +919,11 @@ class FusedKVMaterializeHelper:
+         proj_out, positions, cos_sin_cache = self._project(
+             ctx_hidden, positions, capturing=_is_capturing()
+         )
++        pdl_kwargs = (
++            {"USE_PDL": True, "launch_pdl": True}
++            if _use_sm120_pdl() and proj_out.is_cuda
++            else {}
++        )
+         _fused_norm_rope_store_stacked_kernel[
+             (total_ctx, self.num_kv_heads, self.n_layers)
+         ](
+@@ -927,4 +956,5 @@ class FusedKVMaterializeHelper:
+             HAS_COMMIT=has_commit,
+             STORE_FP8=cache.store_fp8,
+             HAS_KV_SCALES=has_kv_scales,
++            **pdl_kwargs,
+         )
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 75561e59..3fda8739 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ 
+ import copy
+ import logging
++import os
+ from functools import cache, partial
+ from typing import TYPE_CHECKING, Iterable, Optional, Tuple
+ 
+@@ -2262,6 +2263,9 @@ class CandidateSelector(nn.Module):
+         temperatures: torch.Tensor,
+         greedy_mask: torch.Tensor,
+         return_walked_scores: bool = False,
++        out: Optional[torch.Tensor] = None,
++        candidate_out: Optional[torch.Tensor] = None,
++        q_out: Optional[torch.Tensor] = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+         """Single-launch lazy on-path walk avoiding full [B, slots, K, K] lattice."""
+         if (
+@@ -2285,6 +2289,9 @@ class CandidateSelector(nn.Module):
+                 temperatures=temperatures,
+                 greedy_mask=greedy_mask,
+                 return_walked_scores=return_walked_scores,
++                out=out,
++                candidate_out=candidate_out,
++                q_out=q_out,
+             )
+         scores = self.build_lattice(
+             candidate_ids=candidate_ids,
+@@ -2310,6 +2317,32 @@ class CandidateSelector(nn.Module):
+ 
+ 
+ 
++_QUASAR_TWO_STAGE_TOPK_TRIED = False
++_QUASAR_TWO_STAGE_TOPK_FN = None
++
++
++def _get_quasar_two_stage_candidate_topk():
++    global _QUASAR_TWO_STAGE_TOPK_TRIED, _QUASAR_TWO_STAGE_TOPK_FN
++    if not _QUASAR_TWO_STAGE_TOPK_TRIED:
++        _QUASAR_TWO_STAGE_TOPK_TRIED = True
++        try:
++            from quasar.kernels.nvfp4_draft_head import two_stage_candidate_topk
++
++            _QUASAR_TWO_STAGE_TOPK_FN = two_stage_candidate_topk
++        except ImportError:
++            _QUASAR_TWO_STAGE_TOPK_FN = None
++    return _QUASAR_TWO_STAGE_TOPK_FN
++
++
++def _quasar_dflash_two_stage_topk_enabled() -> bool:
++    return os.environ.get("QUASAR_DFLASH_TWO_STAGE_TOPK", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
+ def _check_hot_token_ids(
+     token_ids: torch.Tensor, *, vocab_size: int, top_k: int
+ ) -> None:
+@@ -2573,14 +2606,33 @@ class DFlash2DraftModel(DFlashDraftModel):
+         if self.hot_base_nvfp4_head is not None:
+             base_logits = self.hot_base_nvfp4_head(hidden)
+             dyn_w = self.hot_dyn_head_weight
++            top_k = self.candidate_selector.top_k
+             if dyn_w is not None:
+                 dyn_logits = _project_dense_or_fp8_rows(hidden, dyn_w)
++                if (
++                    _quasar_dflash_two_stage_topk_enabled()
++                    and int(dyn_logits.shape[-1]) > 0
++                    and 0 < top_k <= 256
++                    and top_k <= int(base_logits.shape[-1])
++                    and self.hot_token_ids is not None
++                    and int(self.hot_token_ids.numel())
++                    == int(base_logits.shape[-1]) + int(dyn_logits.shape[-1])
++                    and (_two_stage := _get_quasar_two_stage_candidate_topk()) is not None
++                ):
++                    global_ids, best_vals, _ = _two_stage(
++                        base_logits,
++                        dyn_logits,
++                        top_k=top_k,
++                        hot_token_ids=self.hot_token_ids,
++                        with_partition=False,
++                    )
++                    return global_ids, self._transform_unary_logits(best_vals)
+                 if dyn_logits.dtype != base_logits.dtype:
+                     dyn_logits = dyn_logits.to(base_logits.dtype)
+                 logits = torch.cat([base_logits, dyn_logits], dim=-1)
+             else:
+                 logits = base_logits
+-            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
++            vals, ids = radix_topk(logits, top_k)
+             return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
+         if self.hot_head_weight is not None:
+             logits = _project_dense_or_fp8_rows(hidden, self.hot_head_weight)
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index e88d06c1..45b97316 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -15,6 +15,7 @@
+ """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
+ 
+ import logging
++import os
+ from typing import Iterable, Optional, Set, Tuple, Union
+ 
+ import torch
+@@ -312,6 +313,16 @@ def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
+     )
+ 
+ 
++def _quasar_prefill_fp8_norm_gated_min_m() -> int:
++    raw = os.environ.get("QUASAR_PREFILL_FP8_NORM_GATED_MIN_M", "256").strip()
++    if not raw:
++        return 256
++    try:
++        return max(1, int(raw))
++    except ValueError:
++        return 256
++
++
+ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
+     """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair for the gfx950 small-M FP8 GEMM."""
+     scheme = getattr(linear, "scheme", None)
+@@ -1134,7 +1145,70 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+ 
+         if (
+             len(z_shape_og) == 3
+-            and z_shape_og[0] >= 256
++            and 1 <= z_shape_og[0] <= 16
++            and z_shape_og[1] == nv
++            and z_shape_og[2] == self.head_v_dim
++            and core_attn_out.is_cuda
++            and core_attn_out.dtype is torch.bfloat16
++            and core_attn_out.is_contiguous()
++            and z.is_cuda
++            and z.dtype is torch.bfloat16
++            and self.norm.bias is None
++            and self.norm.group_size is None
++            and self.norm.norm_before_gate
++            and self.norm.activation in ("swish", "silu", "sigmoid")
++            and self.norm.weight is not None
++            and self.norm.weight.is_cuda
++            and self.out_proj.bias is None
++            and (
++                not getattr(self.out_proj, "reduce_results", False)
++                or getattr(self.out_proj, "tp_size", 1) == 1
++            )
++            and getattr(self.out_proj, "weight", None) is not None
++            and self.out_proj.weight.dtype is torch.float8_e4m3fn
++            and getattr(self.out_proj, "weight_scale", None) is not None
++            and self.out_proj.weight_scale.numel() == self.out_proj.weight.shape[1]
++            and nv * self.head_v_dim == self.out_proj.weight.shape[0]
++            and not torch.compiler.is_compiling()
++        ):
++            m_tok = z_shape_og[0]
++            k_dim = nv * self.head_v_dim
++            z_2d = None
++            if use_strided_prefill_z:
++                if z.stride(2) == 1 and z.stride(1) == self.head_v_dim:
++                    z_2d = z.view(m_tok, k_dim)
++            elif z.is_contiguous():
++                z_2d = z.view(m_tok, k_dim)
++            if z_2d is not None:
++                try:
++                    from quasar.kernels.w8a16_gemv import (
++                        cuda_pdl_fp8_gemv_norm_gated_wins,
++                        w8a16_gemv_norm_gated,
++                    )
++                except ImportError:
++                    w8a16_gemv_norm_gated = None
++                    cuda_pdl_fp8_gemv_norm_gated_wins = None
++                if cuda_pdl_fp8_gemv_norm_gated_wins is not None:
++                    x_2d = core_attn_out.view(m_tok, k_dim)
++                    w_nk = self.out_proj.weight.t()
++                    s_1d = self.out_proj.weight_scale.reshape(-1)
++                    if cuda_pdl_fp8_gemv_norm_gated_wins(
++                        x_2d, w_nk, s_1d, z_2d, self.norm.weight, self.head_v_dim
++                    ):
++                        return w8a16_gemv_norm_gated(
++                            x_2d,
++                            w_nk,
++                            s_1d,
++                            z_2d,
++                            self.norm.weight,
++                            self.head_v_dim,
++                            self.norm.eps,
++                            sigmoid_gate=(self.norm.activation == "sigmoid"),
++                        )
++
++        if (
++            len(z_shape_og) == 3
++            and z_shape_og[0] >= _quasar_prefill_fp8_norm_gated_min_m()
+             and z_shape_og[1] == nv
+             and z_shape_og[2] == self.head_v_dim
+             and core_attn_out.is_cuda
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 3451588a..c37b8bee 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -435,6 +435,9 @@ def _selector_propose_lazy(
+     temperatures,
+     greedy_mask,
+     return_walked_scores: bool = False,
++    out=None,
++    candidate_out=None,
++    q_out=None,
+ ):
+     # Row 0 is the anchor, unless shift_label: then row i drafts token i + 1.
+     pred_hidden = pred_hidden[:, :-1] if draft_model.shift_label else pred_hidden[:, 1:]
+@@ -452,6 +455,9 @@ def _selector_propose_lazy(
+         temperatures=temperatures,
+         greedy_mask=greedy_mask,
+         return_walked_scores=return_walked_scores,
++        out=out,
++        candidate_out=candidate_out,
++        q_out=q_out,
+     )
+     return candidate_ids, tokens, q_rows, walked_scores
+ 
+@@ -548,6 +554,10 @@ class _SelectorDraftSampler:
+         block_ids = input_ids.view(bs, self.block_size)
+         hs = hidden_states.view(bs, self.block_size, -1)
+         if _use_lazy_selector(self.selector, hidden_states):
++            gamma = self.block_size - 1
++            tokens_dst = self.out[: bs * gamma].view(bs, gamma)
++            cand_dst = self.candidate_out[:bs]
++            q_dst = self.q_out[:bs]
+             # In-graph philox draw: each replay advances the generator and redraws.
+             candidate_ids, tokens, q_rows, walked_scores = _selector_propose_lazy(
+                 self.draft_model,
+@@ -557,10 +567,23 @@ class _SelectorDraftSampler:
+                 temperatures=self.temperatures[:bs],
+                 greedy_mask=self.greedy_mask[:bs],
+                 return_walked_scores=self.acceptance_estimator is not None,
+-            )
+-            self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+-            self.candidate_out[:bs].copy_(candidate_ids)
+-            self.q_out[:bs].copy_(q_rows)
++                out=tokens_dst,
++                candidate_out=cand_dst,
++                q_out=q_dst,
++            )
++            direct_walk = tokens.data_ptr() == tokens_dst.data_ptr()
++            if not direct_walk:
++                self.out[: tokens.numel()].copy_(tokens.reshape(-1))
++            if not (
++                direct_walk
++                and cand_dst.device == candidate_ids.device
++                and cand_dst.dtype == torch.int64
++                and cand_dst.is_contiguous()
++                and cand_dst.shape == candidate_ids.shape
++            ):
++                cand_dst.copy_(candidate_ids)
++            if q_rows.data_ptr() != q_dst.data_ptr():
++                q_dst.copy_(q_rows)
+             if self.acceptance_estimator is not None:
+                 self.acceptance_estimator.predict(
+                     logits=walked_scores,

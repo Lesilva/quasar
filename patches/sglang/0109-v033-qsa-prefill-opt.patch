@@ -1,0 +1,653 @@
+diff --git a/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh b/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh
+index b998206e..a974df1b 100644
+--- a/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh
++++ b/python/sglang/kernels/jit/csrc/attention/qsa_sm120_fp4_prefill.cuh
+@@ -438,6 +438,8 @@ __global__ void qsa_compact_kernel(
+ 
+ struct AttnArgs {
+   const __nv_bfloat16* q;
++  int64_t q_stride_row;
++  int64_t q_stride_head;
+   const uint8_t *kc, *ks, *vc, *vs;
+   const int32_t *uid, *umask, *ucnt, *tinfo, *cu_q, *kv_lens, *r2t, *req_idx;
+   const __nv_bfloat16* gate;
+@@ -455,11 +457,12 @@ struct AttnArgs {
+ template <int HEADS_PER_CTA>
+ __device__ __forceinline__ void pack_q_cta(
+     const __nv_bfloat16* __restrict__ q_ptr,
++    int64_t q_stride_row,
++    int64_t q_stride_head,
+     uint8_t* __restrict__ smem,
+     int q0,
+     int q_len,
+     int j0,
+-    int hq,
+     int h_base,
+     int h_end,
+     int tid) {
+@@ -476,9 +479,10 @@ __device__ __forceinline__ void pack_q_cta(
+     const int tok = j0 + it;
+     const int head = h_base + row_base;
+     if (tok < q_len && head < h_end) {
+-      const int64_t grow = static_cast<int64_t>(q0 + tok) * hq + head;
++      const int64_t q_off =
++          static_cast<int64_t>(q0 + tok) * q_stride_row + static_cast<int64_t>(head) * q_stride_head;
+       float x[16];
+-      const uint4* src = reinterpret_cast<const uint4*>(q_ptr + grow * kHD + blk * 16);
++      const uint4* src = reinterpret_cast<const uint4*>(q_ptr + q_off + blk * 16);
+       const uint4 u0 = src[0], u1 = src[1];
+       const uint32_t w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+ #pragma unroll
+@@ -695,8 +699,18 @@ struct SmemFP8 {
+ };
+ static_assert(SmemFP8::SMEM_TOTAL >= kG * kGrp12 * (256 + 32 + 4), "SmemFP8 too small for 96-row Q pack");
+ 
++#ifndef QUASAR_QSA_FP8_GRP12_MIN_BLOCKS
++#define QUASAR_QSA_FP8_GRP12_MIN_BLOCKS 2
++#endif
++static_assert(
++    QUASAR_QSA_FP8_GRP12_MIN_BLOCKS == 1 ||
++        (QUASAR_QSA_FP8_GRP12_MIN_BLOCKS == 2 && 2 * SmemFP8::SMEM_TOTAL <= 99 * 1024),
++    "2 CTAs/SM of SmemFP8 must fit in 99 KB SM120 SMEM");
++
+ template <bool SPLIT, int HEADS_PER_CTA, bool HAS_GATE>
+-__global__ void __launch_bounds__((HEADS_PER_CTA / 2) * 32, HEADS_PER_CTA == 8 ? 2 : 1)
++__global__ void __launch_bounds__(
++    (HEADS_PER_CTA / 2) * 32,
++    HEADS_PER_CTA == 8 ? 2 : (HEADS_PER_CTA <= 12 ? QUASAR_QSA_FP8_GRP12_MIN_BLOCKS : 1))
+ union_attn_fp8_kernel(AttnArgs a) {
+   constexpr int BN = SmemFP8::BN;
+   constexpr int kWarps = HEADS_PER_CTA / 2;
+@@ -749,7 +763,7 @@ union_attn_fp8_kernel(AttnArgs a) {
+   const int32_t* uid = a.uid + static_cast<int64_t>(tile) * a.ucap;
+   const int32_t* umask = a.umask + static_cast<int64_t>(tile) * a.ucap;
+ 
+-  pack_q_cta<HEADS_PER_CTA>(a.q, smem, q0, q_len, j0, a.hq, h_base, h_end, tid);
++  pack_q_cta<HEADS_PER_CTA>(a.q, a.q_stride_row, a.q_stride_head, smem, q0, q_len, j0, h_base, h_end, tid);
+   __syncthreads();
+ 
+   int tokU_in, tokL_in, hU_in, hL_in;
+@@ -1074,7 +1088,7 @@ union_attn_exact_kernel(AttnArgs a) {
+   const int32_t* uid = a.uid + static_cast<int64_t>(tile) * a.ucap;
+   const int32_t* umask = a.umask + static_cast<int64_t>(tile) * a.ucap;
+ 
+-  pack_q_cta<HEADS_PER_CTA>(a.q, smem, q0, q_len, j0, a.hq, h_base, h_end, tid);
++  pack_q_cta<HEADS_PER_CTA>(a.q, a.q_stride_row, a.q_stride_head, smem, q0, q_len, j0, h_base, h_end, tid);
+   __syncthreads();
+ 
+   int tokU_in, tokL_in, hU_in, hL_in;
+@@ -1476,6 +1490,8 @@ static_assert(
+ template <bool ALL_ROWS, int HEADS_PER_CTA, bool HAS_GATE>
+ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4_kernel(
+     const __nv_bfloat16* __restrict__ q_ptr,
++    int64_t q_stride_row,
++    int64_t q_stride_head,
+     const uint8_t* __restrict__ kc,
+     const uint8_t* __restrict__ ks,
+     const uint8_t* __restrict__ vc,
+@@ -1543,13 +1559,13 @@ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4
+ 
+   // 1. Load Q into registers once (8 regs for N_SLICE=1, 16 regs for N_SLICE=2; 0 Q SMEM)
+   uint32_t q_reg[kNSlice][4][2];
+-  const __nv_bfloat16* q_row_base = q_ptr + static_cast<int64_t>(row) * hq * kHD;
++  const __nv_bfloat16* q_row_base = q_ptr + static_cast<int64_t>(row) * q_stride_row;
+ #pragma unroll
+   for (int hs = 0; hs < kNSlice; ++hs) {
+     const int h_local = hs * 8 + g;
+     if (h_local < local_heads) {
+       const int head = h_base + h_local;
+-      const __nv_bfloat16* qh = q_row_base + static_cast<int64_t>(head) * kHD + w * 64;
++      const __nv_bfloat16* qh = q_row_base + static_cast<int64_t>(head) * q_stride_head + w * 64;
+ #pragma unroll
+       for (int kb = 0; kb < 4; ++kb) {
+         q_reg[hs][kb][0] = bf16x2_to_f16x2(qh + kb * 16 + 2 * t);
+@@ -1906,6 +1922,8 @@ __global__ void __launch_bounds__(128, (HEADS_PER_CTA <= 8) ? 4 : 3) qsa_row_fp4
+ template <int HEADS_PER_CTA>
+ inline void launch_qsa_fp4_prefill_sm120_impl(
+     const __nv_bfloat16* q,
++    int64_t q_stride_row,
++    int64_t q_stride_head,
+     const uint8_t* kc,
+     const uint8_t* ks,
+     const uint8_t* vc,
+@@ -1956,6 +1974,8 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+     auto launch_direct = [&]<bool G>() {
+       qsa_row_fp4_kernel<true, HEADS_PER_CTA, G><<<dim3(num_tokens, n_y), 128, kRowSmem, stream>>>(
+           q,
++          q_stride_row,
++          q_stride_head,
+           kc,
+           ks,
+           vc,
+@@ -2002,6 +2022,8 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+   // 2. Launch SM120 FP4 union attention (+ split-K merge when nsplit > 1)
+   AttnArgs a;
+   a.q = q;
++  a.q_stride_row = q_stride_row;
++  a.q_stride_head = q_stride_head;
+   a.kc = kc;
+   a.ks = ks;
+   a.vc = vc;
+@@ -2131,6 +2153,8 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+   auto launch_rescue = [&]<bool G>() {
+     qsa_row_fp4_kernel<false, HEADS_PER_CTA, G><<<dim3(num_tokens, n_y), 128, kRowSmem, stream>>>(
+         q,
++        q_stride_row,
++        q_stride_head,
+         kc,
+         ks,
+         vc,
+@@ -2167,6 +2191,8 @@ inline void launch_qsa_fp4_prefill_sm120_impl(
+ 
+ inline void launch_qsa_fp4_prefill_sm120(
+     const __nv_bfloat16* q,
++    int64_t q_stride_row,
++    int64_t q_stride_head,
+     const uint8_t* kc,
+     const uint8_t* ks,
+     const uint8_t* vc,
+@@ -2210,6 +2236,8 @@ inline void launch_qsa_fp4_prefill_sm120(
+   if (grp == kGrp12) {
+     launch_qsa_fp4_prefill_sm120_impl<kGrp12>(
+         q,
++        q_stride_row,
++        q_stride_head,
+         kc,
+         ks,
+         vc,
+@@ -2255,6 +2283,8 @@ inline void launch_qsa_fp4_prefill_sm120(
+     const int n_y = hkv * sub_per_kv;
+     launch_qsa_fp4_prefill_sm120_impl<kSubGrp>(
+         q,
++        q_stride_row,
++        q_stride_head,
+         kc,
+         ks,
+         vc,
+@@ -2340,7 +2370,15 @@ inline void qsa_fp4_prefill_sm120_tvm(
+   auto device = SymbolicDevice{};
+   device.set_options<kDLGPU>();
+ 
+-  TensorMatcher({num_tokens, num_q_heads, kHD}).with_dtype<bf16_t>().with_device(device).verify(q);
++  auto qs0 = SymbolicSize{"q_s0"};
++  auto qs1 = SymbolicSize{"q_s1"};
++  TensorMatcher({num_tokens, num_q_heads, kHD})
++      .with_strides({qs0, qs1, 1})
++      .with_dtype<bf16_t>()
++      .with_device(device)
++      .verify(q);
++  const int64_t q_stride_row = qs0.unwrap();
++  const int64_t q_stride_head = qs1.unwrap();
+   TensorMatcher({num_tokens, num_q_heads, kHD}).with_dtype<bf16_t>().with_device(device).verify(out);
+   TensorMatcher({slots, num_kv_heads, kHD / 2}).with_dtype<uint8_t>().with_device(device).verify(kc);
+   TensorMatcher({slots, num_kv_heads, kHD / 2}).with_dtype<uint8_t>().with_device(device).verify(vc);
+@@ -2357,6 +2395,11 @@ inline void qsa_fp4_prefill_sm120_tvm(
+   const int64_t B = num_reqs.unwrap();
+   const int64_t K = topk.unwrap();
+   RuntimeCheck(HQ > 0 && HKV > 0 && (HQ % HKV) == 0, "HQ and HKV must be positive with HQ % HKV == 0");
++  RuntimeCheck(
++      (reinterpret_cast<uintptr_t>(q.data_ptr()) & 15u) == 0u &&
++          (T <= 1 || (q_stride_row & 7) == 0) &&
++          (HQ <= 1 || (q_stride_head & 7) == 0),
++      "q must be 16-byte aligned with 8-element-aligned row/head strides");
+   RuntimeCheck(cu_q.dim() == 1 && cu_q.size(0) == B + 1, "cu_q must have shape [B + 1]");
+   RuntimeCheck(r2t.stride(1) == 1, "req_to_token must be row-contiguous");
+ 
+@@ -2408,6 +2451,8 @@ inline void qsa_fp4_prefill_sm120_tvm(
+   const cudaStream_t stream = LaunchKernel::resolve_device(device.unwrap());
+   launch_qsa_fp4_prefill_sm120(
+       static_cast<const __nv_bfloat16*>(q.data_ptr()),
++      q_stride_row,
++      q_stride_head,
+       static_cast<const uint8_t*>(kc.data_ptr()),
+       static_cast<const uint8_t*>(ks.data_ptr()),
+       static_cast<const uint8_t*>(vc.data_ptr()),
+diff --git a/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py b/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
+index 7b12d7b4..993218a9 100644
+--- a/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
++++ b/python/sglang/kernels/ops/attention/qsa_fp4_prefill_sm120.py
+@@ -16,6 +16,7 @@ Algorithmic & architectural lineage:
+ 
+ from __future__ import annotations
+ 
++import functools
+ import logging
+ import os
+ from typing import TYPE_CHECKING, List, Optional
+@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, List, Optional
+ import torch
+ 
+ from sglang.kernels.arch import current_arch
+-from sglang.kernels.jit.utils import cache_once, load_jit
++from sglang.kernels.jit.utils import load_jit
+ 
+ if TYPE_CHECKING:
+     from tvm_ffi.module import Module
+@@ -48,20 +49,39 @@ def _cdiv(a: int, b: int) -> int:
+     return (a + b - 1) // b
+ 
+ 
+-def _cta_layout(hq: int, hkv: int) -> tuple[int, int, int]:
++def _grp12_fp8_min_blocks() -> int:
++    """Resolve GRP=12 FP8-PV union CTA occupancy target (1 CTA/SM default; Cold-L2 pruned 2-CTA spill)."""
++    val = os.environ.get("QUASAR_QSA_FP8_GRP12_2CTA", "0").strip().lower()
++    return 2 if val in ("1", "true", "yes", "on") else 1
++
++
++def _cta_layout(hq: int, hkv: int, use_fp8_pv: bool = True) -> tuple[int, int, int]:
+     """Return ``(n_y, rows_per_y, ctas_per_sm)`` matching the C++ kernel dispatch.
+ 
+     - ``grp == 12`` (e.g., Qwen3.8 Flash-Next 24x2, TP=2 12x1): single-pass 6-warp
+-      fast path (``n_y = hkv``, ``rows_per_y = 96``, ``1`` CTA/SM).
++      fast path (``n_y = hkv``, ``rows_per_y = 96``, ``2`` CTAs/SM for FP8-PV or ``1`` for Exact-V).
+     - All other ``grp``: 4-warp ``SUB_GRP=8`` path (``n_y = hkv * ceil(grp / 8)``,
+       ``rows_per_y = 64``, ``2`` CTAs/SM).
+     """
+     grp = hq // hkv
+     if grp == GRP12:
+-        return hkv, G * GRP12, 1
++        return hkv, G * GRP12, (_grp12_fp8_min_blocks() if use_fp8_pv else 1)
+     return hkv * _cdiv(grp, SUB_GRP), G * SUB_GRP, 2
+ 
+ 
++def is_valid_strided_q(q: torch.Tensor) -> bool:
++    """Return True if ``q`` satisfies the zero-copy strided-Q contract (16B-aligned, stride(-1)==1)."""
++    if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[2] != HD:
++        return False
++    if q.stride(2) != 1 or (q.data_ptr() % 16) != 0:
++        return False
++    if q.shape[0] > 1 and (q.stride(0) % 8) != 0:
++        return False
++    if q.shape[1] > 1 and (q.stride(1) % 8) != 0:
++        return False
++    return True
++
++
+ def is_qsa_fp4_prefill_sm120_available(device: Optional[torch.device] = None) -> bool:
+     """Return True when running on an SM120/SM121 CUDA GPU supporting native FP4 MMA."""
+     if not torch.cuda.is_available():
+@@ -76,14 +96,24 @@ def is_qsa_fp4_prefill_sm120_available(device: Optional[torch.device] = None) ->
+     return major == 12 and minor in (0, 1)
+ 
+ 
+-@cache_once
+-def _jit_qsa_fp4_prefill_sm120_module() -> Module:
++@functools.lru_cache(maxsize=4)
++def _jit_qsa_fp4_prefill_sm120_module(grp12_min_blocks: int = 1) -> Module:
+     """Compile and cache the SM120 FP4 QSA sparse prefill JIT module."""
++    mod_name = (
++        "qsa_fp4_prefill_sm120"
++        if grp12_min_blocks == 1
++        else f"qsa_fp4_prefill_sm120_g12_{grp12_min_blocks}cta"
++    )
+     return load_jit(
+-        "qsa_fp4_prefill_sm120",
++        mod_name,
+         cuda_files=["attention/qsa_sm120_fp4_prefill.cuh"],
+         cuda_wrappers=[("run", "sglang::qsa_sm120_fp4::qsa_fp4_prefill_sm120_tvm")],
+-        extra_cuda_cflags=["-O3", "--use_fast_math", "--maxrregcount=255"],
++        extra_cuda_cflags=[
++            "-O3",
++            "--use_fast_math",
++            "--maxrregcount=255",
++            f"-DQUASAR_QSA_FP8_GRP12_MIN_BLOCKS={int(grp12_min_blocks)}",
++        ],
+     )
+ 
+ 
+@@ -178,12 +208,7 @@ def can_use_qsa_fp4_prefill_sm120(
+         return False
+     if any(ql <= 0 or ql > kl for ql, kl in zip(q_lens, kv_lens_cpu)):
+         return False
+-    if (
+-        q.dtype != torch.bfloat16
+-        or q.ndim != 3
+-        or q.shape[2] != HD
+-        or not q.is_contiguous()
+-    ):
++    if not is_valid_strided_q(q):
+         return False
+     hq = q.shape[1]
+     if (
+@@ -332,9 +357,11 @@ def qsa_fp4_prefill_sm120(
+             f"Invalid (hq, hkv)=({hq}, {hkv}): require positive with hq % hkv == 0"
+         )
+     union_fp8_pv = _resolve_use_fp8_pv(use_fp8_pv)
++    if not is_valid_strided_q(q):
++        q = q.contiguous()
+     fuse_gate = _can_fuse_output_gate(output_gate, T, hq, q.device)
+     gate_arg = output_gate if fuse_gate else None
+-    n_y, rows_per_y, ctas_per_sm = _cta_layout(hq, hkv)
++    n_y, rows_per_y, ctas_per_sm = _cta_layout(hq, hkv, use_fp8_pv=union_fp8_pv)
+     max_k = max(kv_lens_cpu)
+     topk = topk_indices.shape[1]
+     direct = T <= DIRECT_MAX_ROWS and min(topk, max_k) <= DIRECT_MAX_KEYS
+@@ -351,12 +378,12 @@ def qsa_fp4_prefill_sm120(
+     if not direct:
+         scratch.ensure(n_tiles, nb, ucap, nsplit, n_y, rows_per_y)
+ 
+-    out = torch.empty_like(q)
++    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+     cu_q_i32 = cu_seqlens_q.to(torch.int32).contiguous()
+     kv_lens_i32 = kv_lens.to(torch.int32).contiguous()
+     req_idx_i32 = req_indices.to(torch.int32).contiguous()
+ 
+-    mod = _jit_qsa_fp4_prefill_sm120_module()
++    mod = _jit_qsa_fp4_prefill_sm120_module(_grp12_fp8_min_blocks())
+     mod.run(
+         q,
+         k_codes,
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+index 04924f94..cf217fac 100644
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -14,6 +14,29 @@ from sglang.srt.utils import is_cuda, is_hip, is_npu
+ 
+ _is_npu = is_npu()
+ _is_cuda = is_cuda()
++_QSA_ZERO_I32_CACHE: dict[int, torch.Tensor] = {}
++
++
++def _get_qsa_zero_int32(device: torch.device, size: int) -> torch.Tensor:
++    """Return a cached read-only zero int32 vector of length ``size`` on ``device``.
++
++    Grow-only and CUDA-graph-safe: reuses an existing cached slice during capture
++    without mutating global cache state if a larger allocation is ever needed mid-capture.
++    """
++    if size <= 0:
++        return torch.empty((0,), dtype=torch.int32, device=device)
++    if device.type != "cuda":
++        return torch.zeros((size,), dtype=torch.int32, device=device)
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    buf = _QSA_ZERO_I32_CACHE.get(dev_idx)
++    if buf is not None and buf.numel() >= size:
++        return buf[:size]
++    if torch.cuda.is_current_stream_capturing():
++        return torch.zeros((size,), dtype=torch.int32, device=device)
++    alloc = max(size, 4096)
++    buf = torch.zeros((alloc,), dtype=torch.int32, device=device)
++    _QSA_ZERO_I32_CACHE[dev_idx] = buf
++    return buf[:size]
+ 
+ 
+ def _qsa_topk_v2_enabled() -> bool:
+@@ -72,7 +95,7 @@ def qsa_topk_v2(
+     topk_transform_ragged_v2(
+         logits,
+         lengths_i32,
+-        out_offsets=torch.zeros_like(lengths_i32),
++        out_offsets=_get_qsa_zero_int32(logits.device, rows),
+         out_indices=out,
+         row_starts=starts_i32,
+         deterministic=deterministic,
+@@ -122,7 +145,7 @@ def qsa_fast_topk(
+ 
+             return top_k_ragged_transform(
+                 logits,
+-                torch.zeros_like(starts),
++                _get_qsa_zero_int32(logits.device, starts.numel()),
+                 lengths,
+                 topk,
+                 deterministic=True,
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 10262df8..d39c3d91 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -728,6 +728,7 @@ def tilelang_qsa_mqa_prefill_relative(
+     score_scale: Optional[float] = None,
+     *,
+     logits_dtype: torch.dtype = torch.float32,
++    out: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """Packed prefill scoring into request-relative columns.
+ 
+@@ -759,9 +760,25 @@ def tilelang_qsa_mqa_prefill_relative(
+     block_n = 64
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+-    logits = torch.empty(
+-        (padded_rows, padded_width), dtype=logits_dtype, device=q.device
+-    )
++    need_elems = padded_rows * padded_width
++    if out is not None:
++        if (
++            out.device != q.device
++            or out.dtype != logits_dtype
++            or not out.is_contiguous()
++            or out.numel() < need_elems
++        ):
++            raise ValueError(
++                "QSA prefill relative out buffer must be a contiguous "
++                f"{logits_dtype} tensor on {q.device} with at least "
++                f"{need_elems} elements, got shape={tuple(out.shape)} "
++                f"dtype={out.dtype} device={out.device}"
++            )
++        logits = out.view(-1)[:need_elems].view(padded_rows, padded_width)
++    else:
++        logits = torch.empty(
++            (padded_rows, padded_width), dtype=logits_dtype, device=q.device
++        )
+     scoring_dtype = _scoring_dtype(q, k)
+     q_padded = (
+         q
+@@ -1043,6 +1060,7 @@ def qsa_mqa_prefill_relative(
+     score_scale: Optional[float] = None,
+     *,
+     logits_dtype: torch.dtype = torch.float32,
++    out: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
+     if q.is_cuda and HAS_TILELANG:
+@@ -1054,6 +1072,7 @@ def qsa_mqa_prefill_relative(
+             width,
+             score_scale,
+             logits_dtype=logits_dtype,
++            out=out,
+         )
+     return torch_qsa_mqa_prefill_relative(
+         q,
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index 42c5285a..ccc8f739 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -10,6 +10,7 @@ import torch.nn.functional as F
+ 
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.layers.attention.qsa.kernel import (
++    _get_qsa_zero_int32,
+     _qsa_topk_v2_enabled,
+     average_pool_qsa_keys,
+     expand_qsa_block_indices,
+@@ -51,9 +52,53 @@ from sglang.srt.utils.device import is_gfx95_supported
+ 
+ _is_npu = is_npu()
+ 
+-# Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
++# Cap on the prefill [query_rows, compressed_keys] logits workspace;
+ # top-k is per row, so tiling rows does not change the selection.
+-_QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
++_QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
++_QSA_PREFILL_LOGITS_WORKSPACE: dict[int, torch.Tensor] = {}
++
++
++def _qsa_prefill_logits_budget_bytes() -> int:
++    raw = os.environ.get("QUASAR_QSA_PREFILL_LOGITS_BUDGET_MB", "128").strip()
++    try:
++        mb = int(raw)
++    except ValueError:
++        mb = 128
++    return max(16, mb) * 1024 * 1024
++
++
++def _get_qsa_prefill_logits_workspace(
++    device: torch.device,
++    chunk_rows: int,
++    keys: int,
++    heads: int,
++    logits_dtype: torch.dtype,
++) -> Optional[torch.Tensor]:
++    """Return a persistent grow-only reusable logits buffer slice up to the configured budget.
++
++    Keyed per CUDA device as a raw uint8 byte buffer and viewed as ``logits_dtype`` so
++    switching FP32/BF16 never allocates duplicate static workspaces. CUDA-graph-safe:
++    never mutates global workspace state during stream capture.
++    """
++    if os.environ.get("QUASAR_QSA_PREFILL_STATIC_WS", "0").strip().lower() not in ("1", "true", "yes", "on") or device.type != "cuda" or chunk_rows <= 0 or keys <= 0:
++        return None
++    block_q = max(1, 128 // heads)
++    padded_rows = ((chunk_rows + block_q - 1) // block_q) * block_q
++    padded_width = qsa_logits_width(max(int(keys), 1))
++    need_bytes = padded_rows * padded_width * logits_dtype.itemsize
++    budget_bytes = _qsa_prefill_logits_budget_bytes()
++    if need_bytes > budget_bytes:
++        return None
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    buf = _QSA_PREFILL_LOGITS_WORKSPACE.get(dev_idx)
++    if buf is not None and buf.numel() >= need_bytes:
++        return buf[:need_bytes].view(logits_dtype)
++    if torch.cuda.is_current_stream_capturing():
++        return None
++    alloc_bytes = min(budget_bytes, ((need_bytes + 255) // 256) * 256)
++    buf = torch.empty((alloc_bytes,), dtype=torch.uint8, device=device)
++    _QSA_PREFILL_LOGITS_WORKSPACE[dev_idx] = buf
++    return buf[:need_bytes].view(logits_dtype)
+ 
+ 
+ def _qsa_prefill_bf16_logits_enabled() -> bool:
+@@ -75,7 +120,7 @@ def _qsa_prefill_row_chunk_size(
+         return max(rows, 1)
+     block_q = max(1, 128 // heads)
+     bytes_per_row = qsa_logits_width(keys) * logits_dtype.itemsize
+-    max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
++    max_padded_rows = max(block_q, _qsa_prefill_logits_budget_bytes() // bytes_per_row)
+     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
+     return min(rows, max_padded_rows)
+ 
+@@ -631,7 +676,18 @@ class QSAIndexer(MultiPlatformOp):
+             if q.dtype != scoring_dtype or not q.is_contiguous():
+                 q_for_scoring = q.to(scoring_dtype).contiguous()
+         zero_starts = (
+-            torch.zeros(row_chunk_size, dtype=torch.int32, device=q.device)
++            _get_qsa_zero_int32(q.device, row_chunk_size)
++            if relative and compressed_keys.shape[0] > 0
++            else None
++        )
++        logits_workspace = (
++            _get_qsa_prefill_logits_workspace(
++                q.device,
++                row_chunk_size,
++                max_row_keys,
++                q.shape[1],
++                logits_dtype,
++            )
+             if relative and compressed_keys.shape[0] > 0
+             else None
+         )
+@@ -656,6 +712,7 @@ class QSAIndexer(MultiPlatformOp):
+                     row_ends[chunk_slice],
+                     max_row_keys,
+                     logits_dtype=logits_dtype,
++                    out=logits_workspace,
+                 )
+                 block_indices = qsa_fast_topk(
+                     logits,
+@@ -802,7 +859,7 @@ class QSAIndexer(MultiPlatformOp):
+                     row_starts=None,
+                 )
+         else:
+-            row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
++            row_starts = _get_qsa_zero_int32(q.device, compressed_lengths.numel())
+             block_indices = qsa_fast_topk(
+                 logits, row_starts, compressed_lengths, topk=self.block_topk
+             )
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 799541d8..71d19345 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -19,6 +19,7 @@ import torch.nn.functional as F
+ from sglang.kernels.ops.attention.qsa_fp4_prefill_sm120 import (
+     QsaFp4PrefillSM120Scratch,
+     can_use_qsa_fp4_prefill_sm120,
++    is_valid_strided_q,
+     qsa_fp4_prefill_sm120,
+ )
+ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+@@ -2089,6 +2090,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+         ):
+             return None
+         req_indices = req_indices[:num_reqs]
++        if not is_valid_strided_q(q_contig):
++            q_contig = q_contig.contiguous()
+         _k_fp4, _v_fp4, _k_sf, _v_sf, _k_g, _v_g = nvfp4_buffers
+         _kc = _k_fp4.view(torch.uint8)
+         _vc = _v_fp4.view(torch.uint8)
+@@ -2386,7 +2389,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if not any(prefix_lens):
+             import os as _q_os
+ 
+-            q_contig = q.contiguous()
++            q_contig = None
+             max_seqlen = max(sequence_lens, default=1)
+             output = None
+             chunk0_fp4_mode = self._chunk0_fp4_prefill_mode()
+@@ -2404,11 +2407,11 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 )
+                 _kv_lens = (
+                     forward_batch.extend_seq_lens[: len(sequence_lens)]
+-                    .to(q_contig.device, dtype=torch.int32)
++                    .to(q.device, dtype=torch.int32)
+                     .contiguous()
+                 )
+                 return self._try_qsa_fp4_prefill_sm120(
+-                    q_contig=q_contig,
++                    q_contig=q,
+                     layer=layer,
+                     nvfp4_buffers=_nvfp4_c0,
+                     topk_indices=topk_indices,
+@@ -2425,16 +2428,16 @@ class QwenSparseAttnBackend(AttentionBackend):
+                     chunk0_mode=chunk0_fp4_mode,
+                 )
+ 
+-            if chunk0_fp4_mode == "force" or (chunk0_fp4_mode == "auto" and q_contig.shape[0] > 512):
++            if chunk0_fp4_mode == "force" or (chunk0_fp4_mode == "auto" and q.shape[0] > 512):
+                 output = _run_chunk0_fp4()
+ 
+             k_valid = None
+             v_valid = None
+             if (
+                 output is None
+-                and sum(extend_lens) == q_contig.shape[0]
+-                and q_contig.shape[0] > 512
+-                and q_contig.shape[1] == 16
++                and sum(extend_lens) == q.shape[0]
++                and q.shape[0] > 512
++                and q.shape[1] == 16
+                 and k.ndim == 3
+                 and k.shape[1] == 2
+                 and _q_os.environ.get("QUASAR_SM120_SPARSE_PREFILL", "1").lower()
+@@ -2448,6 +2451,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+                     is_batch_invariant_mode_enabled,
+                 )
+ 
++                q_contig = q.contiguous()
+                 k_valid = k[:num_valid_rows].contiguous()
+                 v_valid = v[:num_valid_rows].contiguous()
+                 cu_q_i64 = cu_seqlens_q.to(torch.int64)
+@@ -2474,6 +2478,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+             if output is None and chunk0_fp4_mode == "auto":
+                 output = _run_chunk0_fp4()
+             if output is None:
++                if q_contig is None:
++                    q_contig = q.contiguous()
+                 if k_valid is None:
+                     k_valid = k[:num_valid_rows].contiguous()
+                     v_valid = v[:num_valid_rows].contiguous()
+@@ -2545,7 +2551,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+             from quasar.kernels.nvfp4_kv import nvfp4_gather_dequant_kv
+ 
+             output = self._try_qsa_fp4_prefill_sm120(
+-                q_contig=q.contiguous(),
++                q_contig=q,
+                 layer=layer,
+                 nvfp4_buffers=_nvfp4,
+                 topk_indices=topk_indices,

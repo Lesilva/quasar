@@ -189,6 +189,121 @@ __device__ __forceinline__ u32x8 convert_bf16x16_to_f16x16_clamped(u32x8 const& 
     return out;
 }
 
+// Fused group_size=128 RMSNormGated (norm_before_gate=True) on 32 BF16 elements/lane across
+// 4 consecutive quarter lanes within the same MMA group (4 * 32 = 128 elements) -> clamped FP16x32.
+// Matches `y = bf16(x * rsqrt(mean(x^2) + eps) * norm_w * gate(z))` -> clamped FP16 for FP16-MMA.
+__device__ __forceinline__ void norm_gate_bf16x32_to_f16x32(
+        u32x8& x_lo,
+        u32x8& x_hi,
+        u32x8 const& z_lo,
+        u32x8 const& z_hi,
+        void const* __restrict__ nw_ptr,
+        float eps,
+        bool nw_fp32,
+        bool sigmoid_gate,
+        bool m_ok) {
+    float ss = 0.0f;
+    if (m_ok) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const f0 = low_bf16(x_lo.v[i]);
+            float const f1 = high_bf16(x_lo.v[i]);
+            float const f2 = low_bf16(x_hi.v[i]);
+            float const f3 = high_bf16(x_hi.v[i]);
+            ss = fmaf(f0, f0, ss);
+            ss = fmaf(f1, f1, ss);
+            ss = fmaf(f2, f2, ss);
+            ss = fmaf(f3, f3, ss);
+        }
+    }
+    // Warp-convergent 4-lane reduction across quarter = 0..3 within the same group (= 128 elements).
+    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+
+    if (!m_ok) {
+        x_lo = zero_u32x8();
+        x_hi = zero_u32x8();
+        return;
+    }
+
+    float const inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    if (nw_fp32) {
+        float const* wf = reinterpret_cast<float const*>(nw_ptr);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const w0 = wf[2 * i];
+            float const w1 = wf[2 * i + 1];
+            float const z0 = low_bf16(z_lo.v[i]);
+            float const z1 = high_bf16(z_lo.v[i]);
+            float const s0 = 1.0f / (1.0f + expf(-z0));
+            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const g0 = sigmoid_gate ? s0 : (z0 * s0);
+            float const g1 = sigmoid_gate ? s1 : (z1 * s1);
+            float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_lo.v[i]) * inv_rms * w0 * g0));
+            float const y1 = __bfloat162float(__float2bfloat16_rn(high_bf16(x_lo.v[i]) * inv_rms * w1 * g1));
+            __half2 const h = __floats2half2_rn(
+                fminf(fmaxf(y0, -65504.0f), 65504.0f),
+                fminf(fmaxf(y1, -65504.0f), 65504.0f));
+            x_lo.v[i] = *reinterpret_cast<uint32_t const*>(&h);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const w0 = wf[16 + 2 * i];
+            float const w1 = wf[16 + 2 * i + 1];
+            float const z0 = low_bf16(z_hi.v[i]);
+            float const z1 = high_bf16(z_hi.v[i]);
+            float const s0 = 1.0f / (1.0f + expf(-z0));
+            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const g0 = sigmoid_gate ? s0 : (z0 * s0);
+            float const g1 = sigmoid_gate ? s1 : (z1 * s1);
+            float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_hi.v[i]) * inv_rms * w0 * g0));
+            float const y1 = __bfloat162float(__float2bfloat16_rn(high_bf16(x_hi.v[i]) * inv_rms * w1 * g1));
+            __half2 const h = __floats2half2_rn(
+                fminf(fmaxf(y0, -65504.0f), 65504.0f),
+                fminf(fmaxf(y1, -65504.0f), 65504.0f));
+            x_hi.v[i] = *reinterpret_cast<uint32_t const*>(&h);
+        }
+    } else {
+        u32x8 const w_lo = load_u32x8(nw_ptr);
+        u32x8 const w_hi = load_u32x8(reinterpret_cast<bf16 const*>(nw_ptr) + 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const w0 = low_bf16(w_lo.v[i]);
+            float const w1 = high_bf16(w_lo.v[i]);
+            float const z0 = low_bf16(z_lo.v[i]);
+            float const z1 = high_bf16(z_lo.v[i]);
+            float const s0 = 1.0f / (1.0f + expf(-z0));
+            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const g0 = sigmoid_gate ? s0 : (z0 * s0);
+            float const g1 = sigmoid_gate ? s1 : (z1 * s1);
+            float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_lo.v[i]) * inv_rms * w0 * g0));
+            float const y1 = __bfloat162float(__float2bfloat16_rn(high_bf16(x_lo.v[i]) * inv_rms * w1 * g1));
+            __half2 const h = __floats2half2_rn(
+                fminf(fmaxf(y0, -65504.0f), 65504.0f),
+                fminf(fmaxf(y1, -65504.0f), 65504.0f));
+            x_lo.v[i] = *reinterpret_cast<uint32_t const*>(&h);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const w0 = low_bf16(w_hi.v[i]);
+            float const w1 = high_bf16(w_hi.v[i]);
+            float const z0 = low_bf16(z_hi.v[i]);
+            float const z1 = high_bf16(z_hi.v[i]);
+            float const s0 = 1.0f / (1.0f + expf(-z0));
+            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const g0 = sigmoid_gate ? s0 : (z0 * s0);
+            float const g1 = sigmoid_gate ? s1 : (z1 * s1);
+            float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_hi.v[i]) * inv_rms * w0 * g0));
+            float const y1 = __bfloat162float(__float2bfloat16_rn(high_bf16(x_hi.v[i]) * inv_rms * w1 * g1));
+            __half2 const h = __floats2half2_rn(
+                fminf(fmaxf(y0, -65504.0f), 65504.0f),
+                fminf(fmaxf(y1, -65504.0f), 65504.0f));
+            x_hi.v[i] = *reinterpret_cast<uint32_t const*>(&h);
+        }
+    }
+}
+
 __device__ __forceinline__ void mma_m16n8k16(
         float (&acc)[4],
         uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -1042,6 +1157,245 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
 }
 
 // ============================================================================
+// FAMILY 3: FUSED RMSNORM-GATED (group_size=128) + ROWWISE-FP8 PDL GEMV (M = 1..16)
+// ============================================================================
+//
+// Each k128 chunk IS one exact group_size=128 RMSNormGated group: the 4 consecutive
+// quarter lanes within each MMA group hold all 128 elements of x[m, g*128 : (g+1)*128],
+// so exact FP32 sum-of-squares takes only 2 warp shuffles (__shfl_xor_sync 1, 2) with
+// zero SMEM and zero extra barriers. Supports both shared [128] and full [K] norm weights
+// (BF16 or FP32), strided z [M, K] views, silu/sigmoid gate, and single-split or
+// deterministic workspace split-K with SM120 PDL.
+template <int KS, int RN, int NB, bool HALF_N, bool SPLIT_K_OUT>
+__global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
+        bf16 const* __restrict__ x,
+        bf16 const* __restrict__ z,
+        void const* __restrict__ norm_w,
+        uint8_t const* __restrict__ w,
+        float const* __restrict__ scale,
+        void* __restrict__ out,
+        int64_t x_stride,
+        int64_t z_stride,
+        int64_t w_stride,
+        int64_t out_stride,
+        int rows,
+        int n,
+        int num_chunks,
+        int split_k,
+        float eps,
+        bool per_channel,
+        bool sigmoid_gate,
+        bool nw_fp32,
+        bool nw_full,
+        bool pdl,
+        bool early_trigger,
+        bool out_fp32) {
+    constexpr int TW = HALF_N ? 8 : 16;
+    constexpr int kTileN = RN * TW;
+    constexpr int kFullStride = kTileN + 4;
+    constexpr bool kSingleBarrier = (KS * NB * 8 * kFullStride * static_cast<int>(sizeof(float))) <= 45056;
+    constexpr int kRedRN = kSingleBarrier ? RN : (RN > 1 ? 2 : 1);
+    constexpr int kRedTileN = kRedRN * TW;
+    constexpr int kRedStride = kRedTileN + 4;
+    static_assert(RN % kRedRN == 0, "RN must be divisible by kRedRN");
+    __shared__ float s_part[KS][NB * 8][kRedStride];
+
+    int const tid = threadIdx.x;
+    int const lane = tid & 31;
+    int const warp = tid >> 5;
+    int const group = lane >> 2;
+    int const quarter = lane & 3;
+    int const n0 = static_cast<int>(blockIdx.x) * kTileN;
+    int const pid_k = SPLIT_K_OUT ? static_cast<int>(blockIdx.y) : 0;
+    int const c_start = SPLIT_K_OUT ? ((pid_k * num_chunks) / split_k) : 0;
+    int const c_end = SPLIT_K_OUT ? (((pid_k + 1) * num_chunks) / split_k) : num_chunks;
+
+    int const row_lo0 = n0 + group;
+    int const row_hi0 = n0 + group + 8;
+    uint8_t const* const w_lo0 =
+        w + ((row_lo0 < n) ? static_cast<int64_t>(row_lo0) * w_stride : 0) + quarter * 32;
+    uint8_t const* const w_hi0 =
+        (!HALF_N) ? (w + ((row_hi0 < n) ? static_cast<int64_t>(row_hi0) * w_stride : 0) + quarter * 32) : nullptr;
+    int64_t const w_step = static_cast<int64_t>(TW) * w_stride;
+
+    // Pre-wait streaming weight prefetch BEFORE griddepcontrol.wait!
+    u32x8 wl_cur = zero_u32x8();
+    u32x8 wh_cur = zero_u32x8();
+    if (c_start + warp < c_end) {
+        int64_t const k_off0 = static_cast<int64_t>(c_start + warp) * 128;
+        wl_cur = (row_lo0 < n) ? load_u32x8_now(w_lo0 + k_off0) : zero_u32x8();
+        if constexpr (!HALF_N) {
+            wh_cur = (row_hi0 < n) ? load_u32x8_now(w_hi0 + k_off0) : zero_u32x8();
+        }
+    }
+    if (early_trigger) pdl_trigger(pdl);
+    pdl_wait(pdl);
+
+    float acc[RN][NB][4];
+#pragma unroll
+    for (int r = 0; r < RN; ++r) {
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            acc[r][b][0] = acc[r][b][1] = acc[r][b][2] = acc[r][b][3] = 0.0f;
+        }
+    }
+
+    for (int c = c_start + warp; c < c_end; c += KS) {
+        int64_t const k_off = static_cast<int64_t>(c) * 128;
+        int const c_next = c + KS;
+        bool const has_next = (c_next < c_end);
+        int64_t const k_off_next = static_cast<int64_t>(c_next) * 128;
+
+        // Issue X loads back-to-back first for L1/L2 MLP.
+        u32x8 x_lo[NB], x_hi[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            int const m_row = group + 8 * b;
+            bool const m_ok = (m_row < rows);
+            bf16 const* xp = x + static_cast<int64_t>(m_ok ? m_row : 0) * x_stride + k_off + quarter * 32;
+            x_lo[b] = m_ok ? load_u32x8(xp) : zero_u32x8();
+            x_hi[b] = m_ok ? load_u32x8(xp + 16) : zero_u32x8();
+        }
+
+        // Issue next HBM weight load BEFORE RMSNormGated math so DRAM latency hides behind norm+gate+r=0 MMA.
+        u32x8 wl_nxt = zero_u32x8();
+        u32x8 wh_nxt = zero_u32x8();
+        if constexpr (RN > 1) {
+            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc(w_lo0 + w_step + k_off) : zero_u32x8();
+            if constexpr (!HALF_N) {
+                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc(w_hi0 + w_step + k_off) : zero_u32x8();
+            }
+        } else if (has_next) {
+            wl_nxt = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            if constexpr (!HALF_N) {
+                wh_nxt = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+            }
+        }
+
+        // Fused RMSNormGated + BF16->clamped FP16 ONE row-tile b at a time (keeps z registers short-lived -> 0 spills).
+        int64_t const nw_elem_off = (nw_full ? k_off : 0) + quarter * 32;
+        void const* const nw_chunk_ptr = nw_fp32
+            ? static_cast<void const*>(reinterpret_cast<float const*>(norm_w) + nw_elem_off)
+            : static_cast<void const*>(reinterpret_cast<bf16 const*>(norm_w) + nw_elem_off);
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            int const m_row = group + 8 * b;
+            bool const m_ok = (m_row < rows);
+            bf16 const* zp = z + static_cast<int64_t>(m_ok ? m_row : 0) * z_stride + k_off + quarter * 32;
+            u32x8 const z_lo = m_ok ? load_u32x8(zp) : zero_u32x8();
+            u32x8 const z_hi = m_ok ? load_u32x8(zp + 16) : zero_u32x8();
+            norm_gate_bf16x32_to_f16x32(
+                x_lo[b], x_hi[b], z_lo, z_hi, nw_chunk_ptr, eps, nw_fp32, sigmoid_gate, m_ok);
+        }
+
+        // Tile r = 0
+        mma_step_fp8_k128<NB, HALF_N>(acc[0], wl_cur, wh_cur, x_lo, x_hi);
+        wl_cur = wl_nxt;
+        if constexpr (!HALF_N) wh_cur = wh_nxt;
+
+        // Remaining tiles r = 1 .. RN - 1 (reusing normalized+gated x_lo/x_hi across all RN tiles!)
+#pragma unroll
+        for (int r = 1; r < RN; ++r) {
+            u32x8 wl_n = zero_u32x8();
+            u32x8 wh_n = zero_u32x8();
+            if (r + 1 < RN) {
+                wl_n = ((row_lo0 + (r + 1) * TW) < n)
+                           ? load_u32x8_nc(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                           : zero_u32x8();
+                if constexpr (!HALF_N) {
+                    wh_n = ((row_hi0 + (r + 1) * TW) < n)
+                               ? load_u32x8_nc(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                               : zero_u32x8();
+                }
+            } else if (has_next) {
+                wl_n = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+                if constexpr (!HALF_N) {
+                    wh_n = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                }
+            }
+
+            mma_step_fp8_k128<NB, HALF_N>(acc[r], wl_cur, wh_cur, x_lo, x_hi);
+            wl_cur = wl_n;
+            if constexpr (!HALF_N) wh_cur = wh_n;
+        }
+    }
+
+    if (!early_trigger) pdl_trigger(pdl);
+
+#pragma unroll
+    for (int g = 0; g < RN; g += kRedRN) {
+        if (g > 0) __syncthreads();
+#pragma unroll
+        for (int lr = 0; lr < kRedRN; ++lr) {
+            int const r = g + lr;
+            int const off = lr * TW;
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                int const col = b * 8 + quarter * 2;
+                s_part[warp][col][off + group] = acc[r][b][0];
+                s_part[warp][col + 1][off + group] = acc[r][b][1];
+                if constexpr (!HALF_N) {
+                    s_part[warp][col][off + group + 8] = acc[r][b][2];
+                    s_part[warp][col + 1][off + group + 8] = acc[r][b][3];
+                }
+            }
+        }
+        __syncthreads();
+
+        int const n_base = n0 + g * TW;
+        for (int idx = tid; idx < NB * 8 * kRedTileN; idx += KS * 32) {
+            int const batch = idx / kRedTileN;
+            int const rr = idx % kRedTileN;
+            int const n_idx = n_base + rr;
+            if (batch < rows && n_idx < n) {
+                float sum = s_part[0][batch][rr];
+#pragma unroll
+                for (int s = 1; s < KS; ++s) {
+                    sum = __fadd_rn(sum, s_part[s][batch][rr]);
+                }
+                if constexpr (SPLIT_K_OUT) {
+                    int64_t const ws_off =
+                        (static_cast<int64_t>(pid_k) * rows + batch) * n + n_idx;
+                    reinterpret_cast<float*>(out)[ws_off] = sum;
+                } else {
+                    float const sc = per_channel ? scale[n_idx] : scale[0];
+                    store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
+                }
+            }
+        }
+    }
+}
+
+// Deterministic PDL reduction kernel for split-K norm-gated FP8 GEMV (zero atomics, CUDA-graph safe).
+__global__ void __launch_bounds__(256) fp8_gemv_splitk_reduce_kernel(
+        float const* __restrict__ ws,
+        float const* __restrict__ scale,
+        void* __restrict__ out,
+        int64_t out_stride,
+        int rows,
+        int n,
+        int split_k,
+        bool per_channel,
+        bool pdl,
+        bool out_fp32) {
+    int64_t const total = static_cast<int64_t>(rows) * n;
+    int64_t const idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    bool const active = (idx < total);
+    int const batch = active ? static_cast<int>(idx / n) : 0;
+    int const n_idx = active ? static_cast<int>(idx % n) : 0;
+    float const sc = active ? (per_channel ? scale[n_idx] : scale[0]) : 0.0f;
+    pdl_wait(pdl);
+    if (active) {
+        float sum = ws[idx];
+        for (int s = 1; s < split_k; ++s) {
+            sum = __fadd_rn(sum, ws[static_cast<int64_t>(s) * total + idx]);
+        }
+        store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
+    }
+    pdl_trigger(pdl);
+}
+
+// ============================================================================
 // HOST DISPATCH HELPERS
 // ============================================================================
 
@@ -1223,6 +1577,96 @@ inline at::Tensor resolve_out_tensor(
     TORCH_CHECK(y.scalar_type() == at::kBFloat16 || y.scalar_type() == at::kFloat,
                 "qf_pdl_gemv: out dtype must be bfloat16 or float32");
     return y;
+}
+
+template <int KS, int RN, bool HALF_N>
+inline void launch_fp8_k128_norm_gated(
+        cudaStream_t stream,
+        bf16 const* x, bf16 const* z, void const* norm_w,
+        uint8_t const* w, float const* scale, void* out, float* ws_ptr,
+        int64_t x_stride, int64_t z_stride, int64_t w_stride, int64_t out_stride,
+        int rows, int n, int num_chunks, int split_k, float eps,
+        bool per_channel, bool sigmoid_gate, bool nw_fp32, bool nw_full,
+        bool pdl, bool out_fp32) {
+    constexpr int kTileN = RN * (HALF_N ? 8 : 16);
+    int const blocks = (n + kTileN - 1) / kTileN;
+    if (split_k > 1 && ws_ptr != nullptr) {
+        bool const early_trigger = (blocks * split_k <= single_wave_cta_limit(KS * 32));
+        if (rows <= 8) {
+            launch_pdl(stream, dim3(blocks, split_k), dim3(KS * 32), pdl,
+                       fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, true>,
+                       x, z, norm_w, w, scale, static_cast<void*>(ws_ptr),
+                       x_stride, z_stride, w_stride, out_stride,
+                       rows, n, num_chunks, split_k, eps,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks, split_k), dim3(KS * 32), pdl,
+                       fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, true>,
+                       x, z, norm_w, w, scale, static_cast<void*>(ws_ptr),
+                       x_stride, z_stride, w_stride, out_stride,
+                       rows, n, num_chunks, split_k, eps,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        }
+        int64_t const total = static_cast<int64_t>(rows) * n;
+        int const red_blocks = static_cast<int>((total + 255) / 256);
+        launch_pdl(stream, dim3(red_blocks), dim3(256), pdl,
+                   fp8_gemv_splitk_reduce_kernel,
+                   ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
+        return;
+    }
+    bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
+    if (rows <= 8) {
+        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                   fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, false>,
+                   x, z, norm_w, w, scale, out,
+                   x_stride, z_stride, w_stride, out_stride,
+                   rows, n, num_chunks, 1, eps,
+                   per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+    } else {
+        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                   fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, false>,
+                   x, z, norm_w, w, scale, out,
+                   x_stride, z_stride, w_stride, out_stride,
+                   rows, n, num_chunks, 1, eps,
+                   per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+    }
+}
+
+template <int RN, bool HALF_N>
+inline void dispatch_fp8_k128_norm_gated_ks(
+        cudaStream_t stream,
+        bf16 const* x, bf16 const* z, void const* norm_w,
+        uint8_t const* w, float const* scale, void* out,
+        int64_t x_stride, int64_t z_stride, int64_t w_stride, int64_t out_stride,
+        int rows, int n, int k, float eps,
+        bool per_channel, bool sigmoid_gate, bool nw_fp32, bool nw_full,
+        bool pdl, bool out_fp32) {
+    int const num_chunks = k / 128;
+    if constexpr (HALF_N || RN == 1) {
+        // Keep threads/CTA <= 320 (KS <= 10) for long-K GDN out_proj (K=4096/6144/8192)
+        // to sustain >= 2 CTAs/SM with zero register spills and clean chunk divisibility.
+        if (num_chunks <= 4) {
+            launch_fp8_k128_norm_gated<4, 1, HALF_N>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else if (num_chunks % 8 == 0) {
+            launch_fp8_k128_norm_gated<8, 1, HALF_N>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else if (num_chunks % 10 == 0) {
+            launch_fp8_k128_norm_gated<10, 1, HALF_N>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else if (num_chunks % 12 == 0) {
+            launch_fp8_k128_norm_gated<12, 1, HALF_N>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else {
+            launch_fp8_k128_norm_gated<8, 1, HALF_N>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        }
+    } else {
+        if (num_chunks <= 4 || (RN == 4 && (num_chunks % 4 == 0))) {
+            launch_fp8_k128_norm_gated<4, RN, false>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else if (num_chunks % 8 == 0) {
+            launch_fp8_k128_norm_gated<8, RN, false>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else if (num_chunks % 10 == 0) {
+            launch_fp8_k128_norm_gated<10, RN, false>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        } else {
+            launch_fp8_k128_norm_gated<4, RN, false>(stream, x, z, norm_w, w, scale, out, nullptr, x_stride, z_stride, w_stride, out_stride, rows, n, num_chunks, 1, eps, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+        }
+    }
 }
 
 }  // namespace
@@ -1506,6 +1950,170 @@ at::Tensor qf_pdl_fp8_gemv(
         dispatch_fp8_k128_ks<2, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, pdl, out_fp32);
     } else {
         dispatch_fp8_k128_ks<4, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, pdl, out_fp32);
+    }
+    return y;
+}
+
+// variant:
+//   0: auto (default SM120 dispatch: TN=8 for N<=2048 & M<=8, TN=16 for N<=3072, TN=32 KS=4 for N<=16384, else TN=64)
+//   1: force TILE_N=8  (HALF_N k128 MMA, auto KS, SK=1)
+//   2: force TILE_N=16 (RN=1 k128 MMA, auto KS, SK=1)
+//   3: force TILE_N=32 (RN=2 k128 MMA, auto KS, SK=1)
+//   4: force TILE_N=64 (RN=4 k128 MMA, auto KS, SK=1)
+//   5: force TILE_N=32 (RN=2, KS=4, SK=2 with workspace -> PDL reduce; falls back to SK=1 if workspace absent)
+//   6: force TILE_N=32 (RN=2, KS=4, SK=4 with workspace -> PDL reduce; falls back to SK=1 if workspace absent)
+//   7: force TILE_N=64 (RN=4, KS=4, SK=4 with workspace -> PDL reduce; falls back to SK=1 if workspace absent)
+//   8: force TILE_N=16 (RN=1, KS=8, SK=1)
+//   9: force TILE_N=8  (HALF_N, KS=8, SK=1)
+at::Tensor qf_pdl_fp8_gemv_norm_gated(
+        const at::Tensor& x,
+        const at::Tensor& z,
+        const at::Tensor& norm_weight,
+        const at::Tensor& w,
+        const at::Tensor& scale,
+        double eps,
+        bool sigmoid_gate,
+        const c10::optional<at::Tensor>& out,
+        const c10::optional<at::Tensor>& workspace,
+        bool pdl,
+        int64_t variant) {
+    TORCH_CHECK(x.is_cuda() && z.is_cuda() && norm_weight.is_cuda() && w.is_cuda() && scale.is_cuda(),
+                "qf_pdl_fp8_gemv_norm_gated: CUDA tensors required");
+    TORCH_CHECK(x.device() == z.device() && x.device() == norm_weight.device() &&
+                x.device() == w.device() && x.device() == scale.device(),
+                "qf_pdl_fp8_gemv_norm_gated: all tensors must share device");
+    TORCH_CHECK(x.dim() == 2 && z.dim() == 2 && w.dim() == 2,
+                "qf_pdl_fp8_gemv_norm_gated: 2D x, z, w required");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && z.scalar_type() == at::kBFloat16,
+                "qf_pdl_fp8_gemv_norm_gated: x and z must be BF16");
+    TORCH_CHECK(w.scalar_type() == at::kFloat8_e4m3fn || w.scalar_type() == at::kByte,
+                "qf_pdl_fp8_gemv_norm_gated: w must be float8_e4m3fn or uint8");
+    TORCH_CHECK(scale.scalar_type() == at::kFloat && scale.is_contiguous(),
+                "qf_pdl_fp8_gemv_norm_gated: scale must be contiguous float32");
+    TORCH_CHECK(norm_weight.dim() == 1 && norm_weight.is_contiguous(),
+                "qf_pdl_fp8_gemv_norm_gated: norm_weight must be contiguous 1D");
+    TORCH_CHECK(norm_weight.scalar_type() == at::kBFloat16 || norm_weight.scalar_type() == at::kFloat,
+                "qf_pdl_fp8_gemv_norm_gated: norm_weight must be bfloat16 or float32");
+    TORCH_CHECK(x.stride(1) == 1 && z.stride(1) == 1 && w.stride(1) == 1,
+                "qf_pdl_fp8_gemv_norm_gated: row-contiguous (stride(1)==1) x, z, w required");
+
+    int const m = static_cast<int>(x.size(0));
+    int const k = static_cast<int>(x.size(1));
+    int const n = static_cast<int>(w.size(0));
+    TORCH_CHECK(z.size(0) == m && z.size(1) == k, "qf_pdl_fp8_gemv_norm_gated: z shape mismatch");
+    TORCH_CHECK(w.size(1) == k, "qf_pdl_fp8_gemv_norm_gated: K mismatch");
+    TORCH_CHECK(m >= 1 && m <= kMaxRows, "qf_pdl_fp8_gemv_norm_gated: M must be in 1..16");
+    TORCH_CHECK(k >= 128 && (k % 128 == 0), "qf_pdl_fp8_gemv_norm_gated: K must be a positive multiple of 128");
+    TORCH_CHECK(n >= 1, "qf_pdl_fp8_gemv_norm_gated: N must be positive");
+    TORCH_CHECK(norm_weight.numel() == 128 || norm_weight.numel() == k,
+                "qf_pdl_fp8_gemv_norm_gated: norm_weight numel must be 128 or K");
+    TORCH_CHECK(scale.numel() == 1 || scale.numel() == n,
+                "qf_pdl_fp8_gemv_norm_gated: scale numel must be 1 or N");
+    TORCH_CHECK((x.stride(0) % 16 == 0) && (z.stride(0) % 16 == 0) && (w.stride(0) % 32 == 0),
+                "qf_pdl_fp8_gemv_norm_gated: x/z row strides must be multiples of 16 and w stride multiple of 32");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 31u) == 0u &&
+                (reinterpret_cast<uintptr_t>(z.data_ptr()) & 31u) == 0u &&
+                (reinterpret_cast<uintptr_t>(w.data_ptr()) & 31u) == 0u,
+                "qf_pdl_fp8_gemv_norm_gated: x, z, w must be 32-byte aligned");
+
+    bool const nw_fp32 = (norm_weight.scalar_type() == at::kFloat);
+    bool const nw_full = (norm_weight.numel() == k);
+    if (!nw_fp32) {
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) & 31u) == 0u,
+                    "qf_pdl_fp8_gemv_norm_gated: BF16 norm_weight must be 32-byte aligned");
+    }
+
+    at::Tensor y = resolve_out_tensor(x, out, m, n);
+    bool const out_fp32 = (y.scalar_type() == at::kFloat);
+    bool const per_channel = (scale.numel() > 1);
+    c10::cuda::CUDAGuard const guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    bf16 const* x_ptr = reinterpret_cast<bf16 const*>(x.data_ptr());
+    bf16 const* z_ptr = reinterpret_cast<bf16 const*>(z.data_ptr());
+    void const* nw_ptr = norm_weight.data_ptr();
+    uint8_t const* w_ptr = reinterpret_cast<uint8_t const*>(w.data_ptr());
+    float const* s_ptr = scale.data_ptr<float>();
+    void* out_ptr = y.data_ptr();
+    int64_t const xs = x.stride(0);
+    int64_t const zs = z.stride(0);
+    int64_t const ws = w.stride(0);
+    int64_t const os = y.stride(0);
+    float const eps_f = static_cast<float>(eps);
+    int const num_chunks = k / 128;
+
+    float* ws_buf = nullptr;
+    int64_t ws_cap = 0;
+    if (workspace.has_value()) {
+        const at::Tensor& wsv = workspace.value();
+        if (wsv.is_cuda() && wsv.device() == x.device() &&
+            wsv.scalar_type() == at::kFloat && wsv.is_contiguous()) {
+            ws_buf = wsv.data_ptr<float>();
+            ws_cap = wsv.numel();
+        }
+    }
+
+    int64_t mode = variant;
+    if (mode == 0) {
+        if (n <= 2048 && m <= 8) {
+            mode = 1;
+        } else if (n <= 3072) {
+            mode = 2;
+        } else if (n <= 16384) {
+            mode = 3;
+        } else {
+            mode = 4;
+        }
+    }
+
+    if (mode == 5) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n && num_chunks >= 8) ? 2 : 1;
+        launch_fp8_k128_norm_gated<4, 2, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 6) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 16) ? 4 : 1;
+        launch_fp8_k128_norm_gated<4, 2, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 7) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 16) ? 4 : 1;
+        launch_fp8_k128_norm_gated<4, 4, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 8) {
+        launch_fp8_k128_norm_gated<8, 1, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, nullptr,
+            xs, zs, ws, os, m, n, num_chunks, 1, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 9) {
+        launch_fp8_k128_norm_gated<8, 1, true>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, nullptr,
+            xs, zs, ws, os, m, n, num_chunks, 1, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 1) {
+        dispatch_fp8_k128_norm_gated_ks<1, true>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr,
+            xs, zs, ws, os, m, n, k, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 2) {
+        dispatch_fp8_k128_norm_gated_ks<1, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr,
+            xs, zs, ws, os, m, n, k, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 3) {
+        dispatch_fp8_k128_norm_gated_ks<2, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr,
+            xs, zs, ws, os, m, n, k, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else {
+        dispatch_fp8_k128_norm_gated_ks<4, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr,
+            xs, zs, ws, os, m, n, k, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     }
     return y;
 }

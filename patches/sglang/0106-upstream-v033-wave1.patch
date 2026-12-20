@@ -1,0 +1,1295 @@
+diff --git a/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py b/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py
+index adbf4719..fbe34d28 100644
+--- a/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py
++++ b/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py
+@@ -98,8 +98,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+         if has_bias:
+             assert not self._uses_split_pv_warps()
+             assert self.tile_n == 128
+-            assert 0 < bias_block_size <= self.tile_m
+-            assert bias_block_size % 8 == 0
++            # The ldmatrix bias load is tiled over the whole score tile.
++            assert bias_block_size == self.tile_m
+             assert rel_extent_padded >= 128
+             assert rel_extent_padded % 128 == 0
+         self.bias_n_max = rel_extent_padded // self.tile_n if has_bias else 0
+@@ -3381,6 +3381,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+                     smem_store_atom_P, tiled_mma_qk
+                 ).get_slice(tidx)
+                 tPsP_store = smem_thr_store_P.partition_D(sP)
++            if const_expr(self.has_bias):
++                smem_thr_copy_bias = cute.make_tiled_copy_C(
++                    smem_copy_atom_QK, tiled_mma_qk
++                ).get_slice(tidx)
++                tSsBias = smem_thr_copy_bias.partition_S(sBias)
+ 
+         if const_expr(not split_pv_warps or is_qk_owner):
+             gmem_thr_copy_Q = gmem_tiled_copy_Q.get_slice(tidx)
+@@ -3517,6 +3522,10 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+                         sQ=sQ,
+                         sK=sK,
+                         sV=sV,
++                        smem_thr_copy_bias=(
++                            smem_thr_copy_bias if const_expr(self.has_bias) else None
++                        ),
++                        tSsBias=tSsBias if const_expr(self.has_bias) else None,
+                     )
+                 mask = AttentionMask(
+                     self.tile_m,
+@@ -4284,8 +4293,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+     def apply_sheared_bias(
+         self,
+         acc_S: cute.Tensor,
+-        thr_mma_qk: cute.TiledMma,
+-        sBias: cute.Tensor,
++        smem_thr_copy_bias: cute.TiledCopy,
++        tSsBias: cute.Tensor,
+         pipeline_bias: PipelineAsync,
+         consumer_state: PipelineState,
+         base_softmax_scale: Float32,
+@@ -4295,19 +4304,15 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+         if apply_bias:
+             bias_wait_token = pipeline_bias.consumer_try_wait(consumer_state)
+             pipeline_bias.consumer_wait(consumer_state, bias_wait_token)
+-            cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
+-            tScS = thr_mma_qk.partition_C(cS)
++            tSrBias = cute.make_fragment_like(acc_S, self.dtype)
++            cute.copy(
++                smem_thr_copy_bias,
++                tSsBias[None, None, None, consumer_state.index],
++                smem_thr_copy_bias.retile(tSrBias),
++            )
+             for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
+-                row = tScS[i][0]
+-                col = tScS[i][1]
+                 acc_S[i] = acc_S[i] * base_softmax_scale
+-                if (
+-                    const_expr(self.bias_block_size == self.tile_m)
+-                    or row < self.bias_block_size
+-                ):
+-                    acc_S[i] = acc_S[i] + sBias[row, col, consumer_state.index].to(
+-                        self.qk_acc_dtype
+-                    )
++                acc_S[i] = acc_S[i] + tSrBias[i].to(self.qk_acc_dtype)
+             pipeline_bias.consumer_release(consumer_state)
+         else:
+             for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
+@@ -4358,8 +4363,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+         if const_expr(self.has_bias):
+             self.apply_sheared_bias(
+                 acc_S,
+-                mma_params.thr_mma_qk,
+-                sBias,
++                smem_copy_params.smem_thr_copy_bias,
++                smem_copy_params.tSsBias,
+                 pipeline_bias,
+                 consumer_state,
+                 base_softmax_scale,
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py b/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+index 2974ff08..3f2545cc 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+@@ -1175,8 +1175,11 @@ def _flash_attn_fwd(
+                 and window_size_left + window_size_right + 1 == rel_extent
+             )
+         ), "for relative bias, require causal or window length == rel_extent"
++        # SM120 loads the bias tile with ldmatrix, so it stages all tile_m rows.
+         tile_bias = (
+-            (seqlen_q_packgqa + 7) // 8 * 8 if seqlen_q_packgqa < tile_m else tile_m
++            (seqlen_q_packgqa + 7) // 8 * 8
++            if seqlen_q_packgqa < tile_m and arch_forward_host is None
++            else tile_m
+         )
+     if rel_bias is not None and rel_bias_presheared:
+         # The caller already wrote the sheared layout this call's shear step
+diff --git a/python/sglang/kernels/ops/memory/small_copy.py b/python/sglang/kernels/ops/memory/small_copy.py
+index e18f4073..ff0b77b5 100644
+--- a/python/sglang/kernels/ops/memory/small_copy.py
++++ b/python/sglang/kernels/ops/memory/small_copy.py
+@@ -3,10 +3,12 @@ import triton
+ import triton.language as tl
+ 
+ 
+-@triton.jit(
+-    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
+-    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides"],
+-)
++# Triton's do_not_specialize does not reach the ints inside a tuple argument: each is
++# still keyed (1 becomes a constexpr, a multiple of 16 is its own variant), so a copy of
++# bs rows compiled one kernel for bs == 1, another for the first other bs and a third at
++# bs % 16 == 0. try_small_copy passes every size, column count and stride as 16 * v + 3
++# (odd and never 1, the trick write_host_ints uses) and the kernel takes v back with >> 4.
++@triton.jit
+ def _small_copy_kernel(
+     sources,
+     destinations,
+@@ -21,14 +23,14 @@ def _small_copy_kernel(
+     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+     for i in tl.static_range(len(BIT_WIDTHS)):
+         if field == i:
+-            src_offset = (
+-                offsets // cols[i] * source_strides[i][0]
+-                + offsets % cols[i] * source_strides[i][1]
+-            )
+-            dst_offset = (
+-                offsets // cols[i] * dest_strides[i][0]
+-                + offsets % cols[i] * dest_strides[i][1]
+-            )
++            size = sizes[i] >> 4
++            col = cols[i] >> 4
++            src_stride0 = source_strides[i][0] >> 4
++            src_stride1 = source_strides[i][1] >> 4
++            dst_stride0 = dest_strides[i][0] >> 4
++            dst_stride1 = dest_strides[i][1] >> 4
++            src_offset = offsets // col * src_stride0 + offsets % col * src_stride1
++            dst_offset = offsets // col * dst_stride0 + offsets % col * dst_stride1
+             src = sources[i]
+             dst = destinations[i]
+             if BIT_WIDTHS[i] == 8:
+@@ -43,8 +45,8 @@ def _small_copy_kernel(
+             elif BIT_WIDTHS[i] == 64:
+                 src = src.to(tl.pointer_type(tl.uint64))
+                 dst = dst.to(tl.pointer_type(tl.uint64))
+-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
+-            tl.store(dst + dst_offset, values, offsets < sizes[i])
++            values = tl.load(src + src_offset, offsets < size, other=0)
++            tl.store(dst + dst_offset, values, offsets < size)
+ 
+ 
+ def try_small_copy(dsts, srcs):
+@@ -94,10 +96,11 @@ def try_small_copy(dsts, srcs):
+         ss = src.stride() if src.ndim == 2 else (0, src.stride(0))
+         if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
+             return False
+-        sizes.append(n)
+-        cols.append(c)
+-        src_strides.append(ss)
+-        dst_strides.append(ds)
++        # Encoded for the kernel (see _small_copy_kernel).
++        sizes.append(16 * n + 3)
++        cols.append(16 * c + 3)
++        src_strides.append((16 * ss[0] + 3, 16 * ss[1] + 3))
++        dst_strides.append((16 * ds[0] + 3, 16 * ds[1] + 3))
+         bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
+         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
+             first = tensor.data_ptr()
+@@ -121,7 +124,7 @@ def try_small_copy(dsts, srcs):
+         for other_first, other_last in dst_ranges[:i]:
+             if first < other_last and other_first < last:
+                 return False
+-    largest = max(sizes)
++    largest = max(sizes) >> 4
+     if largest:
+         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
+             tuple(srcs),
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 0cd239fd..d19b2459 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -58,6 +58,8 @@ from sglang.srt.layers.dp_attention import (
+ from sglang.srt.layers.logprob_processor import (
+     InputLogprobProcessor,
+     LogprobStage,
++    compute_row_log_normalizer,
++    gather_token_id_logprobs,
+     get_token_ids_logprobs_raw,
+     get_top_logprobs_raw,
+ )
+@@ -78,6 +80,7 @@ from sglang.srt.runtime_context import (
+ )
+ from sglang.srt.utils.device import (
+     async_d2h,
++    async_h2d_tensor,
+     is_cpu,
+     is_gfx1250_supported,
+     is_hip,
+@@ -1864,71 +1867,104 @@ class LogitsProcessor(nn.Module):
+         each anchor's logprobs are P(next token | prefix up to and including the
+         anchor), one row per anchor.
+         """
+-        device = input_ids.device
+-        all_tensors = []
+-        if logits_metadata.extend_seq_lens_cpu is not None:
+-            offset = 0
+-            for req_seq_len, indices_tensor in zip(
+-                logits_metadata.extend_seq_lens_cpu, token_indices_to_pool
+-            ):
+-                if len(indices_tensor) > 0:
+-                    all_tensors.append(indices_tensor + offset)
+-                offset += req_seq_len
+-        else:
+-            all_tensors.append(token_indices_to_pool[0])
+-        pooled_indices = torch.cat(all_tensors).to(device, non_blocking=True)
+-
+-        sliced_hidden = hidden_states[pooled_indices]
+-        sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
+-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
+-
+-        input_token_ids_logprobs_val = []
+-        input_token_ids_logprobs_idx = []
+-        input_top_logprobs_val = None
+-        input_top_logprobs_idx = None
+-
+-        if (
+-            logits_metadata.token_ids_logprobs
+-            or logits_metadata.extend_return_top_logprob
+-        ):
+-            logits_metadata.extend_logprob_pruned_lens_cpu = [
+-                len(t) for t in token_indices_to_pool
++        # input_ids is None when the model ran on embeddings:
++        # general_mm_embed_routine calls the language model without them.
++        device = hidden_states.device
++        counts = [len(t) for t in token_indices_to_pool]
++        total = sum(counts)
++        top = logits_metadata.extend_return_top_logprob
++        token_ids = logits_metadata.extend_token_ids_logprob
++        top_vals = [[] for _ in counts] if top else None
++        top_idxs = [[] for _ in counts] if top else None
++        parts = [[] for _ in counts] if token_ids else []
++        idxs = []
++        if token_ids:
++            idxs = [
++                [ids] * count if ids is not None else []
++                for ids, count in zip(logits_metadata.token_ids_logprobs, counts)
+             ]
+ 
+-        if logits_metadata.extend_token_ids_logprob:
+-            (
+-                input_token_ids_logprobs_val,
+-                input_token_ids_logprobs_idx,
+-            ) = get_token_ids_logprobs_raw(
+-                sliced_logprobs,
+-                logits_metadata.token_ids_logprobs,
+-                stage=LogprobStage.PREFILL,
+-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
+-                no_copy_to_cpu=True,
+-            )
+-
+-        if logits_metadata.extend_return_top_logprob:
+-            (
+-                input_top_logprobs_val,
+-                input_top_logprobs_idx,
+-            ) = get_top_logprobs_raw(
+-                sliced_logprobs,
+-                logits_metadata.top_logprobs_nums,
+-                stage=LogprobStage.PREFILL,
+-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
++        # Empty extends need one empty entry per request, but no LM head.
++        if total:
++            offset = 0
++            pooled = []
++            for length, indices in zip(
++                logits_metadata.extend_seq_lens_cpu or [len(hidden_states)],
++                token_indices_to_pool,
++            ):
++                if len(indices):
++                    pooled.append(indices + offset)
++                offset += length
++            pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
++            processor = self.input_logprob_processor
++            chunk_size = (
++                processor.logprobs_chunk_size
++                if processor.enable_logprobs_chunk
++                else total
+             )
+-
+-        # Zeros to satisfy the shared logprob pipeline's non-None / length asserts;
+-        # score_request() reads only input_token_ids_logprobs_val (see the MIS path).
+-        input_token_logprobs = torch.zeros(pooled_indices.shape[0], device=device)
++            # LoRA prepares separate routing metadata for each LM head pass.
++            use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
++            for pass_idx, start in enumerate(range(0, total, chunk_size)):
++                chunk = pooled_indices[start : start + chunk_size]
++                if use_lora_pass:
++                    lm_head.set_lm_head_pass(pass_idx)
++                try:
++                    logits = self._get_logits(
++                        hidden_states[chunk],
++                        lm_head,
++                        logits_metadata,
++                        use_logits_buffer=total <= chunk_size,
++                    )
++                finally:
++                    if use_lora_pass:
++                        lm_head.reset_lm_head_pass()
++                # Match ordinary input logprobs, including the exact
++                # log_softmax path for deterministic inference.
++                if processor.enable_fast_input_logprobs:
++                    normalizer = compute_row_log_normalizer(logits)
++                else:
++                    logits = torch.nn.functional.log_softmax(logits, dim=-1)
++                    normalizer = None
++
++                # A chunk boundary can split a request or skip empty ones.
++                lengths = []
++                offset = -start
++                for i, count in enumerate(counts):
++                    lo = max(offset, 0)
++                    offset += count
++                    hi = min(offset, len(chunk))
++                    lengths.append(max(hi - lo, 0))
++                    if token_ids and hi > lo:
++                        ids = logits_metadata.token_ids_logprobs[i]
++                        if ids is not None:
++                            parts[i].append(
++                                gather_token_id_logprobs(
++                                    logits, ids, lo, hi, normalizer
++                                )
++                            )
++                if top:
++                    vals, indices = get_top_logprobs_raw(
++                        logits,
++                        logits_metadata.top_logprobs_nums,
++                        stage=LogprobStage.PREFILL,
++                        extend_logprob_pruned_lens_cpu=lengths,
++                        log_normalizer=normalizer,
++                    )
++                    for i in range(len(counts)):
++                        top_vals[i].extend(vals[i])
++                        top_idxs[i].extend(indices[i])
++                del logits
+ 
+         return LogitsProcessorOutput(
+             next_token_logits=None,
+-            input_token_logprobs=input_token_logprobs,
+-            input_top_logprobs_val=input_top_logprobs_val,
+-            input_top_logprobs_idx=input_top_logprobs_idx,
+-            input_token_ids_logprobs_val=input_token_ids_logprobs_val,
+-            input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
++            input_token_logprobs=torch.zeros(total, device=device),
++            input_top_logprobs_val=top_vals,
++            input_top_logprobs_idx=top_idxs,
++            input_token_ids_logprobs_val=[
++                torch.cat(rows) if len(rows) > 1 else rows[0] if rows else []
++                for rows in parts
++            ],
++            input_token_ids_logprobs_idx=idxs,
+             mm_input_embeds=logits_metadata.mm_input_embeds,
+         )
+ 
+diff --git a/python/sglang/srt/layers/logprob_processor.py b/python/sglang/srt/layers/logprob_processor.py
+index f051207c..775890e9 100644
+--- a/python/sglang/srt/layers/logprob_processor.py
++++ b/python/sglang/srt/layers/logprob_processor.py
+@@ -107,9 +107,11 @@ def get_top_logprobs_raw(
+     stage: LogprobStage,
+     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
+     no_copy_to_cpu: bool = False,
++    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+ ):
+-    max_k = max(top_logprobs_nums)
+-    values, indices = logprobs.topk(max_k, dim=-1)
++    values, indices = _top_logprobs(
++        logprobs, max(top_logprobs_nums), log_normalizer, None
++    )
+     if not no_copy_to_cpu:
+         values = values.tolist()
+         indices = indices.tolist()
+@@ -149,6 +151,22 @@ def get_top_logprobs(
+     )
+ 
+ 
++def gather_token_id_logprobs(
++    logprobs: torch.Tensor,
++    token_ids: List[int],
++    start: int,
++    end: int,
++    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
++) -> torch.Tensor:
++    """Gather one request's columns, normalizing only those if given raw logits."""
++    index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
++    rows = logprobs[start:end, index]
++    if log_normalizer is not None:
++        row_max, row_log_sum = log_normalizer
++        rows = (rows.float() - row_max[start:end, None]) - row_log_sum[start:end, None]
++    return rows
++
++
+ def get_token_ids_logprobs_raw(
+     logprobs: torch.Tensor,
+     token_ids_logprobs_list: List[Optional[List[int]]],
+@@ -157,7 +175,6 @@ def get_token_ids_logprobs_raw(
+     no_copy_to_cpu: bool = False,
+ ):
+     vals, idxs = [], []
+-    pin_memory = is_pin_memory_available(logprobs.device)
+     if stage == LogprobStage.DECODE:
+         for i, token_ids in enumerate(token_ids_logprobs_list):
+             if token_ids is None:
+@@ -166,9 +183,9 @@ def get_token_ids_logprobs_raw(
+                 row = logprobs.new_empty((0,))
+                 token_ids = []
+             else:
+-                token_ids_tensor = torch.tensor(
+-                    token_ids, dtype=torch.long, pin_memory=pin_memory
+-                ).to(logprobs.device, non_blocking=True)
++                token_ids_tensor = async_h2d(
++                    token_ids, dtype=torch.long, device=logprobs.device
++                )
+                 row = logprobs[i, token_ids_tensor]
+             vals.append(row if no_copy_to_cpu else row.tolist())
+             idxs.append(token_ids)
+@@ -187,10 +204,9 @@ def get_token_ids_logprobs_raw(
+                 idxs.append([])
+                 pt += pruned_len
+                 continue
+-            token_ids_tensor = torch.tensor(
+-                token_ids, dtype=torch.long, pin_memory=pin_memory
+-            ).to(logprobs.device, non_blocking=True)
+-            pos_logprobs = logprobs[pt : pt + pruned_len, token_ids_tensor]
++            pos_logprobs = gather_token_id_logprobs(
++                logprobs, token_ids, pt, pt + pruned_len
++            )
+             vals.append(pos_logprobs if no_copy_to_cpu else pos_logprobs.tolist())
+             idxs.append([token_ids for _ in range(pruned_len)])
+             pt += pruned_len
+@@ -404,8 +420,6 @@ def get_token_ids_logprobs_chunk(
+         int: Number of remaining tokens to process in next chunk
+     """
+     # Empty chunks still walk the slice to emit placeholder entries.
+-    if log_normalizer is not None:
+-        row_max, row_log_sum = log_normalizer
+     pt = 0
+     next_split_pruned_len = 0
+     for n, (token_ids, pruned_len) in enumerate(
+@@ -447,12 +461,9 @@ def get_token_ids_logprobs_chunk(
+                     val.extend(span.tolist())
+                 idx.extend(wanted)
+         elif token_ids is not None and available_len > 0:
+-            index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
+-            rows = logprobs[pt : pt + available_len, index]
+-            if log_normalizer is not None:
+-                rows = (
+-                    rows.float() - row_max[pt : pt + available_len, None]
+-                ) - row_log_sum[pt : pt + available_len, None]
++            rows = gather_token_id_logprobs(
++                logprobs, token_ids, pt, pt + available_len, log_normalizer
++            )
+             if copy_to_pinned_cpu:
+                 val.append(async_d2h(rows))
+             else:
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index a2a734c0..8cc1228d 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -1700,6 +1700,10 @@ class Req(ReqDllmMixin):
+         )  # set it to one token to skip the long prefill
+         self.return_logprob = False
+         self.logprob_start_len = -1
++        # Positions in, and the layout of, the prompt that the one token replaced.
++        self.token_indices_to_pool = None
++        self.multi_item_delimiter_indices = None
++        self.decision_layout = None
+         self.routed_experts_start_len = 0
+         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index ecdbf1c6..044efeee 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5310,10 +5310,16 @@ class Scheduler(
+ 
+             # A forward batch runs one pooling mode, so setwise readout requests
+             # (token_indices_to_pool) cannot share a batch with last-token ones.
+-            # Admit only the first request's mode; the other stays queued.
++            # Multi-item scoring also requires delimiters on every row. An
++            # aborted request loses its delimiters along with the prompt.
+             if adder.can_run_list and (
+                 (req.token_indices_to_pool is not None)
+                 != (adder.can_run_list[0].token_indices_to_pool is not None)
++                or (
++                    get_exec().features.enable_mis
++                    and (req.multi_item_delimiter_indices is not None)
++                    != (adder.can_run_list[0].multi_item_delimiter_indices is not None)
++                )
+             ):
+                 if bounded_active:
+                     self.policy.mark_admission_skipped(req)
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index a7d0544a..33e4e80a 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -520,6 +520,7 @@ class SchedulerBatchResultProcessor:
+                             next_token_ids=next_token_ids,
+                             logprob_pt=logprob_pt,
+                             store=False,
++                            prefix_len=batch.prefix_lens[i],
+                         )
+                     continue
+ 
+@@ -599,6 +600,7 @@ class SchedulerBatchResultProcessor:
+                             next_token_ids=next_token_ids,
+                             logprob_pt=logprob_pt,
+                             store=discard_finish_reason is None,
++                            prefix_len=batch.prefix_lens[i],
+                         )
+ 
+                     if discard_finish_reason is not None:
+@@ -633,6 +635,7 @@ class SchedulerBatchResultProcessor:
+                             extend_input_len_per_req=extend_input_len_per_req,
+                             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
+                             logprob_pt=logprob_pt,
++                            prefix_len=batch.prefix_lens[i],
+                         )
+ 
+                     req.time_stats.set_last_chunked_prefill_finish_time()
+@@ -795,6 +798,7 @@ class SchedulerBatchResultProcessor:
+         extend_logprob_start_len_per_req: Optional[List[int]],
+         next_token_ids: List[int],
+         logprob_pt: int,
++        prefix_len: int,
+         store: bool = True,
+     ) -> int:
+         """Advance the logprob cursor, optionally storing this request's values."""
+@@ -807,6 +811,7 @@ class SchedulerBatchResultProcessor:
+             req,
+             extend_input_len,
+             extend_logprob_start_len,
++            prefix_len,
+         )
+ 
+         if store and req.return_logprob:
+@@ -972,6 +977,7 @@ class SchedulerBatchResultProcessor:
+         extend_input_len_per_req: Optional[List[int]],
+         extend_logprob_start_len_per_req: Optional[List[int]],
+         logprob_pt: int,
++        prefix_len: int,
+     ) -> int:
+         extend_logprob_start_len = extend_logprob_start_len_per_req[i]
+         extend_input_len = extend_input_len_per_req[i]
+@@ -982,6 +988,7 @@ class SchedulerBatchResultProcessor:
+                     req,
+                     extend_input_len,
+                     extend_logprob_start_len,
++                    prefix_len,
+                 )
+             )
+             if req.return_logprob:
+diff --git a/python/sglang/srt/managers/scheduler_components/logprob_result_processor.py b/python/sglang/srt/managers/scheduler_components/logprob_result_processor.py
+index 57e85a45..640493c8 100644
+--- a/python/sglang/srt/managers/scheduler_components/logprob_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/logprob_result_processor.py
+@@ -15,6 +15,7 @@ from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
+ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.managers.io_struct import build_flat_top_logprobs_arrays
+ from sglang.srt.managers.req import Req
++from sglang.srt.model_executor.forward_batch_info import extend_scoring_positions
+ from sglang.srt.runtime_context import get_exec
+ 
+ logger = logging.getLogger(__name__)
+@@ -177,6 +178,7 @@ class SchedulerLogprobResultProcessor:
+         req: Req,
+         extend_input_len: int,
+         extend_logprob_start_len: int,
++        prefix_len: int,
+     ) -> int:
+         """Calculate the number of input logprobs based on whether position-based scoring is used.
+ 
+@@ -186,16 +188,20 @@ class SchedulerLogprobResultProcessor:
+         """
+         positions = self._scoring_positions(req)
+ 
+-        if positions is not None:
+-            # Count pre-computed scoring positions within the extend range
+-            return sum(
+-                1
+-                for idx in positions
+-                if extend_logprob_start_len <= idx < extend_input_len
+-            )
+-        else:
+-            # Regular request: all tokens in the range
++        if positions is None:
+             return extend_input_len - extend_logprob_start_len
++        if req.token_indices_to_pool is not None:
++            # Forward's prefix_len: overlap scheduling advances req.prefix_len first.
++            return len(
++                extend_scoring_positions(
++                    positions,
++                    prefix_len=prefix_len,
++                    extend_logprob_start_len=extend_logprob_start_len,
++                    extend_len=extend_input_len,
++                )
++            )
++        # MIS passes the original delimiter indices to the forward.
++        return sum(extend_logprob_start_len <= i < extend_input_len for i in positions)
+ 
+     def _scoring_positions(self, req: Req):
+         """Position-based scoring readout indices for a prefill-only request, else None.
+@@ -291,9 +297,12 @@ class SchedulerLogprobResultProcessor:
+                 )
+ 
+         if req.logprob.scores_input_token_ids:
+-            req.temp_input_token_ids_logprobs_val.append(
+-                output.input_token_ids_logprobs_val[i]
+-            )
++            rows = output.input_token_ids_logprobs_val[i]
++            if not last_prefill_chunk and isinstance(rows, torch.Tensor):
++                # The copy is complete. Keep only this request's rows between
++                # chunks, since a view holds the entire pinned batch buffer.
++                rows = rows.tolist()
++            req.temp_input_token_ids_logprobs_val.append(rows)
+             req.temp_input_token_ids_logprobs_idx.append(
+                 output.input_token_ids_logprobs_idx[i]
+             )
+@@ -368,7 +377,8 @@ class SchedulerLogprobResultProcessor:
+         # Only add input logprobs if there are input tokens to process
+         # Note: For prefill-only requests with default logprob_start_len, this will be 0,
+         # meaning we only compute output logprobs (which is the intended behavior)
+-        if num_input_logprobs > 0:
++        # A last chunk without scoring positions still finalizes the earlier chunks'.
++        if num_input_logprobs > 0 or req.input_token_logprobs is not None:
+             self.add_input_logprob_return_values(
+                 i,
+                 req,
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 088bb5ac..ffddf107 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2031,7 +2031,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             raise ValueError("token_ids_logprob must be a flat list of integers.")
+         vocab_size = self.model_config.token_id_vocab_size
+         for token_id in token_ids_logprob:
+-            if not isinstance(token_id, int):
++            if type(token_id) is not int:
+                 raise ValueError("token_ids_logprob must be a flat list of integers.")
+             if token_id < 0 or token_id >= vocab_size:
+                 raise ValueError(
+@@ -2099,6 +2099,41 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 "token_indices_to_pool must be a non-empty list of prompt "
+                 f"positions in [0, {seq_len}), got {indices!r}."
+             )
++        if not (isinstance(obj, GenerateReqInput) and self.is_generation):
++            return
++        # A rank without anchors skips the LM head. A shared head would
++        # strand peers in a collective, even on a non-empty local extend.
++        parallel = get_parallel()
++        if parallel.attn_dp_size > 1 and not parallel.enable_dp_lm_head:
++            raise ValueError(
++                "token_indices_to_pool requires an independent LM head "
++                "per attention replica."
++            )
++        if parallel.pp_size > 1 or self.disaggregation_mode != DisaggregationMode.NULL:
++            raise ValueError(
++                "token_indices_to_pool does not support pipeline parallelism "
++                "or disaggregated serving on generation models."
++            )
++        # Only return_logprob caps prefix-cache reuse at logprob_start_len
++        # (Req._compute_max_prefix_len); without it, positions can sit in cached KV.
++        if not obj.return_logprob:
++            raise ValueError(
++                "token_indices_to_pool on a generation model requires return_logprob."
++            )
++        start = obj.logprob_start_len
++        # Default -1 starts after the prompt; earlier positions are unscored or cached.
++        if type(start) is not int or not 0 <= start <= min(indices):
++            raise ValueError(
++                "token_indices_to_pool on a generation model requires "
++                f"logprob_start_len in [0, {min(indices)}], up to its first "
++                f"position, got {start!r}."
++            )
++        # Chunked prefill emits rows chunk by chunk, matching only sorted positions.
++        if any(a > b for a, b in zip(indices, indices[1:])):
++            raise ValueError(
++                "token_indices_to_pool on a generation model must be in "
++                f"ascending order, got {indices!r}."
++            )
+ 
+     def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:
+         # -1 means output tokens only; a lower value slices the prompt from its
+diff --git a/python/sglang/srt/managers/utils.py b/python/sglang/srt/managers/utils.py
+index 6ef31d76..1434ebbb 100644
+--- a/python/sglang/srt/managers/utils.py
++++ b/python/sglang/srt/managers/utils.py
+@@ -268,6 +268,12 @@ class GenerationBatchResult:
+                 self.logits_output.next_token_token_ids_logprobs_val = _async_d2h_rows(
+                     self.logits_output.next_token_token_ids_logprobs_val
+                 )
++            if self.logits_output.input_token_ids_logprobs_val:
++                # One tensor per request (a read at token_indices_to_pool). Left on the
++                # device, the scheduler's .tolist() waits for the next forward.
++                self.logits_output.input_token_ids_logprobs_val = _async_d2h_rows(
++                    self.logits_output.input_token_ids_logprobs_val
++                )
+         if return_hidden_states and self.logits_output.hidden_states is not None:
+             self.logits_output.hidden_states = _async_d2h(
+                 self.logits_output.hidden_states
+diff --git a/python/sglang/srt/mem_cache/kv/alloc/band.py b/python/sglang/srt/mem_cache/kv/alloc/band.py
+index 2535ba1c..7b3be4ba 100644
+--- a/python/sglang/srt/mem_cache/kv/alloc/band.py
++++ b/python/sglang/srt/mem_cache/kv/alloc/band.py
+@@ -90,6 +90,7 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
+ )
+ from sglang.srt.mem_cache.kv.memory.arena import KVArena
+ from sglang.srt.runtime_context import get_parallel
++from sglang.srt.utils.device import async_h2d
+ from sglang.srt.utils.invariants import expect, expect_host, resolve_level
+ 
+ logger = logging.getLogger(__name__)
+@@ -823,10 +824,7 @@ class Band:
+         memory and without blocking: a pageable copy first synchronizes the
+         stream, which after a forward wait parks the host until that forward
+         ends."""
+-        pinned = torch.device(self.device).type == "cuda"
+-        return torch.tensor(host_ids, dtype=torch.int64, pin_memory=pinned).to(
+-            self.device, non_blocking=True
+-        )
++        return async_h2d(host_ids, dtype=torch.int64, device=self.device)
+ 
+     def _chain_bands(self) -> List[Band]:
+         """This band and every chain neighbour reachable through the peers."""
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index 731583cd..c515a3fc 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -376,6 +376,20 @@ def prefill_graph_tolerates_sum_len() -> bool:
+     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
+ 
+ 
++def extend_scoring_positions(
++    positions: List[int],
++    *,
++    prefix_len: int,
++    extend_logprob_start_len: int,
++    extend_len: int,
++) -> List[int]:
++    """The scoring positions (prompt positions) this extend reads, relative to it:
++    those from its logprob start to its end, so each is read by exactly one chunk."""
++    start = prefix_len + extend_logprob_start_len
++    end = prefix_len + extend_len
++    return [p - prefix_len for p in positions if start <= p < end]
++
++
+ @dataclass
+ class DSV4OutCacheLoc:
+     """Per-forward-pass KV cache allocation for DeepSeek-V4 on NPU.
+@@ -1381,10 +1395,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+             if batch.reqs and all(
+                 r.token_indices_to_pool is not None for r in batch.reqs
+             ):
+-                self.token_indices_to_pool = [
+-                    torch.tensor(r.token_indices_to_pool, dtype=torch.int64)
+-                    for r in batch.reqs
+-                ]
++                if batch.return_logprob:
++                    # Logprob anchors are prompt positions; slice to this extend.
++                    self.token_indices_to_pool = [
++                        torch.tensor(
++                            extend_scoring_positions(
++                                r.token_indices_to_pool,
++                                prefix_len=prefix_len,
++                                extend_logprob_start_len=start,
++                                extend_len=extend_len,
++                            ),
++                            dtype=torch.int64,
++                        )
++                        for r, prefix_len, start, extend_len in zip(
++                            batch.reqs,
++                            batch.prefix_lens,
++                            batch.extend_logprob_start_lens,
++                            batch.extend_lens,
++                            strict=True,
++                        )
++                    ]
++                else:
++                    # Embedding and classification requests have no logprob_start_len.
++                    self.token_indices_to_pool = [
++                        torch.tensor(r.token_indices_to_pool, dtype=torch.int64)
++                        for r in batch.reqs
++                    ]
+ 
+             if any(r.decision_layout is not None for r in batch.reqs):
+                 self.decision_layouts = [r.decision_layout for r in batch.reqs]
+@@ -2364,9 +2400,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+                 if self._original_num_tokens is not None
+                 else self.seq_lens_sum
+             )
+-            logits_output.next_token_logits = logits_output.next_token_logits[
+-                :num_tokens
+-            ]
++            # A positions read returns only the requested input logprobs.
++            if logits_output.next_token_logits is not None:
++                logits_output.next_token_logits = logits_output.next_token_logits[
++                    :num_tokens
++                ]
+             if logits_output.hidden_states is not None:
+                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
+             if logits_output.mm_input_embeds is not None:
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 45f96b86..94fd80df 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -329,6 +329,29 @@ def _prefill_cuda_graph_allows_context_parallel(
+     )
+ 
+ 
++def _prefill_cuda_graph_allows_pooled_positions(
++    prefill_runner, forward_batch: ForwardBatch
++) -> bool:
++    """Replay a read at token_indices_to_pool only where the LM head runs on the
++    live batch with every token's hidden state."""
++    if forward_batch.token_indices_to_pool is None:
++        return True
++    parallel = get_parallel()
++    return (
++        # A packed decision read plans its attention per batch, outside the graph.
++        forward_batch.decision_layouts is None
++        and isinstance(prefill_runner, PrefillCudaGraphRunner)
++        and prefill_runner.model_runner.is_generation
++        # The breakable graph runs the head on its static batch, without the positions.
++        and prefill_runner._is_full_backend
++        # A sequence-sharded body returns one rank's share of the hidden states;
++        # tp_size, not the attention TP size, which is 1 under attention DP and CP.
++        and parallel.tp_size == 1
++        # Not validated under pipeline parallelism.
++        and parallel.pp_size == 1
++    )
++
++
+ @dataclass
+ class ModelRunnerOutput:
+     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
+@@ -2359,7 +2382,9 @@ class ModelRunner:
+                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
+                 and self.prefill_cuda_graph_runner is not None
+                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
+-                and forward_batch.token_indices_to_pool is None
++                and _prefill_cuda_graph_allows_pooled_positions(
++                    self.prefill_cuda_graph_runner, forward_batch
++                )
+                 and _prefill_cuda_graph_allows_context_parallel(
+                     self.prefill_cuda_graph_runner, forward_batch
+                 )
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index 39bb5829..5558030c 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -408,6 +408,24 @@ _PREFILL_STATIC_FIELDS = (
+ )
+ 
+ 
++def _stage_engram_history(
++    static: torch.Tensor,
++    sequence_start: torch.Tensor,
++    history: Optional[torch.Tensor],
++    bs: int,
++    req_slots: int,
++) -> None:
++    """Copy a replay's engram history rows (the ids before each request's
++    chunk) into the rows a full graph captured; the padded request slots read a
++    sequence start."""
++    if history is None:
++        raise RuntimeError(
++            "A full prefill graph replay needs the extend batch's engram_history"
++        )
++    static[:bs].copy_(history)
++    static[bs:req_slots].copy_(sequence_start.expand(req_slots - bs, -1))
++
++
+ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+     """Prefill-phase CUDA graph runner.
+ 
+@@ -426,6 +444,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+     _dcp_extend_active = False
+     _kimi_k31_rocm_bcg = False
+     _is_breakable_backend = False
++    # Full graphs of a model with an engram hasher: its staged history rows.
++    _engram_history: Optional[torch.Tensor] = None
+     dllm_attention = None
+ 
+     @property
+@@ -755,6 +775,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                     name: torch.zeros((self.max_bs,), dtype=torch.int64)
+                     for name in _PREFILL_STATIC_FIELDS
+                 }
++        engram_hasher = model_runner.ngram_embedding_manager.engram_hasher
++        if self._is_full_backend and engram_hasher is not None:
++            # A full graph reads each request's engram history from these rows,
++            # not from the per-batch tensor the scheduler stages.
++            self._engram_sequence_start = torch.tensor(
++                engram_hasher.history_row([]), dtype=torch.int32, device=self.device
++            )
++            self._engram_history = self._engram_sequence_start.repeat(self.max_bs, 1)
+ 
+         server_args = model_runner.server_args
+         self.enable_cp_bcg_capture = (
+@@ -1946,6 +1974,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                     column_starts=0,
+                     req_lens=shape_inputs["extend_seq_lens"],
+                 )
++            if self._engram_history is not None:
++                forward_batch.engram_history = self._engram_history[:bs]
+             forward_batch = self.model_runner.prepare_dummy_forward_batch(forward_batch)
+             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
+         return forward_batch, self.model_runner.attn_backend
+@@ -2489,6 +2519,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                 for name in ("mamba_track_mask", "mamba_track_indices"):
+                     if registry.has_slot(name):
+                         registry.get_slot(name).buffer[bs:r].zero_()
++            if self._engram_history is not None:
++                _stage_engram_history(
++                    self._engram_history,
++                    self._engram_sequence_start,
++                    forward_batch.engram_history,
++                    bs,
++                    self._capture_req_slots,
++                )
+ 
+         # Refresh the static buffer the captured graph reads from.
+         if (
+diff --git a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+index 65f134e4..672abb2c 100644
+--- a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+@@ -51,9 +51,10 @@ from sglang.srt.model_executor.runner_utils.pool import (
+     get_or_create_global_graph_memory_pool,
+     graph_pool_capture_scope,
+     graph_pool_replay_scope,
++    release_global_graph_memory_pool,
+ )
+-from sglang.srt.runtime_context import get_parallel
+-from sglang.srt.utils import is_cuda, is_npu, is_xpu
++from sglang.srt.runtime_context import get_parallel, get_resources
++from sglang.srt.utils import is_cuda, is_cuda_alike, is_npu, is_xpu
+ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+ 
+ if TYPE_CHECKING:
+@@ -124,12 +125,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+     @contextmanager
+     def capture_session(self, stream: torch.cuda.Stream):
+         if self._pool is None:
+-            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
++            self._pool = get_or_create_global_graph_memory_pool(
++                self._device_module, holder=self
++            )
+         set_graph_pool_id(self._pool)
+         self._capture_stream = stream
+         self._shared_output_buffer = None
+-        self.begin_cuda_graph_capture()
+         try:
++            self.begin_cuda_graph_capture()
+             with self.replay_session():
+                 yield
+         finally:
+@@ -137,6 +140,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+                 self.end_cuda_graph_capture()
+             finally:
+                 self._capture_stream = None
++                # A failed first warmup leaves no graph keeping the pool alive.
++                if not self._graphs:
++                    self.cleanup()
+ 
+     def capture_one(
+         self,
+@@ -178,6 +184,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+                 pool=self._pool,
+                 stream=self._capture_stream,
+                 segment_capture=self._segment_capture,
++                flush_cache=get_resources().graph_pool_had_bcg_cleanup,
+             ),
+         ):
+             self._precarve.mint()
+@@ -318,8 +325,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+ 
+     def cleanup(self) -> None:
+         self.close()
++        if self._graphs and is_cuda_alike():
++            # Unverified on other devices, whose graphs are left to the GC.
++            for graph in self._graphs.values():
++                graph.reset()
++            resources = get_resources()
++            if self._pool is not None and self._pool == resources.graph_memory_pool:
++                resources.graph_pool_had_bcg_cleanup = True
+         self._graphs.clear()
+         self._outputs.clear()
+         self._capture_inputs.clear()
++        release_global_graph_memory_pool(self._pool, holder=self)
+         self._pool = None
+         self._shared_output_buffer = None
+diff --git a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+index e17c4a18..ee275eb8 100644
+--- a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+@@ -41,6 +41,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
+     get_or_create_global_graph_memory_pool,
+     graph_pool_capture_scope,
+     graph_pool_replay_scope,
++    release_global_graph_memory_pool,
+ )
+ from sglang.srt.runtime_context import get_parallel
+ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+@@ -132,13 +133,18 @@ class FullCudaGraphBackend(BaseGraphBackend):
+     @contextmanager
+     def capture_session(self, stream: torch.cuda.Stream):
+         if self._pool is None:
+-            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
++            self._pool = get_or_create_global_graph_memory_pool(
++                self._device_module, holder=self
++            )
+         set_graph_pool_id(self._pool)
+         self._capture_stream = stream
+         try:
+             yield
+         finally:
+             self._capture_stream = None
++            # A failed first warmup leaves no graph keeping the pool alive.
++            if not self._graphs:
++                self.cleanup()
+ 
+     def capture_one(
+         self,
+@@ -270,4 +276,5 @@ class FullCudaGraphBackend(BaseGraphBackend):
+         self._outputs.clear()
+         self._capture_inputs.clear()
+         self._output_buffer = None
++        release_global_graph_memory_pool(self._pool, holder=self)
+         self._pool = None
+diff --git a/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py b/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
+index e5682458..a73cbd0f 100644
+--- a/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
++++ b/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
+@@ -43,7 +43,15 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
+ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
+     checkCudaErrors,
+ )
+-from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
++from sglang.srt.utils import (
++    get_device_module,
++    is_cuda_alike,
++    is_hip,
++    is_mlu,
++    is_musa,
++    is_npu,
++    is_xpu,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+@@ -403,6 +411,7 @@ class BreakableCUDAGraph:
+     ) -> None:
+         self._segments: list[Any] = []
+         self._break_fns: list[Callable[[], Any]] = []
++        self._last_pool = None
+         self._deduped_cuda_graph = deduped_cuda_graph
+         self._hicache_graph_events = hicache_graph_events
+         self._hicache_wait_nodes = []
+@@ -442,6 +451,24 @@ class BreakableCUDAGraph:
+             )
+         return False
+ 
++    def reset(self) -> None:
++        """Release segments even when cyclic GC is frozen."""
++        for seg in self._segments:
++            if seg is None:
++                continue
++            # A closed dedup registry already reset and dropped original_graph.
++            graph = seg if self._deduped_cuda_graph is None else seg.original_graph
++            if graph is not None:
++                graph.reset()
++        if self._pool_keeper is not None:
++            reset_fn = getattr(self._pool_keeper, "reset", None)
++            if reset_fn is not None:
++                reset_fn()
++            self._pool_keeper = None
++        self._segments.clear()
++        self._break_fns.clear()
++        self._hicache_wait_nodes.clear()
++
+ 
+ class BreakableCUDAGraphCapture:
+     """Context manager that captures the enclosed code as one or more
+@@ -461,6 +488,8 @@ class BreakableCUDAGraphCapture:
+         stream: torch.Stream | None = None,
+         capture_error_mode: str = "global",
+         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
++        *,
++        flush_cache: bool = False,
+     ):
+         assert isinstance(cuda_graph, BreakableCUDAGraph), (
+             "cuda_graph must be a BreakableCUDAGraph"
+@@ -469,6 +498,7 @@ class BreakableCUDAGraphCapture:
+         self._pool = pool if pool is not None else (0, 0)
+         self._stream = stream
+         self._capture_error_mode = capture_error_mode
++        self._flush_cache = flush_cache
+         # A torch.cuda.graph-compatible context factory that captures each
+         # segment, such as the memory saver's pauseable capture; None calls
+         # capture_begin/capture_end directly.
+@@ -483,6 +513,16 @@ class BreakableCUDAGraphCapture:
+         self._deferred_empty_graphs: list[Any] = []
+ 
+     def __enter__(self):
++        # A reset graph needs both allocators to drop its drained pool. On a
++        # retained pool, flush after each shape's warmups to limit fragmentation.
++        reuse_after_reset = (
++            self._pool != (0, 0)
++            and self._pool == self.cuda_graph._last_pool
++            and not self.cuda_graph._segments
++        )
++        if (self._flush_cache or reuse_after_reset) and is_cuda_alike():
++            get_device_module().empty_cache()
++            torch._C._host_emptyCache()
+         _install_wait_stream_hook()
+         if self._stream is not None:
+             self._stream_ctx = get_device_module().stream(self._stream)
+@@ -494,6 +534,7 @@ class BreakableCUDAGraphCapture:
+         )
+         self._forked_token = _forked_streams_var.set(set())
+         self._begin_new_segment()
++        self.cuda_graph._last_pool = self._pool
+         return self
+ 
+     def __exit__(self, *args: object):
+diff --git a/python/sglang/srt/model_executor/runner_utils/pool.py b/python/sglang/srt/model_executor/runner_utils/pool.py
+index e1d6c580..24ae42cb 100644
+--- a/python/sglang/srt/model_executor/runner_utils/pool.py
++++ b/python/sglang/srt/model_executor/runner_utils/pool.py
+@@ -20,6 +20,7 @@ Serial capture passes also share one stream to reuse allocator scratch.
+ from __future__ import annotations
+ 
+ import logging
++import weakref
+ from contextlib import contextmanager
+ from dataclasses import dataclass, field
+ from functools import cache
+@@ -29,7 +30,7 @@ import torch
+ 
+ from sglang.srt.environ import envs
+ from sglang.srt.runtime_context import get_resources, get_stream
+-from sglang.srt.utils import is_cuda
++from sglang.srt.utils import is_cuda, is_cuda_alike
+ from sglang.srt.utils.cuda_vmm_utils import BumpArenaStub
+ 
+ logger = logging.getLogger(__name__)
+@@ -98,23 +99,62 @@ def set_graph_pool_borrow_runs(runs: list[tuple[int, int]]) -> None:
+     _log_graph_pool_borrow_capacity(state.static_runs)
+ 
+ 
+-def get_global_graph_memory_pool() -> Optional[Any]:
+-    return get_resources().graph_memory_pool
++def get_global_graph_memory_pool(*, for_replay: bool = False) -> Optional[Any]:
++    resources = get_resources()
++    # The replaying backend itself keeps the pool alive.
++    if for_replay:
++        return resources.graph_memory_pool
++    holders = resources.graph_memory_pool_holders
++    # A borrower can be the first reader after the last backend was collected.
++    if holders is not None and not holders:
++        set_global_graph_memory_pool(None)
++    return resources.graph_memory_pool
+ 
+ 
+ def set_global_graph_memory_pool(val: Any) -> None:
+-    get_resources().graph_memory_pool = val
++    resources = get_resources()
++    if resources.graph_memory_pool == val:
++        return
++    # Dynamic borrows alias the outgoing pool. Static runs have a separate owner.
++    state = resources.graph_pool_borrow
++    if (
++        resources.graph_memory_pool is not None
++        and state is not None
++        and state.static_runs is None
++    ):
++        _teardown_borrow_pool()
++    resources.graph_memory_pool = val
++    resources.graph_memory_pool_holders = None
++    resources.graph_pool_had_bcg_cleanup = False
+ 
+ 
+-def get_or_create_global_graph_memory_pool(device_module: Any) -> Any:
+-    """Return the shared graph memory pool, creating it on first use so
+-    later backends reuse the same handle."""
++def get_or_create_global_graph_memory_pool(
++    device_module: Any, *, holder: Optional[object] = None
++) -> Any:
++    """Share a pool until all CUDA-like backends release it or are collected."""
+     resources = get_resources()
+-    if resources.graph_memory_pool is None:
++    if get_global_graph_memory_pool() is None:
+         resources.graph_memory_pool = device_module.graph_pool_handle()
++        resources.graph_memory_pool_holders = weakref.WeakSet()
++    # One untracked user can keep graphs alive for the rest of the process.
++    if holder is None or not is_cuda_alike():
++        resources.graph_memory_pool_holders = None
++    elif resources.graph_memory_pool_holders is not None:
++        resources.graph_memory_pool_holders.add(holder)
+     return resources.graph_memory_pool
+ 
+ 
++def release_global_graph_memory_pool(pool: Any, *, holder: object) -> None:
++    """A drained pool cannot be recaptured while its allocations still live."""
++    resources = get_resources()
++    holders = resources.graph_memory_pool_holders
++    if holders is None or pool != resources.graph_memory_pool:
++        return
++    holders.discard(holder)
++    if not holders:
++        set_global_graph_memory_pool(None)
++
++
+ def get_or_create_global_graph_capture_stream() -> Any:
+     """Return the shared graph capture stream, creating it on first use so every
+     capture pass reserves the pool's scratch once instead of per stream.
+@@ -161,7 +201,7 @@ class GraphPoolPrecarve:
+         logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
+ 
+ 
+-def graph_pool_borrow_enabled() -> bool:
++def graph_pool_borrow_enabled(*, for_replay: bool = False) -> bool:
+     state = _get_graph_pool_borrow_state()
+     if (
+         state.disabled_reason is not None
+@@ -171,7 +211,7 @@ def graph_pool_borrow_enabled() -> bool:
+         return False
+     if state.static_runs is not None:
+         return len(state.static_runs) > 0
+-    return get_global_graph_memory_pool() is not None
++    return get_global_graph_memory_pool(for_replay=for_replay) is not None
+ 
+ 
+ def prewarm_graph_pool_borrow() -> None:
+@@ -202,7 +242,7 @@ def graph_pool_user_scope(user: str) -> Iterator[None]:
+ 
+ @contextmanager
+ def graph_pool_replay_scope() -> Iterator[None]:
+-    if not graph_pool_borrow_enabled():
++    if not graph_pool_borrow_enabled(for_replay=True):
+         yield
+         return
+     with graph_pool_user_scope("CUDA graph"):
+diff --git a/python/sglang/srt/runtime_context.py b/python/sglang/srt/runtime_context.py
+index 068b40cc..a1955638 100644
+--- a/python/sglang/srt/runtime_context.py
++++ b/python/sglang/srt/runtime_context.py
+@@ -39,6 +39,8 @@ import msgspec
+ from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
+ 
+ if TYPE_CHECKING:
++    from weakref import WeakSet
++
+     from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
+     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
+     from sglang.srt.server_args import ServerArgs
+@@ -667,6 +669,10 @@ class Resources(_FlagGroupBase):
+     # CUDA graph memory pool shared across the prefill and decode graph
+     # backends (created lazily by model_executor.runner_utils.pool).
+     graph_memory_pool: Any = None
++    # For a live pool, None means at least one user has no release hook.
++    graph_memory_pool_holders: WeakSet[object] | None = None
++    # A peer kept this pool alive across a breakable backend's cleanup.
++    graph_pool_had_bcg_cleanup: bool = False
+     graph_pool_borrow: GraphPoolBorrowState | None = None
+     # EPLB: per-process recorder and the publish-once location metadata
+     # (owning accessors live in sglang.srt.eplb).
+diff --git a/python/sglang/srt/rust_server/parity.py b/python/sglang/srt/rust_server/parity.py
+index e698a4d6..498f1453 100644
+--- a/python/sglang/srt/rust_server/parity.py
++++ b/python/sglang/srt/rust_server/parity.py
+@@ -118,6 +118,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
+ # dedicated guard refuses in Rust-server mode. Each reason names that code in
+ # parentheses.
+ RUST_SERVER_HANDLED_ELSEWHERE: Dict[str, str] = {
++    "enable_dp_lm_head": "Checks raw token_indices_to_pool on generation models. Rust refuses that field (check_refused_body_fields).",
+     "SGLANG_TOOL_STRICT_LEVEL": "Refused above OFF: the Rust chat route applies only each tool's own strict (rust_server_unsupported_args).",
+     "context_length": "Passed as model_config.context_len (_build_server_args).",
+     "language_model_only": "Passed as model_config.is_multimodal (_build_server_args).",

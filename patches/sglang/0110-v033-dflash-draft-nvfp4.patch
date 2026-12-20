@@ -1,0 +1,31 @@
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 3fda873..b51d71b 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -1954,13 +1954,10 @@ class DFlashDraftModel(nn.Module):
+         ):
+             try:
+                 from quasar.kernels.sm120_online_fp8 import (
+-                    _env_bool,
+-                    online_fp8_enabled,
+-                    replace_linear_weight_rowwise_fp8,
++                    quantize_dflash_fc_online,
+                 )
+ 
+-                if online_fp8_enabled() and _env_bool("QUASAR_DFLASH_ONLINE_FP8", True):
+-                    replace_linear_weight_rowwise_fp8(self.fc)
++                quantize_dflash_fc_online(self)
+             except ImportError:
+                 pass
+ 
+@@ -2064,7 +2061,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
+         num_slices = int(self.num_context_features)
+         slice_size = int(target_hidden.shape[-1]) // num_slices
+         slices = target_hidden.view(target_hidden.shape[0], num_slices, slice_size)
+-        compute_dtype = self.fc.weight.dtype
++        compute_dtype = getattr(self.fc, "params_dtype", self.fc.weight.dtype)
++        if compute_dtype not in (torch.float16, torch.bfloat16, torch.float32):
++            compute_dtype = target_hidden.dtype
+         if slices.dtype != compute_dtype:
+             slices = slices.to(compute_dtype)
+         normed = torch.empty_like(slices)

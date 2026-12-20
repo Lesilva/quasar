@@ -27,11 +27,26 @@ _PREALLOC_TC_CAP: tuple[int, int, int, int, int] | None = None
 _PREALLOC_ZEN_CAP: tuple[int, int, int, int, int, int, bool] | None = None
 _ZEN_LOGGED_SHAPES: set[tuple[int, int, int, int]] = set()
 _SM12X_CACHE: dict[int, bool] = {}
-_ZEN_SUPPORTED_SHAPES = frozenset(((256, 8, 2048, 512), (512, 10, 2560, 640)))
+_ZEN_SUPPORTED_HI = frozenset(
+    ((2048, 512), (2048, 256), (2560, 640), (3072, 640), (3072, 768), (3072, 1024))
+)
+_ZEN_MAX_E = 1024
+_ZEN_MAX_TOPK = 16
+
+
+def _zen_shape_supported(E: int, top_k: int, H: int, I: int) -> bool:
+    return (
+        1 <= E <= _ZEN_MAX_E
+        and 1 <= top_k <= _ZEN_MAX_TOPK
+        and (H, I) in _ZEN_SUPPORTED_HI
+    )
 _STAGED_SHARED_GATE: tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Event]] | None = None
 _STAGED_SHARED_CONSUMED: bool = False
 _EXT_HAS_SHARED_FUSE: bool | None = None
 _EXT_HAS_ZEN_SHARED_FUSE: bool | None = None
+_EXT_HAS_ZEN_POST_SHARED: bool | None = None
+_PENDING_ZEN_POST_SHARED: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+_ALLOW_DEFER_ZEN_POST_SHARED: bool = False
 
 
 def fused_shared_gate_enabled() -> bool:
@@ -52,14 +67,92 @@ def zen_prefill_shared_gate_enabled() -> bool:
     )
 
 
+def zen_post_fuse_shared_enabled() -> bool:
+    """Zero-PDL-break PostFuseSharedOut for ZenMoE-SM120 (gated off by default until GPU verified)."""
+    return os.environ.get("QUASAR_ZEN_POST_FUSE_SHARED", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def zen_post_fuse_ple_enabled() -> bool:
+    """When PostFuseSharedOut is enabled, fuse `out + shared_g * shared_out` into next-layer PLE-HC."""
+    return os.environ.get("QUASAR_ZEN_POST_FUSE_PLE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def apply_zen_post_shared_add(
+    out: torch.Tensor,
+    shared_out: torch.Tensor,
+    shared_g: torch.Tensor,
+    *,
+    pdl: bool = True,
+) -> torch.Tensor:
+    """In-place `out = bf16(out + shared_g * shared_out)` on the current CUDA stream."""
+    if out.shape[0] == 0:
+        return out
+    so_c = shared_out if shared_out.is_contiguous() else shared_out.contiguous()
+    sg_c = shared_g if shared_g.is_contiguous() else shared_g.contiguous()
+    ext = _load_ext()
+    if (
+        ext is not None
+        and hasattr(ext, "nvfp4_moe_zen_add_shared_gated_out")
+        and out.is_cuda
+        and out.is_contiguous()
+        and out.dtype == torch.bfloat16
+        and out.dim() == 2
+        and (out.shape[1] & 7) == 0
+        and so_c.is_cuda
+        and so_c.dtype == torch.bfloat16
+        and sg_c.is_cuda
+        and sg_c.dtype == torch.float32
+    ):
+        return ext.nvfp4_moe_zen_add_shared_gated_out(out, so_c, sg_c, pdl)
+    out.copy_((out.float() + sg_c.unsqueeze(-1) * so_c.float()).to(out.dtype))
+    return out
+
+
+def set_allow_defer_zen_post_shared(allow: bool) -> bool:
+    """Allow PostFuseSharedOut to defer `shared_g * shared_out` into next-layer PLE-HC combine."""
+    global _ALLOW_DEFER_ZEN_POST_SHARED
+    prev = _ALLOW_DEFER_ZEN_POST_SHARED
+    _ALLOW_DEFER_ZEN_POST_SHARED = (
+        bool(allow) and zen_post_fuse_shared_enabled() and zen_post_fuse_ple_enabled()
+    )
+    return prev
+
+
+def pop_pending_zen_post_shared() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Pop any deferred `(router_out, shared_out, shared_g)` tuple for PLE-HC boundary fusion."""
+    global _PENDING_ZEN_POST_SHARED
+    pending = _PENDING_ZEN_POST_SHARED
+    _PENDING_ZEN_POST_SHARED = None
+    return pending
+
+
+def flush_pending_zen_post_shared() -> None:
+    """Materialize any unconsumed deferred post-shared add on the current stream."""
+    pending = pop_pending_zen_post_shared()
+    if pending is not None:
+        out_t, so, shared_g = pending
+        apply_zen_post_shared_add(out_t, so, shared_g)
+
+
 def stage_shared_gate_add(
     shared_out: torch.Tensor,
     gate_weight: torch.Tensor,
     event: Optional[torch.cuda.Event] = None,
 ) -> None:
-    """Stage (shared_out, gate_weight, event) for fusion into qf_moe_tc combine_topk."""
-    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED
+    """Stage (shared_out, gate_weight, event) for fusion into Quasar MoE."""
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _PENDING_ZEN_POST_SHARED
     _STAGED_SHARED_CONSUMED = False
+    _PENDING_ZEN_POST_SHARED = None
     if not fused_shared_gate_enabled():
         _STAGED_SHARED_GATE = None
         return
@@ -67,11 +160,21 @@ def stage_shared_gate_add(
 
 
 def consume_staged_shared_gate_add() -> bool:
-    """Clear staged shared-expert add state and return True iff qf_moe_tc fused it."""
-    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED
+    """Clear staged shared-expert add state and return True iff Quasar MoE fused it."""
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _PENDING_ZEN_POST_SHARED
     consumed = _STAGED_SHARED_CONSUMED
     _STAGED_SHARED_GATE = None
     _STAGED_SHARED_CONSUMED = False
+    pending = _PENDING_ZEN_POST_SHARED
+    if pending is not None:
+        out_t, so, shared_g = pending
+        # shared_g (16 KiB) was written on alt_stream and is read on current_stream.
+        shared_g.record_stream(torch.cuda.current_stream())
+        if not _ALLOW_DEFER_ZEN_POST_SHARED:
+            _PENDING_ZEN_POST_SHARED = None
+            apply_zen_post_shared_add(out_t, so, shared_g)
+        elif not so.is_contiguous():
+            _PENDING_ZEN_POST_SHARED = (out_t, so.contiguous(), shared_g)
     return consumed
 
 
@@ -144,7 +247,7 @@ def zen_prefill_handles_layer(layer) -> bool:
             int(w2.shape[1]),
             int(cfg.intermediate_size_per_partition),
         )
-        if shape not in _ZEN_SUPPORTED_SHAPES:
+        if not _zen_shape_supported(*shape):
             return False
         ext = _load_ext()
         if ext is None or not hasattr(ext, "nvfp4_moe_zen_prefill"):
@@ -165,8 +268,15 @@ def zen_prefill_handles_layer(layer) -> bool:
                 or (two_limb and not _PREALLOC_ZEN_CAP[6])
             )
         ):
-            ext.nvfp4_moe_zen_prealloc(w1, 8192, shape[0], shape[1], shape[2], shape[3], two_limb)
-            _PREALLOC_ZEN_CAP = (dev_idx, 8192, shape[0], shape[1], shape[2], shape[3], two_limb)
+            same_dev = _PREALLOC_ZEN_CAP is not None and _PREALLOC_ZEN_CAP[0] == dev_idx
+            req_t = max(8192, _PREALLOC_ZEN_CAP[1] if same_dev else 0)
+            req_e = max(shape[0], _PREALLOC_ZEN_CAP[2] if same_dev else shape[0])
+            req_k = max(shape[1], _PREALLOC_ZEN_CAP[3] if same_dev else shape[1])
+            req_h = max(shape[2], _PREALLOC_ZEN_CAP[4] if same_dev else shape[2])
+            req_i = max(shape[3], _PREALLOC_ZEN_CAP[5] if same_dev else shape[3])
+            req_2l = two_limb or (_PREALLOC_ZEN_CAP[6] if same_dev else False)
+            ext.nvfp4_moe_zen_prealloc(w1, req_t, req_e, req_k, req_h, req_i, req_2l)
+            _PREALLOC_ZEN_CAP = (dev_idx, req_t, req_e, req_k, req_h, req_i, req_2l)
         if shape not in _ZEN_LOGGED_SHAPES:
             _ZEN_LOGGED_SHAPES.add(shape)
             logger.info(
@@ -266,6 +376,7 @@ def try_quasar_gated_fp4_moe(
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
     global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_ZEN_CAP
     global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE, _EXT_HAS_ZEN_SHARED_FUSE
+    global _EXT_HAS_ZEN_POST_SHARED, _PENDING_ZEN_POST_SHARED
     if (
         not enabled()
         or output is not None
@@ -315,7 +426,7 @@ def try_quasar_gated_fp4_moe(
     use_zen_prefill = (
         z_mode > 0
         and T >= zen_prefill_min_tokens()
-        and (E, topk, H, I) in _ZEN_SUPPORTED_SHAPES
+        and _zen_shape_supported(E, topk, H, I)
     )
     if T <= 0 or (T > eff_max and not use_zen_prefill):
         return None
@@ -376,8 +487,29 @@ def try_quasar_gated_fp4_moe(
                 and so.shape[1] == H
                 and sgw.numel() == H
             ):
-                so_c = so.contiguous()
                 sgw_c = sgw.contiguous()
+                if (
+                    zen_post_fuse_shared_enabled()
+                    and _EXT_HAS_ZEN_POST_SHARED is not False
+                    and hasattr(ext, "nvfp4_moe_zen_add_shared_gated_out")
+                ):
+                    shared_g_buf = torch.empty((T,), dtype=torch.float32, device=x.device)
+                    try:
+                        out_t = ext.nvfp4_moe_zen_prefill(
+                            x_c, ids_i32, w_f32,
+                            quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],
+                            quant_info.w2_weight, qs[4].view(torch.uint8), qs[5], qs[3],
+                            variant, None, sgw_c, 0, shared_g_buf, 2,
+                        )
+                        _EXT_HAS_ZEN_POST_SHARED = True
+                        _EXT_HAS_ZEN_SHARED_FUSE = True
+                        _STAGED_SHARED_CONSUMED = True
+                        _STAGED_SHARED_GATE = None
+                        _PENDING_ZEN_POST_SHARED = (out_t, so, shared_g_buf)
+                        return out_t
+                    except TypeError:
+                        _EXT_HAS_ZEN_POST_SHARED = False
+                so_c = so.contiguous()
                 # When so_c is so (the contiguous down_proj output), forward_normal_dual_stream
                 # already runs current_stream.wait_stream(self.alt_stream) before dropping
                 # shared_output. Calling record_stream(alt_stream) on so during CUDA graph

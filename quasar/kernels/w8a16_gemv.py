@@ -866,6 +866,23 @@ def _norm_plan(M: int, N: int, K: int, G: int, w_bytes: int, sms: int):
     return _fit(M, N, (block_n, G, splits, use_dot, w_kn, warps, stages))
 
 
+def _normalize_z_2d(z: torch.Tensor, M: int, K: int) -> Optional[torch.Tensor]:
+    """Return a zero-copy 2D [M, K] row-contiguous view of `z` (supports 2D and strided 3D [M, HV, D])."""
+    if z.dim() == 2:
+        if tuple(z.shape) == (M, K) and z.stride(1) == 1:
+            return z
+        return None
+    if (
+        z.dim() == 3
+        and z.shape[0] == M
+        and z.shape[1] * z.shape[2] == K
+        and z.stride(2) == 1
+        and z.stride(1) == z.shape[2]
+    ):
+        return z.view(M, K)
+    return None
+
+
 def w8a16_gemv_norm_gated_supported(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -875,26 +892,40 @@ def w8a16_gemv_norm_gated_supported(
     group_size: int,
 ) -> bool:
     """Whether this call can take the fused gated-RMSNorm + GEMV path."""
-    K = x.shape[-1] if x.dim() == 2 else -1
-    return bool(
+    if not (
         norm_into_gemv_enabled()
         and x.is_cuda
         and x.dim() == 2
         and x.dtype == torch.bfloat16
         and z.dtype == torch.bfloat16
         and 1 <= x.shape[0] <= 16
-        and tuple(z.shape) == tuple(x.shape)
         and x.stride(1) == 1
-        and z.stride(1) == 1
-        and group_size > 0
+    ):
+        return False
+    M, K = x.shape
+    z_2d = _normalize_z_2d(z, M, K)
+    if z_2d is None:
+        return False
+    if not (
+        group_size > 0
         and K % group_size == 0
         and norm_weight.dtype in (torch.bfloat16, torch.float32)
-        and norm_weight.numel() == group_size
+        and norm_weight.dim() == 1
         and norm_weight.is_contiguous()
         and w.dim() == 2
         and w.shape[1] == K
         and w.stride(1) == 1
         and scale.numel() == w.shape[0]
+    ):
+        return False
+    if norm_weight.numel() == group_size:
+        return True
+    # Full [K] norm_weight is supported by the SM120 AOT CUDA PDL kernel.
+    return bool(
+        norm_weight.numel() == K
+        and _can_cuda_pdl_fp8_gemv_norm_gated(
+            x, w, z_2d, norm_weight, M, w.shape[0], K, group_size
+        )
     )
 
 
@@ -911,14 +942,18 @@ def w8a16_gemv_norm_gated(
 ):
     """`(gated_rms_norm(x, z) @ w^T) * scale` in one launch.
 
-    `x`/`z` are [M, K] bf16 with K a multiple of `group_size`; the norm treats
-    each contiguous `group_size` slice of a row as its own RMS group, exactly
-    as `RMSNormGated(group_size, norm_before_gate=True)` does on the
+    `x` is [M, K] bf16 and `z` is [M, K] or strided [M, HV, D] bf16 with K a
+    multiple of `group_size`; the norm treats each contiguous `group_size` slice
+    of a row as its own RMS group, exactly as
+    `RMSNormGated(group_size, norm_before_gate=True)` does on the
     [M * K / group_size, group_size] reshape the model applies.
     """
     M, K = x.shape
     N = w.shape[0]
     assert w.shape[1] == K and M <= 16
+    z_2d = _normalize_z_2d(z, M, K)
+    if z_2d is None:
+        z_2d = z.reshape(M, K).contiguous()
     y = _out_or_new(out, M, N, x.device)
     s = scale.reshape(-1)
     if s.dtype != torch.float32 or not s.is_contiguous():
@@ -927,6 +962,10 @@ def w8a16_gemv_norm_gated(
     # layer-norm kernel does, so pass it through untouched (no per-call cast
     # kernel would otherwise get baked into the CUDA graph).
     nw = norm_weight
+    if _try_cuda_pdl_fp8_gemv_norm_gated(
+        x, w, s, z_2d, nw, y, M, N, K, group_size, float(eps), bool(sigmoid_gate)
+    ):
+        return y
     cfg = _norm_plan(M, N, K, group_size, w.element_size(), _num_sms(x.device))
     assert cfg[1] == group_size, "fused-norm GEMV needs BLOCK_K == group_size"
     _launch(
@@ -939,7 +978,7 @@ def w8a16_gemv_norm_gated(
         K,
         s.numel() > 1,
         cfg,
-        norm=(z, nw, group_size, float(eps), bool(sigmoid_gate)),
+        norm=(z_2d, nw, group_size, float(eps), bool(sigmoid_gate)),
     )
     return y
 
@@ -982,9 +1021,18 @@ def _is_sm12x_device(device) -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=None)
+def _is_sm120_device(device) -> bool:
+    try:
+        return torch.cuda.get_device_capability(device) == (12, 0)
+    except Exception:
+        return False
+
+
 _CUDA_PDL_EXT_TRIED = False
 _CUDA_PDL_BF16_FN = None
 _CUDA_PDL_FP8_FN = None
+_CUDA_PDL_FP8_NORM_GATED_FN = None
 
 
 def _cuda_pdl_gemv_mode() -> str:
@@ -1023,8 +1071,46 @@ def _cuda_pdl_gemv_lmhead_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _cuda_pdl_gemv_max_n_m16() -> int:
+    """Max N routed to AOT CUDA PDL FP8 GEMV for M = 9..16 (default 10240; Cold-L2 pruned 12K/13K)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_N_M16", "10240").strip()
+    if not raw:
+        return 10240
+    try:
+        return max(64, int(raw))
+    except ValueError:
+        return 10240
+
+
+def _cuda_pdl_norm_gated_enabled() -> bool:
+    """Enable SM120 AOT CUDA PDL fused RMSNormGated + FP8 GEMV (default 1)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_NORM_GATED_GEMV", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off", "")
+
+
+def _cuda_pdl_norm_gated_variant(M: int = 1, N: int = 0, K: int = 0) -> int:
+    """Select empirically Cold-L2 winning SM120 variant (-1 means prune back to Triton)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_NORM_GATED_VARIANT", "auto").strip().lower()
+    if raw and raw != "auto":
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    # Empirically locked on RTX PRO 6000 (SM120) 208 MiB Cold-L2:
+    # - Qwen4-35B (N<=2048): M=2..8 v6(32s4) wins 1.14x; M=1/M>=12 stay on Triton.
+    # - Day-0 H=3072 (N>=3072): M=2..8 v6(32s4) wins 1.22x-1.29x; M=9..16 v7(64s4) wins 1.19x-1.21x.
+    # - Qwen3.8 (N=2560, K=6144): Triton wins 0.84x-1.01x -> pruned cleanly.
+    if M < 2 or M > 16:
+        return -1
+    if N <= 2048:
+        return 6 if M <= 8 else -1
+    if N >= 3072:
+        return 6 if M <= 8 else 7
+    return -1
+
+
 def _get_cuda_pdl_gemv_fns():
-    global _CUDA_PDL_EXT_TRIED, _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN
+    global _CUDA_PDL_EXT_TRIED, _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN, _CUDA_PDL_FP8_NORM_GATED_FN
     if not _CUDA_PDL_EXT_TRIED:
         _CUDA_PDL_EXT_TRIED = True
         try:
@@ -1034,10 +1120,14 @@ def _get_cuda_pdl_gemv_fns():
             if ext is not None:
                 _CUDA_PDL_BF16_FN = getattr(ext, "qf_pdl_bf16_gemv", None)
                 _CUDA_PDL_FP8_FN = getattr(ext, "qf_pdl_fp8_gemv", None)
+                _CUDA_PDL_FP8_NORM_GATED_FN = getattr(
+                    ext, "qf_pdl_fp8_gemv_norm_gated", None
+                )
         except Exception:
             _CUDA_PDL_BF16_FN = None
             _CUDA_PDL_FP8_FN = None
-    return _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN
+            _CUDA_PDL_FP8_NORM_GATED_FN = None
+    return _CUDA_PDL_BF16_FN, _CUDA_PDL_FP8_FN, _CUDA_PDL_FP8_NORM_GATED_FN
 
 
 def _try_cuda_pdl_bf16_gemv(
@@ -1072,7 +1162,7 @@ def _try_cuda_pdl_bf16_gemv(
         or not _is_sm12x_device(x.device)
     ):
         return False
-    bf16_fn, _ = _get_cuda_pdl_gemv_fns()
+    bf16_fn, _, _ = _get_cuda_pdl_gemv_fns()
     if bf16_fn is None:
         return False
     bf16_fn(x, w, y, _cuda_pdl_flag(), 0)
@@ -1092,7 +1182,7 @@ def _try_cuda_pdl_fp8_gemv(
     if mode not in ("all", "all_unclamped", "fp8", "fp8_unclamped"):
         return False
     unclamped = mode in ("all_unclamped", "fp8_unclamped")
-    max_n = 16384 if M <= 8 else 10240
+    max_n = 16384 if M <= 8 else _cuda_pdl_gemv_max_n_m16()
     max_k = _cuda_pdl_gemv_max_k()
     allow_huge_n = unclamped or _cuda_pdl_gemv_lmhead_enabled()
     if (
@@ -1115,10 +1205,120 @@ def _try_cuda_pdl_fp8_gemv(
         or not _is_sm12x_device(x.device)
     ):
         return False
-    _, fp8_fn = _get_cuda_pdl_gemv_fns()
+    _, fp8_fn, _ = _get_cuda_pdl_gemv_fns()
     if fp8_fn is None:
         return False
     fp8_fn(x, w, s, y, _cuda_pdl_flag(), 0)
+    return True
+
+
+def _can_cuda_pdl_fp8_gemv_norm_gated(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    z: torch.Tensor,
+    nw: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    group_size: int,
+) -> bool:
+    if (
+        not _cuda_pdl_norm_gated_enabled()
+        or M < 1
+        or M > 16
+        or group_size != 128
+        or K < 128
+        or (K & 127) != 0
+        or N < 64
+        or (N & 63) != 0
+        or not x.is_cuda
+        or not z.is_cuda
+        or not w.is_cuda
+        or not nw.is_cuda
+        or x.dtype is not torch.bfloat16
+        or z.dtype is not torch.bfloat16
+        or w.dtype not in (torch.float8_e4m3fn, torch.uint8)
+        or nw.dtype not in (torch.bfloat16, torch.float32)
+        or nw.dim() != 1
+        or not nw.is_contiguous()
+        or nw.numel() not in (128, K)
+        or x.stride(1) != 1
+        or z.stride(1) != 1
+        or w.stride(1) != 1
+        or (x.stride(0) & 15) != 0
+        or (z.stride(0) & 15) != 0
+        or (w.stride(0) & 31) != 0
+        or (x.data_ptr() & 31) != 0
+        or (z.data_ptr() & 31) != 0
+        or (w.data_ptr() & 31) != 0
+        or (nw.dtype is torch.bfloat16 and (nw.data_ptr() & 31) != 0)
+        or not _is_sm120_device(x.device)
+    ):
+        return False
+    _, _, norm_gated_fn = _get_cuda_pdl_gemv_fns()
+    return norm_gated_fn is not None
+
+
+def cuda_pdl_fp8_gemv_norm_gated_wins(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+    nw: torch.Tensor,
+    group_size: int,
+) -> bool:
+    """True iff SM120 AOT CUDA PDL fused RMSNormGated+FP8 GEMV beats Triton for this shape."""
+    if x.ndim != 2 or w.ndim != 2:
+        return False
+    M, K = x.shape
+    N = w.shape[0]
+    if w.shape[1] != K:
+        return False
+    z_2d = _normalize_z_2d(z, M, K)
+    if z_2d is None:
+        return False
+    if _cuda_pdl_norm_gated_variant(M, N, K) < 0:
+        return False
+    return _can_cuda_pdl_fp8_gemv_norm_gated(x, w, z_2d, nw, M, N, K, group_size)
+
+
+def _try_cuda_pdl_fp8_gemv_norm_gated(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+    nw: torch.Tensor,
+    y: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    group_size: int,
+    eps: float,
+    sigmoid_gate: bool,
+) -> bool:
+    if not _can_cuda_pdl_fp8_gemv_norm_gated(x, w, z, nw, M, N, K, group_size):
+        return False
+    _, _, norm_gated_fn = _get_cuda_pdl_gemv_fns()
+    if norm_gated_fn is None:
+        return False
+    variant = _cuda_pdl_norm_gated_variant(M, N, K)
+    if variant < 0:
+        return False
+    ws_entry = _WS.get((x.device, _SLOT))
+    ws_buf = ws_entry[0] if ws_entry is not None else None
+    norm_gated_fn(
+        x,
+        z,
+        nw,
+        w,
+        s,
+        eps,
+        sigmoid_gate,
+        y,
+        ws_buf,
+        _cuda_pdl_flag(),
+        variant,
+    )
     return True
 
 

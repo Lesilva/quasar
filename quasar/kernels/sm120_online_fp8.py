@@ -585,26 +585,435 @@ def rowwise_fp8_linear_slice(
     return res
 
 
-def install_dflash_sm120_online_fp8(draft_model: torch.nn.Module) -> list[str]:
-    """Quantize eligible DFlash2 draft BF16 dense linears to SM120 online rowwise FP8.
+_DFLASH_NVFP4_MLP_NAMES = frozenset(("gate_up_proj", "down_proj"))
+_DFLASH_NVFP4_ALL_LAYER_NAMES = frozenset(("o_proj", "gate_up_proj", "down_proj"))
+_DFLASH_NVFP4_OFF_VALUES = frozenset(("", "0", "off", "false", "no", "none"))
+_DFLASH_NVFP4_ALL_VALUES = frozenset(("all", "1", "true", "yes", "on"))
 
-    Also quantizes ``qkv_proj`` when ``QUASAR_DFLASH_FP8_QKV=1`` (default), pairing with
-    patch ``0056`` sliceable FP8 context-KV materialization so all 5 draft layers run
-    end-to-end in rowwise FP8 (~830 MB BF16 -> ~415 MB FP8) for ~1.7-2.2x faster
-    cold-L2 draft & context-KV steps on SM120. No-op on SM121/SM100/SM90 or when opted
-    out via ``QUASAR_DFLASH_ONLINE_FP8=0``.
+
+def resolve_dflash_draft_nvfp4_mode(env_val: str | None = None) -> str:
+    """Resolve ``QUASAR_DFLASH_DRAFT_NVFP4`` mode: ``"off"``, ``"mlp"``, or ``"all"``.
+
+    Supported values:
+      - ``"0"`` / ``"off"`` (default): disabled; keep SM120 rowwise-FP8 backbone.
+      - ``"mlp"``: quantize only ``gate_up_proj`` + ``down_proj`` across draft layers.
+      - ``"all"`` / ``"1"``: quantize ``fc`` + ``o_proj`` + ``gate_up_proj`` +
+        ``down_proj`` (keeping ``qkv_proj`` in rowwise-FP8 for 0056/0088 KV slicing).
     """
-    if not _env_bool("QUASAR_DFLASH_ONLINE_FP8", True):
-        return []
-    if not online_fp8_enabled():
-        return []
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+    raw = (
+        os.environ.get("QUASAR_DFLASH_DRAFT_NVFP4", "0")
+        if env_val is None
+        else env_val
+    )
+    mode = raw.strip().lower()
+    if mode in _DFLASH_NVFP4_OFF_VALUES:
+        return "off"
+    if mode == "mlp":
+        return "mlp"
+    if mode in _DFLASH_NVFP4_ALL_VALUES:
+        return "all"
+    logger.warning(
+        "Quasar: ignoring unknown QUASAR_DFLASH_DRAFT_NVFP4=%r; using 'off'.",
+        raw,
+    )
+    return "off"
+
+
+def dflash_draft_nvfp4_shape_supported(out_features: int, in_features: int) -> bool:
+    """Return True if ``[N, K]`` satisfies zero-pad Marlin NVFP4 alignment."""
+    n = int(out_features)
+    k = int(in_features)
+    return n >= 64 and k >= 128 and (n % 64 == 0) and (k % 128 == 0)
+
+
+def _import_nvfp4_marlin_ops():
+    try:
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            apply_fp4_marlin_linear,
+            prepare_nvfp4_layer_for_marlin,
+        )
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            NvFp4MarlinLinear,
+            build_nvfp4_linear_from_weight,
+            quantize_nvfp4,
+        )
+    except ImportError:
+        return None
+    return (
+        quantize_nvfp4,
+        prepare_nvfp4_layer_for_marlin,
+        apply_fp4_marlin_linear,
+        build_nvfp4_linear_from_weight,
+        NvFp4MarlinLinear,
+    )
+
+
+def dflash_draft_nvfp4_available(
+    *,
+    cuda_available: bool | None = None,
+    capability: tuple[int, int] | None = None,
+) -> bool:
+    """Return True when SM120 CUDA and SGLang NVFP4 Marlin helpers are available."""
+    if torch.version.hip is not None:
+        return False
+    cuda_ok = (
+        torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    )
+    if not cuda_ok:
+        return False
+    cap = torch.cuda.get_device_capability() if capability is None else capability
+    if cap != (12, 0):
+        return False
+    return _import_nvfp4_marlin_ops() is not None
+
+
+class QuasarDFlashNvFp4MarlinLinear(torch.nn.Module):
+    """CUDA-graph-safe NVFP4 Marlin W4A16 linear for DFlash2 draft backbone.
+
+    Holds repacked Marlin parameters directly without attaching a ``quant_method``
+    attribute so SGLang's post-load ``process_weights_after_loading`` sweep never
+    re-processes an already-repacked module (e.g. ``draft_model.fc``).
+    """
+
+    def __init__(
+        self,
+        *,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        weight_global_scale: torch.Tensor,
+        workspace: torch.Tensor,
+        size_n: int,
+        size_k: int,
+        params_dtype: torch.dtype,
+        apply_fn: Callable[..., torch.Tensor],
+        bias: torch.Tensor | None = None,
+        return_tuple: bool = False,
+    ) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
+        self.weight_global_scale = torch.nn.Parameter(
+            weight_global_scale, requires_grad=False
+        )
+        self.register_buffer("workspace", workspace, persistent=False)
+        if bias is not None:
+            self.bias = torch.nn.Parameter(bias, requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+        self.size_n = int(size_n)
+        self.size_k = int(size_k)
+        self.out_features = self.size_n
+        self.in_features = self.size_k
+        self.output_size = self.size_n
+        self.input_size = self.size_k
+        self.output_size_per_partition = self.size_n
+        self.input_size_per_partition = self.size_k
+        self.params_dtype = params_dtype
+        self.return_tuple = bool(return_tuple)
+        self._apply_fn = apply_fn
+
+    @property
+    def weight_bytes(self) -> int:
+        total = (
+            self.weight.numel() * self.weight.element_size()
+            + self.weight_scale.numel() * self.weight_scale.element_size()
+            + self.weight_global_scale.numel()
+            * self.weight_global_scale.element_size()
+        )
+        if self.bias is not None:
+            total += self.bias.numel() * self.bias.element_size()
+        return int(total)
+
+    @classmethod
+    @torch.no_grad()
+    def from_weight(
+        cls,
+        weight: torch.Tensor,
+        *,
+        row_scale: torch.Tensor | None = None,
+        params_dtype: torch.dtype | None = None,
+        bias: torch.Tensor | None = None,
+        return_tuple: bool = False,
+    ) -> QuasarDFlashNvFp4MarlinLinear | None:
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.dim() != 2
+            or not weight.is_cuda
+        ):
+            return None
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        if not dflash_draft_nvfp4_shape_supported(n, k):
+            return None
+        ops = _import_nvfp4_marlin_ops()
+        if ops is None:
+            return None
+        _, _, apply_fp4_marlin_linear, build_nvfp4_linear_from_weight, _ = ops
+        marlin = build_nvfp4_linear_from_weight(
+            weight, row_scale=row_scale, params_dtype=params_dtype
+        )
+        if marlin is None:
+            return None
+        mod = cls(
+            weight=marlin.weight.data,
+            weight_scale=marlin.weight_scale.data,
+            weight_global_scale=marlin.weight_global_scale.data,
+            workspace=marlin.workspace,
+            size_n=n,
+            size_k=k,
+            params_dtype=marlin.params_dtype,
+            apply_fn=apply_fp4_marlin_linear,
+            bias=bias.data if bias is not None else None,
+            return_tuple=return_tuple,
+        )
+        del marlin
+        return mod
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        if x.dtype != self.params_dtype:
+            x = x.to(self.params_dtype)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        out = self._apply_fn(
+            input=x,
+            weight=self.weight,
+            weight_scale=self.weight_scale,
+            weight_global_scale=self.weight_global_scale,
+            workspace=self.workspace,
+            size_n=self.size_n,
+            size_k=self.size_k,
+            bias=self.bias,
+        )
+        if self.return_tuple:
+            return out, None
+        return out
+
+
+def _build_dflash_nvfp4_linear_method(
+    *,
+    fallback_fp8_method,
+    unquantized_method_type: type,
+):
+    ops = _import_nvfp4_marlin_ops()
+    if ops is None:
+        return None
+    (
+        quantize_nvfp4,
+        prepare_nvfp4_layer_for_marlin,
+        apply_fp4_marlin_linear,
+        _,
+        _,
+    ) = ops
+    try:
+        from sglang.srt.layers.linear import LinearMethodBase
+    except ImportError:
+        try:
+            from sglang.srt.layers.quantization.base_config import (
+                QuantizeMethodBase as LinearMethodBase,
+            )
+        except ImportError:
+            LinearMethodBase = (
+                unquantized_method_type.__bases__[0]
+                if getattr(unquantized_method_type, "__bases__", ())
+                else object
+            )
+
+    class QuasarDFlashOnlineNvFp4MarlinLinearMethod(LinearMethodBase):
+        """Online BF16 -> NVFP4 Marlin W4A16 method for DFlash2 draft linears."""
+
+        def __init__(self, fallback_method) -> None:
+            self._fallback_fp8_method = fallback_method
+            self._apply_fn = apply_fp4_marlin_linear
+
+        def create_weights(self, layer, *args, **kwargs):
+            raise RuntimeError(
+                "QuasarDFlashOnlineNvFp4MarlinLinearMethod is installed post-init "
+                "on UnquantizedLinearMethod layers and does not create weights."
+            )
+
+        def _fallback(self, layer, reason: str) -> None:
+            logger.warning(
+                "Quasar: DFlash2 draft NVFP4 Marlin skipped (%s); falling back.",
+                reason,
+            )
+            if self._fallback_fp8_method is not None:
+                layer.quant_method = self._fallback_fp8_method
+                self._fallback_fp8_method.process_weights_after_loading(layer)
+            else:
+                layer.quant_method = unquantized_method_type()
+
+        def process_weights_after_loading(self, layer) -> None:
+            if getattr(layer, "_quasar_nvfp4_marlin_ready", False):
+                return
+            weight = getattr(layer, "weight", None)
+            if (
+                not isinstance(weight, torch.Tensor)
+                or weight.dim() != 2
+                or not weight.is_cuda
+                or weight.dtype not in (torch.bfloat16, torch.float16)
+            ):
+                self._fallback(
+                    layer,
+                    f"unsupported weight shape={getattr(weight, 'shape', None)} "
+                    f"dtype={getattr(weight, 'dtype', None)} "
+                    f"is_cuda={getattr(weight, 'is_cuda', None)}",
+                )
+                return
+            n, k = int(weight.shape[0]), int(weight.shape[1])
+            if not dflash_draft_nvfp4_shape_supported(n, k):
+                self._fallback(
+                    layer, f"shape ({n}, {k}) not aligned to N%64==0, K%128==0"
+                )
+                return
+            try:
+                with torch.no_grad():
+                    params_dtype = weight.dtype
+                    packed, block_scales, global_scale = quantize_nvfp4(weight.data)
+                    marlin = torch.nn.Module()
+                    marlin.weight = torch.nn.Parameter(packed, requires_grad=False)
+                    marlin.weight_scale = torch.nn.Parameter(
+                        block_scales, requires_grad=False
+                    )
+                    marlin.weight_global_scale = torch.nn.Parameter(
+                        global_scale, requires_grad=False
+                    )
+                    marlin.params_dtype = params_dtype
+                    marlin.output_size_per_partition = n
+                    marlin.input_size_per_partition = k
+                    marlin.quant_config = None
+                    prepare_nvfp4_layer_for_marlin(marlin)
+
+                    # Atomic swap: replace BF16 weight only after Marlin repack
+                    # succeeds, then immediately drop the old BF16 weight ref.
+                    layer.weight = marlin.weight
+                    layer.weight_scale = marlin.weight_scale
+                    layer.weight_global_scale = marlin.weight_global_scale
+                    layer.workspace = marlin.workspace
+                    layer.params_dtype = params_dtype
+                    layer.output_size_per_partition = n
+                    layer.input_size_per_partition = k
+                    layer.quant_config = None
+                    layer._quasar_nvfp4_marlin_ready = True
+                    del weight, marlin
+            except Exception as exc:
+                self._fallback(layer, f"{type(exc).__name__}: {exc}")
+
+        def apply(self, layer, x, bias=None):
+            if x.dtype != layer.params_dtype:
+                x = x.to(layer.params_dtype)
+            if not x.is_contiguous():
+                x = x.contiguous()
+            return self._apply_fn(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                weight_global_scale=layer.weight_global_scale,
+                workspace=layer.workspace,
+                size_n=layer.output_size_per_partition,
+                size_k=layer.input_size_per_partition,
+                bias=bias,
+            )
+
+    return QuasarDFlashOnlineNvFp4MarlinLinearMethod(fallback_fp8_method)
+
+
+def quantize_dflash_fc_online(draft_model: torch.nn.Module) -> str:
+    """Quantize ``draft_model.fc`` (plain BF16 ``nn.Linear``) post-load on SM120.
+
+    When ``QUASAR_DFLASH_DRAFT_NVFP4`` is ``"all"`` / ``"1"`` and the shape
+    satisfies ``N % 64 == 0, K % 128 == 0`` on SM120, replaces ``draft_model.fc``
+    with a CUDA-graph-safe ``QuasarDFlashNvFp4MarlinLinear`` directly from BF16
+    (immediately freeing the BF16 weight). Otherwise falls back cleanly to
+    SM120 online rowwise-FP8 (when enabled) or leaves ``fc`` untouched in BF16.
+    """
+    if getattr(draft_model, "quantizable", False):
+        return "skip"
+    if getattr(draft_model, "fc_tp_columns", None) is not None:
+        return "skip"
+    fc = getattr(draft_model, "fc", None)
+    if (
+        not isinstance(fc, torch.nn.Linear)
+        or getattr(fc, "bias", None) is not None
+        or fc.weight.dtype != torch.bfloat16
+    ):
+        return "skip"
+
+    nvfp4_mode = resolve_dflash_draft_nvfp4_mode()
+    if nvfp4_mode == "all" and fc.weight.is_cuda:
+        n, k = int(fc.weight.shape[0]), int(fc.weight.shape[1])
+        if dflash_draft_nvfp4_shape_supported(n, k) and dflash_draft_nvfp4_available():
+            bf16_bytes = int(fc.weight.numel() * fc.weight.element_size())
+            try:
+                nvfp4_fc = QuasarDFlashNvFp4MarlinLinear.from_weight(
+                    fc.weight.data, return_tuple=False
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Quasar: DFlash2 fc NVFP4 Marlin quantization failed (%dx%d); "
+                    "falling back to rowwise-FP8/BF16: %s",
+                    n,
+                    k,
+                    exc,
+                )
+                nvfp4_fc = None
+            if nvfp4_fc is not None:
+                draft_model.fc = nvfp4_fc
+                del fc
+                logger.info(
+                    "Quasar: converted DFlash2 draft fc (%dx%d) to NVFP4 Marlin "
+                    "(%.1f MiB -> %.1f MiB).",
+                    n,
+                    k,
+                    bf16_bytes / (1024 * 1024),
+                    nvfp4_fc.weight_bytes / (1024 * 1024),
+                )
+                return "nvfp4"
+
+    if online_fp8_enabled() and _env_bool("QUASAR_DFLASH_ONLINE_FP8", True):
+        replace_linear_weight_rowwise_fp8(fc)
+        return "fp8"
+    return "bf16"
+
+
+def install_dflash_sm120_online_fp8(draft_model: torch.nn.Module) -> list[str]:
+    """Quantize eligible DFlash2 draft BF16 dense linears on SM120.
+
+    Default (``QUASAR_DFLASH_DRAFT_NVFP4=0`` / ``off``): quantizes eligible
+    ``layers`` linears (including ``qkv_proj`` when ``QUASAR_DFLASH_FP8_QKV=1``,
+    pairing with patch ``0056``/``0088`` sliceable FP8 context-KV) to SM120
+    online rowwise FP8 (1..128 row W8A16).
+
+    Opt-in NVFP4 Marlin backbone (``QUASAR_DFLASH_DRAFT_NVFP4``):
+      - ``"mlp"``: quantizes ``gate_up_proj`` + ``down_proj`` across all draft
+        layers to NVFP4 Marlin W4A16 (~0.5625 B/param), keeping ``o_proj``,
+        ``qkv_proj``, and ``fc`` on rowwise FP8.
+      - ``"all"`` / ``"1"``: quantizes ``o_proj`` + ``gate_up_proj`` +
+        ``down_proj`` (plus ``fc`` via ``quantize_dflash_fc_online`` or
+        ``ReplicatedLinear``) to NVFP4 Marlin W4A16 while keeping ``qkv_proj``
+        in rowwise FP8 so ``0056``/``0088`` context-KV slicing stays intact.
+
+    Falls back cleanly to rowwise FP8 (or BF16) if ``K % 128 != 0``,
+    ``N % 64 != 0``, non-SM120, or ``NvFp4MarlinLinear`` is unavailable.
+    """
+    if (
+        torch.version.hip is not None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != (12, 0)
+    ):
         return []
 
-    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+    nvfp4_mode = resolve_dflash_draft_nvfp4_mode()
+    fp8_active = _env_bool("QUASAR_DFLASH_ONLINE_FP8", True) and online_fp8_enabled()
+    if nvfp4_mode == "off" and not fp8_active:
+        return []
+
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-    def build_method():
+    fp8_method = None
+    if fp8_active:
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+
         class QuasarDFlashOnlineRowwiseFp8LinearMethod(Fp8LinearMethod):
             def process_weights_after_loading(self, module) -> None:
                 super().process_weights_after_loading(module)
@@ -655,26 +1064,100 @@ def install_dflash_sm120_online_fp8(draft_model: torch.nn.Module) -> list[str]:
                         return _hw.w8a16_gemv_wide(x, w_nk, s_1d, tag="DF")
                 return super().apply(layer, x, bias)
 
-        return QuasarDFlashOnlineRowwiseFp8LinearMethod(
+        fp8_method = QuasarDFlashOnlineRowwiseFp8LinearMethod(
             Fp8Config(is_checkpoint_fp8_serialized=False, weight_block_size=None)
         )
 
     layers_root = getattr(draft_model, "layers", draft_model)
-    excluded_names = ("gate",) if dflash_fp8_qkv_enabled() else ("gate", "qkv_proj")
-    converted = convert_eligible_linears_to_mxfp8(
-        layers_root,
-        enabled=True,
-        method_factory=build_method,
-        unquantized_method_type=UnquantizedLinearMethod,
-        excluded_module_type=(),
-        excluded_names=excluded_names,
-    )
-    if converted:
+    converted_nvfp4: list[str] = []
+    if nvfp4_mode != "off":
+        nvfp4_method = _build_dflash_nvfp4_linear_method(
+            fallback_fp8_method=fp8_method,
+            unquantized_method_type=UnquantizedLinearMethod,
+        )
+        if nvfp4_method is None:
+            logger.warning(
+                "Quasar: QUASAR_DFLASH_DRAFT_NVFP4=%s requested but NVFP4 Marlin "
+                "helpers are unavailable; falling back to SM120 rowwise-FP8/BF16.",
+                nvfp4_mode,
+            )
+        else:
+            target_names = (
+                _DFLASH_NVFP4_MLP_NAMES
+                if nvfp4_mode == "mlp"
+                else _DFLASH_NVFP4_ALL_LAYER_NAMES
+            )
+
+            def visit_nvfp4(module: torch.nn.Module, prefix: str) -> None:
+                for child_name, child in module.named_children():
+                    name = f"{prefix}.{child_name}" if prefix else child_name
+                    if child_name == "qkv_proj" or child_name == "gate":
+                        continue
+                    weight = getattr(child, "weight", None)
+                    if (
+                        child_name in target_names
+                        and isinstance(
+                            getattr(child, "quant_method", None),
+                            UnquantizedLinearMethod,
+                        )
+                        and isinstance(weight, torch.nn.Parameter)
+                        and weight.dim() == 2
+                        and weight.dtype == torch.bfloat16
+                        and dflash_draft_nvfp4_shape_supported(
+                            weight.shape[0], weight.shape[1]
+                        )
+                    ):
+                        child.quant_method = nvfp4_method
+                        converted_nvfp4.append(name)
+                    visit_nvfp4(child, name)
+
+            visit_nvfp4(layers_root, "")
+
+            # Also handle quantizable ReplicatedLinear `fc` in "all" mode.
+            if nvfp4_mode == "all":
+                fc = getattr(draft_model, "fc", None)
+                fc_weight = getattr(fc, "weight", None)
+                if (
+                    fc is not None
+                    and isinstance(
+                        getattr(fc, "quant_method", None), UnquantizedLinearMethod
+                    )
+                    and isinstance(fc_weight, torch.nn.Parameter)
+                    and fc_weight.dim() == 2
+                    and fc_weight.dtype == torch.bfloat16
+                    and dflash_draft_nvfp4_shape_supported(
+                        fc_weight.shape[0], fc_weight.shape[1]
+                    )
+                ):
+                    fc.quant_method = nvfp4_method
+                    converted_nvfp4.append("fc")
+
+    converted_fp8: list[str] = []
+    if fp8_method is not None:
+        excluded_names = ("gate",) if dflash_fp8_qkv_enabled() else ("gate", "qkv_proj")
+        converted_fp8 = convert_eligible_linears_to_mxfp8(
+            layers_root,
+            enabled=True,
+            method_factory=lambda: fp8_method,
+            unquantized_method_type=UnquantizedLinearMethod,
+            excluded_module_type=(),
+            excluded_names=excluded_names,
+        )
+
+    if converted_nvfp4:
+        logger.info(
+            "Quasar: scheduled %d DFlash2 draft BF16 linears for NVFP4 Marlin "
+            "(mode=%s) and %d remaining linears for SM120 online rowwise FP8.",
+            len(converted_nvfp4),
+            nvfp4_mode,
+            len(converted_fp8),
+        )
+    elif converted_fp8:
         logger.info(
             "Quasar: converted %d DFlash2 draft BF16 linears to SM120 online rowwise FP8 (1..128 row W8A16)",
-            len(converted),
+            len(converted_fp8),
         )
-    return converted
+    return converted_nvfp4 + converted_fp8
 
 
 @triton.jit

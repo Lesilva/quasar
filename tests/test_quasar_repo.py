@@ -3047,15 +3047,12 @@ def test_v032_wave1_and_wave2():
     ):
         assert tok in hc_wide_py, f"hc_mix_wide.py missing {tok}"
 
-    # 7. qf_moe_zen_prefill.cu: honest DeferSharedOut = (H <= 2048) gating
+    # 7. qf_moe_zen_prefill.cu: honest H<=2048 K3.5 / H>=2560 K1-fused / PostFuseSharedOut runtime shared_out_mode
     zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
     for tok in (
-        "constexpr bool DeferSharedOut = (H <= 2048);",
         "zen_init_shared_gated_out_kernel",
-        "if constexpr (SharedGateMode != 0 && DeferSharedOut)",
-        "if constexpr (SharedGateMode != 0 && !DeferSharedOut)",
-        "if constexpr (!DeferSharedOut)",
-        "if constexpr (DeferSharedOut)",
+        "shared_out_mode",
+        "(H <= 2048)",
     ):
         assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
 
@@ -3120,6 +3117,99 @@ def test_v032_wave1_and_wave2():
     print("[PASS] Verified v0.32.0 Wave 1-3: 0103-0105, PLE tiled threshold, GDN 1-pass conv+QKV+L2Norm, ZenMoE DeferSharedOut, wide_gemm PLE/indexer, QSA verify splits, hc_mix_wide & moe.py VRAM fix")
 
 
+def test_v033_wave1_and_wave2():
+    """Verify v0.33.0 Wave 1+2: 0106 upstream (11 PRs), 0107 PLE/HC boundary fusion, 0108 PDL NormGated GEMV & DFlash opt, 0109 ZenMoE H=3072 & QSA prefill opt."""
+    # 1. 0106 upstream backports (11 PRs)
+    p0106 = open(os.path.join(REPO, "patches/sglang/0106-upstream-v033-wave1.patch"), encoding="utf-8").read()
+    for tok in (
+        "extend_scoring_positions",
+        "_prefill_cuda_graph_allows_pooled_positions",
+        "_engram_history",
+        "release_global_graph_memory_pool",
+        "make_tiled_copy_C",
+        "async_h2d",
+    ):
+        assert tok in p0106, f"0106 missing {tok}"
+
+    # 2. 0107 PLE/HC boundary fusion + zero-gated_value + verify/decode short_conv outer-res/PDL
+    p0107 = open(os.path.join(REPO, "patches/sglang/0107-v033-ple-hc-boundary-fusion.patch"), encoding="utf-8").read()
+    for tok in (
+        "return_activated_only",
+        "_qwen4_norm_gate_norm_token_kernel",
+        "QUASAR_PLE_HC_FUSION",
+        "_QuasarPLEPendingCombine",
+        "_materialize_ple_pending_combine",
+        "defer_to_ple",
+    ):
+        assert tok in p0107, f"0107 missing {tok}"
+
+    # 3. 0108 GDN out_proj M>=17 + ReplaySSM HV>=48 C1 + DFlash2 two_stage_candidate_topk & PDL
+    p0108 = open(os.path.join(REPO, "patches/sglang/0108-v033-gdn-dflash-pdl-opt.patch"), encoding="utf-8").read()
+    for tok in (
+        "QUASAR_PREFILL_FP8_NORM_GATED_MIN_M",
+        "QUASAR_GDN_REPLAYSSM_C1_BV",
+        "QUASAR_DFLASH_TWO_STAGE_TOPK",
+        "two_stage_candidate_topk",
+        "WRITE_CAND_OUT",
+        "gdc_launch_dependents",
+    ):
+        assert tok in p0108, f"0108 missing {tok}"
+
+    pdl_cu = open(os.path.join(REPO, "quasar/csrc/qf_pdl_gemv.cu"), encoding="utf-8").read()
+    for tok in (
+        "norm_gate_bf16x32_to_f16x32",
+        "fp8_gemv_mma_k128_norm_gated_kernel",
+        "qf_pdl_fp8_gemv_norm_gated",
+    ):
+        assert tok in pdl_cu, f"qf_pdl_gemv.cu missing {tok}"
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'm.def("qf_pdl_fp8_gemv_norm_gated"' in bind_cpp
+    w8a16_py = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    for tok in (
+        "QUASAR_CUDA_PDL_NORM_GATED_GEMV",
+        "_try_cuda_pdl_fp8_gemv_norm_gated",
+        "QUASAR_CUDA_PDL_GEMV_MAX_N_M16",
+    ):
+        assert tok in w8a16_py, f"w8a16_gemv.py missing {tok}"
+
+    # 4. 0109 QSA prefill opt + ZenMoE dynamic (E, TopK) & Day-0 H=3072
+    p0109 = open(os.path.join(REPO, "patches/sglang/0109-v033-qsa-prefill-opt.patch"), encoding="utf-8").read()
+    for tok in (
+        "QUASAR_QSA_FP8_GRP12_MIN_BLOCKS",
+        "q_stride_row",
+        "is_valid_strided_q",
+        "QUASAR_QSA_PREFILL_LOGITS_BUDGET_MB",
+        "_get_qsa_prefill_logits_workspace",
+        "_get_qsa_zero_int32",
+    ):
+        assert tok in p0109, f"0109 missing {tok}"
+
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    for tok in (
+        "dispatch_variant<3072, 640, false>",
+        "dispatch_variant<3072, 768, false>",
+        "dispatch_variant<3072, 1024, false>",
+        "dispatch_variant<2048, 256, false>",
+    ):
+        assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
+    moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    for tok in ("_ZEN_SUPPORTED_HI", "_zen_shape_supported", "(3072, 768)", "(3072, 1024)", "QUASAR_ZEN_POST_FUSE_SHARED"):
+        assert tok in moe_py, f"moe.py missing {tok}"
+
+    # 5. 0110 DFlash2 NVFP4 draft backbone + 0111 prefill _scaled_mm Cold-L2 winners
+    p0110 = open(os.path.join(REPO, "patches/sglang/0110-v033-dflash-draft-nvfp4.patch"), encoding="utf-8").read()
+    assert "quantize_dflash_fc_online" in p0110
+    fp8_py = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_DFLASH_DRAFT_NVFP4", "QuasarDFlashNvFp4MarlinLinear", "quantize_dflash_fc_online"):
+        assert tok in fp8_py, f"sm120_online_fp8.py missing {tok}"
+
+    p0111 = open(os.path.join(REPO, "patches/sglang/0111-v033-prefill-scaledmm-winners.patch"), encoding="utf-8").read()
+    for tok in ("(n == 10240 and k == 2560)", "(n == 8192 and k == 2048)", "(n == 2048 and k == 512)"):
+        assert tok in p0111, f"0111 missing {tok}"
+
+    print("[PASS] Verified v0.33.0 Wave 1-3: 0106 upstream (11 PRs), 0107 PLE/HC fusion, 0108 PDL NormGated GEMV & DFlash opt, 0109 ZenMoE H=3072 & QSA prefill, 0110 DFlash NVFP4 & 0111 prefill _scaled_mm winners")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3157,5 +3247,6 @@ if __name__ == "__main__":
     test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8()
     test_v031_wave2_prewarm_multibucket_zen_shared_and_0102()
     test_v032_wave1_and_wave2()
+    test_v033_wave1_and_wave2()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
