@@ -1055,14 +1055,14 @@ def _cuda_pdl_flag() -> bool:
 
 
 def _cuda_pdl_gemv_max_k() -> int:
-    """Max K routed to AOT CUDA PDL FP8 GEMV for M > 1 (default 12800)."""
-    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_K", "12800").strip()
+    """Max K routed to AOT CUDA PDL FP8 GEMV for M > 1 (default 20480; covers H=4096 draft fc)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_K", "20480").strip()
     if not raw:
-        return 12800
+        return 20480
     try:
         return max(64, int(raw))
     except ValueError:
-        return 12800
+        return 20480
 
 
 def _cuda_pdl_gemv_lmhead_enabled() -> bool:
@@ -1071,8 +1071,19 @@ def _cuda_pdl_gemv_lmhead_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _cuda_pdl_gemv_max_n() -> int:
+    """Max N routed to AOT CUDA PDL FP8 GEMV for M = 2..8 (default 24576; unblocks H=3072/4096 qkvz)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_N", "24576").strip()
+    if not raw:
+        return 24576
+    try:
+        return max(64, int(raw))
+    except ValueError:
+        return 24576
+
+
 def _cuda_pdl_gemv_max_n_m16() -> int:
-    """Max N routed to AOT CUDA PDL FP8 GEMV for M = 9..16 (default 10240; Cold-L2 pruned 12K/13K)."""
+    """Max N routed to AOT CUDA PDL FP8 GEMV for M = 9..16 (default 10240; N>=24576 also wins 1.10x-1.11x)."""
     raw = os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_N_M16", "10240").strip()
     if not raw:
         return 10240
@@ -1088,6 +1099,18 @@ def _cuda_pdl_norm_gated_enabled() -> bool:
     return raw not in ("0", "false", "no", "off", "")
 
 
+def _cuda_pdl_norm_gated_m1_enabled() -> bool:
+    """Opt-in M=1 warp-per-row fused RMSNormGated + FP8 PDL GEMV (default 0; TritonFused wins Cold-L2)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_NORM_GATED_M1", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _cuda_pdl_norm_gated_q38_enabled() -> bool:
+    """Opt-in Qwen3.8 (2048 < N < 3072, e.g. 2560x6144) fused RMSNormGated + FP8 PDL GEMV (default 0; TritonFused wins Cold-L2)."""
+    raw = os.environ.get("QUASAR_CUDA_PDL_NORM_GATED_Q38", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def _cuda_pdl_norm_gated_variant(M: int = 1, N: int = 0, K: int = 0) -> int:
     """Select empirically Cold-L2 winning SM120 variant (-1 means prune back to Triton)."""
     raw = os.environ.get("QUASAR_CUDA_PDL_NORM_GATED_VARIANT", "auto").strip().lower()
@@ -1097,15 +1120,20 @@ def _cuda_pdl_norm_gated_variant(M: int = 1, N: int = 0, K: int = 0) -> int:
         except ValueError:
             pass
     # Empirically locked on RTX PRO 6000 (SM120) 208 MiB Cold-L2:
-    # - Qwen4-35B (N<=2048): M=2..8 v6(32s4) wins 1.14x; M=1/M>=12 stay on Triton.
-    # - Day-0 H=3072 (N>=3072): M=2..8 v6(32s4) wins 1.22x-1.29x; M=9..16 v7(64s4) wins 1.19x-1.21x.
-    # - Qwen3.8 (N=2560, K=6144): Triton wins 0.84x-1.01x -> pruned cleanly.
-    if M < 2 or M > 16:
+    # - M == 1: TritonFused wins (0.62x-0.94x in CUDA) -> opt-in via QUASAR_CUDA_PDL_NORM_GATED_M1=1.
+    # - Qwen4-35B (N<=2048): M=2..8 v6(32s4) wins 1.00x-1.14x; M>=9 stay on Triton.
+    # - Qwen3.8 (2048 < N < 3072): TritonFused wins -> opt-in via QUASAR_CUDA_PDL_NORM_GATED_Q38=1.
+    # - Day-0 H=3072/4096 (N>=3072): M=2..8 v6(32s4) wins 1.00x-1.29x; M=9..16 pruned (0.82x-0.84x).
+    if M < 1 or M > 16:
         return -1
+    if M == 1:
+        return 0 if _cuda_pdl_norm_gated_m1_enabled() else -1
     if N <= 2048:
         return 6 if M <= 8 else -1
     if N >= 3072:
-        return 6 if M <= 8 else 7
+        return 6 if M <= 8 else -1
+    if _cuda_pdl_norm_gated_q38_enabled():
+        return 6 if M <= 8 else 12
     return -1
 
 
@@ -1182,14 +1210,19 @@ def _try_cuda_pdl_fp8_gemv(
     if mode not in ("all", "all_unclamped", "fp8", "fp8_unclamped"):
         return False
     unclamped = mode in ("all_unclamped", "fp8_unclamped")
-    max_n = 16384 if M <= 8 else _cuda_pdl_gemv_max_n_m16()
+    max_n = _cuda_pdl_gemv_max_n() if M <= 8 else _cuda_pdl_gemv_max_n_m16()
     max_k = _cuda_pdl_gemv_max_k()
-    allow_huge_n = unclamped or _cuda_pdl_gemv_lmhead_enabled()
+    allow_huge_n = unclamped or _cuda_pdl_gemv_lmhead_enabled() or (M > 8 and N >= 24576 and N <= 32768)
+    # Empirically locked on RTX PRO 6000 (SM120) Cold-L2:
+    # - M == 1: K up to 20480 wins 1.10x-1.12x (Day-0 H=4096 draft fc16K/fc20K).
+    # - M > 1: K > 12800 loses 0.88x-0.99x vs Triton unless explicitly overridden via QUASAR_CUDA_PDL_GEMV_MAX_K.
+    max_k_m_gt1 = int(os.environ.get("QUASAR_CUDA_PDL_GEMV_MAX_K", "12800").strip() or "12800") if not unclamped else max_k
     if (
         M < 1
         or M > 16
         or (not allow_huge_n and M > 1 and N > max_n)
-        or (not unclamped and M > 1 and K > max_k)
+        or (not unclamped and M == 1 and K > max_k)
+        or (not unclamped and M > 1 and K > max_k_m_gt1)
         or K < 64
         or (K & 63) != 0
         or not x.is_cuda
@@ -1305,6 +1338,8 @@ def _try_cuda_pdl_fp8_gemv_norm_gated(
     if variant < 0:
         return False
     ws_entry = _WS.get((x.device, _SLOT))
+    if ws_entry is None and not torch.cuda.is_current_stream_capturing():
+        ws_entry = _workspace(x.device)
     ws_buf = ws_entry[0] if ws_entry is not None else None
     norm_gated_fn(
         x,

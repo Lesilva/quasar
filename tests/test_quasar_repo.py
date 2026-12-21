@@ -3215,6 +3215,91 @@ def test_v033_wave1_and_wave2():
     print("[PASS] Verified v0.33.0: 0106+0112 upstream (18 PRs), 0107 PLE/HC fusion, 0108 PDL NormGated GEMV & DFlash opt, 0109 ZenMoE H=3072/K2 magic-mul & QSA prefill, 0110 DFlash NVFP4 & 0111 prefill _scaled_mm winners")
 
 
+def test_v034_wave1():
+    """Verify v0.34.0 Wave 1: 0113 DFlash2 5-layer aux HC boundary fusion, 0114 #59329 verify graph folding, 0115 upstream backports (5 PRs), and H=3072 _HC_MIX2_SHAPES fix."""
+    # 1. Track 1: 0113 + CUDA/Triton aux_out boundary fusion + H=3072 _HC_MIX2_SHAPES fix
+    p0113 = open(os.path.join(REPO, "patches/sglang/0113-v034-dflash-aux-hc-boundary-fusion.patch"), encoding="utf-8").read()
+    for tok in ("aux_mean_out", "_hc_dflash_aux_fusion_enabled", "QUASAR_PREFILL_HC_DFLASH_AUX"):
+        assert tok in p0113, f"0113 missing {tok}"
+
+    hc_cu = open(os.path.join(REPO, "quasar/csrc/hc_boundary_fp8_sm120.cu"), encoding="utf-8").read()
+    for tok in ("bool WRITE_AUX = false", "boundary_norm_aux_fp8_kernel", "aux_out"):
+        assert tok in hc_cu, f"hc_boundary_fp8_sm120.cu missing {tok}"
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'py::arg("aux_out") = c10::nullopt' in bind_cpp
+
+    hc_prefill = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    for tok in ("prefill_hc_dflash_aux_enabled", "WRITE_AUX: tl.constexpr = False", "aux_out_ptr"):
+        assert tok in hc_prefill, f"hc_mix_prefill.py missing {tok}"
+    hc_mix2 = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
+    for tok in ("(4, 3072, 384)", "_hc_branch_stats_row_aux_kernel"):
+        assert tok in hc_mix2, f"hc_mix2_triton.py missing {tok}"
+    hc_wide = open(os.path.join(REPO, "quasar/kernels/hc_mix_wide.py"), encoding="utf-8").read()
+    assert "aux_out" in hc_wide
+
+    # 2. Track 2: 0114 SGLang #59329 SkippableGraphNodes + DFlashVerifyEpilogue + DraftSamplerBuffers
+    p0114 = open(os.path.join(REPO, "patches/sglang/0114-v034-verify-graph-folding.patch"), encoding="utf-8").read()
+    for tok in (
+        "class SkippableGraphNodes",
+        "cudaGraphNodeSetEnabled",
+        "class DFlashVerifyEpilogue",
+        "dflash_verify_greedy",
+        "SGLANG_OPT_DFLASH_VERIFY_GRAPH_FOLD",
+        "class DraftSamplerBuffers",
+        "accept_sampling_triton",
+    ):
+        assert tok in p0114, f"0114 missing {tok}"
+
+    # 3. Track 3: 0115 upstream backports (5 PRs: #53808, #59856, #52714, #57698, #56652)
+    p0115 = open(os.path.join(REPO, "patches/sglang/0115-upstream-v034-wave1.patch"), encoding="utf-8").read()
+    for tok in (
+        "return_intermediate_states",
+        "max_seqlen_q",
+        "page_size",
+    ):
+        assert tok in p0115, f"0115 missing {tok}"
+
+    print("[PASS] Verified v0.34.0 Wave 1: 0113 DFlash2 5-layer aux HC fusion (+ H=3072 fix), 0114 #59329 verify graph folding & 0115 upstream backports (5 PRs)")
+
+
+def test_v034_wave2():
+    """Verify v0.34.0 Wave 2: Day-0 ZenMoE H=4096/TP=2 (12 shapes + K64-tail), hc_boundary M=9..16 TC + H=4096, PDL Wide-N/Long-K & 4-warp qf_moe_tc."""
+    # 1. Wave 2A: 12 Day-0 ZenMoE (H, I) shapes + K64-tail
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    for tok in (
+        "dispatch_variant<2560, 320, false>",
+        "dispatch_variant<3072, 384, false>",
+        "dispatch_variant<3072, 512, false>",
+        "dispatch_variant<4096, 640, false>",
+        "dispatch_variant<4096, 768, false>",
+        "dispatch_variant<4096, 1024, false>",
+        "kHasK64Tail",
+    ):
+        assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
+    moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    for tok in ("(4096, 768)", "(2560, 320)", "(3072, 384)", "(4096, 1024)"):
+        assert tok in moe_py, f"moe.py missing {tok}"
+
+    # 2. Wave 2B: hc_boundary_fp8_sm120 M=9..16 TC + H=4096
+    hc_cu = open(os.path.join(REPO, "quasar/csrc/hc_boundary_fp8_sm120.cu"), encoding="utf-8").read()
+    for tok in ("boundary_down_m16_fp8_kernel", "up_mix_m16_fp8_kernel", "dispatch_mode<4096, 512>"):
+        assert tok in hc_cu, f"hc_boundary_fp8_sm120.cu missing {tok}"
+    hc_mix2 = open(os.path.join(REPO, "quasar/kernels/hc_mix2_triton.py"), encoding="utf-8").read()
+    assert "(4, 4096, 512)" in hc_mix2
+
+    # 3. Wave 2C: PDL Wide-N/Long-K + fast_sigmoid + 4-warp qf_moe_tc
+    pdl_cu = open(os.path.join(REPO, "quasar/csrc/qf_pdl_gemv.cu"), encoding="utf-8").read()
+    for tok in ("fp8_gemv_m1_norm_gated_kernel", "fast_sigmoid"):
+        assert tok in pdl_cu, f"qf_pdl_gemv.cu missing {tok}"
+    w8_py = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_CUDA_PDL_GEMV_MAX_N", "QUASAR_CUDA_PDL_GEMV_MAX_K", "QUASAR_CUDA_PDL_NORM_GATED_M1", "QUASAR_CUDA_PDL_NORM_GATED_Q38"):
+        assert tok in w8_py, f"w8a16_gemv.py missing {tok}"
+    tc_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_tc.cu"), encoding="utf-8").read()
+    assert "s_up[8][kTileI + 8]" in tc_cu
+
+    print("[PASS] Verified v0.34.0 Wave 2: Day-0 ZenMoE H=4096/TP=2 (12 shapes), hc_boundary M=9..16 TC, PDL Wide-N/Long-K & 4-warp qf_moe_tc")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3253,5 +3338,7 @@ if __name__ == "__main__":
     test_v031_wave2_prewarm_multibucket_zen_shared_and_0102()
     test_v032_wave1_and_wave2()
     test_v033_wave1_and_wave2()
+    test_v034_wave1()
+    test_v034_wave2()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

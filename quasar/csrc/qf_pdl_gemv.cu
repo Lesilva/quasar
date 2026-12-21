@@ -189,6 +189,16 @@ __device__ __forceinline__ u32x8 convert_bf16x16_to_f16x16_clamped(u32x8 const& 
     return out;
 }
 
+// Fast SM120 sigmoid matching Triton tl.sigmoid (ex2.approx.ftz.f32 + rcp.approx.ftz.f32):
+// ~22-bit FP32 accuracy (>15 bits past BF16's 7-bit mantissa) while cutting ~45 ALU cycles
+// and ~12 scratch registers per element vs IEEE expf + div.rn.f32.
+__device__ __forceinline__ float fast_sigmoid(float z) {
+    float const e = __expf(-z);
+    float inv;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(1.0f + e));
+    return inv;
+}
+
 // Fused group_size=128 RMSNormGated (norm_before_gate=True) on 32 BF16 elements/lane across
 // 4 consecutive quarter lanes within the same MMA group (4 * 32 = 128 elements) -> clamped FP16x32.
 // Matches `y = bf16(x * rsqrt(mean(x^2) + eps) * norm_w * gate(z))` -> clamped FP16 for FP16-MMA.
@@ -236,8 +246,8 @@ __device__ __forceinline__ void norm_gate_bf16x32_to_f16x32(
             float const w1 = wf[2 * i + 1];
             float const z0 = low_bf16(z_lo.v[i]);
             float const z1 = high_bf16(z_lo.v[i]);
-            float const s0 = 1.0f / (1.0f + expf(-z0));
-            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const s0 = fast_sigmoid(z0);
+            float const s1 = fast_sigmoid(z1);
             float const g0 = sigmoid_gate ? s0 : (z0 * s0);
             float const g1 = sigmoid_gate ? s1 : (z1 * s1);
             float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_lo.v[i]) * inv_rms * w0 * g0));
@@ -253,8 +263,8 @@ __device__ __forceinline__ void norm_gate_bf16x32_to_f16x32(
             float const w1 = wf[16 + 2 * i + 1];
             float const z0 = low_bf16(z_hi.v[i]);
             float const z1 = high_bf16(z_hi.v[i]);
-            float const s0 = 1.0f / (1.0f + expf(-z0));
-            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const s0 = fast_sigmoid(z0);
+            float const s1 = fast_sigmoid(z1);
             float const g0 = sigmoid_gate ? s0 : (z0 * s0);
             float const g1 = sigmoid_gate ? s1 : (z1 * s1);
             float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_hi.v[i]) * inv_rms * w0 * g0));
@@ -273,8 +283,8 @@ __device__ __forceinline__ void norm_gate_bf16x32_to_f16x32(
             float const w1 = high_bf16(w_lo.v[i]);
             float const z0 = low_bf16(z_lo.v[i]);
             float const z1 = high_bf16(z_lo.v[i]);
-            float const s0 = 1.0f / (1.0f + expf(-z0));
-            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const s0 = fast_sigmoid(z0);
+            float const s1 = fast_sigmoid(z1);
             float const g0 = sigmoid_gate ? s0 : (z0 * s0);
             float const g1 = sigmoid_gate ? s1 : (z1 * s1);
             float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_lo.v[i]) * inv_rms * w0 * g0));
@@ -290,8 +300,8 @@ __device__ __forceinline__ void norm_gate_bf16x32_to_f16x32(
             float const w1 = high_bf16(w_hi.v[i]);
             float const z0 = low_bf16(z_hi.v[i]);
             float const z1 = high_bf16(z_hi.v[i]);
-            float const s0 = 1.0f / (1.0f + expf(-z0));
-            float const s1 = 1.0f / (1.0f + expf(-z1));
+            float const s0 = fast_sigmoid(z0);
+            float const s1 = fast_sigmoid(z1);
             float const g0 = sigmoid_gate ? s0 : (z0 * s0);
             float const g1 = sigmoid_gate ? s1 : (z1 * s1);
             float const y0 = __bfloat162float(__float2bfloat16_rn(low_bf16(x_hi.v[i]) * inv_rms * w0 * g0));
@@ -1366,7 +1376,175 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
     }
 }
 
-// Deterministic PDL reduction kernel for split-K norm-gated FP8 GEMV (zero atomics, CUDA-graph safe).
+// 3B. Dedicated zero-SMEM M == 1 warp-per-row fused RMSNormGated (G=128) + FP8 PDL FMA kernel.
+//     - Each lane handles 16 K-columns (32B x, 32B z, 16B FP8 w/row -> 512B/warp coalesced).
+//     - 8 consecutive lanes (lane & 7 = 0..7) form ONE exact group_size=128 RMSNorm group
+//       (32 lanes = 4 groups = 512 K-cols/iter): exact FP32 sum-of-squares uses 3 warp shuffles
+//       (__shfl_xor_sync 1, 2, 4) with ZERO SMEM and ZERO __syncthreads().
+//     - Pre-wait streaming weight prefetch overlaps HBM weight loads with upstream kernel drain via PDL.
+template <int WARPS_PER_CTA, int ROWS_PER_WARP>
+__global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_kernel(
+        bf16 const* __restrict__ x,
+        bf16 const* __restrict__ z,
+        void const* __restrict__ norm_w,
+        uint8_t const* __restrict__ w,
+        float const* __restrict__ scale,
+        void* __restrict__ out,
+        int64_t w_stride,
+        int n,
+        int k,
+        float eps,
+        bool per_channel,
+        bool sigmoid_gate,
+        bool nw_fp32,
+        bool nw_full,
+        bool pdl,
+        bool early_trigger,
+        bool out_fp32) {
+    int const tid = threadIdx.x;
+    int const warp = tid >> 5;
+    int const lane = tid & 31;
+    int const sub_in_grp = lane & 7;
+    int const row_base = (static_cast<int>(blockIdx.x) * WARPS_PER_CTA + warp) * ROWS_PER_WARP;
+    int const col0 = lane * 16;
+
+    uint8_t const* const row_ptr0 =
+        w + static_cast<int64_t>((row_base < n) ? row_base : 0) * w_stride;
+    bool row_ok[ROWS_PER_WARP];
+    uint4 w_cur[ROWS_PER_WARP];
+    float acc0[ROWS_PER_WARP];
+    float acc1[ROWS_PER_WARP];
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        row_ok[r] = (row_base + r) < n;
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+        w_cur[r] = (row_ok[r] && col0 < k)
+                       ? load_u32x4_now(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
+                       : zero_uint4();
+    }
+    if (early_trigger) pdl_trigger(pdl);
+    pdl_wait(pdl);
+
+    for (int k_base = 0; k_base < k; k_base += 512) {
+        int const col = k_base + col0;
+        bool const col_ok = (col < k);
+        int const col_next = col + 512;
+        bool const has_next = (col_next < k);
+
+        u32x8 const xv = col_ok ? load_u32x8(x + col) : zero_u32x8();
+
+        // Issue next HBM weight loads BEFORE norm+gate ALU so DRAM latency hides behind norm+gate+FMA.
+        uint4 w_nxt[ROWS_PER_WARP];
+        if (has_next) {
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                w_nxt[r] = row_ok[r]
+                               ? load_u32x4_nc(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
+                               : zero_uint4();
+            }
+        }
+
+        float xf_lo[8], xf_hi[8];
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const f0 = low_bf16(xv.v[i]);
+            float const f1 = high_bf16(xv.v[i]);
+            xf_lo[i] = f0;
+            xf_hi[i] = f1;
+            ss = fmaf(f0, f0, ss);
+            ss = fmaf(f1, f1, ss);
+        }
+        // Warp-convergent 8-lane reduction across each 128-element RMSNorm group (lane & 7 = 0..7).
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 4);
+
+        if (col_ok) {
+            float const inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+            u32x8 const zv = load_u32x8(z + col);
+            int64_t const nw_off = nw_full ? static_cast<int64_t>(col) : static_cast<int64_t>(sub_in_grp * 16);
+
+            if (nw_fp32) {
+                float const* wf = reinterpret_cast<float const*>(norm_w) + nw_off;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float const w0 = wf[2 * i];
+                    float const w1 = wf[2 * i + 1];
+                    float const z0 = low_bf16(zv.v[i]);
+                    float const z1 = high_bf16(zv.v[i]);
+                    float const s0 = fast_sigmoid(z0);
+                    float const s1 = fast_sigmoid(z1);
+                    float const g0 = sigmoid_gate ? s0 : (z0 * s0);
+                    float const g1 = sigmoid_gate ? s1 : (z1 * s1);
+                    xf_lo[i] = __bfloat162float(__float2bfloat16_rn(xf_lo[i] * inv_rms * w0 * g0));
+                    xf_hi[i] = __bfloat162float(__float2bfloat16_rn(xf_hi[i] * inv_rms * w1 * g1));
+                }
+            } else {
+                u32x8 const wv = load_u32x8(reinterpret_cast<bf16 const*>(norm_w) + nw_off);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float const w0 = low_bf16(wv.v[i]);
+                    float const w1 = high_bf16(wv.v[i]);
+                    float const z0 = low_bf16(zv.v[i]);
+                    float const z1 = high_bf16(zv.v[i]);
+                    float const s0 = fast_sigmoid(z0);
+                    float const s1 = fast_sigmoid(z1);
+                    float const g0 = sigmoid_gate ? s0 : (z0 * s0);
+                    float const g1 = sigmoid_gate ? s1 : (z1 * s1);
+                    xf_lo[i] = __bfloat162float(__float2bfloat16_rn(xf_lo[i] * inv_rms * w0 * g0));
+                    xf_hi[i] = __bfloat162float(__float2bfloat16_rn(xf_hi[i] * inv_rms * w1 * g1));
+                }
+            }
+
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                uint32_t const qw[4] = {w_cur[r].x, w_cur[r].y, w_cur[r].z, w_cur[r].w};
+                float s0 = acc0[r];
+                float s1 = acc1[r];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t h0, h1;
+                    e4m3x4_to_f16x4(qw[i], h0, h1);
+                    float2 const f0 = __half22float2(*reinterpret_cast<__half2 const*>(&h0));
+                    float2 const f1 = __half22float2(*reinterpret_cast<__half2 const*>(&h1));
+                    s0 = fmaf(f0.x, xf_lo[2 * i], s0);
+                    s1 = fmaf(f0.y, xf_hi[2 * i], s1);
+                    s0 = fmaf(f1.x, xf_lo[2 * i + 1], s0);
+                    s1 = fmaf(f1.y, xf_hi[2 * i + 1], s1);
+                }
+                acc0[r] = s0;
+                acc1[r] = s1;
+            }
+        }
+        if (has_next) {
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                w_cur[r] = w_nxt[r];
+            }
+        }
+    }
+
+    if (!early_trigger) pdl_trigger(pdl);
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        float v = acc0[r] + acc1[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0 && row_ok[r]) {
+            int const n_idx = row_base + r;
+            float const sc = per_channel ? scale[n_idx] : scale[0];
+            store_out(out, n_idx, v * sc, out_fp32);
+        }
+    }
+}
+
+// Deterministic PDL reduction kernel for split-K norm-gated FP8 GEMV (zero atomics, zero div/mod, CUDA-graph safe).
 __global__ void __launch_bounds__(256) fp8_gemv_splitk_reduce_kernel(
         float const* __restrict__ ws,
         float const* __restrict__ scale,
@@ -1378,21 +1556,21 @@ __global__ void __launch_bounds__(256) fp8_gemv_splitk_reduce_kernel(
         bool per_channel,
         bool pdl,
         bool out_fp32) {
-    int64_t const total = static_cast<int64_t>(rows) * n;
-    int64_t const idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    bool const active = (idx < total);
-    int const batch = active ? static_cast<int>(idx / n) : 0;
-    int const n_idx = active ? static_cast<int>(idx % n) : 0;
+    int const batch = static_cast<int>(blockIdx.y);
+    int const n_idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    bool const active = (batch < rows && n_idx < n);
     float const sc = active ? (per_channel ? scale[n_idx] : scale[0]) : 0.0f;
+    int64_t const total = static_cast<int64_t>(rows) * n;
+    int64_t const base_off = static_cast<int64_t>(batch) * n + n_idx;
     pdl_wait(pdl);
+    pdl_trigger(pdl);
     if (active) {
-        float sum = ws[idx];
+        float sum = ws[base_off];
         for (int s = 1; s < split_k; ++s) {
-            sum = __fadd_rn(sum, ws[static_cast<int64_t>(s) * total + idx]);
+            sum = __fadd_rn(sum, ws[static_cast<int64_t>(s) * total + base_off]);
         }
         store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
     }
-    pdl_trigger(pdl);
 }
 
 // ============================================================================
@@ -1607,9 +1785,8 @@ inline void launch_fp8_k128_norm_gated(
                        rows, n, num_chunks, split_k, eps,
                        per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
         }
-        int64_t const total = static_cast<int64_t>(rows) * n;
-        int const red_blocks = static_cast<int>((total + 255) / 256);
-        launch_pdl(stream, dim3(red_blocks), dim3(256), pdl,
+        int const red_blocks_x = (n + 255) / 256;
+        launch_pdl(stream, dim3(red_blocks_x, rows), dim3(256), pdl,
                    fp8_gemv_splitk_reduce_kernel,
                    ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
         return;
@@ -1919,12 +2096,21 @@ at::Tensor qf_pdl_fp8_gemv(
         // Empirically tuned SM120 (188-SM) auto-dispatch (200 MB Cold-L2 + Graph-PDL):
         // - Skinny long-K (N<=3072, K>=6144) & M>8: TILE_N=16 (1.05x-1.12x on 2560x6144/7680, 1.40x vs TN8 @ M=12).
         // - Skinny K<=4096, M<=8: TILE_N=8 (1.13x-1.32x on 2048x4096).
-        // - Wide N (9216..16384, K<=4096): TILE_N=32 KS=4 (1.02x-1.06x on 16384x2560).
-        // - Huge N (>16384, lm_head): TILE_N=32 KS=4 for M<=12, TILE_N=64 for M=16.
+        // - Long-K medium-N (N<=4096, K>=12288, e.g. H=4096 draft fc K=16384/20480): TILE_N=16 (256 CTAs > 188 SMs).
+        // - Wide N (12288..24576, K<=4096) at M=9..16: TILE_N=64 KS=4 (mode 7: 4x X reuse, 192..384 CTAs, 1 wave).
+        // - Wide N (9216..24576, K<=4096) at M<=8: TILE_N=32 KS=4 (mode 8: 288..768 CTAs, 2x X reuse).
+        // - Huge N (>24576, lm_head): TILE_N=32 KS=4 for M<=12, TILE_N=64 for M=16.
+        int const num_chunks = k / 128;
         if (n <= 3072) {
             mode = (k >= 6144 || m > 8) ? 2 : 1;
-        } else if (n <= 16384) {
-            mode = (n >= 9216 && k <= 4096) ? 8 : 3;
+        } else if (n <= 4096 && k >= 12288) {
+            mode = 2;
+        } else if (n <= 24576) {
+            if (m > 8 && n >= 12288 && k <= 4096 && (num_chunks % 4 == 0)) {
+                mode = 7;
+            } else {
+                mode = (n >= 9216 && k <= 4096) ? 8 : 3;
+            }
         } else {
             mode = (m <= 12) ? 8 : 4;
         }
@@ -1955,7 +2141,7 @@ at::Tensor qf_pdl_fp8_gemv(
 }
 
 // variant:
-//   0: auto (default SM120 dispatch: TN=8 for N<=2048 & M<=8, TN=16 for N<=3072, TN=32 KS=4 for N<=16384, else TN=64)
+//   0: auto (default SM120 dispatch: M==1 warp-per-row; M>=2 TN=8 for N<=2048 & M<=8, TN=16 for N<=3072, TN=32 for N<=16384, else TN=64)
 //   1: force TILE_N=8  (HALF_N k128 MMA, auto KS, SK=1)
 //   2: force TILE_N=16 (RN=1 k128 MMA, auto KS, SK=1)
 //   3: force TILE_N=32 (RN=2 k128 MMA, auto KS, SK=1)
@@ -1965,6 +2151,14 @@ at::Tensor qf_pdl_fp8_gemv(
 //   7: force TILE_N=64 (RN=4, KS=4, SK=4 with workspace -> PDL reduce; falls back to SK=1 if workspace absent)
 //   8: force TILE_N=16 (RN=1, KS=8, SK=1)
 //   9: force TILE_N=8  (HALF_N, KS=8, SK=1)
+//  10: force M==1 warp-per-row FMA (WARPS=4, ROWS_PER_WARP=1; falls back to auto if M>1)
+//  11: force M==1 warp-per-2-rows FMA (WARPS=4, ROWS_PER_WARP=2; falls back to auto if M>1)
+//  12: force TILE_N=64 (RN=4, KS=6, SK=4 with workspace -> PDL reduce; exact 160 CTAs x 6w for Q38 2560x6144)
+//  13: force TILE_N=32 (RN=2, KS=6, SK=4 with workspace -> PDL reduce; 320 CTAs x 6w for Q38 2560x6144)
+//  14: force TILE_N=32 (RN=2, KS=8, SK=2 with workspace -> PDL reduce; 160 CTAs x 8w, half SK traffic)
+//  15: force TILE_N=16 (RN=1, KS=6, SK=2 with workspace -> PDL reduce; 320 CTAs x 6w)
+//  16: force TILE_N=64 (RN=4, KS=8, SK=3 with workspace -> PDL reduce; 120/144 CTAs x 8w, 4x X reuse)
+//  17: force M==1 warp-per-2-rows FMA (WARPS=2, ROWS_PER_WARP=2 -> 4 rows/CTA, 2x X/Z/norm reuse; falls back to auto if M>1)
 at::Tensor qf_pdl_fp8_gemv_norm_gated(
         const at::Tensor& x,
         const at::Tensor& z,
@@ -2053,8 +2247,40 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
         }
     }
 
+    // Dedicated zero-SMEM M == 1 warp-per-row fused RMSNormGated + FP8 PDL kernel.
+    if (m == 1 && (variant == 0 || variant == 10 || variant == 11 || variant == 17)) {
+        if (variant == 10) {
+            constexpr int kWarps = 4, kRpw = 1;
+            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
+            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
+            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
+                       fp8_gemv_m1_norm_gated_kernel<kWarps, kRpw>,
+                       x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        } else if (variant == 11 || (variant == 0 && n > 4096)) {
+            constexpr int kWarps = 4, kRpw = 2;
+            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
+            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
+            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
+                       fp8_gemv_m1_norm_gated_kernel<kWarps, kRpw>,
+                       x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        } else {
+            // variant == 17 or (variant == 0 && n <= 4096): 2 warps x 2 rows/warp = 4 rows/CTA
+            // -> 512/640/768 CTAs on N=2048/2560/3072 with 2x X/Z/norm_w reuse and 0 SMEM.
+            constexpr int kWarps = 2, kRpw = 2;
+            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
+            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
+            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
+                       fp8_gemv_m1_norm_gated_kernel<kWarps, kRpw>,
+                       x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        }
+        return y;
+    }
+
     int64_t mode = variant;
-    if (mode == 0) {
+    if (mode == 0 || mode == 10 || mode == 11 || mode == 17) {
         if (n <= 2048 && m <= 8) {
             mode = 1;
         } else if (n <= 3072) {
@@ -2093,6 +2319,36 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
         launch_fp8_k128_norm_gated<8, 1, true>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, nullptr,
             xs, zs, ws, os, m, n, num_chunks, 1, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 12) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 24) ? 4 : 1;
+        launch_fp8_k128_norm_gated<6, 4, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 13) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 24) ? 4 : 1;
+        launch_fp8_k128_norm_gated<6, 2, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 14) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n && num_chunks >= 16) ? 2 : 1;
+        launch_fp8_k128_norm_gated<8, 2, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 15) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n && num_chunks >= 12) ? 2 : 1;
+        launch_fp8_k128_norm_gated<6, 1, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
+            per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
+    } else if (mode == 16) {
+        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(3) * m * n && num_chunks >= 24) ? 3 : 1;
+        launch_fp8_k128_norm_gated<8, 4, false>(
+            stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
+            xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 1) {
         dispatch_fp8_k128_norm_gated_ks<1, true>(

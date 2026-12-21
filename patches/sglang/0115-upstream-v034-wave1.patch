@@ -1,0 +1,1107 @@
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/fused_metadata_copy.cuh b/python/sglang/kernels/jit/csrc/elementwise/fused_metadata_copy.cuh
+index b0db8456..df3dda19 100644
+--- a/python/sglang/kernels/jit/csrc/elementwise/fused_metadata_copy.cuh
++++ b/python/sglang/kernels/jit/csrc/elementwise/fused_metadata_copy.cuh
+@@ -134,10 +134,11 @@ struct FusedMetadataCopyMultiParams {
+  *
+  * Used by FusedMetadataCopyKernel for single-backend metadata copy.
+  *
++ * @tparam HAS_PAGE_TABLE_1 Compile-time flag for the wide page_size=1 table (page_indices -> page_table_1)
+  * @tparam HAS_REAL_PAGE_TABLE Compile-time flag for real_page_table support
+  * @tparam HAS_FLASHMLA Compile-time flag for FlashMLA metadata support
+  */
+-template <bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
++template <bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+ __global__ void fused_metadata_copy_kernel(const FusedMetadataCopyParams __grid_constant__ params) {
+   int tid = blockIdx.x * blockDim.x + threadIdx.x;
+   int total_threads = gridDim.x * blockDim.x;
+@@ -169,21 +170,23 @@ __global__ void fused_metadata_copy_kernel(const FusedMetadataCopyParams __grid_
+   }
+ 
+   // Branch 1: page_table copy (different dimensions per mode)
+-  if (forward_mode == 0) {  // DECODE
+-    int page_table_elements = bs * max_len;
++  if constexpr (HAS_PAGE_TABLE_1) {
++    if (forward_mode == 0) {  // DECODE
++      int page_table_elements = bs * max_len;
+ #pragma unroll 4
+-    for (int i = tid; i < page_table_elements; i += total_threads) {
+-      int row = i / max_len;
+-      int col = i % max_len;
+-      dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
+-    }
+-  } else {  // TARGET_VERIFY or DRAFT_EXTEND
+-    int page_table_elements = page_indices_rows * max_seqlen_k;
++      for (int i = tid; i < page_table_elements; i += total_threads) {
++        int row = i / max_len;
++        int col = i % max_len;
++        dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
++      }
++    } else {  // TARGET_VERIFY or DRAFT_EXTEND
++      int page_table_elements = page_indices_rows * max_seqlen_k;
+ #pragma unroll 4
+-    for (int i = tid; i < page_table_elements; i += total_threads) {
+-      int row = i / max_seqlen_k;
+-      int col = i % max_seqlen_k;
+-      dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
++      for (int i = tid; i < page_table_elements; i += total_threads) {
++        int row = i / max_seqlen_k;
++        int col = i % max_seqlen_k;
++        dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
++      }
+     }
+   }
+ 
+@@ -264,10 +267,11 @@ __global__ void fused_metadata_copy_kernel(const FusedMetadataCopyParams __grid_
+  *
+  * Used by FusedMetadataCopyMultiKernel for speculative decoding scenarios.
+  *
++ * @tparam HAS_PAGE_TABLE_1 Compile-time flag for the wide page_size=1 table (page_indices -> page_table_1)
+  * @tparam HAS_REAL_PAGE_TABLE Compile-time flag for real_page_table support
+  * @tparam HAS_FLASHMLA Compile-time flag for FlashMLA metadata support
+  */
+-template <bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
++template <bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+ __global__ void fused_metadata_copy_multi_kernel(const FusedMetadataCopyMultiParams __grid_constant__ params) {
+   int tid = blockIdx.x * blockDim.x + threadIdx.x;
+   int total_threads = gridDim.x * blockDim.x;
+@@ -304,15 +308,17 @@ __global__ void fused_metadata_copy_multi_kernel(const FusedMetadataCopyMultiPar
+   }
+ 
+   // DECODE mode: copy page_table_1 to all 3 backends
+-  int page_table_elements = bs * max_len;
++  if constexpr (HAS_PAGE_TABLE_1) {
++    int page_table_elements = bs * max_len;
+ #pragma unroll 4
+-  for (int i = tid; i < page_table_elements; i += total_threads) {
+-    int row = i / max_len;
+-    int col = i % max_len;
+-    int32_t val = src.page_indices[i];
+-    dst0.page_table_1[row * page_table_1_stride + col] = val;
+-    dst1.page_table_1[row * page_table_1_stride + col] = val;
+-    dst2.page_table_1[row * page_table_1_stride + col] = val;
++    for (int i = tid; i < page_table_elements; i += total_threads) {
++      int row = i / max_len;
++      int col = i % max_len;
++      int32_t val = src.page_indices[i];
++      dst0.page_table_1[row * page_table_1_stride + col] = val;
++      dst1.page_table_1[row * page_table_1_stride + col] = val;
++      dst2.page_table_1[row * page_table_1_stride + col] = val;
++    }
+   }
+ 
+   // Copy dsa_cache_seqlens to all 3 backends
+@@ -484,19 +490,22 @@ inline dim3 get_launch_config(int total_work, int threads_per_block = THREADS_PE
+  * - Launches fused_metadata_copy_kernel with __grid_constant__ parameters
+  *
+  * @tparam FORWARD_MODE Forward mode: 0=DECODE, 1=TARGET_VERIFY, 2=DRAFT_EXTEND
++ * @tparam HAS_PAGE_TABLE_1 Whether page_indices_src / page_table_1_dst are present
+  * @tparam HAS_REAL_PAGE_TABLE Whether real_page_table tensors are present
+  * @tparam HAS_FLASHMLA Whether FlashMLA metadata tensors are present
+  */
+-template <int FORWARD_MODE, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
++template <int FORWARD_MODE, bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+ struct FusedMetadataCopyKernel {
+   static_assert(
+       FORWARD_MODE >= 0 && FORWARD_MODE <= 2,
+       "FORWARD_MODE must be 0 (DECODE), 1 (TARGET_VERIFY), or 2 (DRAFT_EXTEND)");
++  // Without the wide table the compact real table is the only page table to copy.
++  static_assert(HAS_PAGE_TABLE_1 || HAS_REAL_PAGE_TABLE, "dropping page_table_1 needs real_page_table");
+ 
+   static void
+   run(const tvm::ffi::TensorView cache_seqlens_src,
+       const tvm::ffi::TensorView cu_seqlens_k_src,
+-      const tvm::ffi::TensorView page_indices_src,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> page_indices_src,
+       const tvm::ffi::TensorView dsa_cache_seqlens_src,
+       const tvm::ffi::Optional<tvm::ffi::TensorView> seqlens_expanded_src,
+       const tvm::ffi::TensorView dsa_cu_seqlens_k_src,
+@@ -505,7 +514,7 @@ struct FusedMetadataCopyKernel {
+       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_src,
+       const tvm::ffi::TensorView cache_seqlens_dst,
+       const tvm::ffi::TensorView cu_seqlens_k_dst,
+-      const tvm::ffi::TensorView page_table_1_dst,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst,
+       const tvm::ffi::TensorView dsa_cache_seqlens_dst,
+       const tvm::ffi::Optional<tvm::ffi::TensorView> seqlens_expanded_dst,
+       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst,
+@@ -517,6 +526,12 @@ struct FusedMetadataCopyKernel {
+       int max_seqlen_k,
+       int seqlens_expanded_size) {
+     using namespace host;
++    RuntimeCheck(
++        page_indices_src.has_value() == HAS_PAGE_TABLE_1 && page_table_1_dst.has_value() == HAS_PAGE_TABLE_1,
++        "page_indices_src / page_table_1_dst presence must match HAS_PAGE_TABLE_1");
++    // Rows of the expanded tables: the wide table's, else the compact real table's (same rows).
++    const int table_rows = HAS_PAGE_TABLE_1 ? static_cast<int>(page_indices_src.value().shape()[0])
++                                            : static_cast<int>(real_page_table_src.value().shape()[0]);
+ 
+     // Build parameter struct with nested source/destination pointers
+     // unwrap_data_ptr and unwrap_optional_data_ptr perform dtype validation
+@@ -525,7 +540,7 @@ struct FusedMetadataCopyKernel {
+             {
+                 .cache_seqlens = unwrap_data_ptr<int32_t>(cache_seqlens_src, "cache_seqlens_src"),
+                 .cu_seqlens_k = unwrap_data_ptr<int32_t>(cu_seqlens_k_src, "cu_seqlens_k_src"),
+-                .page_indices = unwrap_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
++                .page_indices = unwrap_optional_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
+                 .dsa_cache_seqlens = unwrap_data_ptr<int32_t>(dsa_cache_seqlens_src, "dsa_cache_seqlens_src"),
+                 .seqlens_expanded = unwrap_optional_data_ptr<int32_t>(seqlens_expanded_src, "seqlens_expanded_src"),
+                 .dsa_cu_seqlens_k = unwrap_data_ptr<int32_t>(dsa_cu_seqlens_k_src, "dsa_cu_seqlens_k_src"),
+@@ -538,7 +553,7 @@ struct FusedMetadataCopyKernel {
+             {
+                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst, "cache_seqlens_dst"),
+                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst, "cu_seqlens_k_dst"),
+-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst, "page_table_1_dst"),
++                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst, "page_table_1_dst"),
+                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst, "dsa_cache_seqlens_dst"),
+                 .seqlens_expanded = unwrap_optional_data_ptr_mut<int32_t>(seqlens_expanded_dst, "seqlens_expanded_dst"),
+                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst, "dsa_cu_seqlens_k_dst"),
+@@ -553,8 +568,8 @@ struct FusedMetadataCopyKernel {
+         .max_len = max_len,
+         .max_seqlen_k = max_seqlen_k,
+         .seqlens_expanded_size = seqlens_expanded_size,
+-        .page_indices_rows = static_cast<int>(page_indices_src.shape()[0]),
+-        .page_table_1_stride = static_cast<int>(page_table_1_dst.shape()[1]),
++        .page_indices_rows = table_rows,
++        .page_table_1_stride = HAS_PAGE_TABLE_1 ? static_cast<int>(page_table_1_dst.value().shape()[1]) : 0,
+         .real_page_table_cols =
+             real_page_table_src.has_value() ? static_cast<int>(real_page_table_src.value().shape()[1]) : 0,
+         .real_page_table_dst_stride =
+@@ -566,7 +581,8 @@ struct FusedMetadataCopyKernel {
+     // Calculate grid configuration
+     int max_elements = std::max(
+         {bs,
+-         params.page_indices_rows * max_seqlen_k,
++         HAS_PAGE_TABLE_1 ? params.page_indices_rows * max_seqlen_k : 0,
++         HAS_REAL_PAGE_TABLE ? params.page_indices_rows * params.real_page_table_cols : 0,
+          seqlens_expanded_size,
+          HAS_FLASHMLA ? (seqlens_expanded_size + 1) : 0,
+          HAS_FLASHMLA ? params.flashmla_metadata_size : 0});
+@@ -576,7 +592,8 @@ struct FusedMetadataCopyKernel {
+     DLDevice device = cache_seqlens_src.device();
+ 
+     // Launch unified kernel with params struct
+-    host::LaunchKernel(grid, block, device)(fused_metadata_copy_kernel<HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
++    host::LaunchKernel(grid, block, device)(
++        fused_metadata_copy_kernel<HAS_PAGE_TABLE_1, HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
+   }
+ };
+ 
+@@ -600,15 +617,17 @@ struct FusedMetadataCopyKernel {
+  * - Constructs FusedMetadataCopyMultiParams with 1 SourcePointers + 3 DestinationPointers
+  * - Launches fused_metadata_copy_multi_kernel with __grid_constant__ parameters
+  *
++ * @tparam HAS_PAGE_TABLE_1 Whether page_indices_src / page_table_1_dst* are present
+  * @tparam HAS_REAL_PAGE_TABLE Whether real_page_table tensors are present
+  * @tparam HAS_FLASHMLA Whether FlashMLA metadata tensors are present
+  */
+-template <bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
++template <bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+ struct FusedMetadataCopyMultiKernel {
++  static_assert(HAS_PAGE_TABLE_1 || HAS_REAL_PAGE_TABLE, "dropping page_table_1 needs real_page_table");
+   static void
+   run(const tvm::ffi::TensorView cache_seqlens_src,
+       const tvm::ffi::TensorView cu_seqlens_k_src,
+-      const tvm::ffi::TensorView page_indices_src,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> page_indices_src,
+       const tvm::ffi::TensorView dsa_cache_seqlens_src,
+       const tvm::ffi::TensorView dsa_cu_seqlens_k_src,
+       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_src,
+@@ -616,7 +635,7 @@ struct FusedMetadataCopyMultiKernel {
+       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_src,
+       const tvm::ffi::TensorView cache_seqlens_dst0,
+       const tvm::ffi::TensorView cu_seqlens_k_dst0,
+-      const tvm::ffi::TensorView page_table_1_dst0,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst0,
+       const tvm::ffi::TensorView dsa_cache_seqlens_dst0,
+       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst0,
+       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_dst0,
+@@ -624,7 +643,7 @@ struct FusedMetadataCopyMultiKernel {
+       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_dst0,
+       const tvm::ffi::TensorView cache_seqlens_dst1,
+       const tvm::ffi::TensorView cu_seqlens_k_dst1,
+-      const tvm::ffi::TensorView page_table_1_dst1,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst1,
+       const tvm::ffi::TensorView dsa_cache_seqlens_dst1,
+       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst1,
+       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_dst1,
+@@ -632,7 +651,7 @@ struct FusedMetadataCopyMultiKernel {
+       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_dst1,
+       const tvm::ffi::TensorView cache_seqlens_dst2,
+       const tvm::ffi::TensorView cu_seqlens_k_dst2,
+-      const tvm::ffi::TensorView page_table_1_dst2,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst2,
+       const tvm::ffi::TensorView dsa_cache_seqlens_dst2,
+       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst2,
+       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_dst2,
+@@ -642,6 +661,10 @@ struct FusedMetadataCopyMultiKernel {
+       int max_len,
+       int seqlens_expanded_size) {
+     using namespace host;
++    RuntimeCheck(
++        page_indices_src.has_value() == HAS_PAGE_TABLE_1 && page_table_1_dst0.has_value() == HAS_PAGE_TABLE_1 &&
++            page_table_1_dst1.has_value() == HAS_PAGE_TABLE_1 && page_table_1_dst2.has_value() == HAS_PAGE_TABLE_1,
++        "page_indices_src / page_table_1_dst* presence must match HAS_PAGE_TABLE_1");
+ 
+     // Build parameter struct with nested source/destination pointers
+     // unwrap_data_ptr and unwrap_optional_data_ptr perform dtype validation
+@@ -650,7 +673,7 @@ struct FusedMetadataCopyMultiKernel {
+             {
+                 .cache_seqlens = unwrap_data_ptr<int32_t>(cache_seqlens_src, "cache_seqlens_src"),
+                 .cu_seqlens_k = unwrap_data_ptr<int32_t>(cu_seqlens_k_src, "cu_seqlens_k_src"),
+-                .page_indices = unwrap_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
++                .page_indices = unwrap_optional_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
+                 .dsa_cache_seqlens = unwrap_data_ptr<int32_t>(dsa_cache_seqlens_src, "dsa_cache_seqlens_src"),
+                 .seqlens_expanded = nullptr,  // Not used in multi-backend DECODE mode
+                 .dsa_cu_seqlens_k = unwrap_data_ptr<int32_t>(dsa_cu_seqlens_k_src, "dsa_cu_seqlens_k_src"),
+@@ -663,7 +686,7 @@ struct FusedMetadataCopyMultiKernel {
+             {
+                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst0, "cache_seqlens_dst0"),
+                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst0, "cu_seqlens_k_dst0"),
+-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst0, "page_table_1_dst0"),
++                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst0, "page_table_1_dst0"),
+                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst0, "dsa_cache_seqlens_dst0"),
+                 .seqlens_expanded = nullptr,
+                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst0, "dsa_cu_seqlens_k_dst0"),
+@@ -677,7 +700,7 @@ struct FusedMetadataCopyMultiKernel {
+             {
+                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst1, "cache_seqlens_dst1"),
+                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst1, "cu_seqlens_k_dst1"),
+-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst1, "page_table_1_dst1"),
++                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst1, "page_table_1_dst1"),
+                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst1, "dsa_cache_seqlens_dst1"),
+                 .seqlens_expanded = nullptr,
+                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst1, "dsa_cu_seqlens_k_dst1"),
+@@ -691,7 +714,7 @@ struct FusedMetadataCopyMultiKernel {
+             {
+                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst2, "cache_seqlens_dst2"),
+                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst2, "cu_seqlens_k_dst2"),
+-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst2, "page_table_1_dst2"),
++                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst2, "page_table_1_dst2"),
+                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst2, "dsa_cache_seqlens_dst2"),
+                 .seqlens_expanded = nullptr,
+                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst2, "dsa_cu_seqlens_k_dst2"),
+@@ -704,7 +727,7 @@ struct FusedMetadataCopyMultiKernel {
+         .bs = bs,
+         .max_len = max_len,
+         .seqlens_expanded_size = seqlens_expanded_size,
+-        .page_table_1_stride = static_cast<int>(page_table_1_dst0.shape()[1]),
++        .page_table_1_stride = HAS_PAGE_TABLE_1 ? static_cast<int>(page_table_1_dst0.value().shape()[1]) : 0,
+         .real_page_table_cols =
+             real_page_table_src.has_value() ? static_cast<int>(real_page_table_src.value().shape()[1]) : 0,
+         .real_page_table_dst_stride =
+@@ -713,13 +736,13 @@ struct FusedMetadataCopyMultiKernel {
+             flashmla_metadata_src.has_value() ? static_cast<int>(flashmla_metadata_src.value().numel()) : 0,
+     };
+ 
+-    dim3 grid = get_launch_config(bs * max_len);
++    dim3 grid = get_launch_config(HAS_PAGE_TABLE_1 ? bs * max_len : std::max(bs + 1, bs * params.real_page_table_cols));
+     dim3 block(THREADS_PER_BLOCK);
+     DLDevice device = cache_seqlens_src.device();
+ 
+     // Launch multi-backend kernel with params struct
+     host::LaunchKernel(grid, block, device)(
+-        fused_metadata_copy_multi_kernel<HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
++        fused_metadata_copy_multi_kernel<HAS_PAGE_TABLE_1, HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
+   }
+ };
+ 
+diff --git a/python/sglang/kernels/ops/attention/dsa/fused_metadata_copy.py b/python/sglang/kernels/ops/attention/dsa/fused_metadata_copy.py
+index 569987ad..8ad4772c 100644
+--- a/python/sglang/kernels/ops/attention/dsa/fused_metadata_copy.py
++++ b/python/sglang/kernels/ops/attention/dsa/fused_metadata_copy.py
+@@ -27,16 +27,22 @@ logger = logging.getLogger(__name__)
+ 
+ @cache_once
+ def _jit_fused_metadata_copy_module(
+-    forward_mode: int, has_real_page_table: bool, has_flashmla: bool
++    forward_mode: int,
++    has_page_table_1: bool,
++    has_real_page_table: bool,
++    has_flashmla: bool,
+ ):
+     """Compile JIT module for single-backend fused metadata copy.
+ 
+     Args:
+         forward_mode: 0=DECODE, 1=TARGET_VERIFY, 2=DRAFT_EXTEND
++        has_page_table_1: Whether the wide page_size=1 table is copied
+         has_real_page_table: Whether real_page_table tensors are used
+         has_flashmla: Whether FlashMLA metadata tensors are used
+     """
+-    args = make_cpp_args(forward_mode, has_real_page_table, has_flashmla)
++    args = make_cpp_args(
++        forward_mode, has_page_table_1, has_real_page_table, has_flashmla
++    )
+     try:
+         return load_jit(
+             "fused_metadata_copy",
+@@ -52,7 +58,8 @@ def _jit_fused_metadata_copy_module(
+     except Exception as e:
+         logger.error(
+             f"Failed to compile JIT fused metadata copy kernel "
+-            f"(forward_mode={forward_mode}, has_real_page_table={has_real_page_table}, "
++            f"(forward_mode={forward_mode}, has_page_table_1={has_page_table_1}, "
++            f"has_real_page_table={has_real_page_table}, "
+             f"has_flashmla={has_flashmla}): {e}"
+         )
+         raise
+@@ -60,15 +67,16 @@ def _jit_fused_metadata_copy_module(
+ 
+ @cache_once
+ def _jit_fused_metadata_copy_multi_module(
+-    has_real_page_table: bool, has_flashmla: bool
++    has_page_table_1: bool, has_real_page_table: bool, has_flashmla: bool
+ ):
+     """Compile JIT module for multi-backend fused metadata copy (DECODE mode only).
+ 
+     Args:
++        has_page_table_1: Whether the wide page_size=1 table is copied
+         has_real_page_table: Whether real_page_table tensors are used
+         has_flashmla: Whether FlashMLA metadata tensors are used
+     """
+-    args = make_cpp_args(has_real_page_table, has_flashmla)
++    args = make_cpp_args(has_page_table_1, has_real_page_table, has_flashmla)
+     try:
+         return load_jit(
+             "fused_metadata_copy_multi",
+@@ -84,7 +92,8 @@ def _jit_fused_metadata_copy_multi_module(
+     except Exception as e:
+         logger.error(
+             f"Failed to compile JIT fused metadata copy multi kernel "
+-            f"(has_real_page_table={has_real_page_table}, has_flashmla={has_flashmla}): {e}"
++            f"(has_page_table_1={has_page_table_1}, has_real_page_table={has_real_page_table}, "
++            f"has_flashmla={has_flashmla}): {e}"
+         )
+         raise
+ 
+@@ -97,7 +106,7 @@ def _jit_fused_metadata_copy_multi_module(
+ def fused_metadata_copy_cuda(
+     cache_seqlens_src: torch.Tensor,
+     cu_seqlens_k_src: torch.Tensor,
+-    page_indices_src: torch.Tensor,
++    page_indices_src: Optional[torch.Tensor],
+     dsa_cache_seqlens_src: torch.Tensor,
+     seqlens_expanded_src: Optional[torch.Tensor],
+     dsa_cu_seqlens_k_src: torch.Tensor,
+@@ -106,7 +115,7 @@ def fused_metadata_copy_cuda(
+     flashmla_metadata_src: Optional[torch.Tensor],
+     cache_seqlens_dst: torch.Tensor,
+     cu_seqlens_k_dst: torch.Tensor,
+-    page_table_1_dst: torch.Tensor,
++    page_table_1_dst: Optional[torch.Tensor],
+     dsa_cache_seqlens_dst: torch.Tensor,
+     seqlens_expanded_dst: Optional[torch.Tensor],
+     dsa_cu_seqlens_k_dst: torch.Tensor,
+@@ -128,7 +137,8 @@ def fused_metadata_copy_cuda(
+     Args:
+         cache_seqlens_src: Source cache sequence lengths [bs]
+         cu_seqlens_k_src: Source cumulative sequence lengths [bs+1]
+-        page_indices_src: Source page indices [rows, max_len]
++        page_indices_src: Optional source page indices [rows, max_len]; None (with
++            page_table_1_dst None) when the graph keeps only real_page_table
+         dsa_cache_seqlens_src: Source DSA cache sequence lengths [size]
+         seqlens_expanded_src: Optional source expanded sequence lengths [size] (required for TARGET_VERIFY/DRAFT_EXTEND)
+         dsa_cu_seqlens_k_src: Source DSA cumulative sequence lengths [size+1]
+@@ -137,7 +147,7 @@ def fused_metadata_copy_cuda(
+         flashmla_metadata_src: Optional source FlashMLA metadata tensor
+         cache_seqlens_dst: Destination cache sequence lengths [bs]
+         cu_seqlens_k_dst: Destination cumulative sequence lengths [bs+1]
+-        page_table_1_dst: Destination page table [rows, stride]
++        page_table_1_dst: Optional destination page table [rows, stride]
+         dsa_cache_seqlens_dst: Destination DSA cache sequence lengths [size]
+         seqlens_expanded_dst: Optional destination expanded sequence lengths [size] (required for TARGET_VERIFY/DRAFT_EXTEND)
+         dsa_cu_seqlens_k_dst: Destination DSA cumulative sequence lengths [size+1]
+@@ -151,19 +161,22 @@ def fused_metadata_copy_cuda(
+         seqlens_expanded_size: Size of expanded sequence lengths
+     """
+     # Determine template parameters for kernel specialization
++    has_page_table_1 = page_table_1_dst is not None
++    assert (page_indices_src is not None) == has_page_table_1
+     has_real_page_table = real_page_table_src is not None
+     has_flashmla = flashmla_num_splits_src is not None
+ 
+     # Get JIT-compiled module for this configuration (cached after first use)
+     module = _jit_fused_metadata_copy_module(
+-        forward_mode, has_real_page_table, has_flashmla
++        forward_mode, has_page_table_1, has_real_page_table, has_flashmla
+     )
+ 
+     # Ensure all required source tensors are contiguous (required for kernel's linear indexing)
+     # This matches the CHECK_INPUT checks in the verified sgl-kernel implementation
+     cache_seqlens_src = cache_seqlens_src.contiguous()
+     cu_seqlens_k_src = cu_seqlens_k_src.contiguous()
+-    page_indices_src = page_indices_src.contiguous()
++    if page_indices_src is not None:
++        page_indices_src = page_indices_src.contiguous()
+     dsa_cache_seqlens_src = dsa_cache_seqlens_src.contiguous()
+     if seqlens_expanded_src is not None:
+         seqlens_expanded_src = seqlens_expanded_src.contiguous()
+@@ -199,7 +212,7 @@ def fused_metadata_copy_cuda(
+ def fused_metadata_copy_multi_cuda(
+     cache_seqlens_src: torch.Tensor,
+     cu_seqlens_k_src: torch.Tensor,
+-    page_indices_src: torch.Tensor,
++    page_indices_src: Optional[torch.Tensor],
+     dsa_cache_seqlens_src: torch.Tensor,
+     dsa_cu_seqlens_k_src: torch.Tensor,
+     real_page_table_src: Optional[torch.Tensor],
+@@ -207,7 +220,7 @@ def fused_metadata_copy_multi_cuda(
+     flashmla_metadata_src: Optional[torch.Tensor],
+     cache_seqlens_dst0: torch.Tensor,
+     cu_seqlens_k_dst0: torch.Tensor,
+-    page_table_1_dst0: torch.Tensor,
++    page_table_1_dst0: Optional[torch.Tensor],
+     dsa_cache_seqlens_dst0: torch.Tensor,
+     dsa_cu_seqlens_k_dst0: torch.Tensor,
+     real_page_table_dst0: Optional[torch.Tensor],
+@@ -215,7 +228,7 @@ def fused_metadata_copy_multi_cuda(
+     flashmla_metadata_dst0: Optional[torch.Tensor],
+     cache_seqlens_dst1: torch.Tensor,
+     cu_seqlens_k_dst1: torch.Tensor,
+-    page_table_1_dst1: torch.Tensor,
++    page_table_1_dst1: Optional[torch.Tensor],
+     dsa_cache_seqlens_dst1: torch.Tensor,
+     dsa_cu_seqlens_k_dst1: torch.Tensor,
+     real_page_table_dst1: Optional[torch.Tensor],
+@@ -223,7 +236,7 @@ def fused_metadata_copy_multi_cuda(
+     flashmla_metadata_dst1: Optional[torch.Tensor],
+     cache_seqlens_dst2: torch.Tensor,
+     cu_seqlens_k_dst2: torch.Tensor,
+-    page_table_1_dst2: torch.Tensor,
++    page_table_1_dst2: Optional[torch.Tensor],
+     dsa_cache_seqlens_dst2: torch.Tensor,
+     dsa_cu_seqlens_k_dst2: torch.Tensor,
+     real_page_table_dst2: Optional[torch.Tensor],
+@@ -262,17 +275,22 @@ def fused_metadata_copy_multi_cuda(
+         seqlens_expanded_size: Size of expanded sequence lengths
+     """
+     # Determine template parameters for kernel specialization
++    has_page_table_1 = page_table_1_dst0 is not None
++    assert (page_indices_src is not None) == has_page_table_1
+     has_real_page_table = real_page_table_src is not None
+     has_flashmla = flashmla_num_splits_src is not None
+ 
+     # Get JIT-compiled module for this configuration (cached after first use)
+-    module = _jit_fused_metadata_copy_multi_module(has_real_page_table, has_flashmla)
++    module = _jit_fused_metadata_copy_multi_module(
++        has_page_table_1, has_real_page_table, has_flashmla
++    )
+ 
+     # Ensure all source tensors are contiguous (required for kernel's linear indexing)
+     # This matches the CHECK_INPUT checks in the verified sgl-kernel implementation
+     cache_seqlens_src = cache_seqlens_src.contiguous()
+     cu_seqlens_k_src = cu_seqlens_k_src.contiguous()
+-    page_indices_src = page_indices_src.contiguous()
++    if page_indices_src is not None:
++        page_indices_src = page_indices_src.contiguous()
+     dsa_cache_seqlens_src = dsa_cache_seqlens_src.contiguous()
+     dsa_cu_seqlens_k_src = dsa_cu_seqlens_k_src.contiguous()
+ 
+diff --git a/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py b/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py
+index 5a106640..0e0adce5 100644
+--- a/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py
++++ b/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py
+@@ -1513,6 +1513,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
+                 None,
+                 None,
+                 None,
++                Int32(min(actual_max_seqlen_q or q.shape[0], q.shape[0])),
+             )
+         return out, None
+ 
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py
+index d7b77313..f86f6695 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py
+@@ -213,6 +213,7 @@ class FlashAttentionForwardCombine:
+         num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
+         varlen_batch_idx: Optional[cute.Tensor] = None,
+         semaphore_to_reset: Optional[cute.Tensor] = None,
++        max_seqlen_q: Optional[Int32] = None,
+         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+         stream: cuda.CUstream = None,
+     ):
+@@ -302,7 +303,6 @@ class FlashAttentionForwardCombine:
+ 
+         smem_size = SharedStorage.size_in_bytes()
+ 
+-        # Grid dimensions: (ceil_div(seqlen, m_block), ceil_div(head_dim, k_block), num_head * batch)
+         seqlen = mO_partial.shape[0]
+         num_head = mO_partial.shape[3]
+         batch_size = (
+@@ -315,8 +315,11 @@ class FlashAttentionForwardCombine:
+         seqlen_divmod = FastDivmodDivisor(seqlen)
+         head_divmod = FastDivmodDivisor(num_head)
+ 
++        # Packed queries use total_q as the storage extent, but each grid Z
++        # slice only processes one request. Keep the extent for addressing.
++        grid_q = max_seqlen_q if const_expr(max_seqlen_q is not None) else seqlen
+         grid_dim = (
+-            cute.ceil_div(seqlen * num_head, self.tile_m),
++            cute.ceil_div(grid_q * num_head, self.tile_m),
+             cute.ceil_div(self.head_dim, self.k_block_size),
+             batch_size,
+         )
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py b/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+index 3f2545cc..7ead5d3b 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+@@ -1938,6 +1938,7 @@ def _flash_attn_fwd(
+             lse.transpose(-1, -2) if lse is not None else None,
+             cu_seqlens_q,
+             seqused_q,
++            max_seqlen_q=max_seqlen_q,
+         )
+     if (
+         not fake_mode
+@@ -2576,6 +2577,7 @@ def _compile_fwd_combine(
+         mNumSplitsDynamic,
+         mVarlenBatchIdx,
+         mSemaphore,
++        Int32(1) if has_cu_seqlens else None,
+         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+         options="--enable-tvm-ffi",
+     )
+@@ -2620,6 +2622,8 @@ def _flash_attn_fwd_combine(
+     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
+     varlen_batch_idx: Optional[torch.Tensor] = None,
+     semaphore_to_reset: Optional[torch.Tensor] = None,
++    *,
++    max_seqlen_q: Optional[int] = None,
+ ) -> None:
+     """Forward combine kernel for split attention computation.
+ 
+@@ -2637,7 +2641,7 @@ def _flash_attn_fwd_combine(
+         seqused: Used sequence lengths for each batch
+         num_splits_dynamic_ptr: Dynamic number of splits per batch
+         semaphore_to_reset: Semaphore for synchronization
+-        k_block_size: Block size for head dimension
++        max_seqlen_q: Upper bound on each packed query length, including on graph replay.
+ 
+     Returns:
+         None
+@@ -2651,8 +2655,6 @@ def _flash_attn_fwd_combine(
+         assert (
+             out_partial.is_cuda and lse_partial.is_cuda
+         ), "tensors must be on CUDA device"
+-    # Determine if this is variable length based on dimensions
+-    is_varlen = out_partial.dim() == 4
+     # Validate optional tensors
+     for t, name in [
+         (cu_seqlens, "cu_seqlens"),
+@@ -2681,6 +2683,10 @@ def _flash_attn_fwd_combine(
+             *compile_key, use_pdl=use_pdl
+         )
+     if not is_fake_mode():
++        grid_q = None
++        if cu_seqlens is not None:
++            total_q = out_partial.shape[1]
++            grid_q = Int32(min(max_seqlen_q or total_q, total_q))
+         _flash_attn_fwd_combine.compile_cache[compile_key](
+             out_partial,
+             lse_partial,
+@@ -2691,6 +2697,7 @@ def _flash_attn_fwd_combine(
+             num_splits_dynamic_ptr,
+             varlen_batch_idx,
+             semaphore_to_reset,
++            grid_q,
+         )
+ 
+ 
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_blackwell/__init__.py b/python/sglang/kernels/ops/attention/linear/gdn_blackwell/__init__.py
+index 9c367d9a..aa3f2ebc 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_blackwell/__init__.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_blackwell/__init__.py
+@@ -156,7 +156,10 @@ def chunk_gated_delta_rule_cutedsl(
+     chunk_offsets: torch.Tensor,
+     core_attn_out: torch.Tensor | None = None,
+     initial_state_indices: torch.Tensor | None = None,
+-) -> tuple[torch.Tensor, torch.Tensor]:
++    return_intermediate_states: bool = False,
++) -> (
++    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
++):
+     """Run the GDN chunk CuteDSL prefill kernels.
+ 
+     Args:
+@@ -176,12 +179,17 @@ def chunk_gated_delta_rule_cutedsl(
+             the h kernel reads AND writes the pool rows in place (fused state
+             gather/scatter — no ``[N, Hv, V, K]`` intermediates) and the
+             returned ``final_state`` is the pool tensor itself.
++        return_intermediate_states: When True, also return the per-chunk
++            entering states ``h`` with shape ``[1, NT, Hv, V, K]`` (indexed by
++            ``chunk_offsets[seq] + chunk``) for Mamba radix-cache tracking.
+ 
+     Returns:
+-        A tuple ``(output, final_state)`` where ``output`` has shape
+-        ``[1, T, Hv, V]`` and ``final_state`` has shape ``[N, Hv, V, K]``.
+-        When ``core_attn_out`` is provided, ``output`` is an unsqueezed view of
+-        that buffer.
++        ``(output, final_state)`` by default, or
++        ``(output, final_state, h)`` when ``return_intermediate_states`` is
++        True. ``output`` has shape ``[1, T, Hv, V]``, ``final_state`` has shape
++        ``[N, Hv, V, K]`` (or the pool tensor in pool mode), and ``h`` has shape
++        ``[1, NT, Hv, V, K]``. When ``core_attn_out`` is provided, ``output`` is
++        an unsqueezed view of that buffer.
+     """
+     q_3d = q.squeeze(0)
+     k_3d = k.squeeze(0)
+@@ -261,6 +269,8 @@ def chunk_gated_delta_rule_cutedsl(
+         scale,
+         num_sms=num_sms,
+     )
++    if return_intermediate_states:
++        return output.unsqueeze(0), final_state, h.unsqueeze(0)
+     return output.unsqueeze(0), final_state
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py b/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
+index b8e687ac..0ec93c98 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
+@@ -37,8 +37,9 @@ class PrecomputedMetadata:
+     cu_seqlens_k: torch.Tensor  # int32, [bs+1]
+     req_pool_indices: torch.Tensor  # int64, [bs]
+ 
+-    # Page table
+-    page_indices: torch.Tensor  # int32, [bs, max_len] or [expanded_bs, max_len]
++    # Page table; int32, [bs, max_len] or [expanded_bs, max_len]. None when the graphs
++    # drop the wide table (dsa_drop_wide_page_table); real_page_table then carries the pages.
++    page_indices: Optional[torch.Tensor]
+     real_page_table: Optional[torch.Tensor]  # int32, transformed version
+ 
+     # DSA seqlens
+@@ -120,7 +121,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+         seq_lens_cpu: torch.Tensor,
+     ) -> PrecomputedMetadata:
+         """Precompute metadata for normal decode mode."""
+-        max_len = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
++        max_len = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
+         seq_lens = self._with_draft_chain(seq_lens)
+ 
+         if (
+@@ -128,24 +129,13 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+         ) or self.experimental_kpool_metadata_fusion:
+             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
+             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
+-            page_indices = torch.empty(
+-                (bs, max_len), dtype=torch.int32, device=self.device
+-            )
+             dsa_cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
+             dsa_cu_seqlens_k = torch.empty(
+                 bs + 1, dtype=torch.int32, device=self.device
+             )
+-            if self.physical_page_size > 1:
+-                real_cols = (
+-                    max_len + self.physical_page_size - 1
+-                ) // self.physical_page_size
+-                real_page_table = torch.empty(
+-                    (bs, real_cols), dtype=torch.int32, device=self.device
+-                )
+-                real_page_table_arg = real_page_table
+-            else:
+-                real_page_table = None
+-                real_page_table_arg = page_indices
++            page_indices, real_page_table, real_page_table_arg = (
++                self._precompute_page_tables(rows=bs, max_len=max_len)
++            )
+ 
+             self._fused_decode_metadata(
+                 seq_lens=seq_lens,
+@@ -235,6 +225,29 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+             flashmla_metadata=flashmla_metadata,
+         )
+ 
++    def _precompute_page_tables(self, *, rows: int, max_len: int):
++        """(page_indices, real_page_table, real_page_table_arg) output buffers of the
++        fused metadata kernels. Without the wide table (dsa_drop_wide_page_table) only
++        the compact table exists, sized like the graphs' static one (real_page_span)."""
++        if self.dsa_drop_wide_page_table:
++            real_cols = (max_len + self.real_page_span - 1) // self.real_page_span
++            real_page_table = torch.empty(
++                (rows, real_cols), dtype=torch.int32, device=self.device
++            )
++            return None, real_page_table, real_page_table
++        page_indices = torch.empty(
++            (rows, max_len), dtype=torch.int32, device=self.device
++        )
++        if self.physical_page_size > 1:
++            real_cols = (
++                max_len + self.physical_page_size - 1
++            ) // self.physical_page_size
++            real_page_table = torch.empty(
++                (rows, real_cols), dtype=torch.int32, device=self.device
++            )
++            return page_indices, real_page_table, real_page_table
++        return page_indices, None, page_indices
++
+     def _precompute_target_verify_mode(
+         self,
+         bs: int,
+@@ -243,7 +256,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+         seq_lens_cpu: torch.Tensor,
+     ) -> PrecomputedMetadata:
+         """Precompute metadata for target verify mode."""
+-        max_seqlen_k = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
++        max_seqlen_k = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
+         seqlens_expanded_size = bs * self.speculative_num_draft_tokens
+ 
+         if (
+@@ -251,10 +264,10 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+         ) or self.experimental_kpool_metadata_fusion:
+             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
+             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
+-            page_indices = torch.empty(
+-                (seqlens_expanded_size, max_seqlen_k),
+-                dtype=torch.int32,
+-                device=self.device,
++            page_indices, real_page_table, real_page_table_arg = (
++                self._precompute_page_tables(
++                    rows=seqlens_expanded_size, max_len=max_seqlen_k
++                )
+             )
+             seqlens_expanded = torch.empty(
+                 seqlens_expanded_size, dtype=torch.int32, device=self.device
+@@ -267,19 +280,6 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+                 dtype=torch.int32,
+                 device=self.device,
+             )
+-            if self.physical_page_size > 1:
+-                real_cols = (
+-                    max_seqlen_k + self.physical_page_size - 1
+-                ) // self.physical_page_size
+-                real_page_table = torch.empty(
+-                    (seqlens_expanded_size, real_cols),
+-                    dtype=torch.int32,
+-                    device=self.device,
+-                )
+-                real_page_table_arg = real_page_table
+-            else:
+-                real_page_table = None
+-                real_page_table_arg = page_indices
+ 
+             self._fused_verify_metadata(
+                 seq_lens=seq_lens,
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_metadata_manager.py b/python/sglang/srt/layers/attention/dsa/dsa_metadata_manager.py
+index 1a886ede..2a44aca5 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_metadata_manager.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_metadata_manager.py
+@@ -158,20 +158,23 @@ class DSAMetadataManagementMixin:
+             metadata.cache_seqlens_int32.copy_(precomputed.cache_seqlens)
+             metadata.cu_seqlens_k[1:].copy_(precomputed.cu_seqlens_k[1:])
+ 
+-            # Mode-specific copy logic
++            # Mode-specific copy logic; a graph that drops the wide table has no
++            # page_table_1 and takes its pages from real_page_table below.
+             if forward_mode.is_decode_or_idle():
+                 # Decode mode
+-                metadata.page_table_1[:, : precomputed.max_len].copy_(
+-                    precomputed.page_indices
+-                )
++                if metadata.page_table_1 is not None:
++                    metadata.page_table_1[:, : precomputed.max_len].copy_(
++                        precomputed.page_indices
++                    )
+                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
+                 # seqlens_expanded is same as cache_seqlens (already copied)
+ 
+             elif forward_mode.is_target_verify():
+                 # Target verify mode
+-                metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
+-                    precomputed.page_indices
+-                )
++                if metadata.page_table_1 is not None:
++                    metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
++                        precomputed.page_indices
++                    )
+                 metadata.dsa_seqlens_expanded.copy_(precomputed.seqlens_expanded)
+                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
+ 
+diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
+index 977e8dc4..8f1a7b44 100644
+--- a/python/sglang/srt/layers/attention/dsa_backend.py
++++ b/python/sglang/srt/layers/attention/dsa_backend.py
+@@ -2275,16 +2275,15 @@ class DeepseekSparseAttnBackend(
+         # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
+         # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
+         # enabled AND index_topk in the kernel's supported range, on CUDA with
+-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
+-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
+-        # fast-path + target-verify/draft-extend still consume the wide table).
++        # page_size>1. Excludes HIP (its indexer reads page_table_1) and hisparse
++        # (needs page_size=1 loc translation). Under spec decoding the target-verify
++        # and draft-extend graphs, which dispatch the same way, drop it too.
+         # Computed once from stable config; the graph is captured once per process.
+         self.dsa_drop_wide_page_table = (
+             is_cuda()
+             and not _is_hip
+             and self.physical_page_size > 1
+             and self.hisparse_coordinator is None
+-            and not self.speculative_num_draft_tokens
+             # kpool's PAGED fused-topk mapping still reads page_table_1.
+             and self.dsa_index_kpool <= 1
+             and self.use_fused_topk
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 16210c2d..e10801ca 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -315,7 +315,11 @@ elif is_xpu():
+     causal_conv1d_update = causal_conv1d_update_xpu_dispatch
+ 
+ 
+-def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
++def _validate_gdn_linear_attn_backends(
++    backends: LinearAttnBackends,
++    *,
++    ssm_state_dtype: Optional[torch.dtype] = None,
++) -> None:
+     if (
+         get_exec().deterministic.enable_deterministic_inference
+         and backends.prefill.is_flashinfer()
+@@ -334,6 +338,23 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
+             "--enable-deterministic-inference. Use "
+             "--linear-attn-prefill-backend triton."
+         )
++    # CuTe DSL GDN prefill emits per-chunk entering states `h` in activation
++    # dtype (bf16), so caching `h` into a float32 Mamba pool drops the low
++    # mantissa bits kept by uninterrupted recurrence and breaks prefix-hit
++    # determinism under --enable-deterministic-inference
++    if (
++        get_exec().deterministic.enable_deterministic_inference
++        and backends.prefill.is_cutedsl()
++        and get_exec().mamba.enable_mamba_extra_buffer
++        and ssm_state_dtype == torch.float32
++    ):
++        raise ValueError(
++            "CuTe DSL GDN prefill with --enable-deterministic-inference and "
++            "Mamba radix-cache tracking does not support float32 SSM state "
++            "because CuTe DSL emits bf16 chunk-boundary states. Use "
++            "--linear-attn-prefill-backend triton, --mamba-ssm-dtype bfloat16, "
++            "--mamba-radix-cache-strategy no_buffer, or --disable-radix-cache."
++        )
+ 
+ 
+ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
+@@ -701,9 +722,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
+ 
+     def __init__(self, model_runner: ModelRunner):
+         backends = bound_linear_attn_backends()
+-        _validate_gdn_linear_attn_backends(backends)
+         _validate_gdn_target_verify_layout(model_runner)
+         super().__init__(model_runner)
++        _validate_gdn_linear_attn_backends(
++            backends, ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype
++        )
+         self.enable_mis = get_exec().features.enable_mis
+         self.mis_metadata: Optional[GDNMISMetadata] = None
+         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
+@@ -1648,6 +1671,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             chunk_indices=meta.chunk_indices,
+             chunk_offsets=meta.chunk_offsets,
+             track_state=h_track,
++            needs_track_state=meta.track and h_track is None,
+             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+             use_qk_l2norm_in_kernel=not qk_pre_normalized,
+         )
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_cutedsl.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_cutedsl.py
+index cde980c8..9fca58ad 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_cutedsl.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_cutedsl.py
+@@ -114,6 +114,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
+         ssm_states: torch.Tensor,
+         cache_indices: torch.Tensor,
+         query_start_loc: torch.Tensor,
++        needs_track_state: bool = False,
+         **kwargs,
+     ) -> tuple:
+         head_k_dim = k.shape[-1]
+@@ -140,6 +141,24 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
+             cu_seqlens, total_seq_len, chunk_size=64
+         )
+ 
++        if needs_track_state:
++            # reuse the per-chunk entering states already computed by h_cutedsl
++            # for mamba radix-cache extra_buffer tracking (zero extra kernel work)
++            output, _, h = self._extend_fn(
++                q=q_norm,
++                k=k_norm,
++                v=v_in,
++                g=g_in,
++                beta=beta_in,
++                initial_state=ssm_states,
++                cu_seqlens=cu_seqlens,
++                chunk_indices=chunk_indices,
++                chunk_offsets=chunk_offsets,
++                initial_state_indices=ssm_cache_indices,
++                return_intermediate_states=True,
++            )
++            return output, None, h
++
+         output, _ = self._extend_fn(
+             q=q_norm,
+             k=k_norm,
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 33e4e80a..338320b1 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -32,6 +32,7 @@ from sglang.srt.managers.auxiliary_output import CommittedTokens
+ from sglang.srt.managers.req import Req
+ from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+ from sglang.srt.managers.schedule_batch import ScheduleBatch
++from sglang.srt.mem_cache.allocation import retire_window
+ from sglang.srt.mem_cache.common import checkpoint_kv_cache
+ from sglang.srt.mem_cache.kv.advance import TrackingAdvance
+ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+@@ -471,6 +472,13 @@ class SchedulerBatchResultProcessor:
+                 batch,
+             )
+ 
++            # Without prefix sharing, decode reads only the SWA window, so a
++            # completed prefill can return its out-of-window rows right away.
++            retire_swa_after_prefill = (
++                self.tree_cache.supports_swa()
++                and not self.tree_cache.supports_prefix_sharing()
++            )
++
+             # Check finish conditions
+             logprob_pt = 0
+ 
+@@ -586,6 +594,8 @@ class SchedulerBatchResultProcessor:
+                                     req,
+                                 )
+                             )
++                        if retire_swa_after_prefill:
++                            kv_ops.append(partial(self._retire_swa_after_prefill, req))
+ 
+                     if discard_finish_reason is None:
+                         self._maybe_collect_customized_info(i, req, logits_output)
+@@ -1742,6 +1752,10 @@ class SchedulerBatchResultProcessor:
+             "InternalServerError",
+         )
+ 
++    def _retire_swa_after_prefill(self, req: Req) -> None:
++        if req.kv.holds_kv:
++            retire_window(req, req.seqlen - 1, self.tree_cache)
++
+     def _prepare_kv_cache_release(self, req: Req) -> None:
+         # Only workers that keep KV outside the pool (MLX) define the hook.
+         prepare_release = getattr(
+diff --git a/python/sglang/srt/multimodal/media_io.py b/python/sglang/srt/multimodal/media_io.py
+index a70fde85..5d895942 100644
+--- a/python/sglang/srt/multimodal/media_io.py
++++ b/python/sglang/srt/multimodal/media_io.py
+@@ -22,6 +22,7 @@ import logging
+ import math
+ import os
+ import socket
++import ssl
+ import stat
+ import threading
+ import time
+@@ -303,13 +304,46 @@ class _MediaHTTPSConnection(_MediaConnection, HTTPSConnection):
+     pass
+ 
+ 
++class _MediaProxyHTTPSConnection(_MediaHTTPSConnection):
++    _new_conn = HTTPSConnection._new_conn
++    media_origin_ip = None
++
++    def _remaining_timeout(self):
++        remaining = self.media_deadline - time.monotonic()
++        if remaining <= 0:
++            raise ConnectTimeoutError("Media proxy connection timed out")
++        return remaining
++
++    def _tunnel(self):
++        origin = self._tunnel_host
++        headers = self._tunnel_headers
++        address = self.media_origin_ip
++        authority = f"[{address}]" if address.version == 6 else str(address)
++
++        self._tunnel_host = authority
++        self._tunnel_headers = {
++            name: value for name, value in headers.items() if name.lower() != "host"
++        }
++        self._tunnel_headers["Host"] = f"{authority}:{self._tunnel_port}"
++        try:
++            self.sock.settimeout(self._remaining_timeout())
++            super()._tunnel()
++            self.sock.settimeout(self._remaining_timeout())
++        finally:
++            self._tunnel_host = origin
++            self._tunnel_headers = headers
++
++
+ class _MediaPool:
++    def _origin_ip(self, connection):
++        return ipaddress.ip_address(connection.sock.getpeername()[0])
++
+     def _get_conn(self, timeout=None):
+         connection = super()._get_conn(timeout)
+         if connection.sock is not None:
+             # Reuse only while this peer is still an approved address for this origin.
+             try:
+-                peer = ipaddress.ip_address(connection.sock.getpeername()[0])
++                peer = self._origin_ip(connection)
+                 if peer not in approved_media_addresses(self.host):
+                     connection.close()
+             except OSError:
+@@ -329,6 +363,30 @@ class _MediaHTTPSPool(_MediaPool, HTTPSConnectionPool):
+     ConnectionCls = _MediaHTTPSConnection
+ 
+ 
++class _MediaProxyHTTPSPool(_MediaHTTPSPool):
++    ConnectionCls = _MediaProxyHTTPSConnection
++
++    def _prepare_proxy(self, conn):
++        # Share the remaining download budget across proxy dials, CONNECT and TLS.
++        conn.media_deadline = time.monotonic() + conn.timeout
++        addresses = approved_media_addresses(self.host)
++        for index, address in enumerate(addresses):
++            conn.timeout = conn._remaining_timeout()
++            conn.media_origin_ip = address
++            try:
++                return super()._prepare_proxy(conn)
++            except ssl.SSLError:
++                raise
++            except (OSError, ConnectTimeoutError):
++                if index + 1 == len(addresses):
++                    raise
++                # A failed CONNECT may have closed the socket and cleared the tunnel.
++                conn.close()
++
++    def _origin_ip(self, connection):
++        return connection.media_origin_ip
++
++
+ class _MediaAdapter(requests.adapters.HTTPAdapter):
+     def init_poolmanager(self, *args, **kwargs):
+         super().init_poolmanager(*args, **kwargs)
+@@ -343,6 +401,15 @@ class _MediaAdapter(requests.adapters.HTTPAdapter):
+         )
+ 
+ 
++class _MediaHTTPSAdapter(_MediaAdapter):
++    def proxy_manager_for(self, proxy, **kwargs):
++        if urlparse(proxy).scheme != "http":
++            return super().proxy_manager_for(proxy, **kwargs)
++        manager = requests.adapters.HTTPAdapter.proxy_manager_for(self, proxy, **kwargs)
++        manager.pool_classes_by_scheme = {"https": _MediaProxyHTTPSPool}
++        return manager
++
++
+ def check_remote_media_url(url: str) -> str:
+     """Check a client-supplied media URL without DNS; return its normalized form.
+ 
+@@ -585,9 +652,8 @@ def get_mm_http_session() -> requests.Session:
+     session = getattr(_mm_http_session, "session", None)
+     if session is None or getattr(_mm_http_session, "pid", None) != pid:
+         session = requests.Session()
+-        adapter = _MediaAdapter()
+-        session.mount("http://", adapter)
+-        session.mount("https://", adapter)
++        session.mount("http://", _MediaAdapter())
++        session.mount("https://", _MediaHTTPSAdapter())
+         _mm_http_session.session = session
+         _mm_http_session.pid = pid
+     return session

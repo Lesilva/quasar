@@ -39,6 +39,7 @@ import torch
 from quasar.kernels._pdl import pdl_trigger, pdl_wait
 from quasar.kernels.hc_mix2_triton import (
     _hc_branch_stats_kernel,
+    _hc_branch_stats_row_aux_kernel,
     _hc_down_kernel,
     _hc_up_kernel,
     _STATS_BLOCK,
@@ -578,6 +579,7 @@ def hc_norm_mix2_wide(
     inject_w=None,
     combine=None,
     x_out=None,
+    aux_out=None,
     *,
     fp16_mma=None,
     zero_atomic=None,
@@ -637,33 +639,63 @@ def hc_norm_mix2_wide(
 
     num_tasks = rows * hc
     zero_span = 0 if use_zero_atomic else rows * lowrank
-    zero_block = 64 if use_zero_atomic else max(64, triton.next_power_of_2(max(1, zero_span // num_tasks)))
     t_raw_k0 = s_down if use_zero_atomic else t_raw
-    _hc_branch_stats_kernel[(num_tasks,)](
-        x,
-        norm_w,
-        normed,
-        t_raw_k0,
-        y_in,
-        gate_in,
-        x_out,
-        w_inj_arg,
-        gate_part if has_inject else s_down,
-        num_tasks,
-        zero_span,
-        k,
-        hs,
-        eps,
-        HC=hc,
-        BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
-        ZERO_BLOCK=zero_block,
-        COMBINE=has_combine,
-        HAS_INJECT=has_inject,
-        GATE_PARTIAL=gate_is_partial,
-        USE_PDL=use_pdl,
-        launch_pdl=use_pdl,
-        num_warps=_STATS_WARPS,
-    )
+    if aux_out is not None:
+        zero_block = 64 if use_zero_atomic else max(64, triton.next_power_of_2(max(1, zero_span // rows)))
+        _hc_branch_stats_row_aux_kernel[(rows,)](
+            x,
+            norm_w,
+            normed,
+            t_raw_k0,
+            y_in,
+            gate_in,
+            x_out,
+            w_inj_arg,
+            gate_part if has_inject else s_down,
+            aux_out,
+            aux_out.stride(0),
+            rows,
+            zero_span,
+            k,
+            hs,
+            eps,
+            HC=hc,
+            BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
+            ZERO_BLOCK=zero_block,
+            COMBINE=has_combine,
+            HAS_INJECT=has_inject,
+            GATE_PARTIAL=gate_is_partial,
+            USE_PDL=use_pdl,
+            launch_pdl=use_pdl,
+            num_warps=_STATS_WARPS,
+        )
+    else:
+        zero_block = 64 if use_zero_atomic else max(64, triton.next_power_of_2(max(1, zero_span // num_tasks)))
+        _hc_branch_stats_kernel[(num_tasks,)](
+            x,
+            norm_w,
+            normed,
+            t_raw_k0,
+            y_in,
+            gate_in,
+            x_out,
+            w_inj_arg,
+            gate_part if has_inject else s_down,
+            num_tasks,
+            zero_span,
+            k,
+            hs,
+            eps,
+            HC=hc,
+            BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
+            ZERO_BLOCK=zero_block,
+            COMBINE=has_combine,
+            HAS_INJECT=has_inject,
+            GATE_PARTIAL=gate_is_partial,
+            USE_PDL=use_pdl,
+            launch_pdl=use_pdl,
+            num_warps=_STATS_WARPS,
+        )
 
     if use_zero_atomic:
         g = geom or _zero_atomic_geom(rows, hs)

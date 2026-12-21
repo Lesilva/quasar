@@ -1,0 +1,975 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 6857d4b..c8374d7 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2032,6 +2032,10 @@ class Envs:
+     )
+     # Capture the DFLASH aux append (draft KV) as CUDA graphs.
+     SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(True)
++    # Opt-in: fold DFLASH greedy verify accept/bonus into target-verify CUDA graph
++    # via SkippableGraphNodes (default False; keep_graph=True adds replay overhead
++    # on RTX PRO 6000 vs overlap-scheduled eager Triton accept_bonus + accept_sampling_triton).
++    SGLANG_OPT_DFLASH_VERIFY_GRAPH_FOLD = EnvBool(False)
+     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
+     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
+         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+diff --git a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+index ee275eb..4c2c81f 100644
+--- a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+@@ -17,7 +17,7 @@ torch.cuda.CUDAGraph per shape.
+ 
+ from __future__ import annotations
+ 
+-from contextlib import AbstractContextManager, contextmanager
++from contextlib import AbstractContextManager, contextmanager, nullcontext
+ from functools import partial
+ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+ 
+@@ -36,6 +36,9 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
+     replay_until_settled,
+     save_recurrent_state,
+ )
++from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
++    SKIPPABLE,
++)
+ from sglang.srt.model_executor.runner_utils.pool import (
+     GraphPoolPrecarve,
+     get_or_create_global_graph_memory_pool,
+@@ -206,13 +209,24 @@ class FullCudaGraphBackend(BaseGraphBackend):
+             self._reuse_output_buffer = self._output_buffer is not None
+         del warmup_output
+ 
+-        graph = torch.cuda.CUDAGraph()
+-
+-        graph_ctx: Callable[..., AbstractContextManager]
+-        if (
++        memory_saver_enabled = (
+             self._memory_saver_adapter is not None
+             and self._memory_saver_adapter.enabled
+-        ):
++        )
++        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
++        keep_graph = (
++            SKIPPABLE.keep_graph
++            and SKIPPABLE.supported
++            and not memory_saver_enabled
++        )
++        graph = (
++            torch.cuda.CUDAGraph(keep_graph=True)
++            if keep_graph
++            else torch.cuda.CUDAGraph()
++        )
++
++        graph_ctx: Callable[..., AbstractContextManager]
++        if memory_saver_enabled:
+             graph_ctx = partial(
+                 self._memory_saver_adapter.cuda_graph,
+                 tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+@@ -225,6 +239,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
+         with (
+             graph_pool_capture_scope(),
+             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
++            SKIPPABLE.capturing() if keep_graph else nullcontext(),
+         ):
+             self._precarve.mint()
+             out = forward_fn()
+@@ -236,6 +251,9 @@ class FullCudaGraphBackend(BaseGraphBackend):
+                 if shared_output is not None:
+                     out = shared_output
+ 
++        if keep_graph:
++            graph.instantiate()
++
+         if profiler is not None:
+             profiler.step()
+ 
+@@ -257,20 +275,23 @@ class FullCudaGraphBackend(BaseGraphBackend):
+         static_forward_batch: ForwardBatch,
+         **kwargs,
+     ) -> Any:
++        graph = self._graphs[shape_key]
++        SKIPPABLE.apply(graph)
+         with graph_pool_replay_scope():
+             if not has_replay_hooks():
+-                self._graphs[shape_key].replay()
++                graph.replay()
+             else:  # a step may need replaying (paged experts' disk tier)
+                 restore = save_recurrent_state(
+                     self._cuda_graph_runner.model_runner.req_to_token_pool,
+                     static_forward_batch.req_pool_indices,
+                 )
+-                self._graphs[shape_key].replay()
+-                replay_until_settled(self._graphs[shape_key].replay, restore)
++                graph.replay()
++                replay_until_settled(graph.replay, restore)
+         return self._outputs[shape_key]
+ 
+     def cleanup(self) -> None:
+         for graph in self._graphs.values():
++            SKIPPABLE.forget(graph)
+             graph.reset()
+         self._graphs.clear()
+         self._outputs.clear()
+diff --git a/python/sglang/srt/model_executor/runner_backend_utils/skippable_graph_nodes.py b/python/sglang/srt/model_executor/runner_backend_utils/skippable_graph_nodes.py
+new file mode 100644
+index 0000000..cd480ea
+--- /dev/null
++++ b/python/sglang/srt/model_executor/runner_backend_utils/skippable_graph_nodes.py
+@@ -0,0 +1,150 @@
++"""Captured CUDA-graph regions toggled per replay via cudaGraphNodeSetEnabled."""
++
++from __future__ import annotations
++
++import contextlib
++import logging
++from contextvars import ContextVar
++from typing import Dict, Iterator, List, Tuple
++
++import torch
++
++from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
++    checkCudaErrors,
++    rt,
++)
++
++logger = logging.getLogger(__name__)
++
++_NODE_KINDS: Tuple = ()
++if rt is not None and torch.version.hip is None:
++    try:
++        _NODE_KINDS = (
++            rt.cudaGraphNodeType.cudaGraphNodeTypeKernel,
++            rt.cudaGraphNodeType.cudaGraphNodeTypeMemcpy,
++            rt.cudaGraphNodeType.cudaGraphNodeTypeMemset,
++        )
++        _ = (
++            rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive,
++            rt.cudaStreamGetCaptureInfo,
++            rt.cudaGraphGetNodes,
++            rt.cudaGraphNodeGetType,
++            rt.cudaGraphNodeSetEnabled,
++        )
++    except AttributeError:
++        _NODE_KINDS = ()
++
++
++def _graph_nodes(graph) -> List:
++    _, n = checkCudaErrors(rt.cudaGraphGetNodes(graph, 0))
++    return list(checkCudaErrors(rt.cudaGraphGetNodes(graph, n))[0] or []) if n else []
++
++
++class SkippableGraphNodes:
++    DEFAULT = "epilogue"
++
++    def __init__(self) -> None:
++        self.keep_graph: bool = False
++        self.enabled: Dict[str, bool] = {}
++        self._capturing = ContextVar("skippable_graph_capture", default=False)
++        self._nodes: Dict[int, Dict[str, List]] = {}
++        # Guard against CUDA raw graph handle address reuse across recaptures.
++        self._capture_id: Dict[int, int] = {}
++        self._state: Dict[Tuple[int, int], Dict[str, bool]] = {}
++
++    @property
++    def supported(self) -> bool:
++        return bool(_NODE_KINDS) and torch.cuda.is_available()
++
++    @contextlib.contextmanager
++    def capturing(self) -> Iterator[None]:
++        """Allow skippable regions during a backend's kept-graph capture."""
++        token = self._capturing.set(True)
++        try:
++            yield
++        finally:
++            self._capturing.reset(token)
++
++    @contextlib.contextmanager
++    def region(self, group: str = DEFAULT) -> Iterator[bool]:
++        """Yield whether this region can be toggled on replay.
++
++        Regions for different groups in one capture must be disjoint. Do not
++        nest or overlap them, even on different streams of the same graph, so
++        each node is controlled by at most one group.
++        """
++        before = None
++        if (
++            self._capturing.get()
++            and self.supported
++            and torch.cuda.is_current_stream_capturing()
++        ):
++            try:
++                info = checkCudaErrors(
++                    rt.cudaStreamGetCaptureInfo(torch.cuda.current_stream().cuda_stream)
++                )
++                status, capture_id, graph = info[0], int(info[1]), info[2]
++                if (
++                    status == rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive
++                    and graph
++                    and int(graph)
++                ):
++                    before = {int(n) for n in _graph_nodes(graph)}
++            except (RuntimeError, IndexError):
++                logger.warning("Cannot read the capture graph; the region stays on.")
++        yield before is not None
++        if before is None:
++            return
++        added = [
++            n
++            for n in _graph_nodes(graph)
++            if int(n) not in before
++            and checkCudaErrors(rt.cudaGraphNodeGetType(n)) in _NODE_KINDS
++        ]
++        if not added:
++            return
++        raw = int(graph)
++        if self._capture_id.get(raw) != capture_id:
++            self._nodes[raw] = {}
++            self._capture_id[raw] = capture_id
++        self._nodes[raw].setdefault(group, []).extend(added)
++
++    def apply(self, graph: torch.cuda.CUDAGraph) -> None:
++        if not self._nodes or not self.supported:
++            return
++        try:
++            raw, graph_exec = (
++                int(graph.raw_cuda_graph()),
++                int(graph.raw_cuda_graph_exec()),
++            )
++        except RuntimeError:
++            return
++        groups = self._nodes.get(raw) if raw and graph_exec else None
++        if not groups:
++            return
++        state = self._state.setdefault((graph_exec, self._capture_id.get(raw, 0)), {})
++        for group, nodes in groups.items():
++            want = self.enabled.get(group, True)
++            if not nodes or state.get(group, True) == want:
++                continue
++            for node in nodes:
++                checkCudaErrors(rt.cudaGraphNodeSetEnabled(graph_exec, node, int(want)))
++            state[group] = want
++
++    def forget(self, graph: torch.cuda.CUDAGraph) -> None:
++        if not self._nodes and not self._state:
++            return
++        raw = 0
++        with contextlib.suppress(RuntimeError):
++            raw = int(graph.raw_cuda_graph())
++        if raw:
++            self._capture_id.pop(raw, None)
++            self._nodes.pop(raw, None)
++        with contextlib.suppress(RuntimeError):
++            graph_exec = int(graph.raw_cuda_graph_exec())
++            if graph_exec:
++                for key in [k for k in self._state if k[0] == graph_exec]:
++                    del self._state[key]
++
++
++SKIPPABLE = SkippableGraphNodes()
+diff --git a/python/sglang/srt/speculative/dflash_verify_epilogue.py b/python/sglang/srt/speculative/dflash_verify_epilogue.py
+new file mode 100644
+index 0000000..ea5c184
+--- /dev/null
++++ b/python/sglang/srt/speculative/dflash_verify_epilogue.py
+@@ -0,0 +1,228 @@
++"""Folded target-verify greedy epilogue for DFlash/DFlash2 CUDA graphs.
++
++Captures the greedy verify tail (vectorized argmax + Triton accept/bonus/commit)
++directly inside the target-verify CUDA graph (for both the full block width and
++any adaptive verify widths K < B), guarded by ``SkippableGraphNodes``.
++
++On greedy decode steps the epilogue runs inside the target-verify graph with
++zero eager post-verify launches. On sampled (T > 0), idle, or logit-edited
++steps ``SKIPPABLE.enabled[GROUP_GREEDY] = False`` disables the captured nodes
++via ``cudaGraphNodeSetEnabled`` (deduplicated to zero driver calls in steady
++state), eliminating wasted GPU argmax/accept work.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Optional
++
++import torch
++
++from sglang.kernels.ops.sampling import argmax as sampling_argmax
++from sglang.kernels.ops.speculative.dflash import (
++    _compute_dflash_accept_bonus_triton_unchecked,
++)
++from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
++from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
++    SKIPPABLE,
++    SkippableGraphNodes,
++)
++from sglang.srt.sampling.verify_accept import BlockAccept
++
++logger = logging.getLogger(__name__)
++
++
++def _compute_dflash_accept_bonus_cpu(
++    *,
++    candidates: torch.Tensor,
++    target_top1: torch.Tensor,
++    num_correct_drafts_out: torch.Tensor,
++    num_accept_tokens_out: torch.Tensor,
++    bonus_tokens_out: torch.Tensor,
++    out_tokens: torch.Tensor,
++    prefix_lens: torch.Tensor,
++    new_seq_lens_out: torch.Tensor,
++) -> None:
++    """Reference CPU implementation matching ``_dflash_accept_bonus_contig_kernel``."""
++    bs, verify_width = candidates.shape
++    matches = candidates[:, 1:] == target_top1[:, :-1]
++    correct = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
++    commit = correct + 1
++    row_ids = torch.arange(bs, device=candidates.device, dtype=torch.int64)
++    bonus = target_top1[row_ids, correct.to(torch.int64)].to(torch.int64)
++    new_seq = prefix_lens.to(torch.int64) + commit.to(torch.int64)
++
++    num_correct_drafts_out.copy_(correct)
++    num_accept_tokens_out.copy_(commit)
++    bonus_tokens_out.copy_(bonus)
++    new_seq_lens_out.copy_(new_seq)
++
++    if verify_width > 1:
++        out_tokens[:, : verify_width - 1].copy_(candidates[:, 1:].to(torch.int64))
++    out_tokens[:, verify_width - 1].zero_()
++    out_tokens[row_ids, correct.to(torch.int64)] = bonus
++
++
++class DFlashVerifyEpilogue:
++    """Skippable greedy target-verify tail hook for DFlash/DFlash2 graphs."""
++
++    GROUP_GREEDY = "dflash_verify_greedy"
++
++    def __init__(
++        self,
++        *,
++        max_bs: int,
++        block_size: int,
++        device: torch.device,
++        target_logits_processor: Optional[LogitsProcessor] = None,
++        skippable: SkippableGraphNodes = SKIPPABLE,
++    ) -> None:
++        self.max_bs = int(max_bs)
++        self.block_size = int(block_size)
++        self.device = device
++        self._target_logits_processor = target_logits_processor
++        self._skippable = skippable
++        # Allocated outside any CUDA graph memory pool so post-replay readers
++        # see fixed, persistent addresses across all captured widths/buckets.
++        self.num_correct_drafts_buf = torch.zeros(
++            (self.max_bs,), dtype=torch.int32, device=device
++        )
++        self.accept_lens_buf = torch.zeros(
++            (self.max_bs,), dtype=torch.int32, device=device
++        )
++        self.bonus_tokens_buf = torch.zeros(
++            (self.max_bs,), dtype=torch.int64, device=device
++        )
++        # Full block_size stride so adaptive verify widths K < B still produce
++        # [bs, block_size] accept_tokens matching speculative_num_draft_tokens.
++        self.accept_tokens_buf = torch.zeros(
++            (self.max_bs, self.block_size), dtype=torch.int64, device=device
++        )
++        self.new_seq_lens_buf = torch.zeros(
++            (self.max_bs,), dtype=torch.int64, device=device
++        )
++        # Captured (graph_bs, verify_width) pairs that have skippable greedy nodes.
++        self._captured_keys: set[tuple[int, int]] = set()
++        self._captured_widths: set[int] = set()
++        self._logged_widths: set[int] = set()
++        # Keep raw graphs alive so FullCudaGraphBackend can toggle this region.
++        self._skippable.keep_graph = True
++
++    def set_enabled(self, enabled: bool) -> None:
++        """Select whether the next target-verify graph replay runs this epilogue."""
++        self._skippable.enabled[self.GROUP_GREEDY] = bool(enabled)
++
++    def has_width(self, verify_width: int) -> bool:
++        return int(verify_width) in self._captured_widths
++
++    def can_read(self, bs: int, verify_width: int) -> bool:
++        width = int(verify_width)
++        bs_i = int(bs)
++        if bs_i <= 0 or bs_i > self.max_bs or width not in self._captured_widths:
++            return False
++        return any(
++            graph_bs >= bs_i for graph_bs, w in self._captured_keys if w == width
++        )
++
++    def read_accept(self, bs: int) -> BlockAccept:
++        """Return views of the static epilogue outputs for ``bs`` live requests."""
++        bs_i = int(bs)
++        return BlockAccept(
++            num_correct_drafts=self.num_correct_drafts_buf[:bs_i],
++            bonus_tokens=self.bonus_tokens_buf[:bs_i],
++            accept_lens=self.accept_lens_buf[:bs_i],
++            tokens=self.accept_tokens_buf[:bs_i],
++            cap_trim_lens=None,
++            new_seq_lens=self.new_seq_lens_buf[:bs_i],
++        )
++
++    def _run_greedy_epilogue(
++        self,
++        *,
++        candidates: torch.Tensor,
++        logits: torch.Tensor,
++        prefix_lens: torch.Tensor,
++    ) -> None:
++        bs, verify_width = candidates.shape
++        target_predict = sampling_argmax(logits).view(bs, verify_width)
++        if candidates.is_cuda:
++            _compute_dflash_accept_bonus_triton_unchecked(
++                candidates=candidates,
++                target_top1=target_predict,
++                num_correct_drafts_out=self.num_correct_drafts_buf[:bs],
++                num_accept_tokens_out=self.accept_lens_buf[:bs],
++                bonus_tokens_out=self.bonus_tokens_buf[:bs],
++                out_tokens=self.accept_tokens_buf[:bs],
++                prefix_lens=prefix_lens,
++                new_seq_lens_out=self.new_seq_lens_buf[:bs],
++            )
++        else:
++            _compute_dflash_accept_bonus_cpu(
++                candidates=candidates,
++                target_top1=target_predict,
++                num_correct_drafts_out=self.num_correct_drafts_buf[:bs],
++                num_accept_tokens_out=self.accept_lens_buf[:bs],
++                bonus_tokens_out=self.bonus_tokens_buf[:bs],
++                out_tokens=self.accept_tokens_buf[:bs],
++                prefix_lens=prefix_lens,
++                new_seq_lens_out=self.new_seq_lens_buf[:bs],
++            )
++
++    def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
++        if (
++            runner.model_runner.is_draft_worker
++            or not forward_batch.forward_mode.is_target_verify()
++            or getattr(runner, "ragged_verify_mode", False)
++        ):
++            return
++        if not isinstance(out, LogitsProcessorOutput) or out.next_token_logits is None:
++            return
++        logits = out.next_token_logits
++        if (
++            self._target_logits_processor is not None
++            and self._target_logits_processor.is_deferred_shard(logits)
++        ):
++            return
++        bs = int(forward_batch.batch_size)
++        num_tokens_i = int(num_tokens)
++        if bs <= 0 or bs > self.max_bs or num_tokens_i <= 0 or num_tokens_i % bs != 0:
++            return
++        verify_width = num_tokens_i // bs
++        if verify_width < 2 or verify_width > self.block_size:
++            return
++        if logits.ndim != 2 or logits.shape[0] != num_tokens_i:
++            return
++        if (
++            forward_batch.input_ids is None
++            or forward_batch.input_ids.numel() < num_tokens_i
++            or forward_batch.seq_lens is None
++            or forward_batch.seq_lens.numel() < bs
++        ):
++            return
++
++        capturing = (
++            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
++        )
++        with self._skippable.region(self.GROUP_GREEDY) as can_skip:
++            if capturing and not can_skip:
++                # Never capture unconditionally into a graph that cannot toggle
++                # this region off (e.g., BreakableCudaGraphBackend or memory-saver
++                # mode): sampled steps would wastefully execute argmax/accept.
++                return
++            candidates = forward_batch.input_ids[:num_tokens_i].view(bs, verify_width)
++            prefix_lens = forward_batch.seq_lens[:bs]
++            self._run_greedy_epilogue(
++                candidates=candidates,
++                logits=logits,
++                prefix_lens=prefix_lens,
++            )
++        if capturing and can_skip:
++            self._captured_keys.add((bs, verify_width))
++            self._captured_widths.add(verify_width)
++            if verify_width not in self._logged_widths:
++                self._logged_widths.add(verify_width)
++                logger.info(
++                    "Quasar: DFLASH greedy verify epilogue folded into target "
++                    "CUDA graph for width=%d (skippable on sampled steps).",
++                    verify_width,
++                )
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index c37b8be..3ca4782 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -23,6 +23,7 @@ from sglang.kernels.ops.speculative.dflash import (
+ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+     AcceptGreedy,
+     accept_sampling,
++    accept_sampling_triton,
+     disable_top_p_one_call,
+     top_p_one_call,
+ )
+@@ -60,6 +61,9 @@ from sglang.srt.model_executor.forward_batch_info import (
+ )
+ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+ from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
++from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
++    SKIPPABLE,
++)
+ from sglang.srt.model_executor.runner_utils.pool import (
+     disable_graph_pool_borrow,
+     graph_pool_borrow_enabled,
+@@ -123,6 +127,7 @@ from sglang.srt.speculative.dflash_utils import (
+     is_dflash_sampling_verify_available,
+     parse_dflash_draft_config,
+ )
++from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
+ from sglang.srt.speculative.domino_corrector import (
+     CorrectorContext,
+     CorrectorDraftSampler,
+@@ -196,6 +201,7 @@ from sglang.srt.utils import (
+     is_npu,
+     is_xpu,
+ )
++from sglang.srt.utils.device import is_confidential_compute
+ 
+ _is_npu = is_npu()
+ 
+@@ -734,6 +740,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+     _hosts_draft: bool = True
+     _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+     _verify_planner: Optional[DSparkVerifyPlanner] = None
++    _verify_epilogue: Optional[DFlashVerifyEpilogue] = None
+     _aux_pending: bool = False
+     _selector_sampler_cls = _SelectorDraftSampler
+ 
+@@ -1071,6 +1078,35 @@ class DFlashWorkerV2(BaseSpecWorker):
+         # one; built before the KV pools are sized, so its allocations come out of the KV
+         # budget.
+         self._runtime = bind_dflash_runtime(self, target_model)
++        self._verify_epilogue: Optional[DFlashVerifyEpilogue] = None
++        if (
++            envs.SGLANG_OPT_DFLASH_VERIFY_GRAPH_FOLD.get()
++            and is_cuda()
++            and not _is_npu
++            and not is_hip()
++            and self._use_triton_accept_bonus
++            and self._runtime is None
++            and self.block_size >= 2
++            and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
++            and SKIPPABLE.supported
++            and not is_confidential_compute()
++            and not (
++                self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
++                and get_parallel().tp_group.world_size > 1
++            )
++        ):
++            decode_bs = get_exec().graph.cuda_graph_config.decode.bs
++            max_bs = max(decode_bs) if decode_bs else 0
++            if max_bs > 0:
++                self._verify_epilogue = DFlashVerifyEpilogue(
++                    max_bs=max_bs,
++                    block_size=self.block_size,
++                    device=self.device,
++                    target_logits_processor=self._target_logits_processor,
++                )
++                self.model_runner.capture_tail_hooks.append(
++                    self._verify_epilogue.capture_hook
++                )
+         # Side stream only where KV frees wait on it (overlap scheduler, no unified
+         # memory, and no HiCache draft plan), and beside a bound runtime only if it
+         # joins the aux. Re-evaluated after `_init_draft_kv_ring()` because a ring
+@@ -2694,7 +2730,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+         draft_probs = buffer[:needed_rows].view(bs, gamma, vocab)
+         try:
+             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
+-            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
++            accept_fn = (
++                accept_sampling_triton if candidates.is_cuda else accept_sampling
++            )
++            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_fn(
+                 candidates=candidates,
+                 target_logits=next_token_logits,
+                 draft_probs=draft_probs,
+@@ -3879,13 +3918,6 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     verify_num_draft_tokens=effective_width,
+                     cutoff_verify_lens=cutoff_verify_lens,
+                 )
+-            elif is_truncated:
+-                num_correct_drafts, bonus_tokens = (
+-                    compute_dflash_correct_drafts_and_bonus(
+-                        candidates=candidates_verify,
+-                        target_predict=target_predict,
+-                    )
+-                )
+             elif self._use_triton_accept_bonus:
+                 try:
+                     (
+@@ -3896,7 +3928,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         new_seq_lens,
+                     ) = self._next_accept_bonus_buffers(bs)
+                     _compute_dflash_accept_bonus_triton_unchecked(
+-                        candidates=candidates,
++                        candidates=candidates_verify,
+                         target_top1=target_predict,
+                         num_correct_drafts_out=num_correct_drafts,
+                         num_accept_tokens_out=accept_lens,
+@@ -3913,7 +3945,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     )
+                     num_correct_drafts, bonus_tokens = (
+                         compute_dflash_correct_drafts_and_bonus(
+-                            candidates=candidates,
++                            candidates=candidates_verify,
+                             target_predict=target_predict,
+                         )
+                     )
+@@ -3922,7 +3954,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             else:
+                 num_correct_drafts, bonus_tokens = (
+                     compute_dflash_correct_drafts_and_bonus(
+-                        candidates=candidates,
++                        candidates=candidates_verify,
+                         target_predict=target_predict,
+                     )
+                 )
+@@ -4355,6 +4387,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 # planning path (the marked flag means pre-planned there).
+                 if _is_npu:
+                     idle_verify_forward_batch.mark_forward_metadata_ready()
++                if self._verify_epilogue is not None:
++                    self._verify_epilogue.set_enabled(False)
+                 self._target_worker.forward_batch_generation(
+                     batch=None,
+                     forward_batch=idle_verify_forward_batch,
+@@ -4835,15 +4869,34 @@ class DFlashWorkerV2(BaseSpecWorker):
+             batch.hisparse_coordinator.prepare_spec_verify(batch)
+         sampling_info = batch.sampling_info
+ 
+-        seq_lens_pre_verify = (
+-            batch.seq_lens.clone() if self._need_mamba_verify_commit else None
+-        )
+         confidence, verify_token_budget, layout = self._plan_verify(
+             batch=batch, draft_input=draft_input, prefix_lens=prefix_lens
+         )
+         run_compact = self._verify_planner is not None and (
+             self._verify_planner.should_run_compact(layout=layout)
+         )
++        fold_greedy_eligible = (
++            self._verify_epilogue is not None
++            and not run_compact
++            and layout is None
++            and self._verify_epilogue.can_read(bs, verify_width)
++            and sampling_info.facts.all_greedy
++            and not sampling_info.facts.edits_logits
++            and not batch.return_logprob
++            and not batch.has_grammar
++            and SIMULATE_ACC_LEN <= 0
++            and self._selector_sample is None
++            and getattr(sampling_info, "sampling_mask_batch_indices", None) is None
++            and getattr(sampling_info, "watermark", None) is None
++            and not (
++                self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
++                and get_parallel().tp_group.world_size > 1
++            )
++            and not (get_parallel().attn_dp_enabled and batch.is_extend_in_batch)
++        )
++        if self._verify_epilogue is not None:
++            self._verify_epilogue.set_enabled(fold_greedy_eligible)
++        seq_lens_pre_verify = prefix_lens
+         aux_runner = self._get_aux_graph_runner(verify_width)
+         can_early_aux = (
+             self._aux_overlap
+@@ -5002,20 +5055,41 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     target_predict = target_lp.deferred_argmax(logits).view(
+                         bs, verify_width
+                     )
+-            accept = self._accept_block(
+-                candidates=draft_tokens,
+-                next_token_logits=(
+-                    None if argmax_on_shard or sparse_on_shard else logits
+-                ),
+-                sampling_info=info,
+-                draft_input=draft_input,
+-                prefix_lens=prefix_lens,
+-                bs=bs,
+-                target_predict=target_predict,
+-                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+-                sparse_support=sparse_support,
+-                verify_width=verify_width,
++            folded_greedy = (
++                fold_greedy_eligible
++                and can_run_cuda_graph
++                and not argmax_on_shard
++                and not sparse_on_shard
++                and not (
++                    target_lp is not None
++                    and target_lp.is_deferred_shard(logits_output.next_token_logits)
++                )
+             )
++            if folded_greedy:
++                # Non-overlap steps can alias batch.seq_lens to the epilogue's
++                # new_seq_lens_buf from the prior step; load_batch staged the
++                # pre-verify prefix lengths into the runner's static seq_lens.
++                target_runner = (
++                    self.target_worker.model_runner.decode_cuda_graph_runner
++                )
++                if target_runner is not None and hasattr(target_runner, "buffers"):
++                    seq_lens_pre_verify = target_runner.buffers.seq_lens[:bs]
++                accept = self._verify_epilogue.read_accept(bs)
++            else:
++                accept = self._accept_block(
++                    candidates=draft_tokens,
++                    next_token_logits=(
++                        None if argmax_on_shard or sparse_on_shard else logits
++                    ),
++                    sampling_info=info,
++                    draft_input=draft_input,
++                    prefix_lens=prefix_lens,
++                    bs=bs,
++                    target_predict=target_predict,
++                    cutoff_verify_lens=None if layout is None else layout.verify_lens,
++                    sparse_support=sparse_support,
++                    verify_width=verify_width,
++                )
+             accept = verify.commit(accept, logits_output=logits_output)
+             if argmax_on_shard or sparse_on_shard:
+                 # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
+@@ -5062,7 +5136,6 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 )
+ 
+             if self._need_mamba_verify_commit:
+-                assert seq_lens_pre_verify is not None
+                 self._update_target_mamba_state_after_verify(
+                     batch=batch,
+                     seq_lens_pre_verify=seq_lens_pre_verify,
+@@ -5081,7 +5154,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 layout=layout,
+                 confidence=confidence,
+                 verify_token_budget=verify_token_budget,
+-                prefix_lens=prefix_lens,
++                prefix_lens=seq_lens_pre_verify,
+                 draft_tokens=draft_tokens,
+                 num_correct_drafts=accept.num_correct_drafts,
+                 cap_trim_lens=accept.cap_trim_lens,
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py b/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
+index ab04948..34ec764 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
+@@ -4,6 +4,7 @@ import logging
+ import time
+ from typing import TYPE_CHECKING, Optional
+ 
++import msgspec
+ import torch
+ 
+ from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
+@@ -57,6 +58,7 @@ class DsparkDraftSampler:
+         sampling_params_table: SamplingParamsTable,
+         sharded_accept: bool = False,
+         out=None,
++        buffers: Optional[DraftSamplerBuffers] = None,
+         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+         markov_walker: Optional[MarkovWalker] = None,
+     ):
+@@ -107,16 +109,36 @@ class DsparkDraftSampler:
+         self._tp_sync = tp_sync
+         self.sampling_params_table = sampling_params_table
+         self._force_greedy = ForceGreedy(device)
+-        # Written by the graph from the batch's slots; the proposer reads them after.
+-        self.params = DraftParams(
+-            temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
+-            greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
+-            step_temperatures=torch.zeros(
+-                (self.max_bs,), dtype=torch.float32, device=device
+-            ),
+-        )
+-        # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
+-        # sizes it on first use; a bound specialized path may allocate it now.
++        adopted = None
++        if buffers is None:
++            self.params = _make_draft_params(self.max_bs, device)
++        else:
++            assert buffers.greedy_draft == greedy_draft, "Draft buffer mode mismatch"
++            self.params = buffers.params
++            for name, tensor, dtype in (
++                ("temperatures", self.params.temperatures, torch.float32),
++                ("greedy_mask", self.params.greedy_mask, torch.bool),
++                ("step_temperatures", self.params.step_temperatures, torch.float32),
++            ):
++                assert tensor.shape == (self.max_bs,), f"Invalid draft {name} shape"
++                assert tensor.dtype == dtype, f"Invalid draft {name} dtype"
++                assert tensor.device == self.out.device, f"Invalid draft {name} device"
++                assert tensor.is_contiguous(), f"Draft {name} must be contiguous"
++            if not greedy_draft:
++                adopted = buffers.step_logits
++                assert adopted is not None, "Sampling drafts require step logits"
++                assert adopted.shape == (
++                    self.max_bs,
++                    self.gamma,
++                    _step_logits_width(self.model, self.sharded_accept),
++                ), "Invalid draft step logits shape"
++                assert adopted.dtype == self.markov_head.step_logits_dtype(
++                    torch.bfloat16
++                ), "Invalid draft step logits dtype"
++                assert adopted.device == self.out.device, (
++                    "Invalid draft step logits device"
++                )
++                assert adopted.is_contiguous(), "Draft step logits must be contiguous"
+         bound_strategy = bind_dspark_draft_strategy(
+             draft_model=self.model,
+             gamma=self.gamma,
+@@ -125,21 +147,25 @@ class DsparkDraftSampler:
+             noise=self._noise,
+             draft_tokens=self.out,
+             step_temperatures=self.params.step_temperatures,
+-            # Temperature-0 rows may be left unwritten, while mixed accept still
+-            # reads the entire buffer.
+-            allocate_step_logits=lambda: torch.zeros(
+-                (
++            allocate_step_logits=lambda: (
++                adopted
++                if adopted is not None
++                else _alloc_step_logits(
++                    self.model,
+                     self.max_bs,
+                     self.gamma,
+-                    _step_logits_width(self.model, self.sharded_accept),
+-                ),
+-                dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
+-                device=self.out.device,
++                    self.sharded_accept,
++                    self.out.device,
++                )
+             ),
+             specialize=acceptance_estimator is None,
+         )
+         self._draft_strategy = bound_strategy.strategy
+-        self.step_logits = bound_strategy.step_logits
++        self.step_logits: Optional[torch.Tensor] = (
++            bound_strategy.step_logits
++            if bound_strategy.step_logits is not None
++            else adopted
++        )
+         self._markov_walker = markov_walker
+         if markov_walker is not None:
+             self._init_markov_walker(markov_walker)
+@@ -149,11 +175,17 @@ class DsparkDraftSampler:
+         if not self.greedy_draft:
+             # The kernel writes bf16 logits and leaves temperature-0 rows' unwritten; a
+             # mixed accept still reads them.
+-            self.step_logits = torch.zeros(
+-                (self.max_bs, self.gamma, walker.vocab),
+-                dtype=torch.bfloat16,
+-                device=self.out.device,
+-            )
++            shape = (self.max_bs, self.gamma, walker.vocab)
++            if self.step_logits is None:
++                self.step_logits = torch.zeros(
++                    shape, dtype=torch.bfloat16, device=self.out.device
++                )
++            elif (
++                self.step_logits.shape != shape
++                or self.step_logits.dtype != torch.bfloat16
++            ):
++                # The verify graph may already have captured the adopted storage.
++                raise ValueError("Incompatible step logits for INT8 Markov walk")
+         self.markov_head._derived_weight_cache_error = (
+             "Online weight updates are not supported with "
+             "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
+@@ -269,6 +301,46 @@ def _step_logits_width(model, sharded_accept: bool) -> int:
+     return step_logits_width(model.markov_head, int(model.lm_head.org_vocab_size))
+ 
+ 
++class DraftSamplerBuffers(msgspec.Struct, frozen=True):
++    params: DraftParams
++    step_logits: Optional[torch.Tensor]
++    greedy_draft: bool
++
++
++def _make_draft_params(max_bs: int, device) -> DraftParams:
++    return DraftParams(
++        temperatures=torch.ones((max_bs,), dtype=torch.float32, device=device),
++        greedy_mask=torch.ones((max_bs,), dtype=torch.bool, device=device),
++        step_temperatures=torch.zeros((max_bs,), dtype=torch.float32, device=device),
++    )
++
++
++def _alloc_step_logits(
++    model, max_bs: int, gamma: int, sharded_accept: bool, device
++) -> torch.Tensor:
++    # Temperature-0 rows may be left unwritten, while mixed accept reads them.
++    return torch.zeros(
++        (max_bs, gamma, _step_logits_width(model, sharded_accept)),
++        dtype=model.markov_head.step_logits_dtype(torch.bfloat16),
++        device=device,
++    )
++
++
++def make_draft_sampler_buffers(
++    *, model, gamma: int, max_bs: int, device, greedy_draft: bool, sharded_accept: bool
++) -> DraftSamplerBuffers:
++    step_logits = (
++        None
++        if greedy_draft
++        else _alloc_step_logits(model, max_bs, gamma, sharded_accept, device)
++    )
++    return DraftSamplerBuffers(
++        params=_make_draft_params(max_bs, device),
++        step_logits=step_logits,
++        greedy_draft=greedy_draft,
++    )
++
++
+ def maybe_build_draft_sampler(
+     *,
+     draft_model,
+@@ -282,6 +354,7 @@ def maybe_build_draft_sampler(
+     sampling_params_table: SamplingParamsTable,
+     sharded_accept: bool = False,
+     out=None,
++    buffers: Optional[DraftSamplerBuffers] = None,
+     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+ ) -> Optional[DsparkDraftSampler]:
+     """Build the graph-folded draft sampler, or None (reason logged) when the
+@@ -319,6 +392,7 @@ def maybe_build_draft_sampler(
+         sampling_params_table=sampling_params_table,
+         sharded_accept=sharded_accept,
+         out=out,
++        buffers=buffers,
+         acceptance_estimator=acceptance_estimator,
+         markov_walker=markov_walker,
+     )
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index c46b1a9..d43cc80 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -296,6 +296,7 @@ class DSparkWorkerV2(BaseSpecWorker):
+         self.draft_model_runner = bundle.draft_model_runner
+         self.draft_model = bundle.draft_model
+         self._draft_sampler = None
++        self._draft_sampler_buffers = None
+ 
+         if _is_npu:
+             from sglang.srt.hardware_backend.npu.dspark_quarot import (
+@@ -781,6 +782,9 @@ class DSparkWorkerV2(BaseSpecWorker):
+             if deferred_draft_kv is not None:
+                 deferred_draft_kv.disarm()
+ 
++    def set_draft_sampler_buffers(self, buffers) -> None:
++        self._draft_sampler_buffers = buffers
++
+     def _maybe_build_draft_sampler(self):
+         return maybe_build_draft_sampler(
+             draft_model=self.draft_model,
+@@ -798,6 +802,7 @@ class DSparkWorkerV2(BaseSpecWorker):
+                 if self._verify_epilogue is not None
+                 else None
+             ),
++            buffers=self._draft_sampler_buffers,
+             acceptance_estimator=self._acceptance_estimator,
+         )
+ 

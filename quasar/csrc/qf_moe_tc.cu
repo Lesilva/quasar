@@ -299,8 +299,8 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
     constexpr int32_t kTileI = 64;
     constexpr int32_t kUnrollK = 2;
 
-    __shared__ alignas(16) __nv_bfloat16 s_up[8][kTileI];
-    __shared__ alignas(16) __nv_bfloat16 s_gt[8][kTileI];
+    __shared__ alignas(16) __nv_bfloat16 s_up[8][kTileI + 8];
+    __shared__ alignas(16) __nv_bfloat16 s_gt[8][kTileI + 8];
 
     int32_t const tid = threadIdx.x;
     int32_t const warp = tid >> 5;
@@ -465,37 +465,86 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
         }
         __syncthreads();
 
-        if (warp == 0) {
-            int32_t const r = lane >> 2;
-            int32_t const blk = lane & 3;
-            uint8_t sf_code = 0;
-            if (r < rows_this_tile) {
-                float const gs = __ldg(a2_gs + e * a2_stride);
-                __nv_bfloat16 const* up_p = &s_up[r][blk * 16];
-                __nv_bfloat16 const* gt_p = &s_gt[r][blk * 16];
-                float v[16];
+        // 4-warp parallel SwiGLU + block-16 NVFP4 quantization + UE4M3 scale packing.
+        // Cyclic row assignment across warps: warp w owns rows {w, w + 4} (16 lanes per row,
+        // 4 blocks of 16 elements per row, 4 threads per 16-element block = 4 elements/thread).
+        // Zero SMEM bank conflicts (vectorized LDS.64), 0-bit diff vs single-warp quant16_u8,
+        // and 4x parallel even when rows_this_tile == 4 (2x/3x at rows_this_tile == 2/3).
+        if (warp < rows_this_tile) {
+            int32_t const r = warp + ((lane >> 4) << 2);
+            int32_t const blk = (lane >> 2) & 3;
+            int32_t const sub = lane & 3;
+            bool const r_valid = (r < rows_this_tile);
+            float const gs = __ldg(a2_gs + e * a2_stride);
+
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            float amax = 0.f;
+            if (r_valid) {
+                int32_t const col0 = blk * 16 + sub * 4;
+                uint2 const u_raw = *reinterpret_cast<uint2 const*>(&s_up[r][col0]);
+                uint2 const g_raw = *reinterpret_cast<uint2 const*>(&s_gt[r][col0]);
+                __nv_bfloat162 const* up2 = reinterpret_cast<__nv_bfloat162 const*>(&u_raw);
+                __nv_bfloat162 const* gt2 = reinterpret_cast<__nv_bfloat162 const*>(&g_raw);
 #pragma unroll
-                for (int32_t j = 0; j < 16; ++j) {
-                    float const u = __bfloat162float(up_p[j]);
-                    float const g = __bfloat162float(gt_p[j]);
-                    v[j] = __bfloat162float(__float2bfloat16_rn(g * (1.f / (1.f + __expf(-g))) * u));
+                for (int32_t j = 0; j < 2; ++j) {
+                    float2 const uf = __bfloat1622float2(up2[j]);
+                    float2 const gf = __bfloat1622float2(gt2[j]);
+                    float const y0 = __bfloat162float(__float2bfloat16_rn(gf.x * (1.f / (1.f + __expf(-gf.x))) * uf.x));
+                    float const y1 = __bfloat162float(__float2bfloat16_rn(gf.y * (1.f / (1.f + __expf(-gf.y))) * uf.y));
+                    v[2 * j] = y0;
+                    v[2 * j + 1] = y1;
+                    amax = fmaxf(amax, fabsf(y0));
+                    amax = fmaxf(amax, fabsf(y1));
                 }
-                uint2 const q = quant16_u8(v, gs, sf_code);
+            }
+            // Warp-convergent 4-lane absmax reduction across the 16-element FP4 block (sub = 0..3).
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+            uint8_t sf_code = 0;
+            uint32_t q16 = 0u;
+            if (r_valid) {
+                float sf_val;
+                sf_code = to_e4m3(gs * (amax * rcp_approx(6.0f)), sf_val);
+                float const out_scale = (amax != 0.f && sf_val != 0.f) ? rcp_approx(sf_val * rcp_approx(gs)) : 0.f;
+                uint16_t r0, r1;
+                {
+                    float const a = v[0] * out_scale;
+                    float const b = v[1] * out_scale;
+                    asm("{\n.reg .b8 t;\ncvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\ncvt.u16.u8 %0, t;\n}"
+                        : "=h"(r0) : "f"(a), "f"(b));
+                }
+                {
+                    float const a = v[2] * out_scale;
+                    float const b = v[3] * out_scale;
+                    asm("{\n.reg .b8 t;\ncvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\ncvt.u16.u8 %0, t;\n}"
+                        : "=h"(r1) : "f"(a), "f"(b));
+                }
+                q16 = static_cast<uint32_t>(r0 & 0xFFu) | (static_cast<uint32_t>(r1 & 0xFFu) << 8);
+            }
+
+            // Assemble 8-byte (16-element) FP4 block via 2 warp shuffles onto sub == 0.
+            uint32_t const q32 = q16 | (__shfl_xor_sync(0xFFFFFFFFu, q16, 1) << 16);
+            uint32_t const q32_hi = __shfl_xor_sync(0xFFFFFFFFu, q32, 2);
+            if (r_valid && sub == 0) {
                 int32_t const global_b = i_tile * 4 + blk;
                 *reinterpret_cast<uint2*>(
-                    act2_q + static_cast<int64_t>(row_start_global + r) * i_half + global_b * 8) = q;
+                    act2_q + static_cast<int64_t>(row_start_global + r) * i_half + global_b * 8) =
+                    make_uint2(q32, q32_hi);
             }
+
+            // Pack 4 consecutive block UE4M3 scale factors (blk = 0..3) into 1 uint32_t via 2 shuffles.
             uint32_t const s0 = static_cast<uint32_t>(sf_code);
-            uint32_t const s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 1);
-            uint32_t const s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
-            uint32_t const s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 3);
-            if (r < rows_this_tile && blk == 0) {
-                uint32_t const s4 = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+            uint32_t const s01 = s0 | (__shfl_xor_sync(0xFFFFFFFFu, s0, 4) << 8);
+            uint32_t const s4 = s01 | (__shfl_xor_sync(0xFFFFFFFFu, s01, 8) << 16);
+            if (r_valid && blk == 0 && sub == 0) {
                 *reinterpret_cast<uint32_t*>(
                     act2_sf + static_cast<int64_t>(row_start_global + r) * num_ib + i_tile * 4) = s4;
             }
         }
-        __syncthreads();
+        if (tile_id + gridDim.x < total_tiles) {
+            __syncthreads();
+        }
     }
 }
 

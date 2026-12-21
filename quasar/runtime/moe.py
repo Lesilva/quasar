@@ -28,7 +28,20 @@ _PREALLOC_ZEN_CAP: tuple[int, int, int, int, int, int, bool] | None = None
 _ZEN_LOGGED_SHAPES: set[tuple[int, int, int, int]] = set()
 _SM12X_CACHE: dict[int, bool] = {}
 _ZEN_SUPPORTED_HI = frozenset(
-    ((2048, 512), (2048, 256), (2560, 640), (3072, 640), (3072, 768), (3072, 1024))
+    (
+        (2048, 512),
+        (2048, 256),
+        (2560, 640),
+        (2560, 320),
+        (3072, 640),
+        (3072, 768),
+        (3072, 1024),
+        (3072, 384),
+        (3072, 512),
+        (4096, 640),
+        (4096, 768),
+        (4096, 1024),
+    )
 )
 _ZEN_MAX_E = 1024
 _ZEN_MAX_TOPK = 16
@@ -44,6 +57,10 @@ _STAGED_SHARED_GATE: tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Event
 _STAGED_SHARED_CONSUMED: bool = False
 _EXT_HAS_SHARED_FUSE: bool | None = None
 _EXT_HAS_ZEN_SHARED_FUSE: bool | None = None
+_EXT_HAS_ZEN_DEFER_DOWNSTREAM: bool | None = None
+_ZEN_DEFER_SHARED_ARMED: bool = False
+_DEFERRED_SHARED_DOWNSTREAM: tuple[torch.Tensor, torch.Tensor] | None = None
+_ZEN_SHARED_G_BUF: dict[int, torch.Tensor] = {}
 
 
 def fused_shared_gate_enabled() -> bool:
@@ -62,6 +79,42 @@ def zen_prefill_shared_gate_enabled() -> bool:
         "no",
         "off",
     )
+
+
+def zen_defer_shared_downstream_enabled() -> bool:
+    return os.environ.get("QUASAR_ZEN_DEFER_SHARED_DOWNSTREAM", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def arm_zen_defer_shared_downstream(armed: bool) -> None:
+    """Arm/disarm deferred shared_out downstream fusion into hc_norm_mix_prefill K1."""
+    global _ZEN_DEFER_SHARED_ARMED
+    _ZEN_DEFER_SHARED_ARMED = bool(armed) and zen_defer_shared_downstream_enabled()
+
+
+def pop_deferred_shared_downstream() -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return and clear deferred (shared_out, shared_g) produced by ZenMoE K1."""
+    global _DEFERRED_SHARED_DOWNSTREAM
+    val = _DEFERRED_SHARED_DOWNSTREAM
+    _DEFERRED_SHARED_DOWNSTREAM = None
+    return val
+
+
+def _ensure_zen_shared_g_buf(device: torch.device, min_t: int) -> Optional[torch.Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    buf = _ZEN_SHARED_G_BUF.get(dev_idx)
+    if buf is not None and buf.numel() >= min_t:
+        return buf
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    cap = max(int(min_t), 8192, int(buf.numel()) if buf is not None else 0)
+    buf = torch.empty((cap,), dtype=torch.float32, device=device)
+    _ZEN_SHARED_G_BUF[dev_idx] = buf
+    return buf
 
 
 def stage_shared_gate_add(
@@ -185,6 +238,7 @@ def zen_prefill_handles_layer(layer) -> bool:
             req_i = max(shape[3], _PREALLOC_ZEN_CAP[5] if same_dev else shape[3])
             req_2l = two_limb or (_PREALLOC_ZEN_CAP[6] if same_dev else False)
             ext.nvfp4_moe_zen_prealloc(w1, req_t, req_e, req_k, req_h, req_i, req_2l)
+            _ensure_zen_shared_g_buf(w1.device, req_t)
             _PREALLOC_ZEN_CAP = (dev_idx, req_t, req_e, req_k, req_h, req_i, req_2l)
         if shape not in _ZEN_LOGGED_SHAPES:
             _ZEN_LOGGED_SHAPES.add(shape)
@@ -285,6 +339,7 @@ def try_quasar_gated_fp4_moe(
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
     global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_ZEN_CAP
     global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE, _EXT_HAS_ZEN_SHARED_FUSE
+    global _EXT_HAS_ZEN_DEFER_DOWNSTREAM, _DEFERRED_SHARED_DOWNSTREAM
     if (
         not enabled()
         or output is not None
@@ -366,6 +421,7 @@ def try_quasar_gated_fp4_moe(
                 req_h = max(H, _PREALLOC_ZEN_CAP[4] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else H)
                 req_i = max(I, _PREALLOC_ZEN_CAP[5] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else I)
                 ext.nvfp4_moe_zen_prealloc(x, req_t, req_e, req_k, req_h, req_i, two_limb)
+                _ensure_zen_shared_g_buf(x.device, req_t)
                 _PREALLOC_ZEN_CAP = (dev_idx, req_t, req_e, req_k, req_h, req_i, two_limb)
             else:
                 return None
@@ -396,6 +452,29 @@ def try_quasar_gated_fp4_moe(
                 and sgw.numel() == H
             ):
                 sgw_c = sgw.contiguous()
+                if (
+                    _ZEN_DEFER_SHARED_ARMED
+                    and zen_defer_shared_downstream_enabled()
+                    and _EXT_HAS_ZEN_DEFER_DOWNSTREAM is not False
+                    and so.is_contiguous()
+                ):
+                    sg_full = _ensure_zen_shared_g_buf(x.device, T)
+                    if sg_full is not None:
+                        sg_buf = sg_full[:T]
+                        try:
+                            out_t = ext.nvfp4_moe_zen_prefill(
+                                x_c, ids_i32, w_f32,
+                                quant_info.w13_weight, qs[1].view(torch.uint8), qs[2], qs[0],
+                                quant_info.w2_weight, qs[4].view(torch.uint8), qs[5], qs[3],
+                                variant, None, sgw_c, 0, sg_buf,
+                            )
+                            _EXT_HAS_ZEN_DEFER_DOWNSTREAM = True
+                            _STAGED_SHARED_CONSUMED = True
+                            _STAGED_SHARED_GATE = None
+                            _DEFERRED_SHARED_DOWNSTREAM = (so, sg_buf)
+                            return out_t
+                        except TypeError:
+                            _EXT_HAS_ZEN_DEFER_DOWNSTREAM = False
                 so_c = so.contiguous()
                 # When so_c is so (the contiguous down_proj output), forward_normal_dual_stream
                 # already runs current_stream.wait_stream(self.alt_stream) before dropping

@@ -107,10 +107,14 @@ _STATS_WARPS = 8
 # Supported (hc_count, hidden_size, hc_lowrank) shapes on SM120:
 # - (4, 2560, 320): Qwen3.8 Flash-Next
 # - (4, 2048, 256): Qwen4-35B-A3B
+# - (4, 3072, 384): Day-0 Qwen4 Flash-Next (H=3072)
+# - (4, 4096, 512): Day-0 Large (H=4096)
 _HC_MIX2_HC = 4
 _HC_MIX2_SHAPES = (
     (4, 2560, 320),
     (4, 2048, 256),
+    (4, 3072, 384),
+    (4, 4096, 512),
 )
 _HC_BOUNDARY_CUDA_SHAPES = (
     (4, 2048, 256),
@@ -222,6 +226,93 @@ def _hc_branch_stats_kernel(
         tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
     # K1 atomically accumulates into t_raw; its own gdc_wait keeps its stores
     # behind this clear, so triggering here only lets it start scheduling.
+    pdl_trigger(USE_PDL)
+
+
+@triton.jit
+def _hc_branch_stats_row_aux_kernel(
+    x_ptr,
+    norm_w_ptr,
+    normed_ptr,
+    t_raw_ptr,
+    y_ptr,
+    gate_in_ptr,
+    x_out_ptr,
+    w_inject_ptr,
+    gate_part_ptr,
+    aux_out_ptr,
+    aux_stride0,
+    num_rows,
+    zero_span,
+    K,
+    HS,
+    eps,
+    HC: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    ZERO_BLOCK: tl.constexpr,
+    COMBINE: tl.constexpr = False,
+    HAS_INJECT: tl.constexpr = False,
+    GATE_PARTIAL: tl.constexpr = True,
+    USE_PDL: tl.constexpr = False,
+):
+    """Per-token K0 variant writing zero-atomic strided stream-mean ``aux_out`` in registers."""
+    m = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_S)
+    mask_s = offs < HS
+    pdl_wait(USE_PDL)
+
+    if COMBINE:
+        y_bf = tl.load(y_ptr + m * HS + offs, mask=mask_s, other=0.0)
+    aux_sum = tl.zeros((BLOCK_S,), dtype=tl.float32)
+
+    for c in tl.static_range(HC):
+        base = m * K + c * HS
+        x = tl.load(x_ptr + base + offs, mask=mask_s, other=0.0).to(tl.float32)
+        w = tl.load(norm_w_ptr + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+        if COMBINE:
+            if GATE_PARTIAL:
+                g_base = m * (HC * HC) + c
+                g_dot = (
+                    tl.load(gate_in_ptr + g_base)
+                    + tl.load(gate_in_ptr + g_base + HC)
+                    + tl.load(gate_in_ptr + g_base + 2 * HC)
+                    + tl.load(gate_in_ptr + g_base + 3 * HC)
+                )
+            else:
+                g_dot = tl.load(gate_in_ptr + m * HC + c)
+            a = 2.0 * tl.sigmoid(g_dot / HC)
+            x_bf = (x + a * y_bf.to(tl.float32)).to(x_out_ptr.dtype.element_ty)
+            tl.store(x_out_ptr + base + offs, x_bf, mask=mask_s)
+            x = x_bf.to(tl.float32)
+        aux_sum = aux_sum + x
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HS + eps)
+        nrm = (x * inv_rms * (1.0 + w)).to(normed_ptr.dtype.element_ty)
+        tl.store(normed_ptr + base + offs, nrm, mask=mask_s)
+
+        if HAS_INJECT:
+            nrm_f = nrm.to(tl.float32)
+            gp_base = (m * HC + c) * HC
+            w0 = tl.load(w_inject_ptr + 0 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+            w1 = tl.load(w_inject_ptr + 1 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+            w2 = tl.load(w_inject_ptr + 2 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+            w3 = tl.load(w_inject_ptr + 3 * K + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
+            tl.store(gate_part_ptr + gp_base + 0, tl.sum(nrm_f * w0, axis=0))
+            tl.store(gate_part_ptr + gp_base + 1, tl.sum(nrm_f * w1, axis=0))
+            tl.store(gate_part_ptr + gp_base + 2, tl.sum(nrm_f * w2, axis=0))
+            tl.store(gate_part_ptr + gp_base + 3, tl.sum(nrm_f * w3, axis=0))
+
+    aux_mean = (aux_sum * (1.0 / HC)).to(aux_out_ptr.dtype.element_ty)
+    tl.store(
+        aux_out_ptr + m * aux_stride0 + offs,
+        aux_mean,
+        mask=mask_s,
+        eviction_policy="evict_first",
+    )
+
+    offs_z = tl.arange(0, ZERO_BLOCK)
+    for z0 in range(m * ZERO_BLOCK, zero_span, num_rows * ZERO_BLOCK):
+        idx = z0 + offs_z
+        tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
     pdl_trigger(USE_PDL)
 
 
@@ -564,9 +655,10 @@ def hc_norm_mix2_supported(
 
 
 def hc_boundary_cuda_max_m() -> int:
-    # Empirically tuned on RTX PRO 6000 (SM120) Cold-L2 + Graph-PDL:
-    # M <= 8 wins 1.13x-1.60x across H in {2048, 2560, 3072}; M = 12..16 is
-    # 1.18x-1.63x faster in Triton hc_mix2_triton under CUDA Graph replay.
+    # SM120 AOT CUDA PDL HC boundary fusion covers M=1..16 across H in {2048, 2560, 3072, 4096}:
+    # - M=1..8: 2-kernel M=1 fused + 3-kernel tiled PDL path (1.13x-1.60x vs Triton)
+    # - M=9..16: full-MMA N_TILE=32 deterministic 16-way split-K K1 + BLOCK_J=16 coalesced K2
+    # Set QUASAR_HC_BOUNDARY_CUDA_MAX_M=8 to A/B against Triton hc_mix2_triton at M=9..16.
     import os
 
     raw = os.environ.get("QUASAR_HC_BOUNDARY_CUDA_MAX_M", "")
@@ -575,7 +667,7 @@ def hc_boundary_cuda_max_m() -> int:
             return max(0, min(_HC_MIX2_MAX_ROWS, int(raw)))
         except ValueError:
             pass
-    return 8
+    return 16
 
 
 def _try_hc_boundary_cuda(
@@ -593,6 +685,7 @@ def _try_hc_boundary_cuda(
     combine: Optional[tuple[torch.Tensor, torch.Tensor]],
     x_out: Optional[torch.Tensor],
     boundary_mode: bool,
+    aux_out: Optional[torch.Tensor] = None,
 ):
     global _HC_CUDA_LOGGED
     rows, k = hyper_input.shape
@@ -618,6 +711,19 @@ def _try_hc_boundary_cuda(
         )
     ):
         return None
+    if aux_out is not None:
+        if not (
+            aux_out.is_cuda
+            and aux_out.device == hyper_input.device
+            and aux_out.dtype == torch.bfloat16
+            and aux_out.ndim == 2
+            and aux_out.shape == (rows, hs)
+            and aux_out.stride(1) == 1
+            and (rows <= 1 or aux_out.stride(0) >= hs)
+            and (aux_out.data_ptr() % 32 == 0)
+            and (rows <= 1 or (aux_out.stride(0) * 2) % 32 == 0)
+        ):
+            return None
     has_combine = combine is not None
     has_inject = inject_w is not None
     if has_inject and not (
@@ -677,27 +783,54 @@ def _try_hc_boundary_cuda(
         inj_t = norm_w
         gate_out_arg = s_down
 
-    ext.hc_boundary_fp8_sm120(
-        hyper_input,
-        y_in_c,
-        gate_in_c,
-        x_out_t,
-        norm_w,
-        w_down,
-        s_down,
-        w_up,
-        s_up,
-        inj_t,
-        normed,
-        t_buf,
-        gate_out_arg,
-        mixed,
-        float(eps),
-        has_combine,
-        has_inject,
-        bool(PDL),
-        True,
-    )
+    if aux_out is not None:
+        try:
+            ext.hc_boundary_fp8_sm120(
+                hyper_input,
+                y_in_c,
+                gate_in_c,
+                x_out_t,
+                norm_w,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                inj_t,
+                normed,
+                t_buf,
+                gate_out_arg,
+                mixed,
+                float(eps),
+                has_combine,
+                has_inject,
+                bool(PDL),
+                True,
+                aux_out,
+            )
+        except TypeError:
+            return None
+    else:
+        ext.hc_boundary_fp8_sm120(
+            hyper_input,
+            y_in_c,
+            gate_in_c,
+            x_out_t,
+            norm_w,
+            w_down,
+            s_down,
+            w_up,
+            s_up,
+            inj_t,
+            normed,
+            t_buf,
+            gate_out_arg,
+            mixed,
+            float(eps),
+            has_combine,
+            has_inject,
+            bool(PDL),
+            True,
+        )
     if boundary_mode:
         return mixed, combined_x, normed, gate_out
     return mixed, normed
@@ -716,6 +849,7 @@ def hc_norm_mix2(
     inject_w: Optional[torch.Tensor] = None,
     combine: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     x_out: Optional[torch.Tensor] = None,
+    aux_out: Optional[torch.Tensor] = None,
 ):
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
@@ -726,6 +860,18 @@ def hc_norm_mix2(
     boundary_mode = inject_w is not None or combine is not None
     rows, k = hyper_input.shape
     lowrank = w_down.shape[0]
+    if aux_out is not None and not (
+        aux_out.is_cuda
+        and aux_out.device == hyper_input.device
+        and aux_out.dtype == hyper_input.dtype
+        and aux_out.ndim == 2
+        and aux_out.shape == (rows, hs)
+        and aux_out.stride(1) == 1
+        and (rows <= 1 or aux_out.stride(0) >= hs)
+    ):
+        raise ValueError(
+            f"hc_norm_mix2: aux_out must be CUDA {hyper_input.dtype} [{rows}, {hs}] with stride(1)==1"
+        )
     if s_down is None or s_up is None:
         pair = _rowwise_fp8_pair(w_down, w_up, k, lowrank)
         if pair is None:
@@ -752,6 +898,7 @@ def hc_norm_mix2(
             inject_w=inject_w,
             combine=combine,
             x_out=x_out,
+            aux_out=aux_out,
         )
     cuda_res = _try_hc_boundary_cuda(
         hyper_input,
@@ -768,6 +915,7 @@ def hc_norm_mix2(
         combine,
         x_out,
         boundary_mode,
+        aux_out=aux_out,
     )
     if cuda_res is not None:
         return cuda_res
@@ -799,31 +947,60 @@ def hc_norm_mix2(
 
     num_tasks = rows * hc
     zero_span = rows * lowrank
-    _hc_branch_stats_kernel[(num_tasks,)](
-        hyper_input,
-        norm_w,
-        normed,
-        t_raw,
-        y_in,
-        gate_in,
-        x_out,
-        w_inj_arg,
-        gate_part if has_inject else t_raw,
-        num_tasks,
-        zero_span,
-        k,
-        hs,
-        eps,
-        HC=hc,
-        BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
-        ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
-        COMBINE=has_combine,
-        HAS_INJECT=has_inject,
-        GATE_PARTIAL=gate_is_partial,
-        USE_PDL=PDL,
-        launch_pdl=PDL,
-        num_warps=_STATS_WARPS,
-    )
+    if aux_out is not None:
+        _hc_branch_stats_row_aux_kernel[(rows,)](
+            hyper_input,
+            norm_w,
+            normed,
+            t_raw,
+            y_in,
+            gate_in,
+            x_out,
+            w_inj_arg,
+            gate_part if has_inject else t_raw,
+            aux_out,
+            aux_out.stride(0),
+            rows,
+            zero_span,
+            k,
+            hs,
+            eps,
+            HC=hc,
+            BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
+            ZERO_BLOCK=max(64, triton.next_power_of_2(max(1, zero_span // rows))),
+            COMBINE=has_combine,
+            HAS_INJECT=has_inject,
+            GATE_PARTIAL=gate_is_partial,
+            USE_PDL=PDL,
+            launch_pdl=PDL,
+            num_warps=_STATS_WARPS,
+        )
+    else:
+        _hc_branch_stats_kernel[(num_tasks,)](
+            hyper_input,
+            norm_w,
+            normed,
+            t_raw,
+            y_in,
+            gate_in,
+            x_out,
+            w_inj_arg,
+            gate_part if has_inject else t_raw,
+            num_tasks,
+            zero_span,
+            k,
+            hs,
+            eps,
+            HC=hc,
+            BLOCK_S=2048 if hs <= 2048 else _STATS_BLOCK,
+            ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
+            COMBINE=has_combine,
+            HAS_INJECT=has_inject,
+            GATE_PARTIAL=gate_is_partial,
+            USE_PDL=PDL,
+            launch_pdl=PDL,
+            num_warps=_STATS_WARPS,
+        )
     k_groups = k // (_FP8_BLOCK_K * _FP8_BLOCK_G)
     n_blocks = triton.cdiv(lowrank, _FP8_BLOCK_N)
     _hc_down_kernel[(k_groups, n_blocks)](

@@ -6,7 +6,10 @@
 //   - (2048, 512)  Qwen4-35B (e.g. E=256, TopK=8) + any (E, TopK)
 //   - (2048, 256)  Qwen4-35B TP=2 sharded + any (E, TopK)
 //   - (2560, 640)  Qwen3.8 Flash-Next (e.g. E=512, TopK=10) + any (E, TopK)
+//   - (2560, 320)  Qwen3.8 Flash-Next TP=2 sharded (K64 tail) + any (E, TopK)
 //   - (3072, 640), (3072, 768), (3072, 1024) Day-0 Qwen4 Flash-Next (H=3072) + any (E, TopK)
+//   - (3072, 384), (3072, 512) Day-0 Qwen4 Flash-Next TP=2 sharded + any (E, TopK)
+//   - (4096, 640), (4096, 768), (4096, 1024) Day-0 H=4096 MoE + any (E, TopK)
 // Wave 3A (v0.30.0) SM120 Optimizations:
 //   - Full 4-kernel SM120 PDL chain (cudaLaunchAttributeProgrammaticStreamSerialization +
 //     griddepcontrol.wait / launch_dependents) including K4 pre-wait metadata + w2 L2 prefetch
@@ -306,20 +309,34 @@ struct PrefillParams {
 
 // ============================================================================
 // Kernel 1: Overlapped 32-CTA Routing Histogram + Dynamic Activation Quant + Output Init
-// (Zeroes `out` when SharedGateMode==0; when SharedGateMode==1 (bf16 w_sg) or 2 (fp32 w_sg):
-//  - H <= 2048 (DeferSharedOut=true, e.g. Qwen4-35B): computes `shared_g[t] = sigmoid(dot(x[t], w_sg))`
-//    into workspace and skips zeroing `out` so K1+K2+K3 overlap with shared_expert before K3.5
-//    (`zen_init_shared_gated_out_kernel`) initializes `out = shared_g * shared_out` right before K4.
-//  - H >= 2560 (DeferSharedOut=false, e.g. Qwen3.8 / H=3072): waits on shared_expert before K1 and
-//    fuses `sigmoid(dot(x, w_sg)) * shared_out` directly into `out` inside K1 to preserve K3->K4 PDL.)
+// SharedGateMode:
+//   - 0: Routed-only (zeroes `out`).
+//   - 1 (bf16 w_sg) / 2 (fp32 w_sg): In-ZenMoE shared_out fusion (v0.33.0 behavior):
+//       * H <= 2048 (DeferSharedOut=true, e.g. Qwen4-35B): computes `shared_g[t] = sigmoid(dot(x[t], w_sg))`
+//         into workspace and skips zeroing `out` so K1+K2+K3 overlap with shared_expert before K3.5
+//         (`zen_init_shared_gated_out_kernel`) initializes `out = shared_g * shared_out` right before K4.
+//       * H >= 2560 (DeferSharedOut=false, e.g. Qwen3.8 / H=3072 / H=4096): waits on shared_expert before K1
+//         and fuses `sigmoid(dot(x, w_sg)) * shared_out` directly into `out` inside K1 to preserve K3->K4 PDL.
+//   - 3 (bf16 w_sg) / 4 (fp32 w_sg): Deferred downstream fusion (v0.34.0 Wave 2A):
+//       * ALL H: zeroes `out` during K1, computes `shared_g[t] = sigmoid(dot(x[t], w_sg))` into caller's
+//         `shared_g_out` buffer, skips pre-K1 wait on `shared_event` AND skips K3.5 so K1->K2->K3->K4
+//         remains 100% PDL-chained and overlaps `shared_expert` across the entire ZenMoE pipeline;
+//         downstream `hc_norm_mix_prefill` K1 fuses `moe_out + shared_g * shared_out` in registers!
 // Dynamic runtime E in [1, kMaxE] and TopK in [1, kMaxTopK]; compile-time H % 512 == 0.
 // ============================================================================
 
 template <int H, bool TwoLimb, bool UsePDL, bool FastPrologue, int SharedGateMode = 0>
 __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillParams p) {
   static_assert(H % 512 == 0, "H must be a multiple of 512");
-  static_assert(SharedGateMode >= 0 && SharedGateMode <= 2, "SharedGateMode must be 0, 1, or 2");
-  constexpr bool DeferSharedOut = (H <= 2048);
+  static_assert(SharedGateMode >= 0 && SharedGateMode <= 4, "SharedGateMode must be 0..4");
+  constexpr bool HasSharedGate = (SharedGateMode != 0);
+  constexpr bool SharedGateIsBf16 = (SharedGateMode == 1 || SharedGateMode == 3);
+  constexpr bool SharedGateIsF32 = (SharedGateMode == 2 || SharedGateMode == 4);
+  constexpr bool DeferDownstream = (SharedGateMode == 3 || SharedGateMode == 4);
+  constexpr bool DeferSharedOut = (!DeferDownstream) && (H <= 2048);
+  constexpr bool ZeroOutInK1 = (!HasSharedGate) || DeferDownstream;
+  constexpr bool WriteSharedG = HasSharedGate && (DeferDownstream || DeferSharedOut);
+  constexpr bool FuseSharedOutInK1 = HasSharedGate && (!DeferDownstream) && (!DeferSharedOut);
 
   extern __shared__ int s_cnt[];
   const int tid = threadIdx.x;
@@ -370,7 +387,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
 
   pdl_wait<UsePDL>();
 
-  constexpr int kBPL = (H / 16) / 32;  // 4 for H=2048, 5 for H=2560, 6 for H=3072
+  constexpr int kBPL = (H / 16) / 32;  // 4 for H=2048, 5 for H=2560, 6 for H=3072, 8 for H=4096
 
   if constexpr (FastPrologue) {
     uint4 raw0[kBPL];
@@ -384,12 +401,12 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       const int col = blk * 16;
       const uint4 v0 = *reinterpret_cast<const uint4*>(x_row + col);
       raw0[b] = v0;
-      if constexpr (SharedGateMode == 0) {
+      if constexpr (ZeroOutInK1) {
         *reinterpret_cast<uint4*>(out_row + col + 0) = make_uint4(0u, 0u, 0u, 0u);
       }
       {
         const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
-        if constexpr (SharedGateMode == 1) {
+        if constexpr (SharedGateIsBf16) {
           const uint4 w0 = *reinterpret_cast<const uint4*>(p.shared_gate_w_bf16 + col);
           const __nv_bfloat162* pw0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
 #pragma unroll
@@ -400,7 +417,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
             row_dot = fmaf(f0.x, wf0.x, row_dot);
             row_dot = fmaf(f0.y, wf0.y, row_dot);
           }
-        } else if constexpr (SharedGateMode == 2) {
+        } else if constexpr (SharedGateIsF32) {
           const float4 w0a = *reinterpret_cast<const float4*>(p.shared_gate_w_f32 + col);
           const float4 w0b = *reinterpret_cast<const float4*>(p.shared_gate_w_f32 + col + 4);
           const float2 f00 = __bfloat1622float2(p0[0]);
@@ -430,12 +447,12 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
 
       const uint4 v1 = *reinterpret_cast<const uint4*>(x_row + col + 8);
       raw1[b] = v1;
-      if constexpr (SharedGateMode == 0) {
+      if constexpr (ZeroOutInK1) {
         *reinterpret_cast<uint4*>(out_row + col + 8) = make_uint4(0u, 0u, 0u, 0u);
       }
       {
         const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
-        if constexpr (SharedGateMode == 1) {
+        if constexpr (SharedGateIsBf16) {
           const uint4 w1 = *reinterpret_cast<const uint4*>(p.shared_gate_w_bf16 + col + 8);
           const __nv_bfloat162* pw1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
 #pragma unroll
@@ -446,7 +463,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
             row_dot = fmaf(f1.x, wf1.x, row_dot);
             row_dot = fmaf(f1.y, wf1.y, row_dot);
           }
-        } else if constexpr (SharedGateMode == 2) {
+        } else if constexpr (SharedGateIsF32) {
           const float4 w1a = *reinterpret_cast<const float4*>(p.shared_gate_w_f32 + col + 8);
           const float4 w1b = *reinterpret_cast<const float4*>(p.shared_gate_w_f32 + col + 12);
           const float2 f10 = __bfloat1622float2(p1[0]);
@@ -478,12 +495,12 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
       row_amax = fmaxf(row_amax, __shfl_xor_sync(0xffffffff, row_amax, d));
-      if constexpr (SharedGateMode != 0) {
+      if constexpr (HasSharedGate) {
         row_dot += __shfl_xor_sync(0xffffffff, row_dot, d);
       }
     }
-    const float shared_g = (SharedGateMode != 0) ? (1.0f / (1.0f + expf(-row_dot))) : 0.0f;
-    if constexpr (SharedGateMode != 0 && DeferSharedOut) {
+    const float shared_g = HasSharedGate ? (1.0f / (1.0f + expf(-row_dot))) : 0.0f;
+    if constexpr (WriteSharedG) {
       if (lane == 0) {
         p.shared_g[t] = shared_g;
       }
@@ -527,7 +544,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       uint32_t q0_lo = fp32x8_to_e2m1x8(s0_lo);
       uint32_t q0_hi = fp32x8_to_e2m1x8(s0_hi);
 
-      if constexpr (SharedGateMode == 0 || DeferSharedOut) {
+      if constexpr (!FuseSharedOutInK1) {
         if (b == kBPL - 1) {
           pdl_trigger<UsePDL>();
         }
@@ -572,7 +589,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       }
     }
 
-    if constexpr (SharedGateMode != 0 && !DeferSharedOut) {
+    if constexpr (FuseSharedOutInK1) {
       // raw0/raw1 are now dead: stream coalesced 512B/warp uint4 chunks from shared_out
       // and initialize out_row with sigmoid(dot(x, w_sg)) * shared_out before GEMM2 red.add.
       constexpr int kSharedIters = H / 256;
@@ -607,7 +624,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
     const int col = blk * 16;
     const uint4 v0 = *reinterpret_cast<const uint4*>(x_row + col);
     const uint4 v1 = *reinterpret_cast<const uint4*>(x_row + col + 8);
-    if constexpr (SharedGateMode == 0) {
+    if constexpr (ZeroOutInK1) {
       *reinterpret_cast<uint4*>(out_row + col + 0) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(out_row + col + 8) = make_uint4(0u, 0u, 0u, 0u);
     }
@@ -625,7 +642,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
       row_amax = fmaxf(row_amax, fmaxf(fabsf(f0.x), fabsf(f0.y)));
       row_amax = fmaxf(row_amax, fmaxf(fabsf(f1.x), fabsf(f1.y)));
     }
-    if constexpr (SharedGateMode == 1) {
+    if constexpr (SharedGateIsBf16) {
       const uint4 w0 = *reinterpret_cast<const uint4*>(p.shared_gate_w_bf16 + col);
       const uint4 w1 = *reinterpret_cast<const uint4*>(p.shared_gate_w_bf16 + col + 8);
       const __nv_bfloat162* pw0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
@@ -639,7 +656,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
         row_dot = fmaf(vals[b][8 + 2 * i + 0], wf1.x, row_dot);
         row_dot = fmaf(vals[b][8 + 2 * i + 1], wf1.y, row_dot);
       }
-    } else if constexpr (SharedGateMode == 2) {
+    } else if constexpr (SharedGateIsF32) {
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
         row_dot = fmaf(vals[b][i], p.shared_gate_w_f32[col + i], row_dot);
@@ -650,12 +667,12 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) {
     row_amax = fmaxf(row_amax, __shfl_xor_sync(0xffffffff, row_amax, d));
-    if constexpr (SharedGateMode != 0) {
+    if constexpr (HasSharedGate) {
       row_dot += __shfl_xor_sync(0xffffffff, row_dot, d);
     }
   }
-  const float shared_g = (SharedGateMode != 0) ? (1.0f / (1.0f + expf(-row_dot))) : 0.0f;
-  if constexpr (SharedGateMode != 0 && DeferSharedOut) {
+  const float shared_g = HasSharedGate ? (1.0f / (1.0f + expf(-row_dot))) : 0.0f;
+  if constexpr (WriteSharedG) {
     if (lane == 0) {
       p.shared_g[t] = shared_g;
     }
@@ -728,7 +745,7 @@ __global__ void __launch_bounds__(256) prologue_hist_and_quant_kernel(PrefillPar
     }
   }
 
-  if constexpr (SharedGateMode != 0 && !DeferSharedOut) {
+  if constexpr (FuseSharedOutInK1) {
     constexpr int kSharedIters = H / 256;
     const __nv_bfloat16* shared_row = p.shared_out + static_cast<size_t>(t) * H;
 #pragma unroll
@@ -918,7 +935,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
 
 // ============================================================================
 // Shared Tensor Core Mainloop (m16n8k64 NVFP4 block-scaled MMA, 2-3 stage cp.async)
-// Works for any K % 128 == 0 (H=2048, 2560; I=512, 640).
+// Works for any K % 64 == 0 (H=2048/2560/3072/4096; I=256/320/384/512/640/768/1024).
 // ============================================================================
 
 template <int K, int BM, int Stages, bool TwoLimb, bool IsGemm1, bool OptMainloop>
@@ -936,16 +953,19 @@ __device__ __forceinline__ void mma_mainloop(
     const int* s_row_idx,
     int m0_direct,
     int mcount) {
-  static_assert(K % 128 == 0, "K must be a multiple of 128");
+  static_assert(K % 64 == 0, "K must be a multiple of 64");
   static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
 
   using SL = StageLayout<BM, Stages, TwoLimb>;
+  constexpr bool kHasK64Tail = (K % 128) == 64;
   constexpr int kNT = BM / 32;
   constexpr int kMPerWarp = BM / 4;
   constexpr int kRowB = K / 2;
   constexpr int kKP = K / 16;
+  constexpr int kXsfStride = (kKP + 7) & ~7;  // 8B-aligned for cp.async8 (equals kKP whenever K % 128 == 0)
   constexpr int kKP4 = kKP / 4;
-  constexpr int kNumStages = kRowB / kKS;
+  constexpr int kNumFullStages = kRowB / kKS;
+  constexpr int kNumStages = kNumFullStages + (kHasK64Tail ? 1 : 0);
   constexpr int kXIter = (BM * 4) / kThreads;
 
   const int tid = threadIdx.x;
@@ -1005,7 +1025,7 @@ __device__ __forceinline__ void mma_mainloop(
     } else if (tid < 128 + BM) {
       const int r = tid - 128;
       const int src_row = IsGemm1 ? s_row_idx[r] : (m0_direct + min(r, mcount - 1));
-      const size_t off0 = static_cast<size_t>(src_row) * kKP;
+      const size_t off0 = static_cast<size_t>(src_row) * kXsfStride;
       sf_src0 = xsf0_base + off0;
       if constexpr (TwoLimb) {
         sf_src1 = xsf1_base + off0;
@@ -1020,22 +1040,29 @@ __device__ __forceinline__ void mma_mainloop(
     uint8_t* sw = st + SL::OFF_W;
     uint8_t* sx0 = st + SL::OFF_X0;
     uint8_t* sx1 = st + SL::OFF_X1;
+    const bool is_tail_k64 = kHasK64Tail && (s == kNumFullStages);
 
     if constexpr (OptMainloop) {
       const size_t k_off = static_cast<size_t>(s) * kKS;
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
-        cp_async16_l2_256(sw + sw_off[i], w_src0[i] + k_off);
+        if (!is_tail_k64 || (((tid + i * kThreads) & 3) < 2)) {
+          cp_async16_l2_256(sw + sw_off[i], w_src0[i] + k_off);
+        }
       }
 #pragma unroll
       for (int i = 0; i < kXIter; ++i) {
-        cp_async16_pred_l2_128(sx0 + sx_off[i], x0_src0[i] + k_off, x_bytes[i]);
-        if constexpr (TwoLimb) {
-          cp_async16_pred_l2_128(sx1 + sx_off[i], x1_src0[i] + k_off, x_bytes[i]);
+        if (!is_tail_k64 || (((tid + i * kThreads) & 3) < 2)) {
+          cp_async16_pred_l2_128(sx0 + sx_off[i], x0_src0[i] + k_off, x_bytes[i]);
+          if constexpr (TwoLimb) {
+            cp_async16_pred_l2_128(sx1 + sx_off[i], x1_src0[i] + k_off, x_bytes[i]);
+          }
         }
       }
       if (tid < 128) {
-        cp_async8_l2_128(st + sf_dst_off, sf_src0 + static_cast<size_t>(s) * (kCPS * 512));
+        if (!is_tail_k64 || ((tid & 1) == 0)) {
+          cp_async8_l2_128(st + sf_dst_off, sf_src0 + static_cast<size_t>(s) * (kCPS * 512));
+        }
       } else if (tid < 128 + BM) {
         const size_t xsf_k_off = static_cast<size_t>(s) * (kCPS * 4);
         cp_async8_pred(st + sf_dst_off, sf_src0 + xsf_k_off, sf_bytes);
@@ -1053,9 +1080,11 @@ __device__ __forceinline__ void mma_mainloop(
         const int idx = tid + i * kThreads;
         const int r = idx >> 2;
         const int pc = idx & 3;
-        const int row_g = (r < kSeg) ? (seg0 + r) : (seg1 + r - kSeg);
-        const uint8_t* src = wbase + static_cast<size_t>(row_g) * kRowB + s * kKS + pc * 16;
-        cp_async16(sw + r * kKS + ((pc ^ swz64(r)) * 16), src);
+        if (!is_tail_k64 || pc < 2) {
+          const int row_g = (r < kSeg) ? (seg0 + r) : (seg1 + r - kSeg);
+          const uint8_t* src = wbase + static_cast<size_t>(row_g) * kRowB + s * kKS + pc * 16;
+          cp_async16(sw + r * kKS + ((pc ^ swz64(r)) * 16), src);
+        }
       }
 
 #pragma unroll
@@ -1063,27 +1092,31 @@ __device__ __forceinline__ void mma_mainloop(
         const int idx = tid + i * kThreads;
         const int r = idx >> 2;
         const int pc = idx & 3;
-        const int src_row = s_row_idx[r];
-        const int bytes = (r < mcount) ? 16 : 0;
-        const size_t off = static_cast<size_t>(src_row) * kRowB + s * kKS + pc * 16;
-        cp_async16_pred(sx0 + r * kKS + ((pc ^ swz64(r)) * 16), xq0_base + off, bytes);
-        if constexpr (TwoLimb) {
-          cp_async16_pred(sx1 + r * kKS + ((pc ^ swz64(r)) * 16), xq1_base + off, bytes);
+        if (!is_tail_k64 || pc < 2) {
+          const int src_row = s_row_idx[r];
+          const int bytes = (r < mcount) ? 16 : 0;
+          const size_t off = static_cast<size_t>(src_row) * kRowB + s * kKS + pc * 16;
+          cp_async16_pred(sx0 + r * kKS + ((pc ^ swz64(r)) * 16), xq0_base + off, bytes);
+          if constexpr (TwoLimb) {
+            cp_async16_pred(sx1 + r * kKS + ((pc ^ swz64(r)) * 16), xq1_base + off, bytes);
+          }
         }
       }
 
       if (tid < 128) {
         const int c = tid & 1;
-        const int i = (tid >> 1) & 31;
-        const int sgi = tid >> 6;
-        const int n = (sgi ? seg1 : seg0) + i;
-        const uint8_t* src =
-            wsfbase + (static_cast<size_t>(n >> 7) * kKP4 + (kCPS * s + c)) * 512 + (n & 31) * 16 + ((n >> 5) & 3) * 4;
-        cp_async8(swsf + ((c * 2 + sgi) * 32 + i) * 8, src);
+        if (!is_tail_k64 || c == 0) {
+          const int i = (tid >> 1) & 31;
+          const int sgi = tid >> 6;
+          const int n = (sgi ? seg1 : seg0) + i;
+          const uint8_t* src =
+              wsfbase + (static_cast<size_t>(n >> 7) * kKP4 + (kCPS * s + c)) * 512 + (n & 31) * 16 + ((n >> 5) & 3) * 4;
+          cp_async8(swsf + ((c * 2 + sgi) * 32 + i) * 8, src);
+        }
       } else if (tid < 128 + BM) {
         const int r = tid - 128;
         const int src_row = s_row_idx[r];
-        const size_t off = static_cast<size_t>(src_row) * kKP + s * (kCPS * 4);
+        const size_t off = static_cast<size_t>(src_row) * kXsfStride + s * (kCPS * 4);
         cp_async8(sxsf0 + r * 8, xsf0_base + off);
         if constexpr (TwoLimb) cp_async8(sxsf1 + r * 8, xsf1_base + off);
       }
@@ -1141,8 +1174,12 @@ __device__ __forceinline__ void mma_mainloop(
     const uint8_t* sxsf0 = st + SL::OFF_XSF0;
     const uint8_t* sxsf1 = st + SL::OFF_XSF1;
 
+    const int c_end = (kHasK64Tail && (s == kNumFullStages)) ? 1 : kCPS;
 #pragma unroll
     for (int c = 0; c < kCPS; ++c) {
+      if constexpr (kHasK64Tail) {
+        if (c >= c_end) break;
+      }
       constexpr int kBPairs = kNT / 2;
       uint32_t b0[kNT], b1[kNT], sfb[kNT];
       uint32_t b0_1[kNT], b1_1[kNT], sfb_1[kNT];
@@ -1395,10 +1432,11 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm1_swiglu_quant_kernel
             *reinterpret_cast<const uint4*>(sq1 + row * 32 + half * 16);
       }
       if (half == 0) {
-        *reinterpret_cast<uint32_t*>(p.asf0 + dst_slot * (I / 16) + sub * 4) =
+        constexpr int kAsfStride = ((I / 16) + 7) & ~7;
+        *reinterpret_cast<uint32_t*>(p.asf0 + dst_slot * kAsfStride + sub * 4) =
             *reinterpret_cast<const uint32_t*>(ssf0 + row * 4);
         if constexpr (TwoLimb) {
-          *reinterpret_cast<uint32_t*>(p.asf1 + dst_slot * (I / 16) + sub * 4) =
+          *reinterpret_cast<uint32_t*>(p.asf1 + dst_slot * kAsfStride + sub * 4) =
               *reinterpret_cast<const uint32_t*>(ssf1 + row * 4);
         }
       }
@@ -1667,6 +1705,7 @@ void launch_prefill_impl(
     const __nv_bfloat16* shared_out_ptr,
     const __nv_bfloat16* shared_gate_w_bf16_ptr,
     const float* shared_gate_w_f32_ptr,
+    float* shared_g_out_ptr,
     int shared_gate_mode,
     int64_t shared_event_handle) {
   const int T = static_cast<int>(x.size(0));
@@ -1675,12 +1714,13 @@ void launch_prefill_impl(
   const int64_t TR = static_cast<int64_t>(T) * TopK;
   const int max_m_tiles = E + static_cast<int>((TR + BM - 1) / BM);
   auto align256 = [](int64_t n) -> int64_t { return (n + 255) & ~int64_t(255); };
+  constexpr int kAsfStride = ((I / 16) + 7) & ~7;
 
   const int64_t need_u8 = (TwoLimb ? 2 : 1) * (
       align256(static_cast<int64_t>(T) * (H / 2)) +
       align256(static_cast<int64_t>(T) * (H / 16)) +
       align256(TR * (I / 2)) +
-      align256(TR * (I / 16)));
+      align256(TR * kAsfStride));
   const int64_t need_i32 = static_cast<int64_t>(kRouteChunks + 2) * E + TR + max_m_tiles + 1;
   const int64_t need_f32 = TR + 2 * static_cast<int64_t>(T);
 
@@ -1733,12 +1773,12 @@ void launch_prefill_impl(
   p.xq0 = u8 + off_u8;  off_u8 += align256(static_cast<int64_t>(T) * (H / 2));
   p.xsf0 = u8 + off_u8; off_u8 += align256(static_cast<int64_t>(T) * (H / 16));
   p.aq0 = u8 + off_u8;  off_u8 += align256(TR * (I / 2));
-  p.asf0 = u8 + off_u8; off_u8 += align256(TR * (I / 16));
+  p.asf0 = u8 + off_u8; off_u8 += align256(TR * kAsfStride);
   if constexpr (TwoLimb) {
     p.xq1 = u8 + off_u8;  off_u8 += align256(static_cast<int64_t>(T) * (H / 2));
     p.xsf1 = u8 + off_u8; off_u8 += align256(static_cast<int64_t>(T) * (H / 16));
     p.aq1 = u8 + off_u8;  off_u8 += align256(TR * (I / 2));
-    p.asf1 = u8 + off_u8; off_u8 += align256(TR * (I / 16));
+    p.asf1 = u8 + off_u8; off_u8 += align256(TR * kAsfStride);
   }
 
   int32_t* i32 = ws_i32.data_ptr<int32_t>();
@@ -1753,17 +1793,21 @@ void launch_prefill_impl(
   float* f32 = ws_f32.data_ptr<float>();
   p.slot_weight = f32;
   p.x_inv_gs = f32 + TR;
-  p.shared_g = f32 + TR + T;
+  p.shared_g = (shared_g_out_ptr != nullptr) ? shared_g_out_ptr : (f32 + TR + T);
 
   // Cold-L2 RTX PRO 6000 A/B:
-  //   H <= 2048 (Qwen4-35B): deferred K3.5 shared_out overlap wins -1.22 ms/40L (1.048x) at T=4096.
-  //   H >= 2560 (Qwen3.8 / H=3072): K3 saturates all 188 SMs; waiting before K1 + fusing shared_out
-  //                          into K1 preserves K3->K4 PDL and avoids the +0.98 ms/48L regression.
+  //   shared_gate_mode in {3, 4} (v0.34.0 Wave 2A deferred downstream):
+  //     Zero pre-K1 wait on shared_event AND zero K3.5 between K3 and K4 for ALL H;
+  //     K1 zeroes out + writes shared_g[t] into shared_g_out, keeping K1->K2->K3->K4 100% PDL-chained.
+  //   shared_gate_mode in {1, 2} (v0.33.0 in-ZenMoE fallback):
+  //     H <= 2048 (Qwen4-35B): deferred K3.5 shared_out overlap wins -1.22 ms/40L at T=4096.
+  //     H >= 2560 (Qwen3.8 / H=3072 / H=4096): wait before K1 + fuse shared_out into K1.
   constexpr bool DeferSharedOut = (H <= 2048);
+  const bool in_kernel_shared = (shared_gate_mode == 1 || shared_gate_mode == 2);
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
   if constexpr (!DeferSharedOut) {
-    if (shared_gate_mode != 0 && shared_event_handle != 0) {
+    if (in_kernel_shared && shared_event_handle != 0) {
       C10_CUDA_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0));
     }
   }
@@ -1782,6 +1826,14 @@ void launch_prefill_impl(
     launch_zen_kernel<UsePDL>(
         stream, dim3(p1_blocks), dim3(256), k1_smem,
         prologue_hist_and_quant_kernel<H, TwoLimb, UsePDL, OptMainloop, 2>, p);
+  } else if (shared_gate_mode == 3) {
+    launch_zen_kernel<UsePDL>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, TwoLimb, UsePDL, OptMainloop, 3>, p);
+  } else if (shared_gate_mode == 4) {
+    launch_zen_kernel<UsePDL>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, TwoLimb, UsePDL, OptMainloop, 4>, p);
   } else {
     launch_zen_kernel<UsePDL>(
         stream, dim3(p1_blocks), dim3(256), k1_smem,
@@ -1804,7 +1856,7 @@ void launch_prefill_impl(
       stream, g1_grid, dim3(kThreads), smem_bytes,
       gemm1_swiglu_quant_kernel<H, I, BM, Stages, TwoLimb, MinBlocks, UsePDL, OptMainloop, SwappedGrid>, p);
   if constexpr (DeferSharedOut) {
-    if (shared_gate_mode != 0) {
+    if (in_kernel_shared) {
       // Wait for shared_expert (on current_stream) only right before K4: by the time K1+K2+K3
       // finish (~600-800 us), shared_expert (~120 us) has already completed -> zero dual-stream stall.
       if (shared_event_handle != 0) {
@@ -1844,29 +1896,30 @@ void dispatch_variant(
     const __nv_bfloat16* shared_out_ptr,
     const __nv_bfloat16* shared_gate_w_bf16_ptr,
     const float* shared_gate_w_f32_ptr,
+    float* shared_g_out_ptr,
     int shared_gate_mode,
     int64_t shared_event_handle) {
   if (variant == 0) {
     launch_prefill_impl<H, I, 64, 3, false, 2, true, true, true>(
         x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (variant == 1) {
     launch_prefill_impl<H, I, 128, 2, false, 2, true, true, true>(
         x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (variant == 2) {
     launch_prefill_impl<H, I, 64, 2, true, 2, true, true, true>(
         x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if constexpr (EnableLegacy) {
     if (variant == 10) {
       launch_prefill_impl<H, I, 64, 3, false, 2, false, false, false>(
           x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
-          shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+          shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
     } else if (variant == 11) {
       launch_prefill_impl<H, I, 128, 2, false, 2, false, false, false>(
           x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
-          shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+          shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
     } else {
       TORCH_CHECK(false, "Unknown ZenMoE prefill variant: ", variant);
     }
@@ -1911,19 +1964,26 @@ void ensure_zen_workspace(
     zen_prefill_sm120::init_shape_smem<2048, 512, true>();
     zen_prefill_sm120::init_shape_smem<2048, 256, false>();
     zen_prefill_sm120::init_shape_smem<2560, 640, true>();
+    zen_prefill_sm120::init_shape_smem<2560, 320, false>();
     zen_prefill_sm120::init_shape_smem<3072, 640, false>();
     zen_prefill_sm120::init_shape_smem<3072, 768, false>();
     zen_prefill_sm120::init_shape_smem<3072, 1024, false>();
+    zen_prefill_sm120::init_shape_smem<3072, 384, false>();
+    zen_prefill_sm120::init_shape_smem<3072, 512, false>();
+    zen_prefill_sm120::init_shape_smem<4096, 640, false>();
+    zen_prefill_sm120::init_shape_smem<4096, 768, false>();
+    zen_prefill_sm120::init_shape_smem<4096, 1024, false>();
     ws.smem_inited = true;
   }
 
   const int64_t TR = max_t * TopK;
   const int64_t max_m_tiles = E + (TR + 63) / 64;
+  const int64_t asf_stride = ((I / 16) + 7) & ~int64_t(7);
   const int64_t need_u8 = (two_limb ? 2 : 1) * (
       zen_align256(max_t * (H / 2)) +
       zen_align256(max_t * (H / 16)) +
       zen_align256(TR * (I / 2)) +
-      zen_align256(TR * (I / 16)));
+      zen_align256(TR * asf_stride));
   const int64_t need_i32 = static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_m_tiles + 1;
   const int64_t need_f32 = TR + 2 * max_t;
 
@@ -1969,7 +2029,8 @@ at::Tensor nvfp4_moe_zen_prefill(
     int64_t variant,
     const c10::optional<at::Tensor>& shared_out,
     const c10::optional<at::Tensor>& shared_gate_w,
-    int64_t shared_event_handle) {
+    int64_t shared_event_handle,
+    const c10::optional<at::Tensor>& shared_g_out) {
   const c10::cuda::CUDAGuard guard(x.device());
   TORCH_CHECK(x.is_contiguous() && x.scalar_type() == at::kBFloat16, "x must be contiguous bf16");
   TORCH_CHECK(topk_ids.is_contiguous() && topk_ids.scalar_type() == at::kInt, "topk_ids must be contiguous int32");
@@ -2004,28 +2065,54 @@ at::Tensor nvfp4_moe_zen_prefill(
   const __nv_bfloat16* shared_out_ptr = nullptr;
   const __nv_bfloat16* shared_gate_w_bf16_ptr = nullptr;
   const float* shared_gate_w_f32_ptr = nullptr;
+  float* shared_g_out_ptr = nullptr;
   int shared_gate_mode = 0;
-  TORCH_CHECK(
-      shared_out.has_value() == shared_gate_w.has_value(),
-      "shared_out and shared_gate_w must both be provided or both omitted");
-  if (shared_out.has_value() && shared_gate_w.has_value()) {
-    const auto& so = shared_out.value();
+  if (shared_g_out.has_value()) {
+    TORCH_CHECK(
+        shared_gate_w.has_value() && !shared_out.has_value(),
+        "shared_g_out requires shared_gate_w and must omit shared_out");
+    const auto& sgo = shared_g_out.value();
     const auto& sgw = shared_gate_w.value();
     TORCH_CHECK(
-        so.scalar_type() == at::kBFloat16 && so.is_contiguous() && so.dim() == 2 &&
-        so.size(0) == T && so.size(1) == H && so.device() == x.device(),
-        "shared_out must be contiguous BF16 [T, H] on x.device");
+        sgo.scalar_type() == at::kFloat && sgo.is_contiguous() && sgo.dim() == 1 &&
+        sgo.size(0) == T && sgo.device() == x.device(),
+        "shared_g_out must be contiguous FP32 [T] on x.device");
     TORCH_CHECK(
         (sgw.scalar_type() == at::kBFloat16 || sgw.scalar_type() == at::kFloat) &&
         sgw.is_contiguous() && sgw.numel() == H && sgw.device() == x.device(),
         "shared_gate_w must be contiguous BF16 or FP32 [H] on x.device");
-    shared_out_ptr = reinterpret_cast<const __nv_bfloat16*>(so.data_ptr());
+    shared_g_out_ptr = sgo.data_ptr<float>();
     if (sgw.scalar_type() == at::kBFloat16) {
       shared_gate_w_bf16_ptr = reinterpret_cast<const __nv_bfloat16*>(sgw.data_ptr());
-      shared_gate_mode = 1;
+      shared_gate_mode = 3;
     } else {
       shared_gate_w_f32_ptr = sgw.data_ptr<float>();
-      shared_gate_mode = 2;
+      shared_gate_mode = 4;
+    }
+    shared_event_handle = 0;
+  } else {
+    TORCH_CHECK(
+        shared_out.has_value() == shared_gate_w.has_value(),
+        "shared_out and shared_gate_w must both be provided or both omitted");
+    if (shared_out.has_value() && shared_gate_w.has_value()) {
+      const auto& so = shared_out.value();
+      const auto& sgw = shared_gate_w.value();
+      TORCH_CHECK(
+          so.scalar_type() == at::kBFloat16 && so.is_contiguous() && so.dim() == 2 &&
+          so.size(0) == T && so.size(1) == H && so.device() == x.device(),
+          "shared_out must be contiguous BF16 [T, H] on x.device");
+      TORCH_CHECK(
+          (sgw.scalar_type() == at::kBFloat16 || sgw.scalar_type() == at::kFloat) &&
+          sgw.is_contiguous() && sgw.numel() == H && sgw.device() == x.device(),
+          "shared_gate_w must be contiguous BF16 or FP32 [H] on x.device");
+      shared_out_ptr = reinterpret_cast<const __nv_bfloat16*>(so.data_ptr());
+      if (sgw.scalar_type() == at::kBFloat16) {
+        shared_gate_w_bf16_ptr = reinterpret_cast<const __nv_bfloat16*>(sgw.data_ptr());
+        shared_gate_mode = 1;
+      } else {
+        shared_gate_w_f32_ptr = sgw.data_ptr<float>();
+        shared_gate_mode = 2;
+      }
     }
   }
 
@@ -2041,11 +2128,12 @@ at::Tensor nvfp4_moe_zen_prefill(
   auto& ws = zen_ws();
   const int64_t TR = T * TopK;
   const int64_t max_m_tiles = E + (TR + 63) / 64;
+  const int64_t asf_stride = ((I / 16) + 7) & ~int64_t(7);
   const int64_t need_u8 = (two_limb ? 2 : 1) * (
       zen_align256(T * (H / 2)) +
       zen_align256(T * (H / 16)) +
       zen_align256(TR * (I / 2)) +
-      zen_align256(TR * (I / 16)));
+      zen_align256(TR * asf_stride));
   const int64_t need_i32 = static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_m_tiles + 1;
   const int64_t need_f32 = TR + 2 * T;
   if (!ws.smem_inited || ws.device != x.get_device() ||
@@ -2060,32 +2148,62 @@ at::Tensor nvfp4_moe_zen_prefill(
     zen_prefill_sm120::dispatch_variant<2048, 512, true>(
         x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
         ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (H == 2048 && I == 256) {
     zen_prefill_sm120::dispatch_variant<2048, 256, false>(
         x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
         ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (H == 2560 && I == 640) {
     zen_prefill_sm120::dispatch_variant<2560, 640, true>(
         x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
         ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (H == 2560 && I == 320) {
+    zen_prefill_sm120::dispatch_variant<2560, 320, false>(
+        x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
+        ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (H == 3072 && I == 640) {
     zen_prefill_sm120::dispatch_variant<3072, 640, false>(
         x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
         ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (H == 3072 && I == 768) {
     zen_prefill_sm120::dispatch_variant<3072, 768, false>(
         x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
         ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if (H == 3072 && I == 1024) {
     zen_prefill_sm120::dispatch_variant<3072, 1024, false>(
         x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
         ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
-        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_gate_mode, shared_event_handle);
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (H == 3072 && I == 384) {
+    zen_prefill_sm120::dispatch_variant<3072, 384, false>(
+        x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
+        ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (H == 3072 && I == 512) {
+    zen_prefill_sm120::dispatch_variant<3072, 512, false>(
+        x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
+        ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (H == 4096 && I == 640) {
+    zen_prefill_sm120::dispatch_variant<4096, 640, false>(
+        x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
+        ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (H == 4096 && I == 768) {
+    zen_prefill_sm120::dispatch_variant<4096, 768, false>(
+        x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
+        ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (H == 4096 && I == 1024) {
+    zen_prefill_sm120::dispatch_variant<4096, 1024, false>(
+        x, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, topk_ids, topk_w,
+        ws.ws_u8, ws.ws_i32, ws.ws_f32, out, eff_variant,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else {
     TORCH_CHECK(
         false,

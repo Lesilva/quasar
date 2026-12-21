@@ -54,12 +54,87 @@ def prefill_hc_v3_enabled() -> bool:
     return os.environ.get("QUASAR_HC_PREFILL_V3", "1").lower() not in ("0", "false", "no", "off")
 
 
+def prefill_hc_dflash_aux_enabled() -> bool:
+    return os.environ.get("QUASAR_PREFILL_HC_DFLASH_AUX", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _validate_aux_out(
+    aux_out: torch.Tensor | None,
+    M: int,
+    hs: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> None:
+    if aux_out is None:
+        return
+    if not (
+        aux_out.is_cuda
+        and aux_out.device == device
+        and aux_out.dtype == dtype
+        and aux_out.ndim == 2
+        and aux_out.shape == (M, hs)
+        and aux_out.stride(1) == 1
+        and (M <= 1 or aux_out.stride(0) >= hs)
+    ):
+        raise ValueError(
+            f"hc_norm_mix_prefill: aux_out must be CUDA {dtype} [{M}, {hs}] with stride(1)==1, "
+            f"got shape={tuple(aux_out.shape)} stride={aux_out.stride()} dtype={aux_out.dtype}"
+        )
+
+
+def _validate_shared_combine(
+    shared_combine: tuple[torch.Tensor, torch.Tensor] | None,
+    has_combine: bool,
+    M: int,
+    hs: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if shared_combine is None:
+        return None
+    if not has_combine:
+        raise ValueError("hc_norm_mix_prefill: shared_combine requires combine=(block_out, gate_in)")
+    shared_out, shared_g = shared_combine
+    if not (
+        shared_out.is_cuda
+        and shared_out.device == device
+        and shared_out.dtype == dtype
+        and shared_out.ndim == 2
+        and shared_out.shape == (M, hs)
+        and shared_out.stride(1) == 1
+        and (M <= 1 or shared_out.stride(0) >= hs)
+    ):
+        raise ValueError(
+            f"hc_norm_mix_prefill: shared_out must be CUDA {dtype} [{M}, {hs}] with stride(1)==1, "
+            f"got shape={tuple(shared_out.shape)} stride={shared_out.stride()} dtype={shared_out.dtype}"
+        )
+    if not (
+        shared_g.is_cuda
+        and shared_g.device == device
+        and shared_g.dtype == torch.float32
+        and shared_g.ndim == 1
+        and shared_g.shape == (M,)
+        and shared_g.is_contiguous()
+    ):
+        raise ValueError(
+            f"hc_norm_mix_prefill: shared_g must be contiguous CUDA float32 [{M}], "
+            f"got shape={tuple(shared_g.shape)} stride={shared_g.stride()} dtype={shared_g.dtype}"
+        )
+    return shared_out, shared_g
+
+
 @triton.jit
 def _fused_gemma_rmsnorm_fp8_kernel(
     x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
     y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
+    shared_out_ptr, shared_g_ptr,
     M, K, HS, eps,
-    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_shm,
     HC: tl.constexpr,
     BLOCK_HS: tl.constexpr,
     EVEN_HS: tl.constexpr = False,
@@ -69,6 +144,7 @@ def _fused_gemma_rmsnorm_fp8_kernel(
     EVICT_Y: tl.constexpr = False,
     EVICT_XOUT: tl.constexpr = False,
     PIN_XQ: tl.constexpr = False,
+    HAS_SHARED: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -124,6 +200,24 @@ def _fused_gemma_rmsnorm_fp8_kernel(
                 y = tl.load(y_ptr + m64 * stride_ym + offs).to(tl.float32)
             else:
                 y = tl.load(y_ptr + m64 * stride_ym + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SHARED:
+            sg = tl.load(shared_g_ptr + m64)
+            if EVICT_Y:
+                if EVEN_HS:
+                    sh = tl.load(shared_out_ptr + m64 * stride_shm + offs, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    sh = tl.load(
+                        shared_out_ptr + m64 * stride_shm + offs,
+                        mask=mask,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+            else:
+                if EVEN_HS:
+                    sh = tl.load(shared_out_ptr + m64 * stride_shm + offs).to(tl.float32)
+                else:
+                    sh = tl.load(shared_out_ptr + m64 * stride_shm + offs, mask=mask, other=0.0).to(tl.float32)
+            y = (y + sg * sh).to(y_ptr.dtype.element_ty).to(tl.float32)
         g_base = m64 * (HC * HC) + c
         g_dot = (
             tl.load(gate_in_ptr + g_base)
@@ -200,9 +294,10 @@ def _fused_gemma_rmsnorm_fp8_kernel(
 @triton.jit
 def _fused_gemma_rmsnorm_fp8_row_kernel(
     x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
-    y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
+    y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr, aux_out_ptr,
+    shared_out_ptr, shared_g_ptr,
     M, K, HS, eps,
-    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_am, stride_shm,
     HC: tl.constexpr,
     BLOCK_HS: tl.constexpr,
     EVEN_HS: tl.constexpr = False,
@@ -211,9 +306,12 @@ def _fused_gemma_rmsnorm_fp8_row_kernel(
     WRITE_NORMED: tl.constexpr = False,
     EVICT_XOUT: tl.constexpr = False,
     PIN_XQ: tl.constexpr = False,
+    GATE_PARTIAL: tl.constexpr = True,
+    WRITE_AUX: tl.constexpr = False,
+    HAS_SHARED: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
-    """Single-pass per-branch row-loop k1 candidate (loads shared `y` ONCE in BF16 across all 4 branches)."""
+    """Single-pass per-branch row-loop k1 (loads shared `y` ONCE in BF16 across all 4 branches; optional zero-atomic aux mean & deferred shared_out)."""
     m = tl.program_id(0)
     if m >= M:
         return
@@ -236,6 +334,20 @@ def _fused_gemma_rmsnorm_fp8_row_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             )
+        if HAS_SHARED:
+            sg = tl.load(shared_g_ptr + m64)
+            if EVEN_HS:
+                sh_bf = tl.load(shared_out_ptr + m64 * stride_shm + offs, eviction_policy="evict_first")
+            else:
+                sh_bf = tl.load(
+                    shared_out_ptr + m64 * stride_shm + offs,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            y_bf = (y_bf.to(tl.float32) + sg * sh_bf.to(tl.float32)).to(y_ptr.dtype.element_ty)
+    if WRITE_AUX:
+        aux_sum = tl.zeros((BLOCK_HS,), dtype=tl.float32)
 
     for c in tl.static_range(HC):
         c_off = c * HS + offs
@@ -244,13 +356,16 @@ def _fused_gemma_rmsnorm_fp8_row_kernel(
                 xv = tl.load(x_row + c_off, eviction_policy="evict_first").to(tl.float32)
             else:
                 xv = tl.load(x_row + c_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            g_base = m64 * (HC * HC) + c
-            g_dot = (
-                tl.load(gate_in_ptr + g_base)
-                + tl.load(gate_in_ptr + g_base + HC)
-                + tl.load(gate_in_ptr + g_base + 2 * HC)
-                + tl.load(gate_in_ptr + g_base + 3 * HC)
-            )
+            if GATE_PARTIAL:
+                g_base = m64 * (HC * HC) + c
+                g_dot = (
+                    tl.load(gate_in_ptr + g_base)
+                    + tl.load(gate_in_ptr + g_base + HC)
+                    + tl.load(gate_in_ptr + g_base + 2 * HC)
+                    + tl.load(gate_in_ptr + g_base + 3 * HC)
+                )
+            else:
+                g_dot = tl.load(gate_in_ptr + m64 * HC + c)
             a = 2.0 * tl.sigmoid(g_dot / HC)
             x_bf = (xv + a * y_bf.to(tl.float32)).to(x_out_ptr.dtype.element_ty)
             if EVICT_XOUT:
@@ -269,6 +384,9 @@ def _fused_gemma_rmsnorm_fp8_row_kernel(
                 xv = tl.load(x_row + c_off).to(tl.float32)
             else:
                 xv = tl.load(x_row + c_off, mask=mask, other=0.0).to(tl.float32)
+
+        if WRITE_AUX:
+            aux_sum = aux_sum + xv
 
         if EVEN_HS:
             wv = tl.load(w_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
@@ -319,6 +437,13 @@ def _fused_gemma_rmsnorm_fp8_row_kernel(
                         eviction_policy="evict_last",
                     ).to(tl.float32)
                 tl.store(gate_part_ptr + gp_base + o, tl.sum(yv_inj * wo, axis=0))
+    if WRITE_AUX:
+        aux_mean = (aux_sum * (1.0 / HC)).to(aux_out_ptr.dtype.element_ty)
+        aux_dst = aux_out_ptr + m64 * stride_am + offs
+        if EVEN_HS:
+            tl.store(aux_dst, aux_mean, eviction_policy="evict_first")
+        else:
+            tl.store(aux_dst, aux_mean, mask=mask, eviction_policy="evict_first")
     pdl_trigger(USE_PDL)
 
 
@@ -326,8 +451,9 @@ def _fused_gemma_rmsnorm_fp8_row_kernel(
 def _fused_gemma_rmsnorm_fp8_split2_kernel(
     x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
     y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
+    shared_out_ptr, shared_g_ptr,
     M, K, HS, eps,
-    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_shm,
     HC: tl.constexpr,
     BLOCK_A: tl.constexpr,
     BLOCK_B: tl.constexpr,
@@ -337,6 +463,7 @@ def _fused_gemma_rmsnorm_fp8_split2_kernel(
     EVICT_Y: tl.constexpr = False,
     EVICT_XOUT: tl.constexpr = False,
     PIN_XQ: tl.constexpr = False,
+    HAS_SHARED: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     """Unmasked exact split-power-of-2 k1 for non-pow2 H (e.g. H=2560=2048+512, H=3072=2048+1024)."""
@@ -370,6 +497,16 @@ def _fused_gemma_rmsnorm_fp8_split2_kernel(
         else:
             y0 = tl.load(y_ptr + m64 * stride_ym + offs0).to(tl.float32)
             y1 = tl.load(y_ptr + m64 * stride_ym + offs1).to(tl.float32)
+        if HAS_SHARED:
+            sg = tl.load(shared_g_ptr + m64)
+            if EVICT_Y:
+                sh0 = tl.load(shared_out_ptr + m64 * stride_shm + offs0, eviction_policy="evict_first").to(tl.float32)
+                sh1 = tl.load(shared_out_ptr + m64 * stride_shm + offs1, eviction_policy="evict_first").to(tl.float32)
+            else:
+                sh0 = tl.load(shared_out_ptr + m64 * stride_shm + offs0).to(tl.float32)
+                sh1 = tl.load(shared_out_ptr + m64 * stride_shm + offs1).to(tl.float32)
+            y0 = (y0 + sg * sh0).to(y_ptr.dtype.element_ty).to(tl.float32)
+            y1 = (y1 + sg * sh1).to(y_ptr.dtype.element_ty).to(tl.float32)
         g_base = m64 * (HC * HC) + c
         g_dot = (
             tl.load(gate_in_ptr + g_base)
@@ -428,9 +565,10 @@ def _fused_gemma_rmsnorm_fp8_split2_kernel(
 @triton.jit
 def _fused_gemma_rmsnorm_fp8_row_split2_kernel(
     x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, xs_ptr, rstd_ptr,
-    y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr,
+    y_ptr, gate_in_ptr, x_out_ptr, w_inject_ptr, gate_part_ptr, aux_out_ptr,
+    shared_out_ptr, shared_g_ptr,
     M, K, HS, eps,
-    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+    stride_xm, stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_am, stride_shm,
     HC: tl.constexpr,
     BLOCK_A: tl.constexpr,
     BLOCK_B: tl.constexpr,
@@ -439,9 +577,12 @@ def _fused_gemma_rmsnorm_fp8_row_split2_kernel(
     WRITE_NORMED: tl.constexpr = False,
     EVICT_XOUT: tl.constexpr = False,
     PIN_XQ: tl.constexpr = False,
+    GATE_PARTIAL: tl.constexpr = True,
+    WRITE_AUX: tl.constexpr = False,
+    HAS_SHARED: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
-    """Unmasked split-power-of-2 row-loop k1: loads shared `y` ONCE in BF16 across all 4 branches."""
+    """Unmasked split-power-of-2 row-loop k1: loads shared `y` ONCE in BF16 across all 4 branches; optional zero-atomic aux mean & deferred shared_out."""
     m = tl.program_id(0)
     if m >= M:
         return
@@ -456,6 +597,15 @@ def _fused_gemma_rmsnorm_fp8_row_split2_kernel(
     if COMBINE:
         y0_bf = tl.load(y_ptr + m64 * stride_ym + offs0, eviction_policy="evict_first")
         y1_bf = tl.load(y_ptr + m64 * stride_ym + offs1, eviction_policy="evict_first")
+        if HAS_SHARED:
+            sg = tl.load(shared_g_ptr + m64)
+            sh0_bf = tl.load(shared_out_ptr + m64 * stride_shm + offs0, eviction_policy="evict_first")
+            sh1_bf = tl.load(shared_out_ptr + m64 * stride_shm + offs1, eviction_policy="evict_first")
+            y0_bf = (y0_bf.to(tl.float32) + sg * sh0_bf.to(tl.float32)).to(y_ptr.dtype.element_ty)
+            y1_bf = (y1_bf.to(tl.float32) + sg * sh1_bf.to(tl.float32)).to(y_ptr.dtype.element_ty)
+    if WRITE_AUX:
+        aux0 = tl.zeros((BLOCK_A,), dtype=tl.float32)
+        aux1 = tl.zeros((BLOCK_B,), dtype=tl.float32)
 
     for c in tl.static_range(HC):
         c_off0 = c * HS + offs0
@@ -463,13 +613,16 @@ def _fused_gemma_rmsnorm_fp8_row_split2_kernel(
         if COMBINE:
             xv0 = tl.load(x_row + c_off0, eviction_policy="evict_first").to(tl.float32)
             xv1 = tl.load(x_row + c_off1, eviction_policy="evict_first").to(tl.float32)
-            g_base = m64 * (HC * HC) + c
-            g_dot = (
-                tl.load(gate_in_ptr + g_base)
-                + tl.load(gate_in_ptr + g_base + HC)
-                + tl.load(gate_in_ptr + g_base + 2 * HC)
-                + tl.load(gate_in_ptr + g_base + 3 * HC)
-            )
+            if GATE_PARTIAL:
+                g_base = m64 * (HC * HC) + c
+                g_dot = (
+                    tl.load(gate_in_ptr + g_base)
+                    + tl.load(gate_in_ptr + g_base + HC)
+                    + tl.load(gate_in_ptr + g_base + 2 * HC)
+                    + tl.load(gate_in_ptr + g_base + 3 * HC)
+                )
+            else:
+                g_dot = tl.load(gate_in_ptr + m64 * HC + c)
             a = 2.0 * tl.sigmoid(g_dot / HC)
             x_bf0 = (xv0 + a * y0_bf.to(tl.float32)).to(x_out_ptr.dtype.element_ty)
             x_bf1 = (xv1 + a * y1_bf.to(tl.float32)).to(x_out_ptr.dtype.element_ty)
@@ -484,6 +637,10 @@ def _fused_gemma_rmsnorm_fp8_row_split2_kernel(
         else:
             xv0 = tl.load(x_row + c_off0).to(tl.float32)
             xv1 = tl.load(x_row + c_off1).to(tl.float32)
+
+        if WRITE_AUX:
+            aux0 = aux0 + xv0
+            aux1 = aux1 + xv1
 
         wv0 = tl.load(w_ptr + c_off0, eviction_policy="evict_last").to(tl.float32)
         wv1 = tl.load(w_ptr + c_off1, eviction_policy="evict_last").to(tl.float32)
@@ -521,6 +678,19 @@ def _fused_gemma_rmsnorm_fp8_row_split2_kernel(
                 wo1 = tl.load(w_inject_ptr + o * K + c_off1, eviction_policy="evict_last").to(tl.float32)
                 dot = tl.sum(yv0_inj * wo0, axis=0) + tl.sum(yv1_inj * wo1, axis=0)
                 tl.store(gate_part_ptr + gp_base + o, dot)
+    if WRITE_AUX:
+        inv_hc = 1.0 / HC
+        aux_row = aux_out_ptr + m64 * stride_am
+        tl.store(
+            aux_row + offs0,
+            (aux0 * inv_hc).to(aux_out_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            aux_row + offs1,
+            (aux1 * inv_hc).to(aux_out_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
     pdl_trigger(USE_PDL)
 
 
@@ -1300,6 +1470,8 @@ def _hc_norm_mix_prefill_v2(
     normed: torch.Tensor | None,
     normed_arg: torch.Tensor,
     stride_bm: int,
+    aux_out: torch.Tensor | None = None,
+    shared_combine: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     M, K = hyper_input.shape
     R = w_down.shape[0]
@@ -1314,20 +1486,61 @@ def _hc_norm_mix_prefill_v2(
     ts = torch.empty((M, num_r_tiles), dtype=torch.float32, device=dev)
     out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
 
+    has_shared = shared_combine is not None
+    sh_arg = shared_combine[0] if has_shared else y_comb
+    sg_arg = shared_combine[1] if has_shared else xs
+    stride_shm = shared_combine[0].stride(0) if has_shared else 0
+
     block_hs = 2048 if hs <= 2048 else 4096
     # v1 row-loop used: norm_warps = 4 if (has_combine and M >= 4096) else 8
     # v2 per-branch CTA grid=(M * hc,) wins with num_warps=4 across all M=256..4096 on SM120.
     k1_warps = 4
-    _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
-        hyper_input, norm_w, normed_arg, xq, xs, rstd,
-        y_comb, gate_in, combined_x, w_inj,
-        gate_part if gate_part is not None else xs,
-        M, K, hs, eps,
-        hyper_input.stride(0), stride_bm, xq.stride(0), hs, stride_ym, stride_xom,
-        HC=hc, BLOCK_HS=block_hs, EVEN_HS=(hs == block_hs), COMBINE=has_combine,
-        HAS_INJECT=has_inject, WRITE_NORMED=need_normed, EVICT_Y=True,
-        USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
-    )
+    if aux_out is not None:
+        gate_is_partial = (gate_in.numel() == M * hc * hc) if has_combine else True
+        split2 = _split2_hs_parts(hs)
+        row_warps = 8 if hs >= 3072 else k1_warps
+        if split2 is not None:
+            block_a, block_b = split2
+            _fused_gemma_rmsnorm_fp8_row_split2_kernel[(M,)](
+                hyper_input, norm_w, normed_arg, xq, xs, rstd,
+                y_comb, gate_in, combined_x, w_inj,
+                gate_part if gate_part is not None else xs,
+                aux_out,
+                sh_arg, sg_arg,
+                M, K, hs, eps,
+                hyper_input.stride(0), stride_bm, xq.stride(0), hs, stride_ym, stride_xom, aux_out.stride(0), stride_shm,
+                HC=hc, BLOCK_A=block_a, BLOCK_B=block_b, COMBINE=has_combine,
+                HAS_INJECT=has_inject, WRITE_NORMED=need_normed,
+                GATE_PARTIAL=gate_is_partial, WRITE_AUX=True, HAS_SHARED=has_shared,
+                USE_PDL=PDL, launch_pdl=PDL, num_warps=row_warps,
+            )
+        else:
+            _fused_gemma_rmsnorm_fp8_row_kernel[(M,)](
+                hyper_input, norm_w, normed_arg, xq, xs, rstd,
+                y_comb, gate_in, combined_x, w_inj,
+                gate_part if gate_part is not None else xs,
+                aux_out,
+                sh_arg, sg_arg,
+                M, K, hs, eps,
+                hyper_input.stride(0), stride_bm, xq.stride(0), hs, stride_ym, stride_xom, aux_out.stride(0), stride_shm,
+                HC=hc, BLOCK_HS=block_hs, EVEN_HS=(hs == block_hs), COMBINE=has_combine,
+                HAS_INJECT=has_inject, WRITE_NORMED=need_normed,
+                GATE_PARTIAL=gate_is_partial, WRITE_AUX=True, HAS_SHARED=has_shared,
+                USE_PDL=PDL, launch_pdl=PDL, num_warps=row_warps,
+            )
+    else:
+        _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
+            hyper_input, norm_w, normed_arg, xq, xs, rstd,
+            y_comb, gate_in, combined_x, w_inj,
+            gate_part if gate_part is not None else xs,
+            sh_arg, sg_arg,
+            M, K, hs, eps,
+            hyper_input.stride(0), stride_bm, xq.stride(0), hs, stride_ym, stride_xom, stride_shm,
+            HC=hc, BLOCK_HS=block_hs, EVEN_HS=(hs == block_hs), COMBINE=has_combine,
+            HAS_INJECT=has_inject, WRITE_NORMED=need_normed, EVICT_Y=(not has_shared),
+            HAS_SHARED=has_shared,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
+        )
 
     if M <= 512:
         bm_d, bk_d, st_d = 32, (256 if hs % 256 == 0 else 128), 3
@@ -1369,26 +1582,35 @@ def hc_norm_mix_prefill_v3_run(
     x_out: torch.Tensor | None = None,
     return_normed: bool | None = None,
     cfg: dict | None = None,
+    aux_out: torch.Tensor | None = None,
+    shared_combine: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Configurable v3 runner (used both as the v3 default and by Cold-L2 tile benchmarks)."""
     M, K = hyper_input.shape
     R = w_down.shape[0]
     dev = hyper_input.device
     inv_hc = 1.0 / hc
+    _validate_aux_out(aux_out, M, hs, dev, hyper_input.dtype)
 
     has_combine = combine is not None
+    shared_combine = _validate_shared_combine(shared_combine, has_combine, M, hs, dev, hyper_input.dtype)
+    has_shared = shared_combine is not None
     has_inject = inject_w is not None
+    has_aux = aux_out is not None
     need_normed = (not (has_inject or has_combine)) if return_normed is None else return_normed
 
     if has_combine:
         block_out, gate_in = combine
         y_comb = block_out.contiguous()
+        gate_in = gate_in.contiguous()
+        gate_is_partial = gate_in.numel() == M * hc * hc
         combined_x = x_out if x_out is not None else torch.empty_like(hyper_input)
         stride_ym = y_comb.stride(0)
         stride_xom = combined_x.stride(0)
     else:
         y_comb = hyper_input
         gate_in = hyper_input
+        gate_is_partial = True
         combined_x = hyper_input
         stride_ym = 0
         stride_xom = 0
@@ -1430,9 +1652,19 @@ def hc_norm_mix_prefill_v3_run(
     block_hs = max(256, triton.next_power_of_2(hs))
     even_hs = (hs == block_hs)
     split2 = _split2_hs_parts(hs)
-    k1_mode = c["k1_mode"]
+    k1_mode = ("row_split2" if split2 is not None else "row") if has_aux else c["k1_mode"]
+    k1_warps = (
+        c["k1_warps"]
+        if (cfg is not None and "k1_warps" in cfg)
+        else (8 if (has_aux and hs >= 3072) else c["k1_warps"])
+    )
     evict_xout = bool(c.get("evict_xout", False))
     pin_xq = bool(c.get("pin_xq", False))
+    aux_arg = aux_out if has_aux else hyper_input
+    stride_am = aux_out.stride(0) if has_aux else 0
+    sh_arg = shared_combine[0] if has_shared else y_comb
+    sg_arg = shared_combine[1] if has_shared else xs
+    stride_shm = shared_combine[0].stride(0) if has_shared else 0
 
     if k1_mode == "row_split2" and split2 is not None:
         block_a, block_b = split2
@@ -1440,12 +1672,15 @@ def hc_norm_mix_prefill_v3_run(
             hyper_input, norm_w, normed_arg, xq, xs, rstd,
             y_comb, gate_in, combined_x, w_inj,
             gate_part if gate_part is not None else xs,
+            aux_arg,
+            sh_arg, sg_arg,
             M, K, hs, eps,
-            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_am, stride_shm,
             HC=hc, BLOCK_A=block_a, BLOCK_B=block_b, COMBINE=has_combine,
             HAS_INJECT=has_inject, WRITE_NORMED=need_normed,
             EVICT_XOUT=evict_xout, PIN_XQ=pin_xq,
-            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k1_warps"],
+            GATE_PARTIAL=gate_is_partial, WRITE_AUX=has_aux, HAS_SHARED=has_shared,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
         )
     elif k1_mode == "split2" and split2 is not None:
         block_a, block_b = split2
@@ -1453,36 +1688,41 @@ def hc_norm_mix_prefill_v3_run(
             hyper_input, norm_w, normed_arg, xq, xs, rstd,
             y_comb, gate_in, combined_x, w_inj,
             gate_part if gate_part is not None else xs,
+            sh_arg, sg_arg,
             M, K, hs, eps,
-            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_shm,
             HC=hc, BLOCK_A=block_a, BLOCK_B=block_b, COMBINE=has_combine,
             HAS_INJECT=has_inject, WRITE_NORMED=need_normed, EVICT_Y=False,
-            EVICT_XOUT=evict_xout, PIN_XQ=pin_xq,
-            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k1_warps"],
+            EVICT_XOUT=evict_xout, PIN_XQ=pin_xq, HAS_SHARED=has_shared,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
         )
     elif k1_mode == "row":
         _fused_gemma_rmsnorm_fp8_row_kernel[(M,)](
             hyper_input, norm_w, normed_arg, xq, xs, rstd,
             y_comb, gate_in, combined_x, w_inj,
             gate_part if gate_part is not None else xs,
+            aux_arg,
+            sh_arg, sg_arg,
             M, K, hs, eps,
-            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_am, stride_shm,
             HC=hc, BLOCK_HS=block_hs, EVEN_HS=even_hs, COMBINE=has_combine,
             HAS_INJECT=has_inject, WRITE_NORMED=need_normed,
             EVICT_XOUT=evict_xout, PIN_XQ=pin_xq,
-            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k1_warps"],
+            GATE_PARTIAL=gate_is_partial, WRITE_AUX=has_aux, HAS_SHARED=has_shared,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
         )
     else:
         _fused_gemma_rmsnorm_fp8_kernel[(M * hc,)](
             hyper_input, norm_w, normed_arg, xq, xs, rstd,
             y_comb, gate_in, combined_x, w_inj,
             gate_part if gate_part is not None else xs,
+            sh_arg, sg_arg,
             M, K, hs, eps,
-            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom,
+            hyper_input.stride(0), stride_bm, stride_fm, stride_fc, stride_ym, stride_xom, stride_shm,
             HC=hc, BLOCK_HS=block_hs, EVEN_HS=even_hs, COMBINE=has_combine,
             HAS_INJECT=has_inject, WRITE_NORMED=need_normed, EVICT_Y=False,
-            EVICT_XOUT=evict_xout, PIN_XQ=pin_xq,
-            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["k1_warps"],
+            EVICT_XOUT=evict_xout, PIN_XQ=pin_xq, HAS_SHARED=has_shared,
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=k1_warps,
         )
 
     bm_d = c["bm_d"]
@@ -1595,8 +1835,14 @@ def hc_norm_mix_prefill(
     combine: tuple[torch.Tensor, torch.Tensor] | None = None,
     x_out: torch.Tensor | None = None,
     return_normed: bool | None = None,
+    aux_out: torch.Tensor | None = None,
+    shared_combine: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     M, K = hyper_input.shape
+    _validate_aux_out(aux_out, M, hs, hyper_input.device, hyper_input.dtype)
+    shared_combine = _validate_shared_combine(
+        shared_combine, combine is not None, M, hs, hyper_input.device, hyper_input.dtype
+    )
     v3_raw = os.environ.get("QUASAR_HC_PREFILL_V3", "1").strip().lower()
     use_v3 = False
     if v3_raw in ("force", "all"):
@@ -1622,6 +1868,8 @@ def hc_norm_mix_prefill(
             combine=combine,
             x_out=x_out,
             return_normed=return_normed,
+            aux_out=aux_out,
+            shared_combine=shared_combine,
         )
 
     dev = hyper_input.device
@@ -1636,6 +1884,7 @@ def hc_norm_mix_prefill(
     if has_combine:
         block_out, gate_in = combine
         y_comb = block_out.contiguous()
+        gate_in = gate_in.contiguous()
         combined_x = x_out if x_out is not None else torch.empty_like(hyper_input)
         stride_ym = y_comb.stride(0)
         stride_xom = combined_x.stride(0)
@@ -1685,6 +1934,8 @@ def hc_norm_mix_prefill(
         normed,
         normed_arg,
         stride_bm,
+        aux_out=aux_out,
+        shared_combine=shared_combine,
     )
     if has_combine or has_inject:
         return out, combined_x, normed, gate_part
