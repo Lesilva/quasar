@@ -4,6 +4,56 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.33.0] - 2026-12-21
+
+### Highlights
+- **First `>1,300 tok/s` `C16` on `Qwen3.8` (85B), All-Time `2,649 tok/s` `C16` & `1,634 tok/s` `C8` Agent on `Qwen4-35B`, and Day-0 `H=3072` `ZenMoE-SM120`**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen4-35B-A3B-NVFP4` (`8.0M` KV, 4-bucket `[512..4096]`)** sets a new all-time **`C16 T=0.0` record of `2,649.2 tok/s`** (`+93.8 tok/s` vs `v0.32.0`, `ITL95` as low as **`12.94 ms`** — first sub-13 ms `C16`!), pushes **`C16 T=0.7` to `2,485.3 tok/s`** (`+95.3 tok/s`), lowers `C1/C2` tail latency to **`5.45 / 5.72 ms` `ITL95`**, and shatters `16K` multi-turn Coding Agent records (**`C4 T2 1,062.3 tok/s`**, **`C4 T3 1,037.2 tok/s` @ `2.61 ms` TPOT**, first `>1,600` **`C8 T2 1,634.1 tok/s` @ `3.50 ms` TPOT / `9.22 ms` ITL95**, **`C8 T3 1,588.0 tok/s`**, `128K 36,506 tok/s`, `eval-kl` **`97.66%–98.18%` Top-1**, `Mean Sym-KL 0.0176`, `6/6` PASS). **`Qwen3.8 Flash-Next (85B-A10B)` (`1.70M` KV, 4-bucket `[512..4096]`)** breaks **`1,300+ tok/s` at `C16 T=0.0` for the first time (`1,312.5 tok/s`)**, lifts **`C2` to `477.6 tok/s`** and **`C8` to `956.3 tok/s`**, reaches new long-context highs across **`128K` (`18,226 tok/s`)**, **`184K` (`17,576 tok/s`)**, and **`386K` (`16,708 tok/s`, `2.24 ms` TPOT = `446 tok/s` decode!)**, cuts `16K` Agent `C4 T3 / C8 T3` TTFT to **`156.0 ms` (`10.02×` cache!) / `151.2 ms` (`9.14×` cache)**, and tightens `eval-kl` to **`96.88%` Top-1 (`Mean Sym-KL 0.0172`)** with **`2,283 / 2,091 MiB`** free VRAM and `0` errors.
+- **Full PLE + HyperConnection Boundary Fusion (`1.35×–1.36×` Prefill, `1.05×–1.30×` Verify/Decode)**: Deferred `mlp_hyper_connection.combine` directly into PLE layers (including zero-atomic strided DFlash2 aux-hidden-state capture), eliminated the `80 MiB/layer` `gated_value` tensor writeback via register reconstruction, and added outer-residual fusion, weight hoisting, shift-register state updates, and SM120 PDL across Prefill, Verify, and Decode `short_conv` kernels (**`1.35×`** on `Qwen3.8` & `Qwen4-35B`, **`1.36×`** Day-0 on `H=3072`, bit-exact CUDA Graph replay).
+- **Generalized `ZenMoE-SM120` for Dynamic `(E, TopK)`, `TP=2`, and Day-0 `H=3072` (Zero Overhead, 0 Spills)**: Decoupled `ZenMoE-SM120` from hardcoded `(E, TopK)` into compile-time `(H, I)` specializations (`(2048,512)`, `(2048,256)` TP=2, `(2560,640)`, and Day-0 `H=3072` `(3072,640/768/1024)`) supporting arbitrary `1 <= E <= 1024, 1 <= TopK <= 16` with 1-cycle host-precomputed magic-multiplier scatter division, `MaxE ∈ {256,512,1024}` SMEM specialization, and zero register spills (`0.00–0.03 ms` delta vs `v0.32.0` on `Qwen3.8` & `Qwen4-35B`, `71.22 ms/48L` Day-0 on `H=3072`).
+- **SM120 AOT CUDA PDL `RMSNormGated + FP8 GEMV`, `ReplaySSM` `HV>=48` C1 & DFlash2 Direct-Write / Opt-In NVFP4 Draft**: Added `qf_pdl_fp8_gemv_norm_gated` (`k128` register-direct `RMSNormGated + silu/sigmoid + FP16-MMA`, **`1.14×`** on `Qwen4-35B M=2..8` and **`1.19×–1.29×`** Day-0 on `H=3072 M=2..16`), saturated all 188 SMs on `ReplaySSM HV>=48` at `B<=2` (`1.14×–1.17×` + PDL), eliminated 3 `.copy_()` nodes via direct-write DFlash2 selector + Draft PDL, added Strided-Q zero-copy in SM120 FP4 QSA prefill (`1.035×–1.103×`, bit-exact), locked 3 new Cold-L2 Prefill `_scaled_mm` winners, and added opt-in `QUASAR_DFLASH_DRAFT_NVFP4=mlp|all` (`-79` to `-224 MiB` VRAM for tight-VRAM deployments).
+- **18 Upstream SGLang Security, Logprobs, CUDA Graph & Tool-Calling Backports**: Integrated 18 upstream SGLang improvements covering `--fastapi-root-path` API key path validation and exact probe-path allowlisting, `--trust-remote-code` enforcement on Transformers/ModelOpt fallback loaders, prompt logprobs across prefix-cache hits and chunked prefill, full prefill graph replay for pooled positions, `BreakableCUDAGraph.reset()` and WeakSet pool cleanup, SM120 FA4 `ldmatrix` relative bias, single-specialization `_small_copy_kernel`, FlashInfer autotune persistence guard, and DeepSeek V3.2 DSML/tool-call/prefix-completion fixes.
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.32.0` | **`v0.33.0`** |
+|---|---|---:|---:|
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C16 T=0.0` Agg (`TPOT` / `ITL95`) | `2,555.4` (`5.37` / `13.4 ms`) | **`2,649.2 tok/s`** (**`+93.8 tok/s`**, **`12.94 ms` ITL95!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C16 T=0.7` Agg (`ITL95`) | `2,390.0` (`13.05 ms`) | **`2,485.3 tok/s`** (**`+95.3 tok/s`**, `13.21–13.35 ms`) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T2` / `C4 T3` (`TPOT`) | `1,026.8` / `981` | **`1,062.3`** (`7.23 ms` ITL95) / **`1,037.2 tok/s`** (**`2.61 ms`!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C8 T2` / `C8 T3` (`TPOT`) | `1,582.2` / `1,547.8` | **`1,634.1`** (**`3.50 ms`, first `>1,600`!**) / **`1,588.0 tok/s`** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` Diverse Needle HIT / `eval-kl` | `36,710` / `97.66%` (`0.0184`) | **`36,506 tok/s`** (`3.503 s`) / **`97.66%–98.18%` PASS (`0.0176`)** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C2` / `C8` / `C16 T=0.0` Agg | `444.8` / `907.2` / `1,285.1` | **`477.6`** / **`956.3`** / **`1,312.5 tok/s` (first `>1,300` on 85B!)** |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` / `184K` / `386K` Diverse Needle HIT | `18,211` / `17,534` / `16,686` | **`18,226`** / **`17,576`** / **`16,708 tok/s`** (**`2.24 ms` TPOT @ 386K!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C4 T3` / `C8 T3` TTFT (`Cache`) | `203 ms` / `164 ms` | **`156.0 ms`** (**`10.02×`**) / **`151.2 ms`** (**`9.14×`**, `772 tok/s`) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `eval-kl` (`v0.29→v0.33`) / Free VRAM | `96.35%` (`0.0193`) / `2,325 MiB` | **`96.88%` PASS (`Sym-KL 0.0172`)** / **`2,283 → 2,091 MiB` free** |
+
+### New Features & Improvements
+- **Blackwell SM12x Prefill & Decode Kernels**:
+  - **Full PLE + HyperConnection Boundary Fusion**: Defers `mlp_hyper_connection.combine` into PLE (`_qwen4_norm_gate_norm_token_kernel` + `short_conv`) with zero-atomic strided DFlash2 aux-mean writes, reconstructs `gated_value` in registers to eliminate `80 MiB/layer` writeback, and adds outer-residual fusion, weight hoisting, shift-register state updates, and SM120 PDL across Prefill, Verify, and Decode (`1.35×–1.36×` Prefill, `1.05×–1.30×` Verify/Decode, bit-exact CUDA Graph replay).
+  - **Generalized `ZenMoE-SM120` (`Dynamic (E, TopK)` + `TP=2` + Day-0 `H=3072`)**: Compiles `(H, I)` specializations `(2048,512)`, `(2048,256)`, `(2560,640)`, `(3072,640)`, `(3072,768)`, and `(3072,1024)` supporting arbitrary `1 <= E <= 1024, 1 <= TopK <= 16` with 1-cycle host-precomputed magic-multiplier scatter division, `MaxE ∈ {256,512,1024}` unrolled SMEM scans, dynamic `E` K1 SMEM, and zero stack spills (`0.00–0.03 ms` delta on `Qwen3.8` & `Qwen4-35B`, `71.22 ms/48L` Day-0 on `H=3072`).
+  - **SM120 AOT CUDA PDL `qf_pdl_fp8_gemv_norm_gated`**: Fuses `RMSNormGated + silu/sigmoid + FP16-MMA` inside `k128` register tiles with deterministic split-K reduction and empirically gated dispatch (`1.14×` on `Qwen4-35B M=2..8`, `1.19×–1.29×` Day-0 on `H=3072 M=2..16`).
+  - **`ReplaySSM HV>=48` C1 Saturation & DFlash2 Direct-Write + PDL**: Adds `block_v=32` (`192 CTAs` across 188 SMs) + PDL for `B<=2` (`1.14×–1.17×`), eliminates 3 `.copy_()` nodes in `_SelectorDraftSampler` via direct-write `lazy_selector_walk_triton`, adds SM120 PDL across DFlash2 grouped-conv and stacked KV materialization, and adds opt-in `QUASAR_DFLASH_DRAFT_NVFP4=mlp|all` (`-79` to `-224 MiB` VRAM).
+  - **SM120 QSA Prefill Strided-Q Zero-Copy & Prefill `_scaled_mm` Tuning**: Eliminates redundant `q.contiguous()` copies in `qsa_fp4_prefill_sm120` (`1.035×–1.103×`, bit-exact), caches persistent zero-offset `int32` buffers in `qsa_topk_v2`, locks 3 Cold-L2 `M=4096` `_scaled_mm` winners, and fixes 2 Day-0 `H=3072` regressions.
+- **Upstream Security, Serving & Runtime Integration (18 PRs)**:
+  - **Security & Auth**: Validates API keys against route paths stripped of `--fastapi-root-path` with exact `PROBE_PATHS` allowlisting, and honors `--trust-remote-code` across Transformers, processor, and ModelOpt fallback loaders.
+  - **Logprobs, Prefill Graphs & Memory Pools**: Fixes prompt logprobs across prefix-cache hits and chunked prefill, rejects boolean `token_ids_logprob`, batch-stages logprob D2H copies, enables full prefill CUDA graph replay for pooled positions and `engram_history`, adds `BreakableCUDAGraph.reset()` and WeakSet pool teardown, routes `Band._to_device()` via `async_h2d`, compiles `_small_copy_kernel` into a single Triton specialization, upgrades SM120 FA4 relative bias loads to `ldmatrix`, declines persistence save when FlashInfer autotune cache reuse is off, and hardens DeepSeek V3.2 DSML/tool-call/prefix-completion handling.
+
+### Bug Fixes
+- **Abort Prompt-Position Cleanup**: Clears `token_indices_to_pool`, `multi_item_delimiter_indices`, and `decision_layout` when requests finish with abort, and isolates `multi_item_delimiter_indices` rows under MIS.
+- **Multimodal Embedding Logprob Device**: Reads `hidden_states.device` in `compute_logprobs_at_positions` so embedding-only multimodal requests (`input_ids=None`) do not crash.
+- **DeepSeek DSML Resilience**: Drops lone UTF-8 surrogates, rejects overflowing numbers (`NaN`/`Infinity`/`1e999`), preserves subsequent invokes after a parse error, and matches tool results to calls by ID.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.33.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.32.0] - 2026-12-20
 
 ### Highlights
