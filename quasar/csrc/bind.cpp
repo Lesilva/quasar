@@ -25,11 +25,7 @@ at::Tensor nvfp4_moe_zen_prefill(const at::Tensor & x, const at::Tensor & topk_i
                                  const at::Tensor & g2_alpha, const at::Tensor & a2_gs, int64_t variant,
                                  const c10::optional<at::Tensor> & shared_out,
                                  const c10::optional<at::Tensor> & shared_gate_w,
-                                 int64_t shared_event_handle,
-                                 const c10::optional<at::Tensor> & shared_g_out,
-                                 int64_t shared_mode);
-at::Tensor nvfp4_moe_zen_add_shared_gated_out(at::Tensor out, const at::Tensor & shared_out,
-                                              const at::Tensor & shared_g, bool pdl);
+                                 int64_t shared_event_handle);
 bool nvfp4_moe_zen_prealloc(const at::Tensor & like, int64_t max_t, int64_t max_e, int64_t max_topk,
                             int64_t max_h, int64_t max_i, bool two_limb);
 
@@ -139,14 +135,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt, py::arg("shared_event") = 0);
     m.def("nvfp4_moe_tc_prealloc", &nvfp4_moe_tc_prealloc, "allocate persistent qf_moe_tc workspace on like.device",
           py::arg("like"), py::arg("max_h") = 2560, py::arg("max_i") = 640, py::arg("max_topk") = 10, py::arg("max_e") = 512);
-    m.def("nvfp4_moe_zen_prefill", &nvfp4_moe_zen_prefill, "SM120 ZenMoE in-place fused NVFP4 SwiGLU prefill MoE (optional fused or zero-PDL-break post-fuse shared-expert gate-add)",
+    m.def("nvfp4_moe_zen_prefill", &nvfp4_moe_zen_prefill, "SM120 ZenMoE in-place fused NVFP4 SwiGLU prefill MoE (optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
           py::arg("a1_gs"), py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gs"), py::arg("variant") = -1,
-          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt, py::arg("shared_event") = 0,
-          py::arg("shared_g_out") = c10::nullopt, py::arg("shared_mode") = -1);
-    m.def("nvfp4_moe_zen_add_shared_gated_out", &nvfp4_moe_zen_add_shared_gated_out,
-          "SM120 PDL fused in-place out += shared_g * shared_out for ZenMoE PostFuseSharedOut",
-          py::arg("out"), py::arg("shared_out"), py::arg("shared_g"), py::arg("pdl") = true);
+          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt, py::arg("shared_event") = 0);
     m.def("nvfp4_moe_zen_prealloc", &nvfp4_moe_zen_prealloc, "allocate persistent ZenMoE prefill workspace on like.device",
           py::arg("like"), py::arg("max_t") = 8192, py::arg("max_e") = 512, py::arg("max_topk") = 10,
           py::arg("max_h") = 2560, py::arg("max_i") = 640, py::arg("two_limb") = false);

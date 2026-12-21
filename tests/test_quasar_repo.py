@@ -3047,12 +3047,13 @@ def test_v032_wave1_and_wave2():
     ):
         assert tok in hc_wide_py, f"hc_mix_wide.py missing {tok}"
 
-    # 7. qf_moe_zen_prefill.cu: honest H<=2048 K3.5 / H>=2560 K1-fused / PostFuseSharedOut runtime shared_out_mode
+    # 7. qf_moe_zen_prefill.cu: honest DeferSharedOut = (H <= 2048) gating + K2 magic-mul & MaxE specialization
     zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
     for tok in (
+        "constexpr bool DeferSharedOut = (H <= 2048);",
         "zen_init_shared_gated_out_kernel",
-        "shared_out_mode",
-        "(H <= 2048)",
+        "topk_mul",
+        "topk_shift",
     ):
         assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
 
@@ -3193,10 +3194,10 @@ def test_v033_wave1_and_wave2():
     ):
         assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
     moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
-    for tok in ("_ZEN_SUPPORTED_HI", "_zen_shape_supported", "(3072, 768)", "(3072, 1024)", "QUASAR_ZEN_POST_FUSE_SHARED"):
+    for tok in ("_ZEN_SUPPORTED_HI", "_zen_shape_supported", "(3072, 768)", "(3072, 1024)"):
         assert tok in moe_py, f"moe.py missing {tok}"
 
-    # 5. 0110 DFlash2 NVFP4 draft backbone + 0111 prefill _scaled_mm Cold-L2 winners
+    # 5. 0110 DFlash2 NVFP4 draft backbone + 0111 prefill _scaled_mm winners + 0112 upstream security/tool fixes
     p0110 = open(os.path.join(REPO, "patches/sglang/0110-v033-dflash-draft-nvfp4.patch"), encoding="utf-8").read()
     assert "quantize_dflash_fc_online" in p0110
     fp8_py = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
@@ -3207,7 +3208,11 @@ def test_v033_wave1_and_wave2():
     for tok in ("(n == 10240 and k == 2560)", "(n == 8192 and k == 2048)", "(n == 2048 and k == 512)"):
         assert tok in p0111, f"0111 missing {tok}"
 
-    print("[PASS] Verified v0.33.0 Wave 1-3: 0106 upstream (11 PRs), 0107 PLE/HC fusion, 0108 PDL NormGated GEMV & DFlash opt, 0109 ZenMoE H=3072 & QSA prefill, 0110 DFlash NVFP4 & 0111 prefill _scaled_mm winners")
+    p0112 = open(os.path.join(REPO, "patches/sglang/0112-upstream-v033-wave2.patch"), encoding="utf-8").read()
+    for tok in ("is_probe_path", "_route_path", "resolve_trust_remote_code", "deactivate", "_parse_finite_float", "map_deepseek_prefix_completion"):
+        assert tok in p0112, f"0112 missing {tok}"
+
+    print("[PASS] Verified v0.33.0: 0106+0112 upstream (18 PRs), 0107 PLE/HC fusion, 0108 PDL NormGated GEMV & DFlash opt, 0109 ZenMoE H=3072/K2 magic-mul & QSA prefill, 0110 DFlash NVFP4 & 0111 prefill _scaled_mm winners")
 
 
 if __name__ == "__main__":

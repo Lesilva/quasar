@@ -1,0 +1,660 @@
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index 60886402..bfb1eb81 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -731,6 +731,7 @@ class ModelConfig:
+         # Parse args
+         self.model_path = model_path
+         self.revision = revision
++        self.trust_remote_code = trust_remote_code
+         self.quantization = quantization
+         self.is_draft_model = is_draft_model
+         self.is_draft_quantization_explicit = is_draft_quantization_explicit
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index 8a2ca88d..1406ea9f 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -1223,6 +1223,28 @@ class ChatCompletionRequest(PDRoutingFields):
+         request._enable_thinking_from_effort = enable_thinking_from_effort
+         return request
+ 
++    @model_validator(mode="before")
++    @classmethod
++    def map_deepseek_prefix_completion(cls, values):
++        # The DeepSeek API spells prefix completion as a final assistant message
++        # carrying `prefix: true`; SGLang spells it `continue_final_message`.
++        messages = values.get("messages")
++        if not isinstance(messages, list) or not messages:
++            return values
++        last = messages[-1]
++        if not isinstance(last, dict):
++            return values
++        role = last.get("role")
++        # Raw input: the role is lowercased only later, by `_normalize_role`.
++        if (
++            isinstance(role, str)
++            and role.lower() == "assistant"
++            and last.get("prefix") is True
++        ):
++            # An explicit prefix wins over continue_final_message=False.
++            values["continue_final_message"] = True
++        return values
++
+     @model_validator(mode="before")
+     @classmethod
+     def set_json_schema(cls, values):
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 8c6d84a0..475d27e4 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -2682,7 +2682,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                         modalities,
+                     )
+         elif self.chat_encoding_spec is not None:
+-            # dsv32 encoding path
++            # DeepSeek V3.2 DSML omits tool call IDs and pairs results by position.
++            messages = self._canonicalize_tool_message_order(
++                messages, sort_text_runs=True
++            )
+             messages = copy.deepcopy(messages)
+             for msg in messages:
+                 if msg.get("content") is None:
+@@ -2715,7 +2718,8 @@ class OpenAIServingChat(OpenAIServingBase):
+             request_tools = request.tools if tools else None
+ 
+             # An empty system message hosts the request tools.
+-            if messages[0]["role"] != "system":
++            # Continuing a lone assistant message leaves no messages at all.
++            if not messages or messages[0]["role"] != "system":
+                 messages.insert(0, {"role": "system", "content": ""})
+             if request_tools:
+                 messages[0]["tools"] = [tool.model_dump() for tool in request_tools]
+diff --git a/python/sglang/srt/function_call/deepseekv32_detector.py b/python/sglang/srt/function_call/deepseekv32_detector.py
+index fecc6897..71f3ef7a 100644
+--- a/python/sglang/srt/function_call/deepseekv32_detector.py
++++ b/python/sglang/srt/function_call/deepseekv32_detector.py
+@@ -10,14 +10,11 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.function_call.utils import _parse_finite_float
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def _reject_json_constant(value: str) -> None:
+-    raise ValueError(f"Invalid JSON constant: {value}")
+-
+-
+ class DeepSeekV32Detector(BaseFormatDetector):
+     """
+     Detector for DeepSeek V3.2 model function call format.
+@@ -130,6 +127,13 @@ class DeepSeekV32Detector(BaseFormatDetector):
+             return name, "", True
+         return name, m.group("body"), bool(m.group("end"))
+ 
++    @staticmethod
++    def _check_utf8(text: str) -> None:
++        # Lone surrogates like "\ud800" parse fine but can't be encoded as UTF-8.
++        # UnicodeEncodeError is a ValueError, so the caller drops the invoke.
++        if not text.isascii():
++            text.encode("utf-8")
++
+     def _parse_parameters_from_xml(self, invoke_content: str) -> str:
+         """
+         Parse parameters from either XML-like format or JSON format to str.
+@@ -142,10 +146,18 @@ class DeepSeekV32Detector(BaseFormatDetector):
+         invoke_content_stripped = invoke_content.strip()
+         if invoke_content_stripped.startswith("{"):
+             parsed = json.loads(
+-                invoke_content_stripped, parse_constant=_reject_json_constant
++                invoke_content_stripped,
++                parse_constant=_parse_finite_float,
++                parse_float=_parse_finite_float,
+             )
+             if not isinstance(parsed, dict):
+                 raise ValueError("DeepSeek tool arguments must be a JSON object")
++            # Streaming returns the original escapes, so check the decoded strings.
++            self._check_utf8(
++                json.dumps(parsed, ensure_ascii=False)
++                if "\\u" in invoke_content_stripped
++                else invoke_content_stripped
++            )
+             return invoke_content_stripped
+ 
+         # Fall back to XML parameter tag parsing (original format)
+@@ -178,7 +190,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
+                 # Try to parse as JSON for other types
+                 try:
+                     parameters[param_name] = json.loads(
+-                        param_value.strip(), parse_constant=_reject_json_constant
++                        param_value.strip(),
++                        parse_constant=_parse_finite_float,
++                        parse_float=_parse_finite_float,
+                     )
+                 except (json.JSONDecodeError, ValueError):
+                     parameters[param_name] = param_value.strip()
+@@ -190,7 +204,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
+         ):
+             raise ValueError("Malformed DeepSeek tool parameter")
+ 
+-        return json.dumps(parameters, ensure_ascii=False)
++        arguments = json.dumps(parameters, ensure_ascii=False)
++        self._check_utf8(arguments)
++        return arguments
+ 
+     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
+         """
+@@ -233,15 +249,13 @@ class DeepSeekV32Detector(BaseFormatDetector):
+                         continue
+                     try:
+                         func_args = self._parse_parameters_from_xml(invoke_content)
+-                    except ValueError as e:
++                        match_result = {
++                            "name": func_name,
++                            "parameters": json.loads(func_args),
++                        }
++                        calls.extend(self.parse_base_json(match_result, tools))
++                    except (ValueError, RecursionError) as e:
+                         logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
+-                        continue
+-                    # construct match_result for parse_base_json
+-                    match_result = {
+-                        "name": func_name,
+-                        "parameters": json.loads(func_args),
+-                    }
+-                    calls.extend(self.parse_base_json(match_result, tools))
+ 
+             return StreamingParseResult(normal_text=normal_text, calls=calls)
+         except Exception as e:
+@@ -326,7 +340,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
+ 
+                 try:
+                     current_params = self._parse_parameters_from_xml(invoke_content)
+-                except ValueError as e:
++                except (ValueError, RecursionError) as e:
+                     # Fail closed: drop this invoke, keep going for the next one.
+                     logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
+                     self._buffer = current_text[invoke_match.end() :]
+diff --git a/python/sglang/srt/hf_transformers/processor.py b/python/sglang/srt/hf_transformers/processor.py
+index 11a196f1..a6dfa61e 100644
+--- a/python/sglang/srt/hf_transformers/processor.py
++++ b/python/sglang/srt/hf_transformers/processor.py
+@@ -129,7 +129,10 @@ def _build_processor_manually(
+     """
+     import transformers
+     from transformers import AutoImageProcessor, AutoTokenizer
+-    from transformers.dynamic_module_utils import get_class_from_dynamic_module
++    from transformers.dynamic_module_utils import (
++        get_class_from_dynamic_module,
++        resolve_trust_remote_code,
++    )
+ 
+     # Resolve processor class from auto_map -- check both the model config
+     # and the preprocessor_config.json (some models like MiniCPM-o only
+@@ -154,6 +157,13 @@ def _build_processor_manually(
+     if not proc_ref:
+         raise ValueError(f"Cannot determine processor class for {model_path}")
+ 
++    # AutoProcessor skips its trust check when processor_class names a
++    # built-in class, and that class failing is what brings us here. Importing
++    # the auto_map module runs its code, and get_class_from_dynamic_module
++    # never checks trust_remote_code.
++    resolve_trust_remote_code(
++        trust_remote_code, model_path, has_local_code=False, has_remote_code=True
++    )
+     proc_cls = get_class_from_dynamic_module(
+         proc_ref, model_path, code_revision=revision
+     )
+diff --git a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+index 5116bbeb..72eeadd1 100644
+--- a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
++++ b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+@@ -226,14 +226,26 @@ def flashinfer_tactics_cache_for_persistence(
+     """Tactics file Foundry archives on SAVE and replaces with the archived one on LOAD;
+     None without persistence or FlashInfer-tuned kernels."""
+     mr = model_runner
++    foundry = get_foundry_adapter()
+     if (
+-        not get_foundry_adapter().enabled
++        not foundry.enabled
+         or mr.device != "cuda"
+         or not _kernels_take_flashinfer_tactics(
+             mr, for_speculative_draft=mr.is_draft_worker
+         )
+     ):
+         return None
++    if foundry.mode == "save" and not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
++        # SAVE never tunes: it captures with tactics an earlier start stored, and
++        # with reuse off every start has a store of its own. LOAD restores graphs
++        # that already hold their kernels, so it stays as it is.
++        foundry.deactivate(
++            step="FlashInfer tactics",
++            reason="SAVE needs the FlashInfer tactics an earlier start stored, and "
++            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0 gives every start a fresh store; "
++            "set SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
++        )
++        return None
+     return str(flashinfer_autotune_cache_path(mr))
+ 
+ 
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index 5c53bf01..12d96baf 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -1048,7 +1048,7 @@ class DefaultModelLoader(BaseModelLoader):
+         try:
+             hf_config = AutoConfig.from_pretrained(
+                 model_config.model_path,
+-                trust_remote_code=True,
++                trust_remote_code=model_config.trust_remote_code,
+                 local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+             )
+         except (KeyError, ValueError):
+@@ -1056,12 +1056,14 @@ class DefaultModelLoader(BaseModelLoader):
+ 
+             hf_config = get_config(
+                 model_config.model_path,
+-                trust_remote_code=True,
++                trust_remote_code=model_config.trust_remote_code,
+             )
+         with init_empty_weights():
+             torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
+             model = AutoModelForCausalLM.from_config(
+-                hf_config, torch_dtype=torch_dtype, trust_remote_code=True
++                hf_config,
++                torch_dtype=torch_dtype,
++                trust_remote_code=model_config.trust_remote_code,
+             )
+         max_memory = get_max_memory()
+         inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
+@@ -1089,7 +1091,7 @@ class DefaultModelLoader(BaseModelLoader):
+             config=hf_config,
+             device_map=device_map,
+             **model_kwargs,
+-            trust_remote_code=True,
++            trust_remote_code=model_config.trust_remote_code,
+             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+         )
+         # Handle both legacy modelopt_quant and unified quantization flags
+diff --git a/python/sglang/srt/model_loader/utils.py b/python/sglang/srt/model_loader/utils.py
+index ef3228b3..25ba371b 100644
+--- a/python/sglang/srt/model_loader/utils.py
++++ b/python/sglang/srt/model_loader/utils.py
+@@ -12,7 +12,10 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type
+ import torch
+ import transformers
+ from torch import nn
+-from transformers.dynamic_module_utils import get_class_from_dynamic_module
++from transformers.dynamic_module_utils import (
++    get_class_from_dynamic_module,
++    resolve_trust_remote_code,
++)
+ 
+ from sglang.srt.configs.model_config import ModelConfig, ModelImpl
+ from sglang.srt.layers import deep_gemm_wrapper
+@@ -126,28 +129,31 @@ def resolve_transformers_arch(model_config: ModelConfig, architectures: list[str
+         #     "AutoModelFor<Task>": "<your-repo-name>--<config-name>",
+         # },
+         auto_modules = {}
+-        try:
+-            auto_modules = {
+-                name: get_class_from_dynamic_module(
+-                    module, model_config.model_path, revision=model_config.revision
++        # Importing an auto_map module runs its code, and
++        # get_class_from_dynamic_module never checks trust_remote_code.
++        if auto_map and model_config.trust_remote_code:
++            try:
++                auto_modules = {
++                    name: get_class_from_dynamic_module(
++                        module, model_config.model_path, revision=model_config.revision
++                    )
++                    for name, module in sorted(auto_map.items(), key=lambda x: x[0])
++                }
++            except Exception as e:
++                logger.warning(
++                    "Failed to load dynamic modules from auto_map for '%s': %s. "
++                    "Skipping remote model compatibility checks.",
++                    arch,
++                    e,
+                 )
+-                for name, module in sorted(auto_map.items(), key=lambda x: x[0])
+-            }
+-        except Exception as e:
+-            logger.warning(
+-                "Failed to load dynamic modules from auto_map for '%s': %s. "
+-                "Skipping remote model compatibility checks.",
+-                arch,
+-                e,
+-            )
+         model_module = getattr(transformers, arch, None)
+         if model_module is None:
+             has_auto_model = "AutoModel" in auto_modules
+             if not has_auto_model and model_config.model_impl == ModelImpl.TRANSFORMERS:
+                 logger.warning(
+-                    "Cannot resolve model class for '%s' and no auto_map.AutoModel "
+-                    "is present. Skipping compatibility gate because "
+-                    "--model-impl=transformers is explicitly requested.",
++                    "Cannot resolve model class for '%s' and auto_map.AutoModel "
++                    "is absent or not trusted. Skipping compatibility gate "
++                    "because --model-impl=transformers is explicitly requested.",
+                     arch,
+                 )
+                 continue
+@@ -160,6 +166,14 @@ def resolve_transformers_arch(model_config: ModelConfig, architectures: list[str
+                     "if the model is custom)."
+                 )
+             if not has_auto_model:
++                # Only auto_map.AutoModel can supply this class, so an
++                # untrusted checkpoint gets Transformers' remote-code error.
++                resolve_trust_remote_code(
++                    model_config.trust_remote_code,
++                    model_config.model_path,
++                    has_local_code=False,
++                    has_remote_code=True,
++                )
+                 raise ValueError(
+                     f"Cannot find model module. '{arch}' is not a registered "
+                     "model in the Transformers library and loading the custom "
+diff --git a/python/sglang/srt/models/transformers.py b/python/sglang/srt/models/transformers.py
+index 02a073c2..6b530d0b 100644
+--- a/python/sglang/srt/models/transformers.py
++++ b/python/sglang/srt/models/transformers.py
+@@ -63,7 +63,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+ from sglang.srt.model_loader.weight_utils import default_weight_loader
+ from sglang.srt.models.utils import AutoWeightsLoader, WeightsMapper
+-from sglang.srt.runtime_context import get_exec, get_parallel
++from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+ from sglang.srt.utils import get_device
+ from sglang.srt.utils.custom_op import direct_register_custom_op
+ 
+@@ -119,6 +119,8 @@ def _resolve_attention_backend_model_cls(config: PretrainedConfig):
+     )
+     if model_cls is not None:
+         return model_cls
++    if not get_model().trust_remote_code:
++        return None
+ 
+     auto_map = getattr(config, "auto_map", {}) or {}
+     for key in ("AutoModel", "AutoModelForCausalLM"):
+@@ -620,7 +622,7 @@ class TransformersBase(nn.Module):
+                 self.model: PreTrainedModel = AutoModel.from_config(
+                     self.config,
+                     torch_dtype=torch.get_default_dtype(),
+-                    trust_remote_code=True,
++                    trust_remote_code=get_model().trust_remote_code,
+                 )
+         else:
+             raise ValueError(
+diff --git a/python/sglang/srt/utils/auth.py b/python/sglang/srt/utils/auth.py
+index 58aa5b5d..1995a922 100644
+--- a/python/sglang/srt/utils/auth.py
++++ b/python/sglang/srt/utils/auth.py
+@@ -88,20 +88,32 @@ def undeclared_routes(app: Any) -> list[str]:
+     )
+ 
+ 
++def _route_path(scope: dict) -> str:
++    """The path Starlette's router matches: `scope["path"]` without `root_path`.
++
++    Uvicorn puts `--fastapi-root-path` in front of every request path, so the
++    raw path of each request starts with it.
++    """
++    # Import lazily to keep this module unit-test friendly (FastAPI/Starlette are not
++    # required unless you actually use the middleware / route matching).
++    from starlette._utils import get_route_path
++
++    return get_route_path(scope)
++
++
+ def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
+     """Best-effort resolve the auth level of the route Starlette's router picks,
+     a wrong method included, so it is refused at that route's level before 405."""
+-    # Import lazily to keep this module unit-test friendly (FastAPI/Starlette are not
+-    # required unless you actually use the middleware / route matching).
+     from starlette.routing import Match
+ 
++    path = _route_path(scope)
+     partial = None
+     for prefix, route in _iter_leaf_routes(app.router.routes):
+-        if not scope["path"].startswith(prefix):
++        if not path.startswith(prefix):
+             continue
+         try:
+             match, _ = route.matches(
+-                {**scope, "path": scope["path"][len(prefix) :]} if prefix else scope
++                {**scope, "path": path[len(prefix) :], "root_path": ""}
+             )
+         except Exception:
+             continue
+@@ -115,6 +127,17 @@ def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
+     return AUTH_LEVELS.get(partial, AuthLevel.NORMAL)
+ 
+ 
++# Probe and scrape routes, which never carry a key.
++PROBE_PATHS = frozenset(
++    {"/health", "/health_generate", "/liveness", "/ready", "/metrics"}
++)
++
++
++def is_probe_path(path: str) -> bool:
++    """Whether the route path `path` is a probe or the metrics scrape."""
++    return path in PROBE_PATHS or path.startswith("/metrics/")
++
++
+ def decide_request_auth(
+     *,
+     method: str,
+@@ -133,21 +156,19 @@ def decide_request_auth(
+     - ADMIN_FORCE: requires admin_api_key; if admin_api_key is NOT configured,
+       it must be rejected (403) even if api_key is provided.
+ 
++    `path` is the route path, without the server's root path.
++
+     NOTE :
+     - Health/liveness/readiness/metrics endpoints are always allowed (even when
+       api_key/admin_api_key is set), to support k8s probes and Prometheus
+       scraping without embedding secrets.
+-    - We match them by prefix to cover common variants like /health_generate.
++    - They are matched exactly (the metrics app also serves `/metrics/...`): a
++      prefix match would open any route whose path starts the same way.
+     """
+     if method == "OPTIONS":
+         return AuthDecision(allowed=True)
+ 
+-    if (
+-        path.startswith("/health")
+-        or path.startswith("/liveness")
+-        or path.startswith("/ready")
+-        or path.startswith("/metrics")
+-    ):
++    if is_probe_path(path):
+         return AuthDecision(allowed=True)
+ 
+     def _check_bearer_token(
+@@ -217,7 +238,7 @@ def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
+             api_key, admin_api_key = get_keys()
+             decision = decide_request_auth(
+                 method=scope.get("method", "GET"),
+-                path=scope["path"],
++                path=_route_path(scope),
+                 authorization_header=Headers(scope=scope).get("Authorization"),
+                 api_key=api_key,
+                 admin_api_key=admin_api_key,
+diff --git a/python/sglang/srt/utils/foundry_adapter.py b/python/sglang/srt/utils/foundry_adapter.py
+index 72f614d4..4bd1151c 100644
+--- a/python/sglang/srt/utils/foundry_adapter.py
++++ b/python/sglang/srt/utils/foundry_adapter.py
+@@ -27,7 +27,8 @@ a SAVE capture). The adapter catches exactly that type, logs the step and the
+ reason, tells Foundry (``api.deactivate``) and from then on every method is a
+ no-op: ``capture_scope`` yields, ``capture_one`` returns None (capture
+ natively), ``replay_saved_memory_pool_config`` returns None (resolve
+-natively). Any other exception from Foundry propagates.
++natively). Any other exception from Foundry propagates. SGLang takes the same
++fallback through ``deactivate`` for a configuration it knows can't persist.
+ """
+ 
+ import logging
+@@ -101,11 +102,29 @@ class FoundryAdapter:
+         None: the backend captures the shape natively."""
+         return None
+ 
++    def deactivate(self, *, step: str, reason: str) -> None:
++        """SGLang found that this configuration can't persist: fall back natively,
++        as after Foundry's ``Unsupported``."""
++
+     # End of the scheduler's init.
+     def log_init_summary(self) -> None:
+         pass
+ 
+ 
++class _Declined:
++    """SGLang's own ``Unsupported``: a configuration SGLang knows can't persist."""
++
++    inherited = False
++    quiet = False
++
++    def __init__(self, step: str, reason: str):
++        self.step = step
++        self.reason = reason
++
++    def __str__(self) -> str:
++        return f"unsupported at {self.step}: {self.reason}"
++
++
+ class _FoundryAdapterReal(FoundryAdapter):
+     def __init__(self, api, mode: str, config_path: Optional[str]):
+         self._api = api
+@@ -226,6 +245,10 @@ class _FoundryAdapterReal(FoundryAdapter):
+             stream=stream,
+         )
+ 
++    def deactivate(self, *, step, reason):
++        if self._unsupported is None:
++            self._deactivate(_Declined(step, reason))
++
+     def log_init_summary(self) -> None:
+         if self._unsupported is None:
+             self._api.log_init_summary()
+diff --git a/rust/sglang-server/src/api_server/http/auth.rs b/rust/sglang-server/src/api_server/http/auth.rs
+index 222c00d5..4aa8eae0 100644
+--- a/rust/sglang-server/src/api_server/http/auth.rs
++++ b/rust/sglang-server/src/api_server/http/auth.rs
+@@ -191,6 +191,21 @@ enum Decision {
+     AdminKeyMissing,
+ }
+ 
++/// Probe and scrape routes, which never carry a key: Python's `PROBE_PATHS`.
++const PROBE_PATHS: [&str; 5] = [
++    "/health",
++    "/health_generate",
++    "/liveness",
++    "/ready",
++    "/metrics",
++];
++
++/// Python's `is_probe_path`: an exact match (the metrics route also serves
++/// `/metrics/...`), so a path that only starts like a probe is still checked.
++fn is_probe_path(path: &str) -> bool {
++    PROBE_PATHS.contains(&path) || path.starts_with("/metrics/")
++}
++
+ /// Python's `decide_request_auth`.
+ fn decide(
+     method: &Method,
+@@ -199,13 +214,7 @@ fn decide(
+     authorization: Option<&str>,
+     keys: &ApiKeys,
+ ) -> Decision {
+-    // Probes and scrapes never carry a key.
+-    if method == Method::OPTIONS
+-        || path.starts_with("/health")
+-        || path.starts_with("/liveness")
+-        || path.starts_with("/ready")
+-        || path.starts_with("/metrics")
+-    {
++    if method == Method::OPTIONS || is_probe_path(path) {
+         return Decision::Allowed;
+     }
+     let required = match level {
+diff --git a/rust/sglang-server/testdata/auth_decisions.json b/rust/sglang-server/testdata/auth_decisions.json
+index 09ba9665..8c4d9460 100644
+--- a/rust/sglang-server/testdata/auth_decisions.json
++++ b/rust/sglang-server/testdata/auth_decisions.json
+@@ -6,45 +6,75 @@
+     {"api_key": null, "admin_api_key": null, "method": "POST", "path": "/generate", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
+     {"api_key": null, "admin_api_key": null, "method": "GET", "path": "/health", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": null, "method": "GET", "path": "/health_generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": null, "admin_api_key": null, "method": "GET", "path": "/liveness", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": null, "method": "GET", "path": "/metrics", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": null, "method": "GET", "path": "/metrics/x", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": null, "method": "GET", "path": "/ready", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": null, "admin_api_key": null, "method": "POST", "path": "/healthz", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": null, "admin_api_key": null, "method": "POST", "path": "/healthz-svc/update_weights_from_disk", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": null, "admin_api_key": null, "method": "POST", "path": "/liveness_x", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": null, "admin_api_key": null, "method": "POST", "path": "/metricsx", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": null, "admin_api_key": null, "method": "POST", "path": "/readyz", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
+     {"api_key": null, "admin_api_key": null, "method": "OPTIONS", "path": "/generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/generate", "level": "normal", "statuses": [401, 401, 401, 200, 401, 401, 401, 401, 401, 401, 401]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/generate", "level": "admin_optional", "statuses": [401, 401, 401, 200, 401, 401, 401, 401, 401, 401, 401]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/generate", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "GET", "path": "/health", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "GET", "path": "/health_generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": "sk-api", "admin_api_key": null, "method": "GET", "path": "/liveness", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "GET", "path": "/metrics", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "GET", "path": "/metrics/x", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "GET", "path": "/ready", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/healthz", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/healthz-svc/update_weights_from_disk", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/liveness_x", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/metricsx", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "sk-api", "admin_api_key": null, "method": "POST", "path": "/readyz", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
+     {"api_key": "sk-api", "admin_api_key": null, "method": "OPTIONS", "path": "/generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/generate", "level": "normal", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/generate", "level": "admin_optional", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/generate", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "GET", "path": "/health", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "GET", "path": "/health_generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": null, "admin_api_key": "sk-admin", "method": "GET", "path": "/liveness", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "GET", "path": "/metrics", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "GET", "path": "/metrics/x", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "GET", "path": "/ready", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/healthz", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/healthz-svc/update_weights_from_disk", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/liveness_x", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/metricsx", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": null, "admin_api_key": "sk-admin", "method": "POST", "path": "/readyz", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
+     {"api_key": null, "admin_api_key": "sk-admin", "method": "OPTIONS", "path": "/generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/generate", "level": "normal", "statuses": [401, 401, 401, 200, 401, 401, 401, 401, 401, 401, 401]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/generate", "level": "admin_optional", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/generate", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "GET", "path": "/health", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "GET", "path": "/health_generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "GET", "path": "/liveness", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "GET", "path": "/metrics", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "GET", "path": "/metrics/x", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "GET", "path": "/ready", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/healthz", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/healthz-svc/update_weights_from_disk", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/liveness_x", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/metricsx", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
++    {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "POST", "path": "/readyz", "level": "admin_force", "statuses": [401, 401, 401, 401, 200, 200, 401, 401, 401, 401, 401]},
+     {"api_key": "sk-api", "admin_api_key": "sk-admin", "method": "OPTIONS", "path": "/generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/generate", "level": "normal", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/generate", "level": "admin_optional", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/generate", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
+     {"api_key": "", "admin_api_key": "", "method": "GET", "path": "/health", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "GET", "path": "/health_generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": "", "admin_api_key": "", "method": "GET", "path": "/liveness", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "GET", "path": "/metrics", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "GET", "path": "/metrics/x", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
+     {"api_key": "", "admin_api_key": "", "method": "GET", "path": "/ready", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]},
++    {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/healthz", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/healthz-svc/update_weights_from_disk", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/liveness_x", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/metricsx", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
++    {"api_key": "", "admin_api_key": "", "method": "POST", "path": "/readyz", "level": "admin_force", "statuses": [403, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403]},
+     {"api_key": "", "admin_api_key": "", "method": "OPTIONS", "path": "/generate", "level": "admin_force", "statuses": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+   ]
+ }
