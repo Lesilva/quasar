@@ -38,7 +38,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.33.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.34.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
@@ -63,25 +63,25 @@ Measured on the exact same RTX PRO 6000 (350 W) across each engine's latest `202
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, 96K FR-Spec + NVFP4 Draft Head + FP8 Draft Ring)
 
-| Metric | Result (`v0.33.0`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
+| Metric | Result (`v0.34.0`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
 |---|---:|---|
-| **Single-stream Decode (`T=0`, C1)** | **651–687 tok/s** 3-prompt avg (**`1,034.0 tok/s`** JSON, **`ITL95 5.45 ms`**) · **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + NVFP4 Marlin draft `lm_head` + AOT PDL `RMSNormGated+GEMV` + Direct-Write Selector |
-| **Multi-Agent Concurrency (`T=0`, C4 / C8 / C16)** | **`1,206.0` (`2.90 ms`) / `1,842.6` (`3.86 ms`) / `2,649.2 tok/s` (`ITL95 12.94 ms`!)** (`8.0M` KV) · **16K Agent `C4 T2 1,062.3` (`T3 1,037.2 @ 2.61 ms`) / `C8 T1 584.5 ms` (`943.2`) / `C8 T2 1,634.1` (`3.50 ms`!) / `C8 T3 1,588.0 tok/s`** | Full PLE+HC Boundary Fusion + AOT PDL `RMSNormGated+GEMV` + Dynamic `(E, TopK)` `ZenMoE-SM120` + Strided-Q Zero-Copy QSA |
-| **Sampled Concurrency (`T=0.7`, C4 / C8 / C16)** | **`1,183.5` (`3.03 ms`) / `1,679` / `2,485.3–2,523 tok/s`** (**`ITL95 7.3 / 9.5 / 13.05–13.35 ms`**) · `top_p=0.95` **`2,853.9 tok/s`** | Single-call CUDA tie-preserving softmax + Triton DFlash Top-K/Top-P + High-Batch QSA Verify Split-K + Draft PDL |
-| **Multimodal VL & Anthropic / Codex APIs** | **5/5 PASS** (`vl_red_blue_png: R=red B=blue`, `0.119–0.137 s` / Anthropic `0.142 s`) + Codex `/v1/responses` | Simultaneous `tools` + `json_schema`, hardened `--fastapi-root-path` auth & `--trust-remote-code`, DeepSeek DSML fixes, native `/v1/messages` & `/v1/responses` |
-| **Long-Context Cold Needle (128K – 1.01M)** | **128K `36,506–36,710 tok/s`** (**`3.48–3.50 s`**, **`+13%` faster than Basalt `main`!**) · **438K `25,344 tok/s`** · **1.01M HIT (`18,405 tok/s`)** | Full PLE+HC Boundary Fusion + 1-Pass CUDA GDN Conv+QKV + Zero-Overhead Generalized `ZenMoE-SM120` + Strided-Q QSA |
-| **L2 Host-RAM & Pure L3 NVMe `fast_file` Restore** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **Pure L3 NVMe cold restart `0.898 s` (`162.6K tok/s`, `99.97%` hit)** | Host-RAM NVFP4 HiCache + stream-ordered Mamba side-state copy + parallel load-back + `--host-mlock` |
-| **KV Pool & VRAM Margin (96 GB / 84 GB PRO 6000D)** | **8.0M GPU NVFP4 tokens** (**`18.8–19.3 GiB` NVML free** on 96 GB · **`7.3–9.1 GiB` free on 84 GB PRO 6000D**) | Storage-only NVFP4 KV + FP8 E4M3 Draft KV Ring + opt-in `QUASAR_DFLASH_DRAFT_NVFP4` (`-79..-224 MiB`) |
+| **Single-stream & Low-Concurrency (`T=0`, C1 / C2)** | **C1 `651–687 tok/s`** 3-prompt avg (**`1,034.0 tok/s`** JSON, **`ITL95 5.45 ms`**) · **C2 `793.5 tok/s` (`5.85 ms` ITL95)** · **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + SM120 TC HC (`M=9..16`, `1.33×`) + `qsa_sm120_fp4_verify` (`1.33×–1.51×`) + NVFP4 Marlin draft `lm_head` |
+| **Multi-Agent Concurrency (`T=0`, C4 / C8 / C16)** | **`1,102.4–1,206.0` (`2.90–2.97 ms`!) / `1,842.6` (`3.86 ms`) / `2,649.2 tok/s` (`ITL95 12.94 ms`!)** (`8.0M` KV) · **16K Agent `C4 T2 1,107.0` (`T3 1,048.7`) / `C8 T1 584.5 ms` (`943.2`) / `C8 T2 1,634.1` (`ITL95 9.10 ms`!) / `C8 T3 1,625.6 tok/s` (`97.4 ms` TTFT!)** | Software-Pipelined `qf_moe_tc` + 4-Warp Epilogue + SM120 TC HC (`M=9..16`) + 5L DFlash2 Aux Fusion + Overhauled QSA Verify |
+| **Sampled Concurrency (`T=0.7`, C4 / C8 / C16)** | **`1,254.7` (`2.91 ms`!) / `1,725.2` (`9.86 ms`) / `2,485.3–2,523 tok/s`** (**`ITL95 7.2 / 9.5 / 13.05–13.36 ms`**) · `top_p=0.95` **`2,853.9 tok/s`** | `accept_sampling_triton` + Single-call CUDA tie-preserving softmax + SM120 TC HC + Global-Stream Draft PDL (`#57369`) |
+| **Multimodal VL, Quality & Anthropic / Codex APIs** | **`eval-kl` `97.14%` Top-1 (`Mean Sym-KL 0.0159` best!, `6/6` PASS)** · **5/5 PASS** (`vl_red_blue_png`, Anthropic) + Codex `/v1/responses` | Simultaneous `tools` + `json_schema`, hardened `--fastapi-root-path` auth & HTTPS anti-SSRF, native `/v1/messages` & `/v1/responses` |
+| **Long-Context Cold Needle (128K – 1.01M)** | **128K `36,365–36,710 tok/s`** (**`3.48–3.52 s`**, **`+13%` faster than Basalt `main`!**) · **438K `25,344 tok/s`** · **1.01M HIT (`18,405 tok/s`)** | Full PLE+HC + 5L DFlash2 Aux Fusion + 1-Pass CUDA GDN Conv+QKV + 12-Shape `ZenMoE-SM120` (`H<=4096`) + Strided-Q QSA |
+| **L2 Host-RAM & Pure L3 NVMe `fast_file` Restore** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **Pure L3 NVMe cold restart `0.898 s` (`162.6K tok/s`, `99.97%` hit)** | Host-RAM NVFP4 HiCache (shortfall-only reclaim `#60529`) + stream-ordered Mamba side-state copy + `--host-mlock` |
+| **KV Pool & VRAM Margin (96 GB / 84 GB PRO 6000D)** | **8.0M GPU NVFP4 tokens** (**`18.6–19.3 GiB` NVML free** on 96 GB · **`7.3–9.1 GiB` free on 84 GB PRO 6000D**) | Storage-only NVFP4 KV + FP8 E4M3 Draft KV Ring + opt-in `QUASAR_DFLASH_DRAFT_NVFP4` (`-79..-224 MiB`) |
 
 #### B. `Qwen3.8 Flash-Next 524K NVFP4` (`--profile qwen38-512k`, Served as `qwen38-flash-next`, YaRN ×2, Host-Offloaded PLE)
 
-| Metric | Result (`v0.33.0`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
+| Metric | Result (`v0.34.0`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
 |---|---:|---|
-| **Single-stream & Low-Concurrency Decode** | **C1 `293–300.0` (`3.33–3.41 ms` TPOT)** · **C2 `477.6 tok/s` (record!)** · **C4 `674.6 tok/s` (TTFT `56.2 ms`!)** | `ReplaySSM HV>=48` `192-CTA` C1 + Direct-Write DFlash2 Selector + Full PLE+HC Fusion + Multi-Bucket Prefill Graphs |
-| **Multi-Agent Concurrency (`T=0` / `T=0.7`)** | **C8 `956.3` (record!) / `890`** · **C16 `1,312.5 tok/s` (first `>1,300` on 85B!) / `1,209–1,215`** · **16K Agent `C4 T3 156.0 ms` (`10.02×`!) / `C8 T1 1,192 ms` / `C8 T2 836` / `C8 T3 151.2 ms` (`9.14×`)** | Full PLE+HC Boundary Fusion + 1-Pass CUDA GDN Conv+QKV + High-Batch QSA Verify Split-K + Draft PDL |
-| **Long-Context Cold Needle (128K / 184K / 386K / 474K)** | **128K `18,226 tok/s` (`7.03 s`)** · **184K `17,576 tok/s` (`10.51 s`)** · **386K `16,708 tok/s` (`23.26 s`, `2.24 ms` TPOT = `446 tok/s`!)** · **474K HIT (`13,647 tok/s`)** | Full PLE+HC Boundary Fusion + Strided-Q Zero-Copy QSA (`1.10×`) + 1-Pass CUDA GDN Conv+QKV + `ZenMoE-SM120` |
-| **Quality, VL & Anthropic Gates** | **`eval-kl` `96.88%` Top-1 (`Sym-KL 0.0172`, `6/6 PASS`)** · **5/5 PASS** (`vl_red_blue_png` + Anthropic thinking) | Verified KL-gated across every release with `0` runtime errors |
-| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,700,000 NVFP4 tokens** (**`2,283–2,325 MiB` startup / `2,091–2,097 MiB` post-386K free VRAM!** `C16`, `mamba=64`, 4-bucket graph, `0` errors) | Multi-bucket `record_stream` VRAM recovery + FP8 E4M3 Draft Ring (`0.36 GB`) + Zero-`normed` HC v2/v3b |
+| **Single-stream & Low-Concurrency Decode** | **C1 `293–300.0` (`3.33–3.41 ms` TPOT)** · **C2 `463.5–486.7 tok/s`** · **C4 `701.6 tok/s` (record!)** | SM120 TC HC (`M=9..16`, `1.13×`) + `qsa_sm120_fp4_verify` (`1.31×–1.77×`) + `hc_mix_wide` V2 (`1.11×` @ M=24) + `#57301` GDN |
+| **Multi-Agent Concurrency (`T=0` / `T=0.7`)** | **C8 `956.3` / `913.3` (first `>900` `T=0.7` on 85B!, `20.57 ms` ITL95)** · **C16 `1,302.2–1,325.8 tok/s` (`10.88 ms` TPOT, `29.12 ms` ITL95) / `1,243.9–1,247.9`** · **16K Agent `C4 T3 603.3 tok/s` (`4.06 ms` TPOT, `145.7 ms` TTFT) / `C8 T2 836` / `C8 T3 151.2 ms`** | Pipelined `qf_moe_tc` + 4-Warp Epilogue + 1-Pass Combine (`-0.22..-0.44 ms/step`) + `accept_sampling_triton` + `#57369` Global-Stream PDL |
+| **Long-Context Cold Needle (128K / 184K / 386K / 474K)** | **128K `18,151–18,226 tok/s` (`7.03 s`)** · **184K `17,788.8 tok/s` (`10.38 s`, record!)** · **386K `16,953.0 tok/s` (`22.92 s` first sub-23 s!, `2.14 ms` TPOT = `467 tok/s`!)** · **474K HIT (`13,647 tok/s`)** | 5L DFlash2 Aux HC Fusion (`-800 MiB/4K`) + Full PLE+HC + `L2::128B` QSA Verify + 1-Pass CUDA GDN Conv+QKV + `ZenMoE-SM120` |
+| **Quality, VL & Anthropic Gates** | **`eval-kl` `97.14%` Top-1 (`6/6 PASS`, 0 WARN)** · **5/5 PASS** (`vl_red_blue_png` + Anthropic thinking) | Verified KL-gated across every release with `0` runtime errors |
+| **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,700,000 NVFP4 tokens** (**`2,383 MiB` startup / `2,173–2,195 MiB` post-386K free VRAM — `+100 MiB` more headroom!** `C16`, `mamba=64`, 4-bucket graph, `0` errors) | Multi-bucket `record_stream` VRAM recovery + FP8 E4M3 Draft Ring (`0.36 GB`) + Zero-`normed` HC v2/v3b |
 
 ## Architecture & Repository Layout
 

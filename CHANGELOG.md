@@ -4,6 +4,54 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.34.0] - 2026-12-22
+
+### Highlights
+- **First Sub-23 s `386K` Context (`16,953 tok/s`, `2.14 ms` Decode) & `>900 tok/s` `C8 T=0.7` on `Qwen3.8` (85B), First Sub-3 ms `C4` & `1,625 tok/s` `C8` Agent (`97.4 ms` TTFT) on `Qwen4-35B`, and Full Day-0 `H=4096` Readiness**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen3.8 Flash-Next (85B-A10B)` (`1.70M` KV, 4-bucket `[512..4096]`)** breaks **sub-23 s on `386K` diverse needle prefill (`16,953.0 tok/s`, `22.92 s`, `2.14 ms` TPOT = `467 tok/s` single-stream decode!)**, pushes **`184K` to `17,788.8 tok/s` (`10.38 s`)**, sets new all-time concurrency records across **`C16 T=0.0` (`1,302.2–1,325.8 tok/s`, `10.88 ms` TPOT, `29.12 ms` ITL95)**, **`C8 T=0.7` (`913.3 tok/s`, `20.57 ms` ITL95 — first `>900` on 85B!)**, and **`C16 T=0.7` (`1,243.9–1,247.9 tok/s`, `11.52 ms` TPOT, `29.30 ms` ITL95)**, breaks **`>600 tok/s`** on `16K` Coding Agent `C4 T3` (**`603.3 tok/s` @ `4.06 ms` TPOT**), improves **`eval-kl` to `97.14%` Top-1 (`6/6` PASS, 0 WARN)**, and reclaims **`+100 MiB` additional free GPU VRAM (`2,383 → 2,173 MiB` free)**. **`Qwen4-35B-A3B-NVFP4` (`8.0M` KV, 4-bucket)** achieves its **first sub-3 ms `C4` across both temperatures (`C4 T=0.0 1,102.4 tok/s @ 2.97 ms`, `C4 T=0.7 1,254.7 tok/s @ 2.91 ms`)**, lifts `C2 T=0.0` to **`793.5 tok/s` (`5.85 ms` ITL95)**, shatters `16K` Coding Agent records (**`C4 T2 1,107.0 tok/s`**, **`C4 T3 1,048.7 tok/s`**, **`C8 T2 ITL95 9.10 ms`**, and **`C8 T3 1,625.6 tok/s` @ `97.4 ms` TTFT**), and achieves its lowest-ever **`eval-kl` `Mean Sym-KL 0.0159` (`97.14%` Top-1, `6/6` PASS)** with `0` errors.
+- **SM120 NVFP4 QSA Sparse Verify Overhaul (`1.11×–1.77×` Across All 42 Configurations, 0 Spills)**: Upgraded `qsa_sm120_fp4_verify` with `cp.async.cg.shared.global.L2::128B` staging, single-instruction `__byte_perm` E4M3 scale packing (~80 fewer instructions/tile), branchless softmax with `m_cur == m_new` `ex2` bypass, PTX `fast_sigmoid` output gating, `kVT=32` split alignment, and `32/64`-split saturation for low-batch decoding (`1.33×–1.51×` on `Qwen4-35B`, `1.31×–1.77×` on `Qwen3.8`/`H=3072`, `1.29×–1.76×` on `H=4096`; `0 bit diff` CUDA Graph replay).
+- **SM120 Tensor-Core HyperConnection Boundary (`M=9..16`) & 5-Layer DFlash2 Aux-State Boundary Fusion**: Extended AOT CUDA PDL `hc_boundary_fp8_sm120` into the `C2/C4` DFlash2 verify sweet spot (`M=9..16`) via full-MMA `N_TILE=32` + deterministic Last-CTA `SK=16` split-K and a bank-conflict-free SMEM gate transpose (**`1.15×–1.33×` / `-0.166..-0.328 ms/step`** on `Qwen4-35B`, **`1.13×` / `-0.197 ms/step`** on `Qwen3.8`, **`1.11×`** Day-0 on `H=3072`), fused all 5 DFlash2 aux-state capture boundaries directly into `hc_norm_mix_prefill` & `hc_boundary_fp8_sm120` (**`1.14×–1.40×`** at `M=1` and **`1.09×–1.17×`** across `512..8K` prefill, saving `640–1,600 MiB/chunk`), and tuned SM120 PDL `hc_mix_wide` for `C4` verify (`1.11× / -0.197 ms` on `Qwen3.8 M=24`).
+- **Continuous Software-Pipelined `qf_moe_tc` + 4-Warp SwiGLU/FP4 Epilogue & 1-Pass Combine**: Added 4-warp parallel SwiGLU + NVFP4 quantization (`4×` lower register pressure, `0 bit diff`), continuous 2-stage Stage-1 & 3-stage Stage-2 software pipelines eliminating tail memory stalls, division-free persistent tile stepping, and 1-pass `combine_topk_tc_kernel` for `H ∈ {2560, 3072, 4096}` — delivering **`-0.218 to -0.437 ms/step`** across `T=16..128` on `Qwen3.8` and **`-0.010 to -0.104 ms/step`** on `Qwen4-35B` with `0` local-memory spills.
+- **Full Day-0 `H=3072` & `H=4096` Architecture Readiness + 17 Upstream SGLang Improvements**: Expanded `ZenMoE-SM120` to **12 `(H, I)` specializations** (adding `TP=2` `(2560,320)`/`(3072,384/512)` and `H=4096` `(4096,640/768/1024)` + `K % 128 == 64` tail support), expanded `wide_gemm` to **385** empirically validated 5-bucket entries (`1.05×–1.60×` on `H=4096`), fixed Day-0 `H=3072` HC registration and `H=4096` VRAM auto-sizing in `hardware.py`, ported `SkippableGraphNodes` + `DraftSamplerBuffers` + `accept_sampling_triton` for speculative decoding, and integrated **17 upstream SGLang PRs** including the critical SM120 DFlash2 auxiliary capture-stream PDL fix (`#57369`) and final SM120 GDN verify/commit sync (`#57301`).
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.33.0` | **`v0.34.0`** |
+|---|---|---:|---:|
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C16 T=0.0` Agg (`TPOT` / `ITL95`) | `1,312.5` (same-day `1,267.8` / `31.03 ms`) | **`1,302.2–1,325.8 tok/s`** (**`10.88 ms` / `29.12 ms`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C8 T=0.7` / `C16 T=0.7` Agg (`ITL95`) | `850.6` (`23.94`) / `1,194.0` (`30.20 ms`) | **`913.3`** (**`20.57 ms`, first `>900`!**) / **`1,243.9–1,247.9 tok/s`** (`29.30 ms`) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `184K` / `386K` Diverse Needle HIT (`TPOT`) | `17,576` / `16,708` (`23.26 s`, `2.24 ms`) | **`17,788.8`** (`10.38 s`) / **`16,953.0 tok/s`** (**`22.92 s`, `2.14 ms` = `467 tok/s`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C4 T3` Agg (`TPOT`) | `536.3 tok/s` (`4.86 ms`) | **`603.3 tok/s`** (**`4.06 ms` TPOT, first `>600` on 85B!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `eval-kl` (`vs v0.29`) / Free VRAM | `96.88%` / `2,283 → 2,091 MiB` | **`97.14%` (`6/6` PASS)** / **`2,383 → 2,173 MiB`** (**`+100 MiB` free!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C2 T=0.0` / `C4 T=0.0` Agg (`TPOT`) | `742.0` / `1,095.6` (`3.26 ms`) | **`793.5`** (`5.85 ms` ITL95) / **`1,102.4 tok/s`** (**`2.97 ms` — first sub-3 ms!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C4 T=0.7` Agg (`TPOT`) / `eval-kl` | `1,183.5` (`3.03 ms`) / `97.66%` (`0.0176`) | **`1,254.7 tok/s`** (**`2.91 ms`!**) / **`97.14%` (`Sym-KL 0.0159` best!)** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T2` / `C4 T3` / `C8 T3` | `1,062.3` / `1,037.2` / `1,588.0` | **`1,107.0`** / **`1,048.7`** / **`1,625.6 tok/s`** (**`97.4 ms` TTFT!**) |
+
+### New Features & Improvements
+- **Blackwell SM12x Decode, Verify & Prefill Kernels**:
+  - **SM120 NVFP4 QSA Sparse Verify Overhaul**: `L2::128B` `cp.async` staging, single-instruction `__byte_perm` E4M3 scale packing, hoisted loop-invariant pointers, branchless softmax with `m_cur == m_new` `ex2` skip, PTX `fast_sigmoid`, `kVT=32` chunk alignment, and `32/64`-split low-batch SM saturation (`1.11×–1.77×` across `G ∈ {8,12,16}`, `rows=1..128`, `topk=2048/4096`, `0` spills, `0 bit diff`).
+  - **SM120 Tensor-Core HyperConnection Boundary (`M=9..16`) & 5-Layer DFlash2 Aux Fusion**: Full-MMA `N_TILE=32` + deterministic Last-CTA `SK=16` split-K + bank-conflict-free SMEM gate transpose (`1.15×–1.33×` on `Qwen4-35B`, `1.13×` on `Qwen3.8`, `1.11×` on `H=3072`), zero-atomic strided DFlash2 aux-state capture across all 5 capture boundaries (`1.14×–1.40×` at `M=1`, `1.09×–1.17×` at `512..8K` prefill), and pruned SM120 PDL `hc_mix_wide` (`1.11×` on `Qwen3.8 M=24`).
+  - **Software-Pipelined `qf_moe_tc` & 4-Warp SwiGLU/FP4 Epilogue**: Continuous 2-stage Stage-1 & 3-stage Stage-2 software pipelines, 4-warp parallel SwiGLU + NVFP4 quantization (`4×` fewer regs), division-free persistent tile stepping, and 1-pass `combine_topk_tc_kernel` (`-0.22..-0.44 ms/step` on `Qwen3.8`, `-0.01..-0.10 ms/step` on `Qwen4-35B`, `0` spills, `0 bit diff`).
+  - **Full Day-0 `H=3072` & `H=4096` Readiness**: Expanded `ZenMoE-SM120` to 12 `(H, I)` shapes (including `TP=2` `K % 128 == 64` tail support and `H=4096` `(4096, 640/768/1024)`), expanded `wide_gemm` to 385 Cold-L2-validated 5-bucket entries (`1.05×–1.60×` on `H=4096`), unlocked proven Wide-N/Long-K PDL FP8 GEMV regimes (`H=3072/4096 qkvz` `1.02×–1.13×`, `H=4096 fc16K/20K M=1` `1.10×–1.12×`), and upgraded `hardware.py` weight VRAM sizing for large `H=4096` models.
+- **Speculative Decoding & Upstream SGLang Integration (17 PRs + Verify Graph Infrastructure)**:
+  - **DFlash2 & Verify Runtime**: Ported `SkippableGraphNodes` and `DraftSamplerBuffers`, switched DFlash2 sampled acceptance to `accept_sampling_triton`, eliminated redundant `batch.seq_lens.clone()` on GDN/Mamba models, unified truncated adaptive-width acceptance onto Triton, and added opt-in `SGLANG_OPT_DFLASH_VERIFY_GRAPH_FOLD`.
+  - **SM120 PDL, GDN & Serving Fixes**: Reused the global graph capture stream in `DFlashAuxGraphRunner.capture()` so SM120 PDL overlap stays active on target decode graph replays (`#57369`), synced final SM120 GDN verify/commit with `3×` lower `_recon_kernel` register pressure and `dense_verify` guards (`#57301`), improved FA4 SM120 split-KV combine bounds (`#53808`), enabled CuteDSL GDN intermediate state tracking (`#59856`), prevented HiCache host over-eviction (`#60529`), retired out-of-window SWA rows after prefill (`#52714`), hardened HTTPS media proxy anti-SSRF IP pinning (`#57698`), streamlined DSA speculative graphs (`#56652`) and persistent JIT caching (`#59383`), and integrated 8 additional FP8/Triton/GLM/parallel-state/Mamba correctness fixes.
+
+### Bug Fixes
+- **Day-0 `H=3072` HyperConnection Dispatch**: Added `(4, 3072, 384)` to `_HC_MIX2_SHAPES` so `H=3072` models no longer silently fall back to unfused HyperConnection ops at `M=1..255`.
+- **DFlash2 Auxiliary Capture Stream PDL Interference**: Fixed `DFlashAuxGraphRunner.capture()` creating a new CUDA stream that disabled SM120 PDL overlap during target decode replay.
+- **GDN Reconstruction Clamping & Duplicate Writes**: Fixed `step >= BLOCK` clamping and suppressed duplicate `track_dest == dest` writes in GDN state reconstruction.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.34.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.33.0] - 2026-12-21
 
 ### Highlights
