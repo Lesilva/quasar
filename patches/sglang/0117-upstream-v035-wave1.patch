@@ -1,0 +1,2003 @@
+diff --git a/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/README.md b/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/README.md
+index 08f15a8..732026f 100644
+--- a/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/README.md
++++ b/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/README.md
+@@ -9,21 +9,27 @@ The kernel is specialized for the packed QSA decode tensors captured from
+ 
+ - BF16 query, key, value, and output with head dimension 256
+ - one packed query row per sequence and device-side `cu_seqlens`
+-- 12 query heads per KV head: TP1 uses 24Q/2KV and TP2 uses 12Q/1KV
++- one or two KV heads per rank and up to 16 query heads per KV head
++- TP1 uses 24Q/2KV and TP2 uses 12Q/1KV. TP4 (6Q/1KV) and TP8 (3Q/1KV)
++  replicate KV heads across ranks.
+ - all query-row counts in the validated `1 <= bs <= 128` envelope
+ - `max_seqlen_k` capacity up to 2055 and captured logical selected-KV lengths
+   up to 2051 rows per sequence
+ 
+-The implementation groups the 12 query heads that share one KV head into one
+-CTA, uses BF16 tensor-core QK/PV products with FP32 online-softmax state, and
+-splits long KV rows across multiple CTAs. The last arriving split performs a
+-stable FP32 merge and resets its device counter in the same launch. A
+-host-visible shape/topology policy selects the two measured schedules, while
+-the live device `cu_seqlens_k` selects one, two, four, or eight active splits
+-without a host synchronization.
++Each CTA processes one group of query heads sharing a KV head and masks
++unused rows of its 16-row tile. The kernel uses BF16 tensor-core QK/PV products
++with FP32 online-softmax state and splits long KV rows across multiple CTAs.
++The last arriving split performs a stable FP32 merge and resets its device
++counter in the same launch. The host selects a schedule based on tensor
++shapes. On device, `cu_seqlens_k` selects one, two, four, or eight active
++splits without host synchronization.
++
++On SM121, packed decode outside these limits (including batches above 128
++rows) uses the default varlen fallback from #55679. It tries FlashAttention 2
++first and uses the vendored FlashAttention 4 CuTe kernel if FA2 is unavailable.
++
++## TP1 and TP2 validation
+ 
+-SM121 dispatch checks the exact Qwen3.8 contract and routes directly to this
+-kernel; it is the only packed-QSA attention implementation added by this PR.
+ The KDA replay passed all 15 TP1/TP2 production tensors on two independent GB10
+ GPUs, and the final source passed 150,000 consecutive launches with all
+ counters returning to zero.
+diff --git a/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/__init__.py b/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/__init__.py
+index 11fe33c..34da1a7 100644
+--- a/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/__init__.py
++++ b/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/__init__.py
+@@ -9,13 +9,23 @@ import torch
+ 
+ logger = logging.getLogger(__name__)
+ 
+-_SUPPORTED_HEAD_TOPOLOGIES = frozenset({(12, 1), (24, 2)})
++# One CTA holds a whole GQA group in its 16-row tile (kernel._BLOCK_M);
++# the split scratch holds two KV-head slots per sequence (kernel._MAX_KV_HEADS).
++_MAX_QUERIES_PER_KV = 16
++_MAX_KV_HEADS = 2
+ # Largest batch qualified by the extended GB10 baseline sweep.
+ _MAX_BATCH = 128
+ _MAX_SELECTED_KV = 2055
+ _logged_fast_path = False
+ 
+ 
++def is_supported_head_topology(num_q_heads: int, num_kv_heads: int) -> bool:
++    """Return whether the per-rank head layout fits the kernel's GQA tile."""
++    if not 0 < num_kv_heads <= _MAX_KV_HEADS or num_q_heads % num_kv_heads:
++        return False
++    return 0 < num_q_heads // num_kv_heads <= _MAX_QUERIES_PER_KV
++
++
+ def can_use_qwen38_qsa_sm121(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -33,7 +43,7 @@ def can_use_qwen38_qsa_sm121(
+     if k.ndim != 3 or v.shape != k.shape or k.dtype != q.dtype or v.dtype != q.dtype:
+         return False
+     num_kv_heads = k.shape[1]
+-    if (num_q_heads, num_kv_heads) not in _SUPPORTED_HEAD_TOPOLOGIES:
++    if not is_supported_head_topology(num_q_heads, num_kv_heads):
+         return False
+     if k.shape[2] != head_dim or not (0 < max_seqlen_k <= _MAX_SELECTED_KV):
+         return False
+@@ -67,7 +77,10 @@ def qwen38_qsa_sm121(
+     """Run the KDA-generated Qwen3.8 packed QSA decode kernel."""
+     global _logged_fast_path
+     if not can_use_qwen38_qsa_sm121(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k):
+-        raise ValueError("unsupported call for the KDA Qwen3.8 SM121 QSA kernel")
++        raise ValueError(
++            "unsupported SM121 QSA call: expected BF16 D=256, at most 16 query "
++            "heads per KV head over 1 or 2 KV heads, bs<=128, and selected KV<=2055"
++        )
+ 
+     from .kernel import qwen38_qsa_sm121 as run_kernel
+ 
+@@ -77,4 +90,8 @@ def qwen38_qsa_sm121(
+     return run_kernel(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
+ 
+ 
+-__all__ = ["can_use_qwen38_qsa_sm121", "qwen38_qsa_sm121"]
++__all__ = [
++    "can_use_qwen38_qsa_sm121",
++    "is_supported_head_topology",
++    "qwen38_qsa_sm121",
++]
+diff --git a/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/kernel.py b/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/kernel.py
+index 92a6eca..b0b62a0 100644
+--- a/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/kernel.py
++++ b/python/sglang/kernels/kda_kernels/qwen38_qsa_sm121/kernel.py
+@@ -229,6 +229,9 @@ def qwen38_qsa_sm121(
+     partial_max, partial_sum, partial_acc, counters = _get_scratch(q.device)
+     batch, num_q_heads, head_dim = q.shape
+     num_kv_heads = k.shape[1]
++    # The scratch holds _MAX_KV_HEADS slots per row and one CTA covers a whole
++    # GQA group in its _BLOCK_M-row tile.
++    assert num_kv_heads <= _MAX_KV_HEADS and num_q_heads // num_kv_heads <= _BLOCK_M
+ 
+     # Measured schedule. The TP1 q_rows=4 shape stays on BK64 on purpose:
+     # its short and saturated rows cannot be told apart from the host.
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index 3a847c1..8670a08 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -114,7 +114,7 @@ def can_use_kda_qwen38_qsa_sm121(
+     cu_seqlens_k: torch.Tensor,
+     max_seqlen_k: int,
+ ) -> bool:
+-    """Check the exact E2E-qualified Qwen3.8/SM121 QSA contract."""
++    """Check whether the packed decode fits the SM121 KDA kernel."""
+     from sglang.kernels.kda_kernels.qwen38_qsa_sm121 import (
+         can_use_qwen38_qsa_sm121,
+     )
+@@ -134,17 +134,11 @@ def qwen38_qsa_sm121_varlen(
+     causal: bool = True,
+     **_: object,
+ ) -> torch.Tensor:
+-    """Run the only SM121 packed-QSA kernel for its qualified contract."""
++    """Run the SM121 KDA kernel for a single packed query per sequence."""
+     del causal
+     if max_seqlen_q != 1:
+         raise ValueError(f"QSA requires max_seqlen_q=1, got {max_seqlen_q}")
+-    if not can_use_kda_qwen38_qsa_sm121(
+-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
+-    ):
+-        raise ValueError(
+-            "unsupported SM121 QSA call: expected BF16 D=256, 12:1 GQA, "
+-            "TP1 24Q/2KV or TP2 12Q/1KV, bs<=128, and selected KV<=2055"
+-        )
++    # The registered kernel validates the tensor contract for direct callers.
+     return get_kernel("attention.kda_qwen38_qsa_sm121", KernelBackend.KDA)(
+         q,
+         k,
+diff --git a/python/sglang/kernels/ops/attention/trtllm_mha_graph_metadata.py b/python/sglang/kernels/ops/attention/trtllm_mha_graph_metadata.py
+index f1ca6dd..e9d7ff3 100644
+--- a/python/sglang/kernels/ops/attention/trtllm_mha_graph_metadata.py
++++ b/python/sglang/kernels/ops/attention/trtllm_mha_graph_metadata.py
+@@ -35,6 +35,8 @@ def update_trtllm_mha_graph_metadata_kernel(
+     req_pool_indices_ptr,  # [bs] int
+     seq_lens_ptr,  # [bs] int
+     req_to_token_ptr,  # [pool_size, req_to_token_stride] int32
++    full_v2p,
++    swa_v2p,
+     swa_mapping_ptr,  # [full_size + page_size + 1] int64, or None
+     out_cache_loc_ptr,  # [num_out_tokens] int64, or None
+     qlens_ptr,  # [bs] int, or None (Q_MODE_CUMSUM only)
+@@ -63,15 +65,20 @@ def update_trtllm_mha_graph_metadata_kernel(
+     PAGE_BLOCK: tl.constexpr,
+     BS_BLOCK: tl.constexpr,
+     # 1: the page tables are refreshed out-of-graph, so rebuild only the
+-    # seqlen metadata. 0 = static pool, full rebuild.
++    # seqlen metadata. Otherwise rebuild live pages from the current rows.
+     SKIP_PAGE_TABLE: tl.constexpr = 0,
++    ROW_TILES: tl.constexpr = 1,
+ ):
+     pid = tl.program_id(axis=0)
++    # The final program is still the prefix sum. Only translated reads
++    # use multiple tiles and they never launch SWA write programs.
++    tile = pid % ROW_TILES
++    pid = pid // ROW_TILES
+ 
+     if pid < bs:
+-        # One program per batch row: cache_seqlens + page table row(s).
+         seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
+-        tl.store(cache_seqlens_ptr + pid, seqlen)
++        if tile == 0:
++            tl.store(cache_seqlens_ptr + pid, seqlen)
+ 
+         if not SKIP_PAGE_TABLE:
+             req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
+@@ -84,14 +91,22 @@ def update_trtllm_mha_graph_metadata_kernel(
+             # Self-guard on the device-side seqlen: pages past cdiv(cache_seqlen,
+             # PAGE_SIZE) keep stale values the attention kernels never read.
+             num_live_pages = tl.minimum(tl.cdiv(seqlen, PAGE_SIZE), max_seq_pages)
+-            for i in range(tl.cdiv(num_live_pages, PAGE_BLOCK)):
++            for i in range(tile, tl.cdiv(num_live_pages, PAGE_BLOCK), ROW_TILES):
+                 page_idx = i * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
+                 mask = page_idx < num_live_pages
+                 token = tl.load(
+                     row_in + page_idx.to(tl.int64) * PAGE_SIZE, mask=mask, other=0
+                 )
+-                tl.store(row_out + page_idx, token // PAGE_SIZE, mask=mask)
+-                if HAS_SWA:
++                page = token // PAGE_SIZE
++                if full_v2p is not None:
++                    # Row zero and unbound virtual pages read the sink.
++                    virtual = tl.maximum(page, 0)
++                    page = tl.maximum(tl.load(full_v2p + virtual, mask, 0), 0)
++                    if HAS_SWA:
++                        window = tl.maximum(tl.load(swa_v2p + virtual, mask, 0), 0)
++                        tl.store(swa_row_out + page_idx, window, mask)
++                tl.store(row_out + page_idx, page, mask=mask)
++                if HAS_SWA and full_v2p is None:
+                     token64 = token.to(tl.int64)
+                     # Real req_to_token slots are >=0; the token>=0 guard + other=-1 mirror
+                     # the swa_out_cache_loc -1 sentinel (uniform handling, no wrap).
+@@ -152,6 +167,8 @@ def update_trtllm_mha_graph_metadata(
+     q_stride: int = 0,
+     q_mode: int = Q_MODE_NONE,
+     skip_page_table: bool = False,
++    full_v2p=None,
++    swa_v2p=None,
+ ):
+     """Launch the fused metadata update (one kernel for the whole replay init).
+ 
+@@ -159,10 +176,9 @@ def update_trtllm_mha_graph_metadata(
+     page_table / swa_page_table row is (re)written; the tail keeps stale values
+     across replays, so consumers must bound reads by cache_seqlens.
+ 
+-    ``skip_page_table=True`` (the unified memory pool): the seqlen metadata is
+-    still rebuilt in one launch, but the page-table writes are compiled out --
+-    the bound tables are capture-stable read tables the `RunnerIds`
+-    refreshes out-of-graph. ``page_table`` may then be None.
++    For unified decode, full_v2p and optional swa_v2p map virtual pages
++    independently. Writes still use the iteration's prepared locations.
++    skip_page_table leaves tables built outside the graph untouched.
+     """
+     if bs == 0:
+         return
+@@ -178,6 +194,9 @@ def update_trtllm_mha_graph_metadata(
+         swa_page_table = None
+     has_swa = swa_page_table is not None
+     has_swa_out = swa_out_cache_loc is not None
++    if full_v2p is not None:
++        assert not has_swa_out and full_v2p.stride(0) == 1
++        assert not has_swa or (swa_v2p is not None and swa_v2p.stride(0) == 1)
+ 
+     swa_out_len = swa_out_cache_loc.shape[0] if has_swa_out else 0
+     if has_swa_out and out_cache_loc is not None:
+@@ -189,12 +208,19 @@ def update_trtllm_mha_graph_metadata(
+         out_cache_loc = swa_out_cache_loc
+ 
+     grid_extra = triton.cdiv(swa_out_len, PAGE_BLOCK) if has_swa_out else 0
+-    grid = (bs + 1 + grid_extra,)
++    # Parallelize dependent token and mapping loads on long rows. Bound the
++    # number of idle programs when short requests replay a wide capture.
++    row_tiles = 1
++    if full_v2p is not None:
++        row_tiles = max(1, min(triton.cdiv(max_seq_pages, PAGE_BLOCK), 1024 // bs))
++    grid = (bs * row_tiles + 1 + grid_extra,)
+ 
+     update_trtllm_mha_graph_metadata_kernel[grid](
+         req_pool_indices,
+         seq_lens,
+         req_to_token,
++        full_v2p,
++        swa_v2p,
+         swa_mapping,
+         out_cache_loc,
+         qlens,
+@@ -220,6 +246,7 @@ def update_trtllm_mha_graph_metadata(
+         PAGE_BLOCK=PAGE_BLOCK,
+         BS_BLOCK=triton.next_power_of_2(bs),
+         SKIP_PAGE_TABLE=1 if skip_page_table else 0,
++        ROW_TILES=row_tiles,
+     )
+ 
+ 
+diff --git a/python/sglang/kernels/ops/memory/allocator.py b/python/sglang/kernels/ops/memory/allocator.py
+index a0ba6cf..3753efa 100644
+--- a/python/sglang/kernels/ops/memory/allocator.py
++++ b/python/sglang/kernels/ops/memory/allocator.py
+@@ -288,3 +288,47 @@ def alloc_decode_kernel(
+         tl.store(token_row + pre_len, out.to(tl.int32))
+         if HAS_SWA:
+             tl.store(full_to_swa_ptr + out, swa_out)
++
++
++@triton.jit(do_not_specialize=["bs"])
++def _append_in_page_kernel(
++    table,
++    rows,
++    lengths,
++    out,
++    bs,
++    row_stride,
++    rows_stride,
++    lengths_stride,
++    BLOCK: tl.constexpr,
++):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = i < bs
++    row = tl.load(rows + i * rows_stride, mask, 0).to(tl.int64)
++    pos = tl.load(lengths + i * lengths_stride, mask, 0)
++    dst = table + row * row_stride + pos
++    slot = tl.load(dst - 1, mask, 0) + 1
++    tl.store(dst, slot, mask)
++    tl.store(out + i, slot, mask)
++
++
++def append_in_page(
++    table: torch.Tensor, rows: torch.Tensor, lengths: torch.Tensor
++) -> torch.Tensor:
++    """Append one token per row when every old length ends in a partial page."""
++    bs = lengths.numel()
++    out = torch.empty(bs, dtype=torch.int64, device=lengths.device)
++    if bs:
++        block = 128
++        _append_in_page_kernel[(triton.cdiv(bs, block),)](
++            table,
++            rows,
++            lengths,
++            out,
++            bs,
++            table.stride(0),
++            rows.stride(0),
++            lengths.stride(0),
++            block,
++        )
++    return out
+diff --git a/python/sglang/kernels/ops/speculative/dflash.py b/python/sglang/kernels/ops/speculative/dflash.py
+index 9bc0a22..5440b53 100644
+--- a/python/sglang/kernels/ops/speculative/dflash.py
++++ b/python/sglang/kernels/ops/speculative/dflash.py
+@@ -5,6 +5,10 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.ops.speculative.dflash_ring_locs import (
++    dflash_ring_locs_from_positions,
++)
++
+ _HAS_TRITON_GDC = (
+     hasattr(getattr(tl, "extra", None), "cuda")
+     and hasattr(tl.extra.cuda, "gdc_wait")
+@@ -359,6 +363,13 @@ def _prepare_dflash_draft_block_contig_kernel(
+     req_to_token_width,
+     block_size,
+     mask_token_id,
++    ring_locs_out_ptr,
++    ring_min_pos_ptr,
++    ring_rows_per_req,
++    ring_dcp_size,
++    ring_sink_add,
++    RING: tl.constexpr,
++    RING_HAS_MIN_POS: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
+ ):
+     row = tl.program_id(0)
+@@ -389,6 +400,19 @@ def _prepare_dflash_draft_block_contig_kernel(
+         slot_ids.to(tl.int64),
+         mask=row_mask,
+     )
++    if RING:
++        # Must stay equal to dflash_ring_block_locs on the positions stored above.
++        ring_pos = logical_pos
++        if RING_HAS_MIN_POS:
++            ring_pos = ring_pos - tl.load(ring_min_pos_ptr + req_idx).to(tl.int64)
++        ring_locs = dflash_ring_locs_from_positions(
++            req_idx.to(tl.int64),
++            ring_pos,
++            ring_rows_per_req,
++            ring_dcp_size,
++            ring_sink_add,
++        )
++        tl.store(ring_locs_out_ptr + row * block_size + cols, ring_locs, mask=row_mask)
+ 
+ 
+ def _prepare_dflash_draft_block_unchecked(
+@@ -400,6 +424,11 @@ def _prepare_dflash_draft_block_unchecked(
+     positions_out: torch.Tensor,
+     cache_loc_out: torch.Tensor,
+     mask_token_id: int,
++    ring_locs_out: Optional[torch.Tensor] = None,
++    ring_rows_per_req: int = 1,
++    ring_dcp_size: int = 1,
++    ring_min_pos: Optional[torch.Tensor] = None,
++    ring_sink_add: int = 0,
+ ) -> None:
+     batch_size = int(bonus_tokens.numel())
+     if batch_size == 0:
+@@ -421,6 +450,20 @@ def _prepare_dflash_draft_block_unchecked(
+         )
+ 
+     block_size = int(block_ids_out.shape[1])
++    if ring_locs_out is not None and (
++        ring_locs_out.dtype != torch.int64
++        or not ring_locs_out.is_contiguous()
++        or ring_locs_out.numel() != batch_size * block_size
++    ):
++        raise ValueError(
++            "DFLASH Triton prepare_block requires contiguous int64 ring_locs_out "
++            "with batch_size * block_size elements."
++        )
++    if ring_min_pos is not None and (
++        ring_min_pos.dim() != 1 or ring_min_pos.stride(0) != 1
++    ):
++        raise ValueError("DFLASH Triton prepare_block requires a contiguous min_pos.")
++
+     block = triton.next_power_of_2(block_size)
+     num_warps = _pick_num_warps(block)
+     _prepare_dflash_draft_block_contig_kernel[(batch_size,)](
+@@ -441,6 +484,13 @@ def _prepare_dflash_draft_block_unchecked(
+         int(req_to_token.shape[1]),
+         block_size,
+         int(mask_token_id),
++        block_ids_out if ring_locs_out is None else ring_locs_out,
++        block_ids_out if ring_min_pos is None else ring_min_pos,
++        int(ring_rows_per_req),
++        int(ring_dcp_size),
++        int(ring_sink_add),
++        RING=ring_locs_out is not None,
++        RING_HAS_MIN_POS=ring_min_pos is not None,
+         BLOCK_SIZE=block,
+         num_warps=num_warps,
+     )
+diff --git a/python/sglang/kernels/ops/speculative/dflash_ring_locs.py b/python/sglang/kernels/ops/speculative/dflash_ring_locs.py
+index 4422804..0259c2e 100644
+--- a/python/sglang/kernels/ops/speculative/dflash_ring_locs.py
++++ b/python/sglang/kernels/ops/speculative/dflash_ring_locs.py
+@@ -1,22 +1,41 @@
+ """A DFLASH draft block's KV ring locs in one launch, bitwise equal to
+ ``DFlashDraftKVRing.locs(req_pool_indices.repeat_interleave(block_size), positions)``."""
+ 
++from typing import Optional
++
+ import torch
+ import triton
+ import triton.language as tl
+ 
+ 
++@triton.jit
++def dflash_ring_locs_from_positions(req, pos, rows_per_req, dcp_size, sink_add):
++    # Floor division and remainder as torch computes them (the divisors are positive).
++    q = pos // dcp_size
++    r = pos - q * dcp_size
++    q = tl.where(r < 0, q - 1, q)
++    r = tl.where(r < 0, r + dcp_size, r)
++    row = q % rows_per_req
++    row = tl.where(row < 0, row + rows_per_req, row)
++    local = 1 + req * rows_per_req + row
++    return local * dcp_size + r + sink_add
++
++
+ @triton.jit
+ def _dflash_ring_block_locs_kernel(
+     req_pool_indices_ptr,
+     positions_ptr,
++    min_pos_ptr,
+     out_ptr,
+     num_tokens,
+     req_pool_indices_stride,
+     positions_stride,
++    min_pos_stride,
+     block_size,
+     rows_per_req,
+     dcp_size,
++    sink_add,
++    HAS_MIN_POS: tl.constexpr,
+     BLOCK: tl.constexpr,
+ ):
+     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+@@ -26,18 +45,15 @@ def _dflash_ring_block_locs_kernel(
+         mask=mask,
+         other=0,
+     ).to(tl.int64)
+-    pos = tl.load(positions_ptr + offs * positions_stride, mask=mask, other=0).to(
+-        tl.int64
++    pos = tl.load(positions_ptr + offs * positions_stride, mask=mask, other=0)
++    if HAS_MIN_POS:
++        pos -= tl.load(min_pos_ptr + req * min_pos_stride, mask=mask, other=0).to(
++            pos.dtype
++        )
++    locs = dflash_ring_locs_from_positions(
++        req, pos.to(tl.int64), rows_per_req, dcp_size, sink_add
+     )
+-    # Floor division and remainder as torch computes them (the divisors are positive).
+-    q = pos // dcp_size
+-    r = pos - q * dcp_size
+-    q = tl.where(r < 0, q - 1, q)
+-    r = tl.where(r < 0, r + dcp_size, r)
+-    row = q % rows_per_req
+-    row = tl.where(row < 0, row + rows_per_req, row)
+-    local = 1 + req * rows_per_req + row
+-    tl.store(out_ptr + offs, local * dcp_size + r, mask=mask)
++    tl.store(out_ptr + offs, locs, mask=mask)
+ 
+ 
+ def dflash_ring_block_locs(
+@@ -47,9 +63,12 @@ def dflash_ring_block_locs(
+     block_size: int,
+     rows_per_req: int,
+     dcp_size: int,
++    min_pos: Optional[torch.Tensor] = None,
++    sink_add: int = 0,
+ ) -> torch.Tensor:
+     """Ring locs (int64 [num_tokens]) of ``positions``, ``block_size`` per request of
+-    ``req_pool_indices`` in order."""
++    ``req_pool_indices`` in order. ``min_pos`` (per req pool row) is subtracted from
++    the positions first and ``sink_add`` added to every loc, as a paged ring needs."""
+     if req_pool_indices.dim() != 1 or positions.dim() != 1:
+         raise ValueError(
+             "DFLASH ring block locs take 1-D req_pool_indices and positions."
+@@ -60,6 +79,8 @@ def dflash_ring_block_locs(
+             f"DFLASH ring block locs: {req_pool_indices.numel()} requests x block "
+             f"{block_size} != {num_tokens} positions."
+         )
++    if min_pos is not None and min_pos.dim() != 1:
++        raise ValueError("DFLASH ring block locs take a 1-D min_pos.")
+     out = torch.empty(num_tokens, dtype=torch.int64, device=positions.device)
+     if num_tokens == 0:
+         return out
+@@ -67,13 +88,17 @@ def dflash_ring_block_locs(
+     _dflash_ring_block_locs_kernel[(triton.cdiv(num_tokens, block),)](
+         req_pool_indices,
+         positions,
++        positions if min_pos is None else min_pos,
+         out,
+         num_tokens,
+         req_pool_indices.stride(0),
+         positions.stride(0),
++        0 if min_pos is None else min_pos.stride(0),
+         int(block_size),
+         int(rows_per_req),
+         int(dcp_size),
++        int(sink_add),
++        HAS_MIN_POS=min_pos is not None,
+         BLOCK=block,
+         num_warps=1 if block <= 128 else 4,
+     )
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index e0da75b..e077bf5 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -533,6 +533,7 @@ from sglang.srt.runtime_context import (
+     get_model,
+     get_observability,
+     get_parallel,
++    get_platform,
+     get_serving,
+     publish,
+ )
+@@ -2448,7 +2449,11 @@ def _is_vlm_warmup_model(model_info: dict) -> bool:
+         bool(model_info.get("has_image_understanding", False))
+         and not get_disagg().language_only
+         and not get_disagg().language_model_only
+-        and not get_exec().features.enable_encoder_swa_bounded_replay
++        # Encoder SWA replay accepts image requests on CUDA only.
++        and (
++            not get_exec().features.enable_encoder_swa_bounded_replay
++            or get_platform().is_cuda
++        )
+         and not is_mps()
+     )
+ 
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 10be2f9..a5b6aa4 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2357,7 +2357,8 @@ class Envs:
+     # attention-TP group and all-gather the selections, instead of every rank
+     # scoring every row. Identical to the replicated path under fp32 logits;
+     # bf16 logits vary with the tile's row count, so picks near the selection
+-    # floor can differ there.
++    # floor can differ there. Also shard SM120 ratio-1 verify candidates
++    # with static verification, deterministic top-k v2 and overlap disabled.
+     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
+     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
+     # Per-rank local query rows (after DP-attention sharding when enabled),
+diff --git a/python/sglang/srt/function_call/gemma4_detector.py b/python/sglang/srt/function_call/gemma4_detector.py
+index ab02ea7..23abba4 100644
+--- a/python/sglang/srt/function_call/gemma4_detector.py
++++ b/python/sglang/srt/function_call/gemma4_detector.py
+@@ -250,6 +250,8 @@ class Gemma4Detector(BaseFormatDetector):
+         self.parsed_pos: int = 0
+         self.is_inside_tool_call: bool = False
+         self.current_func_name: Optional[str] = None
++        # Before a call is parsed, a non-"call:" body makes the marker literal.
++        self.call_parsed_in_block: bool = False
+ 
+     @staticmethod
+     def _extract_tool_calls(text: str) -> tuple[str, list[tuple[str, str]]]:
+@@ -264,19 +266,33 @@ class Gemma4Detector(BaseFormatDetector):
+                 break
+             normal_text.append(text[search_from:start])
+             end = text.find(TOOL_CALL_END, start)
+-            if end == -1:
+-                break
+-            inner = text[start + len(TOOL_CALL_START) : end]
++            inner = text[
++                start + len(TOOL_CALL_START) : end if end != -1 else None
++            ].lstrip(" \n\t")
++            # Only "call:..." (or its unclosed prefix) opens a block;
++            # otherwise the marker is literal text.
++            is_tool_call = inner.startswith("call:") or (
++                end == -1 and "call:".startswith(inner)
++            )
++            if not is_tool_call:
++                normal_text.append(TOOL_CALL_START)
++                search_from = start + len(TOOL_CALL_START)
++                continue
+             if inner.startswith("call:"):
+                 brace = inner.find("{")
+                 if brace != -1:
+                     func_name = inner[5:brace]
+                     args_content = inner[brace + 1 :]
+                     match_idx = _find_matching_brace(args_content)
+-                    args_str = (
+-                        args_content[:match_idx] if match_idx != -1 else args_content
+-                    )
+-                    results.append((func_name, args_str))
++                    if match_idx != -1 or end != -1:
++                        args_str = (
++                            args_content[:match_idx]
++                            if match_idx != -1
++                            else args_content
++                        )
++                        results.append((func_name, args_str))
++            if end == -1:
++                break
+             search_from = end + len(TOOL_CALL_END)
+         return "".join(normal_text), results
+ 
+@@ -291,7 +307,7 @@ class Gemma4Detector(BaseFormatDetector):
+         try:
+             normal_text, matches = self._extract_tool_calls(text)
+             if not matches:
+-                return StreamingParseResult(normal_text=text)
++                return StreamingParseResult(normal_text=normal_text)
+ 
+             tool_indices = self._get_tool_indices(tools)
+             for func_name, args_str in matches:
+@@ -348,6 +364,7 @@ class Gemma4Detector(BaseFormatDetector):
+                     elif next_start == 0:
+                         self.parsed_pos += len(self.tool_call_start_token)
+                         self.is_inside_tool_call = True
++                        self.call_parsed_in_block = False
+                         continue
+                     else:
+                         normal_text_chunks.append(current_slice[:next_start])
+@@ -356,15 +373,54 @@ class Gemma4Detector(BaseFormatDetector):
+                 else:
+                     # Inside tool call block
+ 
+-                    # Check for TOOL_CALL_END first
+-                    if current_slice.startswith(self.tool_call_end_token):
++                    if current_slice.startswith(self.tool_call_end_token) and (
++                        self.current_func_name or self.call_parsed_in_block
++                    ):
+                         self.parsed_pos += len(self.tool_call_end_token)
+                         self.is_inside_tool_call = False
+                         self.current_func_name = None
++                        self.call_parsed_in_block = False
+                         continue
+ 
+-                    if not self.current_func_name:
+-                        # Skip leading whitespace
++                    if not self.current_func_name and (not self.call_parsed_in_block):
++                        # Same rule as _extract_tool_calls; whitespace stays
++                        # unconsumed for a literal marker.
++                        body = current_slice.lstrip(" \n\t")
++                        if not body:
++                            break
++                        if body.startswith(self.tool_call_end_token):
++                            normal_text_chunks.append(TOOL_CALL_START)
++                            self.is_inside_tool_call = False
++                            continue
++                        if body.startswith("call:"):
++                            brace_pos = body.find("{")
++                            if brace_pos == -1:
++                                # Incomplete call:name{
++                                break
++                            func_name = body[5:brace_pos]
++                            self.current_tool_id += 1
++                            self.current_func_name = func_name
++                            self.current_tool_name_sent = True
++                            calls.append(
++                                ToolCallItem(
++                                    tool_index=self.current_tool_id,
++                                    name=func_name,
++                                    parameters="",
++                                )
++                            )
++                            self.parsed_pos += (
++                                len(current_slice) - len(body) + brace_pos + 1
++                            )
++                            continue
++                        if "call:".startswith(
++                            body
++                        ) or self.tool_call_end_token.startswith(body):
++                            break
++                        normal_text_chunks.append(TOOL_CALL_START)
++                        self.is_inside_tool_call = False
++                        continue
++                    elif not self.current_func_name:
++                        # Skip junk after a parsed call, allowing another call.
+                         if current_slice[0] in (" ", "\n", "\t"):
+                             self.parsed_pos += 1
+                             continue
+@@ -416,6 +472,7 @@ class Gemma4Detector(BaseFormatDetector):
+                             )
+                             self.parsed_pos += match_idx + 1
+                             self.current_func_name = None
++                            self.call_parsed_in_block = True
+                             continue
+                         else:
+                             # Incomplete arguments block
+@@ -426,6 +483,7 @@ class Gemma4Detector(BaseFormatDetector):
+             # Reset parser state to prevent corruption
+             self.is_inside_tool_call = False
+             self.current_func_name = None
++            self.call_parsed_in_block = False
+             self._buffer = ""
+             self.parsed_pos = 0
+ 
+@@ -436,6 +494,26 @@ class Gemma4Detector(BaseFormatDetector):
+         normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
+         return StreamingParseResult(calls=calls, normal_text=normal_text)
+ 
++    def finish(self, tools: List[Tool]) -> StreamingParseResult:
++        """Release text held while waiting for a possible opening marker."""
++        if not self.is_inside_tool_call:
++            text = self._buffer
++        elif not self.current_func_name and not self.call_parsed_in_block:
++            # Drop a truncated call; release a held literal mention.
++            body = self._buffer.lstrip(" \n\t")
++            if body and not body.startswith("call:") and (not "call:".startswith(body)):
++                text = TOOL_CALL_START + self._buffer
++            else:
++                text = ""
++        else:
++            text = ""
++        self._buffer = ""
++        self.parsed_pos = 0
++        self.is_inside_tool_call = False
++        self.current_func_name = None
++        self.call_parsed_in_block = False
++        return StreamingParseResult(normal_text=text)
++
+     def supports_structural_tag(self) -> bool:
+         return False
+ 
+diff --git a/python/sglang/srt/function_call/ling3_detector.py b/python/sglang/srt/function_call/ling3_detector.py
+index e608bf6..88526bf 100644
+--- a/python/sglang/srt/function_call/ling3_detector.py
++++ b/python/sglang/srt/function_call/ling3_detector.py
+@@ -1,5 +1,7 @@
+ import re
+ 
++from sglang.srt.entrypoints.openai.protocol import Tool
++from sglang.srt.function_call.core_types import StreamingParseResult
+ from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
+ 
+ 
+@@ -28,3 +30,23 @@ class Ling3Detector(Glm4MoeDetector):
+             r"(<arg_key>.*?)?</tool_call>",
+             re.DOTALL,
+         )
++
++    def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
++        result = super().detect_and_parse(text, tools)
++        # Leave prose-only input and the parent's parse-error fallback alone.
++        if result.normal_text == text:
++            return result
++
++        # Use the same call boundaries as the parent (including an unfinished
++        # final call), but keep the prose between them. Whitespace immediately
++        # before a call is framing, as it is in the streaming parser.
++        parts = []
++        end = 0
++        for match in re.finditer(self.func_call_regex, text, re.DOTALL):
++            parts.append(text[end : match.start()].replace(self.eot_token, "").rstrip())
++            end = match.end()
++        tail = text[end:].replace(self.eot_token, "")
++        if tail.strip():
++            parts.append(tail)
++        result.normal_text = "".join(parts)
++        return result
+diff --git a/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py b/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
+index 7f9326b..a7da76f 100644
+--- a/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
++++ b/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
+@@ -5,10 +5,12 @@ import triton
+ import triton.language as tl
+ 
+ from sglang.srt.environ import envs
++from sglang.srt.layers.attention.dsa.dsa_topk_backend import _topk_unfused
+ from sglang.srt.layers.attention.dsa.utils import (
+     INDEXER_K_CACHE_PRESHUFFLE_TILE,
+     aiter_can_use_preshuffle_paged_mqa,
+ )
++from sglang.srt.runtime_context import get_context, get_exec
+ from sglang.srt.utils import is_cuda, is_hip
+ 
+ _is_cuda = is_cuda()
+@@ -805,6 +807,32 @@ def topk_from_pooled_history_logits(
+             f"is disabled. Got device={logits.device}, dtype={logits.dtype}."
+         )
+ 
++    if _deterministic_inference():
++        # The fused radix-select kernels resolve ties at the selection threshold
++        # and write the selected groups in atomicAdd order, so the same logits can
++        # select different groups, in a different order, from run to run.
++        result = _kpool_topk_unfused(
++            logits=logits,
++            group_lengths=group_lengths,
++            kpool=kpool,
++            topk=topk,
++            group_topk=group_topk,
++            page_table=page_table if page_table_row_index is None else None,
++            page_table_row_index=None,
++            topk_offsets=topk_offsets,
++            seq_lens=seq_lens,
++            row_starts=row_starts,
++            out_rows=None,
++            deterministic=True,
++        )
++        if page_table_row_index is not None:
++            # Map positions through each row's page-table row, as the fused path
++            # does, without gathering whole page-table rows.
++            positions = result.clamp(min=0, max=page_table.shape[1] - 1).long()
++            mapped = page_table[page_table_row_index.long().unsqueeze(1), positions]
++            result = torch.where(result >= 0, mapped.to(torch.int32), result)
++        return _pad_rows(result, out_rows)
++
+     v2_result = _try_kpool_topk_v2(
+         logits=logits,
+         group_lengths=group_lengths,
+@@ -860,6 +888,58 @@ def topk_from_pooled_history_logits(
+     )
+ 
+ 
++def _pad_rows(result: torch.Tensor, out_rows: int | None) -> torch.Tensor:
++    if out_rows is None or out_rows == result.shape[0]:
++        return result
++    padded = torch.full(
++        (out_rows, result.shape[1]), -1, dtype=result.dtype, device=result.device
++    )
++    padded[: result.shape[0]] = result
++    return padded
++
++
++def _deterministic_inference() -> bool:
++    # Kernel tests and tools run without a server's published configuration.
++    return (
++        get_context().is_config_namespace_published("exec")
++        and get_exec().deterministic.enable_deterministic_inference
++    )
++
++
++def _tie_free_topk(x: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Top k of each row, equal scores to the lower column: the selection depends
++    only on the row (torch.topk's own tie-break follows the tensor shape). Both
++    branches select the same columns; each is the faster one for its width."""
++    if x.shape[-1] <= 4096:
++        values, indices = torch.sort(x, dim=-1, descending=True, stable=True)
++        return values[:, :k], indices[:, :k]
++    # Order-preserving int32 view of the fp32 scores, with the column in the low
++    # 32 bits: every key is distinct.
++    bits = x.contiguous().view(torch.int32)
++    key = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF).to(torch.int64)
++    cols = torch.arange(x.shape[-1], device=x.device, dtype=torch.int64)
++    key = (key << 32) | (0xFFFFFFFF - cols)
++    top = torch.topk(key, k, dim=-1).indices
++    return x.gather(-1, top), top
++
++
++def _deterministic_group_topk(
++    logits: torch.Tensor,
++    group_lengths: torch.Tensor,
++    group_topk: int,
++    row_starts: torch.Tensor | None,
++) -> torch.Tensor:
++    """The top groups of each row, ties to the lower index, in ascending order
++    and unused slots (-1) last: the same logits always give the same groups in
++    the same order, whatever rows share the call."""
++    selected = _topk_unfused(
++        logits, group_lengths, group_topk, row_starts=row_starts, topk_op=_tie_free_topk
++    )
++    last = torch.iinfo(selected.dtype).max
++    selected, _ = torch.sort(selected.masked_fill(selected < 0, last), dim=-1)
++    return selected.masked_fill(selected == last, -1)
++
++
+ def _kpool_topk_unfused(
+     *,
+     logits: torch.Tensor,
+@@ -873,19 +953,25 @@ def _kpool_topk_unfused(
+     seq_lens: torch.Tensor | None,
+     row_starts: torch.Tensor | None,
+     out_rows: int | None,
++    deterministic: bool = False,
+ ) -> torch.Tensor:
+     assert page_table_row_index is None, (
+         "page_table_row_index requires the fused fast_kpool group_topk path"
+     )
+ 
+-    from sgl_kernel import fast_topk_v2
++    if deterministic:
++        selected_groups = _deterministic_group_topk(
++            logits, group_lengths, group_topk, row_starts
++        )
++    else:
++        from sgl_kernel import fast_topk_v2
+ 
+-    selected_groups = fast_topk_v2(
+-        logits,
+-        group_lengths.to(torch.int32),
+-        group_topk,
+-        row_starts=row_starts,
+-    )
++        selected_groups = fast_topk_v2(
++            logits,
++            group_lengths.to(torch.int32),
++            group_topk,
++            row_starts=row_starts,
++        )
+ 
+     rank = torch.arange(group_topk, device=logits.device, dtype=torch.int32)
+     max_valid_groups = min(logits.shape[1], group_topk)
+diff --git a/python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py b/python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py
+index aa4213d..b1ed24b 100644
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py
+@@ -21,7 +21,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+ from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
+ from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
+ from sglang.srt.environ import envs
+-from sglang.srt.runtime_context import get_platform
++from sglang.srt.runtime_context import get_parallel, get_platform
+ 
+ from .scoring import (
+     DeepGEMMPrefillData,
+@@ -39,6 +39,7 @@ from .types import (
+     CandidateMetadata,
+     DecodeInputs,
+     PrefillInputs,
++    RowShard,
+     get_tail_row_indices,
+ )
+ 
+@@ -61,6 +62,7 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
+     rows_per_request: Optional[List[int]] = None
+     # Hopper decode materializes this once at the source and reuses it in consumers.
+     decode_mask: Optional[torch.Tensor] = None
++    row_shard: Optional[RowShard] = None
+ 
+     def tail(self, rows_per_request: List[int]) -> BlockIds:
+         assert self.rows_per_request is not None, "prefill block ids missing"
+@@ -72,6 +74,39 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
+         return BlockIds(blocks=self.blocks[rows], rows_per_request=rows_per_request)
+ 
+ 
++def _verify_row_shard(
++    inputs: DecodeInputs, selector: TopKSelector
++) -> Optional[RowShard]:
++    # Sharing the selection requires replicated queries. Overlapped
++    # Engram projections can diverge across TP ranks on SM120.
++    if not (
++        inputs.is_verify
++        and envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
++        and get_platform().is_sm120
++        and inputs.compress_ratio == 1
++        and selector.backend.is_sgl_kernel()
++        and envs.SGLANG_TOPK_V2_MODE.get() == 2
++        and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
++        and not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
++    ):
++        return None
++    parallel = get_parallel()
++    world = parallel.attn_tp_size
++    if world == 1 or world != parallel.tp_size:
++        return None
++    shard = RowShard(
++        group=parallel.attn_tp_group,
++        rank=parallel.attn_tp_rank,
++        world=world,
++        row_align=1,
++    )
++    # Check the last rank on all peers before committing to the collective.
++    rows = inputs.req_rows.numel()
++    if rows <= (world - 1) * shard.rows_per_rank(rows):
++        return None
++    return shard
++
++
+ class DenseBlocksBackend:
+     def __init__(
+         self,
+@@ -131,6 +166,7 @@ class DenseBlocksBackend:
+             token_to_kv_pool=self.token_to_kv_pool,
+             req_to_token=self.req_to_token,
+             compute_topk_plan=self.selector.needs_topk_plan,
++            row_shard=_verify_row_shard(inputs, self.selector),
+         )
+         if d is None:
+             return None
+@@ -143,6 +179,7 @@ class DenseBlocksBackend:
+             published = BlockIds(
+                 blocks=blocks,
+                 decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
++                row_shard=d.row_shard,
+             )
+         else:
+             blocks = select_candidate_block_ids(
+@@ -166,6 +203,7 @@ class DenseBlocksBackend:
+             token_to_kv_pool=self.token_to_kv_pool,
+             req_to_token=self.req_to_token,
+             candidate_mask=published.decode_mask if published is not None else None,
++            row_shard=published.row_shard if published is not None else None,
+             compute_topk_plan=self.selector.needs_topk_plan,
+         )
+         if d is None:
+diff --git a/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py b/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
+index fe93f7f..59ded8f 100644
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
+@@ -563,6 +563,7 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
+     ratio: int
+     plan: Optional[torch.Tensor]  # None when the caller skips the top-k v2 plan
+     has_candidate_mask: bool
++    row_shard: Optional[RowShard] = None
+ 
+ 
+ def decode_scores(
+@@ -572,6 +573,7 @@ def decode_scores(
+     req_to_token: torch.Tensor,
+     candidate_mask: Optional[torch.Tensor] = None,
+     compute_topk_plan: bool = True,
++    row_shard: Optional[RowShard] = None,
+ ) -> Optional[DecodeScores | PagedDecodeScores]:
+     """None when there is no row, or nothing visible yet."""
+     pool = token_to_kv_pool
+@@ -598,6 +600,13 @@ def decode_scores(
+     weights = indexer.head_weights(inputs.x)
+     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
+     if paged:
++        # Keep projection shapes unchanged. The source and consumers score
++        # the same local rows, so the candidate mask stays local.
++        if row_shard is not None:
++            rows = row_shard.local_rows(bs)
++            q, weights = q[rows], weights[rows]
++            req, lens = req[rows], lens[rows]
++            bs = req.shape[0]
+         lens = lens.to(torch.int32)
+         # Prepare the device-side plan before scoring, away from its top-k consumer.
+         plan = plan_topk_v2(lens) if compute_topk_plan else None
+@@ -629,6 +638,7 @@ def decode_scores(
+             ratio=ratio,
+             plan=plan,
+             has_candidate_mask=candidate_mask is not None,
++            row_shard=row_shard,
+         )
+     inputs.reset_outputs()
+     j = torch.arange(lmax, device=pos.device)
+@@ -652,17 +662,35 @@ def select_decode(
+     if isinstance(d, PagedDecodeScores):
+         idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
+         selector.raw(d.scores, d.lens, out=idx, plan=d.plan)
++        pages = inputs.out_page_indices
++        shard = d.row_shard
++        raw = None
++        if shard is not None:
++            rows = inputs.req_rows.numel()
++            # The finish kernel pads a short final share with -1.
++            pages = pages[: shard.rows_per_rank(rows)]
++            raw = torch.empty_like(pages)
+         finish_paged_indexer_topk(
+             idx,
+             d.scores,
+             d.lens,
+             d.req,
+             d.req_to_token,
+-            inputs.out_page_indices,
+-            None,
++            pages,
++            raw,
+             d.ratio,
+             d.has_candidate_mask,
+         )
++        if shard is not None:
++            # Gather logical indices. Each peer has its own physical KV slots.
++            starts = inputs.req_rows.long() * d.req_to_token.stride(0)
++            flat_selection_slots(
++                shard.gather(raw, rows),
++                starts,
++                d.req_to_token.view(-1),
++                inputs.out_page_indices,
++            )
++            inputs.out_page_indices[rows:].fill_(-1)
+     else:
+         write_decode(inputs, d, selector.dense(d.scores, k)[1])
+ 
+diff --git a/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py b/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
+index 478d13b..ddfe055 100644
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
+@@ -35,7 +35,7 @@ class CandidateMetadata:
+ 
+ 
+ class RowShard(msgspec.Struct, frozen=True, kw_only=True):
+-    """This rank's share of a prefill chunk's query rows across a group whose
++    """This rank's share of query rows across a group whose
+     ranks all hold the same rows.
+ 
+     Each rank scores a contiguous share instead of scoring every row, then
+diff --git a/python/sglang/srt/layers/attention/trtllm_mha_backend.py b/python/sglang/srt/layers/attention/trtllm_mha_backend.py
+index 13f24d8..12a4946 100644
+--- a/python/sglang/srt/layers/attention/trtllm_mha_backend.py
++++ b/python/sglang/srt/layers/attention/trtllm_mha_backend.py
+@@ -55,6 +55,7 @@ from sglang.srt.layers.radix_attention import AttentionType
+ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
+ from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
++from sglang.srt.model_executor.cuda_graph_config import Backend
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.runtime_context import (
+@@ -400,6 +401,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+         else:
+             self._swa_full_to_swa_mapping = None
+ 
++        # Static SWA write-slot buffer for breakable prefill CUDA graphs, which
++        # capture and replay through init_forward_metadata rather than the
++        # decode graph path.
++        self.prefill_cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
++        if not skip_prefill and self._swa_kv_pool is not None:
++            prefill_cg = get_exec().graph.cuda_graph_config.prefill
++            if prefill_cg.backend != Backend.DISABLED and prefill_cg.bs:
++                from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
++                    get_prefill_num_tokens_to_capture,
++                )
++
++                max_tokens = max(get_prefill_num_tokens_to_capture(prefill_cg.bs))
++                self.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
++                    max_tokens, dtype=torch.int64, device=self.device
++                )
++
+         # Static page-table width (upper bound). The CUDA-graph path builds the
+         # page table on-device sized to this constant, so it never reads a runtime
+         # max. See _fill_page_table_device.
+@@ -1085,6 +1102,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+             and not metadata.is_ragged_verify
+         )
+ 
++    def _capture_translated_decode(
++        self, bs: int, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
++    ) -> bool:
++        # Wide full-only graphs can spend more on idle page tiles than a
++        # separate live-width gather. SWA amortizes the gather over two maps.
++        if self.max_num_pages > 512 and bs > 32 and self._swa_kv_pool is None:
++            return False
++        # Draft and verify can read past seq_lens or share an iteration plan.
++        return (
++            forward_mode.is_decode()
++            and spec_info is None
++            and self._draft_kv_ring is None
++            and self.req_to_token.is_cuda
++            and self.runner_ids.reads_are_translated
++        )
++
+     def _apply_cuda_graph_metadata(
+         self,
+         bs: int,
+@@ -1162,26 +1195,39 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+         max_seq_pages = self.max_num_pages
+         unified = self.runner_ids.is_translating
+         ring = self._draft_kv_ring is not None
++        translate = unified and self._capture_translated_decode(
++            bs, forward_mode, spec_info
++        )
++        skip_table = ring or (unified and not translate)
++        full_v2p = swa_v2p = None
++        if translate:
++            full_v2p = self.runner_ids.space(IdSpaceKind.FULL).read_mapping()
++            if metadata.swa_page_table is not None:
++                swa_v2p = self.runner_ids.space(
++                    IdSpaceKind.SLIDING_WINDOW
++                ).read_mapping()
+         update_trtllm_mha_graph_metadata(
+             req_pool_indices=req_pool_indices,
+             seq_lens=seq_lens,
+             req_to_token=self.req_to_token,
+             cache_seqlens=metadata.cache_seqlens_int32,
+             cu_seqlens_k=metadata.cu_seqlens_k,
+-            page_table=None if unified or ring else metadata.page_table,
++            page_table=None if skip_table else metadata.page_table,
+             bs=bs,
+             seqlen_offset=seqlen_offset,
+             max_seq_pages=max_seq_pages,
+             page_size=self.page_size,
+             swa_mapping=self._swa_full_to_swa_mapping,
+-            swa_page_table=None if unified else metadata.swa_page_table,
++            swa_page_table=None if skip_table else metadata.swa_page_table,
+             out_cache_loc=out_cache_loc,
+             swa_out_cache_loc=None if unified else metadata.swa_out_cache_loc,
+             cu_seqlens_q=cu_seqlens_q,
+             qlens=qlens,
+             q_stride=q_stride,
+             q_mode=q_mode,
+-            skip_page_table=unified or ring,
++            skip_page_table=skip_table,
++            full_v2p=full_v2p,
++            swa_v2p=swa_v2p,
+         )
+         if ring:
+             self._fill_ring_page_table(req_pool_indices, metadata.page_table)
+@@ -1304,23 +1350,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+             )
+ 
+         if self.runner_ids.is_translating:
+-            # Unified pool: refill this mode's own page table (this runs
+-            # out-of-graph on BOTH capture and every replay-prep; the recorded
+-            # fused kernel skips its page-table writes so the graph reads the
+-            # refreshed content through pointers baked at capture).
+             metadata = self.forward_metadata
+-            # The kernels bound their page-table reads by `cache_seqlens_int32`
+-            # (the fused metadata call above wrote it); the plan's table
+-            # reaches that far, a target verify's draft tail included.
+-            self.runner_ids.copy_page_table(
+-                forward_batch.iteration_ids, out=metadata.page_table[:bs]
+-            )
+-            if metadata.swa_page_table is not None:
++            if self._capture_translated_decode(bs, forward_mode, spec_info):
++                # Reused graph inputs can still name a previous batch's rows.
++                # Only the real rows belong to this iteration.
++                if not in_capture:
++                    live = forward_batch.iteration_ids.req_pool_indices.numel()
++                    if live < bs:
++                        forward_batch.req_pool_indices[live:bs].zero_()
++            else:
+                 self.runner_ids.copy_page_table(
+-                    forward_batch.iteration_ids,
+-                    out=metadata.swa_page_table[:bs],
+-                    kind=IdSpaceKind.SLIDING_WINDOW,
++                    forward_batch.iteration_ids, out=metadata.page_table[:bs]
+                 )
++                if metadata.swa_page_table is not None:
++                    self.runner_ids.copy_page_table(
++                        forward_batch.iteration_ids,
++                        out=metadata.swa_page_table[:bs],
++                        kind=IdSpaceKind.SLIDING_WINDOW,
++                    )
+             # A capture batch carries no prepared write loc; zeros are the
+             # page-0 sink.
+             if (
+@@ -1569,9 +1616,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+ 
+         # int64 scatter index (unlike the int32 read page table above).
+         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+-            metadata.swa_out_cache_loc = self.runner_ids.write_ids(
++            swa_ids = self.runner_ids.write_ids(
+                 forward_batch, IdSpaceKind.SLIDING_WINDOW
+             )
++            buf = self.prefill_cuda_graph_swa_out_cache_loc
++            if (
++                swa_ids is not None
++                and buf is not None
++                and forward_batch.forward_mode.is_extend()
++                and swa_ids.shape[0] <= buf.shape[0]
++            ):
++                n = swa_ids.shape[0]
++                buf[n:].zero_()
++                buf[:n].copy_(swa_ids)
++                swa_ids = buf[:n]
++            metadata.swa_out_cache_loc = swa_ids
+ 
+         self.forward_metadata = metadata
+ 
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index fc43ccc..a7bb424 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -2617,6 +2617,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+                 prepare_mxfp8_moe_weights_for_flashinfer_megamoe,
+             )
+ 
++            if not self.quant_config.is_checkpoint_fp8_serialized:
++                # Online MXFP8: quantize to the canonical per-32 UE8M0 layout that
++                # serialized MXFP8 checkpoints carry; FlashInfer re-lays it out.
++                self._process_mxfp8_moe_weights(layer, quantize=True)
+             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
+             return
+         elif self.use_mxfp8:
+@@ -2911,8 +2915,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+         def _quantize_canonical(weight: torch.Tensor):
+             """MXFP8 with the canonical row-major per-32 UE8M0 scale kept as-is.
+ 
+-            MegaMoE derives its own scale layout from ``w13_weight_scale_inv`` in
+-            ``build_mega_moe_experts_weights``, so no runner-specific packing here.
++            MegaMoE (``build_mega_moe_experts_weights``) and FlashInfer MegaMoE
++            (``prepare_mxfp8_moe_weights_for_flashinfer_megamoe``) derive their
++            own scale layouts from ``w13_weight_scale_inv``, so no runner-specific
++            packing here.
+             """
+             weight = weight.contiguous()
+             num_experts, m, k = weight.shape
+@@ -2960,7 +2966,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+             return _pack_moe_scale_for_deepgemm(scale_fp32)
+ 
+         if quantize:
+-            if get_moe_a2a_backend().is_megamoe():
++            if (
++                get_moe_a2a_backend().is_megamoe()
++                or get_moe_a2a_backend().is_flashinfer_megamoe()
++            ):
+                 w13_q, w13_s = _quantize_canonical(layer.w13_weight.data)
+                 w2_q, w2_s = _quantize_canonical(layer.w2_weight.data)
+             elif _is_hip or _is_xpu:
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 3a70c42..456e534 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -201,17 +201,17 @@ def set_mamba_track_indices_from_reqs(
+     # A request with no ping-pong buffer (none given yet in spec v2 verify, or
+     # freed under overlap, when it may already belong to another request) has
+     # no slot.
+-    positions = async_h2d(
+-        [
+-            -1 if req.kv.mamba_next_track_idx is None else position
+-            for req, position in zip(batch.reqs, track_positions)
+-        ],
+-        dtype=torch.int64,
+-        device=mapping.device,
+-    )
+-    batch.mamba_track_indices = _gather_mamba_track_indices(
+-        mapping, batch.req_pool_indices, positions
+-    )
++    host_positions = [
++        -1 if req.kv.mamba_next_track_idx is None else position
++        for req, position in zip(batch.reqs, track_positions)
++    ]
++    positions = async_h2d(host_positions, dtype=torch.int64, device=mapping.device)
++    if min(host_positions, default=0) >= 0:
++        batch.mamba_track_indices = mapping[batch.req_pool_indices, positions]
++    else:
++        batch.mamba_track_indices = _gather_mamba_track_indices(
++            mapping, batch.req_pool_indices, positions
++        )
+ 
+ 
+ def unresumable_abort_message() -> str:
+diff --git a/python/sglang/srt/mem_cache/allocation.py b/python/sglang/srt/mem_cache/allocation.py
+index 10c1ec6..71e89fc 100644
+--- a/python/sglang/srt/mem_cache/allocation.py
++++ b/python/sglang/srt/mem_cache/allocation.py
+@@ -8,7 +8,7 @@ import torch
+ import triton
+ import triton.language as tl
+ 
+-from sglang.kernels.ops.memory.allocator import batch_scan_width
++from sglang.kernels.ops.memory.allocator import append_in_page, batch_scan_width
+ from sglang.kernels.ops.memory.common import (
+     get_last_loc_triton,
+     get_last_loc_triton_safe,
+@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.common import (
+     evict_from_tree_cache,
+ )
+ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
++from sglang.srt.mem_cache.kv.requests import RequestTable
+ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+ from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
+@@ -778,10 +779,26 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
+     seq_lens_gpu = batch.seq_lens
+     bs = seq_lens_gpu.shape[0]
+ 
++    page_size = _alloc_page_size(batch)
+     fused_write = False
+-    if _alloc_page_size(batch) == 1:
++    if page_size == 1:
+         # Non-paged allocation
+         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
++    elif (
++        _is_cuda
++        and token_per_req == 1
++        and not batch.model_config.is_encoder_decoder
++        and type(batch.req_to_token_pool) is RequestTable
++        and batch.tree_cache.token_to_kv_pool_allocator.stage_capacity is None
++        and not get_parallel().dcp_enabled
++        and not (batch.seq_lens_cpu % page_size == 0).any().item()
++    ):
++        # No new virtual page or window binding. Auxiliary slots and logical
++        # ownership still advance in the common tail below.
++        out_cache_loc = append_in_page(
++            batch.req_to_token_pool.req_to_token, batch.req_pool_indices, seq_lens_gpu
++        )
++        fused_write = True
+     else:
+         # Paged allocation
+         fused_write = (
+diff --git a/python/sglang/srt/mem_cache/capacity.py b/python/sglang/srt/mem_cache/capacity.py
+index 5d599ad..21ea0c4 100644
+--- a/python/sglang/srt/mem_cache/capacity.py
++++ b/python/sglang/srt/mem_cache/capacity.py
+@@ -188,8 +188,16 @@ class _SharedMemory:
+         return self.tokens_fit(allocator, num_tokens)
+ 
+     def check_decode_capacity(self, tree_cache, allocator, *, num_tokens, **_):
+-        self.evict_to_free_tokens(tree_cache, allocator, num_tokens)
+-        return allocator.ensure_capacity(KVDemand.same_tokens(allocator, num_tokens))
++        demand = KVDemand.same_tokens(allocator, num_tokens)
++        if allocator.stage_capacity is not None:
++            # Keep the sequence of collective capacity decisions unchanged.
++            self.evict_to_free_tokens(tree_cache, allocator, num_tokens)
++        elif _shares_prefixes(tree_cache):
++            allocator.flush_deferred_full_frees()
++            if allocator.ensure_capacity(demand):
++                return True
++            tree_cache.evict_for_alloc(demand)
++        return allocator.ensure_capacity(demand)
+ 
+     def create_prefill_budget(self, allocator, tree_cache, num_mixed_decode_tokens):
+         from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
+diff --git a/python/sglang/srt/mem_cache/kv/alloc/chain.py b/python/sglang/srt/mem_cache/kv/alloc/chain.py
+index ad4c2d2..2afc5d5 100644
+--- a/python/sglang/srt/mem_cache/kv/alloc/chain.py
++++ b/python/sglang/srt/mem_cache/kv/alloc/chain.py
+@@ -1600,7 +1600,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
+         state_writes_unknown: bool = False,
+         state_slots_owned: bool = False,
+     ) -> None:
+-        """Hand the forward's metadata to every member; token bands translate the
++        """Publish the latest forward and its writes together to every member; token bands translate the
+         write set through their own v2p. The state band, written in place by
+         state kernels rather than through `out_cache_loc`, takes the virtual
+         state slots the forward writes; a request band takes the batch's request
+@@ -1620,6 +1620,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
+             )
+             rows, copy_rows = _shared_copy(request_rows, len(requests))
+             for member in self.members:
++                member.set_latest_forward_done_event(forward_done)
+                 if member in requests:
+                     member.set_inflight_forward(
+                         forward_done, rows, writes_unknown=False, copy=copy_rows
+diff --git a/python/sglang/srt/mem_cache/kv/storage.py b/python/sglang/srt/mem_cache/kv/storage.py
+index 61e22d8..f95801e 100644
+--- a/python/sglang/srt/mem_cache/kv/storage.py
++++ b/python/sglang/srt/mem_cache/kv/storage.py
+@@ -1185,7 +1185,6 @@ class KVStorage:
+             # The table gather is a fresh tensor, and so is a cat: the state
+             # band's ledger keeps it without a copy of its own.
+             state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+-        self._allocator.set_latest_forward_done_event(forward_done)
+         self._allocator.set_inflight_forward(
+             forward_done,
+             written_tokens,
+diff --git a/python/sglang/srt/models/mimo_v2.py b/python/sglang/srt/models/mimo_v2.py
+index db97783..4a7c9cf 100644
+--- a/python/sglang/srt/models/mimo_v2.py
++++ b/python/sglang/srt/models/mimo_v2.py
+@@ -101,7 +101,6 @@ from sglang.srt.model_loader.weight_utils import (
+ )
+ from sglang.srt.models.mimo_audio import AudioEncoderMixin, MiMoAudioEncoderConfig
+ from sglang.srt.models.mimo_vl import MiMoVisionTransformer, MiMoVLVisionConfig
+-from sglang.srt.models.utils import is_non_idle_and_non_empty
+ from sglang.srt.multimodal.modality import Modality
+ from sglang.srt.runtime_context import (
+     get_exec,
+@@ -188,13 +187,16 @@ def load_mimo_v2_qkv_proj_weight(
+ 
+ 
+ def _get_ckpt_qkv_shard_sizes(config, layer_name, ckpt_tp):
+-    m = re.search(r"layers\.(\d+)\.", layer_name)
+-    if m is None:
+-        return None
+-    layer_id = int(m.group(1))
++    if ".mtp_block." in layer_name:
++        # The MTP draft block (MiMoV2MTPLayer) is a sliding-window attention layer.
++        is_swa = True
++    else:
++        m = re.search(r"layers\.(\d+)\.", layer_name)
++        if m is None:
++            return None
++        layer_id = int(m.group(1))
+ 
+-    pattern = getattr(config, "hybrid_layer_pattern", None)
+-    is_swa = pattern is not None and pattern[layer_id] == 1
++        is_swa = config.hybrid_layer_pattern[layer_id] == 1
+ 
+     if is_swa:
+         nh = config.swa_num_attention_heads
+@@ -612,9 +614,7 @@ class MiMoV2MoE(nn.Module):
+         return final_hidden_states
+ 
+     def op_gate(self, state):
+-        if is_non_idle_and_non_empty(
+-            state.forward_batch.forward_mode, state.hidden_states_mlp_input
+-        ):
++        if state.hidden_states_mlp_input.shape[0] > 0:
+             # router_logits: (num_tokens, n_experts)
+             state.router_logits = self.gate(state.hidden_states_mlp_input)
+         else:
+diff --git a/python/sglang/srt/models/mimo_v2_nextn.py b/python/sglang/srt/models/mimo_v2_nextn.py
+index 420b438..e1666d7 100644
+--- a/python/sglang/srt/models/mimo_v2_nextn.py
++++ b/python/sglang/srt/models/mimo_v2_nextn.py
+@@ -13,7 +13,7 @@
+ # ==============================================================================
+ 
+ import logging
+-from typing import Iterable, Optional, Tuple
++from typing import Dict, Iterable, Optional, Tuple
+ 
+ import torch
+ from torch import nn
+@@ -48,6 +48,7 @@ from sglang.srt.models.mimo_v2 import (
+     MiMoV2Attention,
+     MiMoV2ForCausalLM,
+     MiMoV2MLP,
++    _resolve_deferred_qkv_scale_inv,
+     load_mimo_v2_qkv_proj_weight,
+ )
+ from sglang.srt.runtime_context import get_parallel
+@@ -286,6 +287,9 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
+         ]
+ 
+         params_dict = dict(self.named_parameters())
++        # Block-quantized qkv scales cannot be resharded when attention TP is below
++        # the checkpoint's fused TP (attention DP); they are requantized after loading.
++        deferred_qkv_scale_inv: Dict[str, torch.Tensor] = {}
+         for name, loaded_weight in weights:
+             if "rotary_emb.inv_freq" in name or "projector" in name:
+                 continue
+@@ -310,6 +314,7 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
+                         expected_fused_tp_size=get_mimo_v2_fused_qkv_expected_tp_size(
+                             self.config
+                         ),
++                        deferred_scale_inv=deferred_qkv_scale_inv,
+                         qkv_proj=self.get_submodule(name.rsplit(".", 1)[0]),
+                     )
+                 continue
+@@ -359,6 +364,17 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
+                 else:
+                     logger.warning(f"Parameter {name} not found in params_dict")
+ 
++        if deferred_qkv_scale_inv:
++            _resolve_deferred_qkv_scale_inv(
++                params_dict=params_dict,
++                deferred_scale_inv=deferred_qkv_scale_inv,
++                expected_fused_tp_size=get_mimo_v2_fused_qkv_expected_tp_size(
++                    self.config
++                ),
++                config=self.config,
++                model=self,
++            )
++
+     def map_model_name_to_mtp_param_name(self, name: str) -> str:
+         import re
+ 
+diff --git a/python/sglang/srt/models/muse_spark.py b/python/sglang/srt/models/muse_spark.py
+index fe30a03..c13ee44 100644
+--- a/python/sglang/srt/models/muse_spark.py
++++ b/python/sglang/srt/models/muse_spark.py
+@@ -582,10 +582,10 @@ class MuseSpark1xAttention(nn.Module):
+             and self.attn.k_scale is None
+             and self.attn.v_scale is None
+             and forward_batch.dcp_kv_mask is None
+-            # Prefill excluded: the fused store segfaults at breakable prefill replay.
++            and forward_batch.out_cache_loc is not None
+             and (
+                 forward_batch.forward_mode.is_decode()
+-                or forward_batch.forward_mode.is_target_verify()
++                or forward_batch.forward_mode.is_extend()
+             )
+             and not is_cp_active(forward_batch)
+         ):
+diff --git a/python/sglang/srt/models/qwen3_moe.py b/python/sglang/srt/models/qwen3_moe.py
+index 4c8f996..b572acc 100644
+--- a/python/sglang/srt/models/qwen3_moe.py
++++ b/python/sglang/srt/models/qwen3_moe.py
+@@ -70,7 +70,6 @@ from sglang.srt.models.utils import (
+     apply_qk_norm,
+     create_fused_set_kv_buffer_arg,
+     enable_fused_set_kv_buffer,
+-    is_non_idle_and_non_empty,
+ )
+ from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+ from sglang.srt.utils import (
+@@ -421,9 +420,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
+         )
+ 
+     def op_gate(self, state):
+-        if is_non_idle_and_non_empty(
+-            state.forward_batch.forward_mode, state.hidden_states_mlp_input
+-        ):
++        if state.hidden_states_mlp_input.shape[0] > 0:
+             # router_logits: (num_tokens, n_experts)
+             state.router_logits, _ = self.gate(state.hidden_states_mlp_input)
+         else:
+diff --git a/python/sglang/srt/speculative/dflash_draft_ring.py b/python/sglang/srt/speculative/dflash_draft_ring.py
+index 50daa12..be17509 100644
+--- a/python/sglang/srt/speculative/dflash_draft_ring.py
++++ b/python/sglang/srt/speculative/dflash_draft_ring.py
+@@ -355,20 +355,25 @@ class DFlashDraftKVRing:
+     ) -> torch.Tensor:
+         """Ring locs of a draft block: ``block_size`` positions per request, in
+         one launch (bitwise equal to ``locs`` on the repeated indices)."""
+-        if self.paged:
+-            positions = (
+-                positions.reshape(-1, block_size)
+-                - self.min_pos[req_pool_indices].to(positions.dtype)[:, None]
+-            ).reshape(-1)
+-        locs = dflash_ring_block_locs(
++        return dflash_ring_block_locs(
+             req_pool_indices,
+             positions,
+             block_size=block_size,
+             rows_per_req=self.rows_per_req,
+             dcp_size=self.dcp_size,
++            min_pos=self.min_pos if self.paged else None,
++            # The kernel's sink is one row.
++            sink_add=self.sink_rows - 1,
++        )
++
++    def prepare_block_kwargs(self, ring_locs_out: torch.Tensor) -> dict:
++        return dict(
++            ring_locs_out=ring_locs_out,
++            ring_rows_per_req=self.rows_per_req,
++            ring_dcp_size=self.dcp_size,
++            ring_min_pos=self.min_pos if self.paged else None,
++            ring_sink_add=self.sink_rows - 1,
+         )
+-        # The kernel's sink is one row.
+-        return locs + (self.sink_rows - 1) if self.paged else locs
+ 
+     def warm_block_locs(self, max_bs: int, block_size: int) -> None:
+         device = self.min_pos.device
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 3ca4782..8a87b88 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -4456,8 +4456,17 @@ class DFlashWorkerV2(BaseSpecWorker):
+         prefix_lens = batch.seq_lens
+         positions_2d = self._draft_block_positions_buf[:bs]
+         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
++        ring_block_locs = None
+         if self._use_triton_prepare_block:
+             try:
++                ring_kwargs = {}
++                if self.draft_kv_ring is not None:
++                    ring_block_locs = torch.empty(
++                        bs * block_size, dtype=torch.int64, device=device
++                    )
++                    ring_kwargs = self.draft_kv_ring.prepare_block_kwargs(
++                        ring_block_locs
++                    )
+                 _prepare_dflash_draft_block_unchecked(
+                     bonus_tokens=draft_input.bonus_tokens.view(-1),
+                     prefix_lens=prefix_lens.view(-1),
+@@ -4467,8 +4476,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     positions_out=positions_2d,
+                     cache_loc_out=verify_out_cache_loc_2d,
+                     mask_token_id=int(self._mask_token_id),
++                    **ring_kwargs,
+                 )
+             except Exception as e:
++                ring_block_locs = None
+                 self._use_triton_prepare_block = False
+                 logger.warning(
+                     "DFLASH Triton prepare_block failed; falling back to eager path: %s",
+@@ -4618,11 +4629,11 @@ class DFlashWorkerV2(BaseSpecWorker):
+             else iteration_ids
+         )
+         draft_plan.bind(forward_batch, draft_translator)
+-        ring_block_locs = None
+         if self.draft_kv_ring is not None:
+-            ring_block_locs = self.draft_kv_ring.block_locs(
+-                batch.req_pool_indices, positions, block_size
+-            )
++            if ring_block_locs is None:
++                ring_block_locs = self.draft_kv_ring.block_locs(
++                    batch.req_pool_indices, positions, block_size
++                )
+             forward_batch.out_cache_loc = ring_block_locs
+             forward_batch.out_cache_loc_virtual = None
+ 
+diff --git a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+index 9fc6d0d..e8ed22c 100644
+--- a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
++++ b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import contextlib
++import logging
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Callable, Optional
+ 
+@@ -44,13 +45,23 @@ from sglang.srt.runtime_context import (
+     get_exec,
+     get_flags,
+     get_parallel,
++    get_schedule,
+     get_spec,
+ )
+ from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
+ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+ from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
+-from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
++from sglang.srt.speculative.spec_utils import (
++    draft_top1_proposal,
++    resolve_num_tokens_per_req,
++)
++from sglang.srt.utils import is_cuda
+ from sglang.srt.utils.device_timer import device_timer_ctx
++from sglang.srt.utils.foundry_adapter import get_foundry_adapter
++from sglang.srt.utils.log_utils import log_info_on_rank0
++
++logger = logging.getLogger(__name__)
++_is_cuda = is_cuda()
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+@@ -89,6 +100,16 @@ class EagleDraftExtendInputBuffers(ForwardInputBuffers):
+     dsa_seed_topk_capture: Optional[torch.Tensor] = None
+ 
+ 
++@dataclass
++class DraftExtendLogitsOutput(LogitsProcessorOutput):
++    """A draft-extend graph's output. With ``captures_top1``, also the rows the eager
++    path computes after the forward: the top-1 proposal and the DSA seed rows."""
++
++    topk_p: Optional[torch.Tensor] = None
++    topk_index: Optional[torch.Tensor] = None
++    dsa_seed_topk: Optional[torch.Tensor] = None
++
++
+ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+     """EAGLE draft-extend cuda-graph runner.
+ 
+@@ -305,6 +326,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+         # Resolve the always-present graph dispatch before capture. Specialized
+         # batch sizes are used only to select compatible graph variants.
+         self.draft_runtime = self.eagle_worker.draft_runtime
++        if self.captures_top1():
++            log_info_on_rank0(
++                logger,
++                "Draft-extend graphs compute the top-1 draft proposal"
++                + (
++                    " and the DSA seed rows"
++                    if self.buffers.dsa_seed_topk_capture is not None
++                    else ""
++                ),
++            )
+         self.specialized_batches = self.draft_runtime.bind_extend_graphs(self)
+         self.attention_graph_variants = self.draft_runtime.graph_variants(
+             model_runner.model,
+@@ -416,6 +447,54 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+ 
+         return is_bs_supported
+ 
++    def captures_top1(self) -> bool:
++        """Whether the captured draft extend also runs what the worker's eager path
++        runs after the forward: the stock top-1 proposal and the DSA seed gather."""
++        from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
++
++        return (
++            self.draft_runtime is STOCK_EAGLE_DRAFT_RUNTIME
++            and self.eagle_worker.topk == 1
++            and not get_spec().speculative_use_rejection_sampling
++            and _is_cuda
++            # The last PP stage sends a round's draft rows after later microbatches
++            # replay this graph, so they must not live in its output.
++            and self.pp_size == 1
++            # The rows live in the shared graph pool, where a replay of an earlier
++            # captured graph can overwrite them. The overlap scheduler copies them
++            # right after the forward; without it a batch keeps them across a
++            # prefill and merges them afterwards.
++            and not get_schedule().disable_overlap_schedule
++            # Graph persistence captures without warm-up forwards, so the split-row
++            # argmax would allocate its workspace inside the capture, and it restores
++            # the output as a plain LogitsProcessorOutput.
++            and not get_foundry_adapter().enabled
++        )
++
++    def _capture_top1(
++        self, out: LogitsProcessorOutput, *, bs: int, num_tokens: int
++    ) -> DraftExtendLogitsOutput:
++        """The captured forward's output plus the rows the worker's eager path would
++        compute from it after replay."""
++        topk_p, topk_index = draft_top1_proposal(
++            out.next_token_logits, in_cuda_graph=True
++        )
++        seed_capture = self.buffers.dsa_seed_topk_capture
++        return DraftExtendLogitsOutput(
++            next_token_logits=out.next_token_logits,
++            hidden_states=out.hidden_states,
++            topk_p=topk_p,
++            topk_index=topk_index,
++            # The selected positions' indexer top-k: the next draft's seed.
++            dsa_seed_topk=(
++                None
++                if seed_capture is None
++                else seed_capture[:num_tokens].index_select(
++                    0, self.buffers.select_index[:bs]
++                )
++            ),
++        )
++
+     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
+         """The model runner's capture tail hooks, after the draft-extend forward of a
+         captured batch size (under the runner's own attention backend)."""
+@@ -530,6 +609,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+                 :num_tokens
+             ]
+ 
++        captures_top1 = self.captures_top1()
++
+         def run_stock():
+             output_cache_loc_backup = forward_batch.out_cache_loc
+             hidden_states_backup = forward_batch.spec_info.hidden_states
+@@ -543,6 +624,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+             forward_batch.out_cache_loc = output_cache_loc_backup
+             forward_batch.spec_info.hidden_states = hidden_states_backup
+             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
++            if captures_top1:
++                return self._capture_top1(ret, bs=bs, num_tokens=num_tokens)
+             return ret
+ 
+         def run_once():
+@@ -779,7 +862,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+                 self._kv_writes_done_event(shared_read_ends)
+             )
+ 
+-        out = LogitsProcessorOutput(
++        ret = DraftExtendLogitsOutput(
+             # None when the megakernel's draft_extend kept the logits
+             next_token_logits=(
+                 None
+@@ -794,4 +877,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+                 else out.hidden_states[:raw_bs].clone()
+             ),
+         )
+-        return out
++        if isinstance(out, DraftExtendLogitsOutput):
++            # Graph-owned rows (captures_top1), read or relayed before this graph's
++            # next replay.
++            ret.topk_p = out.topk_p[:raw_bs]
++            ret.topk_index = out.topk_index[:raw_bs]
++            if out.dsa_seed_topk is not None:
++                ret.dsa_seed_topk = out.dsa_seed_topk[:raw_bs]
++        return ret
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 9cfab91..711aded 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -79,6 +79,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+     EAGLEDraftCudaGraphRunner,
+ )
+ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
++    DraftExtendLogitsOutput,
+     EAGLEDraftExtendCudaGraphRunner,
+ )
+ from sglang.srt.speculative.eagle_info import (
+@@ -109,6 +110,7 @@ from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_he
+ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+ from sglang.srt.speculative.spec_utils import (
+     draft_pp_context,
++    draft_top1_proposal,
+     draft_tp_context,
+     get_plan_stream,
+     load_token_map,
+@@ -1753,10 +1755,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+                 f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
+             )
+ 
++        # The replay may also have computed the top-1 proposal and the seed rows
++        # (EAGLEDraftExtendCudaGraphRunner.captures_top1); graph-owned, the overlap
++        # scheduler copies them right after the forward.
++        top1_from_graph = (
++            can_run_decode_cuda_graph
++            and isinstance(draft_logits_output, DraftExtendLogitsOutput)
++            and draft_logits_output.topk_index is not None
++        )
++
+         # Gather the per-request last-position indexer top-k as the next loop's
+         # seed (select_index already picks the last accepted position per req).
+         dsa_seed_topk_indices = None
+-        if self.seed_dsa_topk_from_draft_extend:
++        if self.seed_dsa_topk_from_draft_extend and top1_from_graph:
++            dsa_seed_topk_indices = draft_logits_output.dsa_seed_topk
++        elif self.seed_dsa_topk_from_draft_extend:
+             if can_run_decode_cuda_graph:
+                 dsa_extend_topk_capture = self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
+             else:
+@@ -1797,10 +1810,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+                 elif self.topk == 1:
+                     # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
+                     # MTP draft selection on FP8 logits.
+-                    ret_topk_index = torch.argmax(
+-                        draft_logits_output.next_token_logits, dim=-1, keepdim=True
++                    ret_topk_p, ret_topk_index = draft_top1_proposal(
++                        draft_logits_output.next_token_logits
+                     )
+-                    ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+                 else:
+                     probs = renorm_draft_probs(
+                         draft_logits_output.next_token_logits,
+@@ -1810,14 +1822,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+                     ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
+                 return None, ret_topk_p, ret_topk_index
+ 
+-            ret_draft_probs, ret_topk_p, ret_topk_index = (
+-                self.draft_runtime.extend_tokens(
+-                    runner=self.cuda_graph_runner_for_draft_extend,
+-                    batch=batch,
+-                    stock=stock_extend_tokens,
+-                    active=can_run_decode_cuda_graph,
++            if top1_from_graph:
++                ret_draft_probs, ret_topk_p, ret_topk_index = (
++                    None,
++                    draft_logits_output.topk_p,
++                    draft_logits_output.topk_index,
++                )
++            else:
++                ret_draft_probs, ret_topk_p, ret_topk_index = (
++                    self.draft_runtime.extend_tokens(
++                        runner=self.cuda_graph_runner_for_draft_extend,
++                        batch=batch,
++                        stock=stock_extend_tokens,
++                        active=can_run_decode_cuda_graph,
++                    )
+                 )
+-            )
+         ret_hidden_states = draft_logits_output.hidden_states
+ 
+         # Construct the return values
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 53864bd..aeda3ff 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -230,6 +230,30 @@ def renorm_draft_probs(
+     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
+ 
+ 
++# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
++# below it torch.argmax's GPU time is within the JIT call's extra host time.
++_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
++
++
++def draft_top1_proposal(
++    next_token_logits: torch.Tensor, *, in_cuda_graph: bool = False
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """EAGLE topk-1 draft proposal: ``(topk_p, topk_index)``, both ``[rows, 1]``, each
++    row's argmax with probability 1. Shared by the eager draft extend and its CUDA
++    graph. In a graph the split-row argmax applies at every size: the size bound only
++    weighs the JIT call's extra host time, which a replay does not pay."""
++    if _is_cuda and (
++        in_cuda_graph
++        or next_token_logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
++    ):
++        # Same token as torch.argmax for finite logits (ties: lowest index);
++        # a row with NaN differs (torch.argmax returns the NaN).
++        topk_index = sampling_argmax(next_token_logits).unsqueeze(-1)
++    else:
++        topk_index = torch.argmax(next_token_logits, dim=-1, keepdim=True)
++    return torch.ones_like(topk_index, dtype=torch.float32), topk_index
++
++
+ def _quasar_fused_draft_sample_enabled() -> bool:
+     return os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "0").lower() in (
+         "1",
+diff --git a/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_extend_runner.py b/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_extend_runner.py
+index bbde8c9..edde63c 100644
+--- a/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_extend_runner.py
++++ b/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_extend_runner.py
+@@ -15,12 +15,14 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+ from sglang.srt.runtime_context import get_parallel
+ from sglang.srt.speculative.draft_utils import DraftBackendFactory
+ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
++    DraftExtendLogitsOutput,
+     EAGLEDraftExtendCudaGraphRunner,
+ )
+ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+ from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
+ from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++from sglang.srt.speculative.spec_utils import draft_top1_proposal
+ 
+ from ..attention_methods.dense_attention import DEFAULT_DEVICE
+ from ..attention_methods.dense_attention import DEFAULT_DEVICE as DENSE_DEFAULT_DEVICE
+@@ -389,8 +391,12 @@ def run_mla_draft_extend_v2_cuda_graph_case(
+ 
+ def _assert_draft_extend_v2_outputs_close(actual, expected, settings) -> None:
+     # DRAFT_EXTEND_V2 graph runner anchors selected-row next_token_logits and
+-    # hidden_states. Selected-row topk_p / topk_index remain worker-owned and
+-    # are computed after replay, so compare only what the graph anchors.
++    # hidden_states. With topk 1 on CUDA it also returns the top-1 proposal
++    # (captures_top1): the eager path's ops on the same logits.
++    if isinstance(actual, DraftExtendLogitsOutput) and actual.topk_index is not None:
++        topk_p, topk_index = draft_top1_proposal(actual.next_token_logits)
++        torch.testing.assert_close(actual.topk_index, topk_index, rtol=0, atol=0)
++        torch.testing.assert_close(actual.topk_p, topk_p, rtol=0, atol=0)
+     torch.testing.assert_close(
+         actual.next_token_logits,
+         expected.next_token_logits,

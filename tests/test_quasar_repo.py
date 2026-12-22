@@ -3334,6 +3334,33 @@ def test_v034_wave3():
     print("[PASS] Verified v0.34.0 Wave 3: 0116 upstream (12 PRs), qf_moe_tc pipeline+combine, wide_gemm H=3072/4096, hardware VRAM, hc_mix_wide V2 & QSA verify")
 
 
+def test_v035_wave1():
+    """Verify v0.35.0 Wave 1: 0117 upstream (14 PRs), ZenMoE-SM120 zero-MOV/zero-SMEM epilogue, GDN D256 zero-spill & prefill FP8 PDL."""
+    p0117_path = os.path.join(REPO, "patches/sglang/0117-upstream-v035-wave1.patch")
+    assert os.path.isfile(p0117_path), "Missing 0117-upstream-v035-wave1.patch"
+    p0117 = open(p0117_path, encoding="utf-8").read()
+    for tok in (
+        "dflash_ring_locs_from_positions",
+        "is_supported_head_topology",
+        "append_in_page",
+        "full_v2p",
+        "_verify_row_shard",
+        "DraftExtendLogitsOutput",
+        "_tie_free_topk",
+        "prefill_cuda_graph_swa_out_cache_loc",
+    ):
+        assert tok in p0117, f"0117 missing {tok}"
+
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    for tok in ("PreloadW0", "kPrologueMinBlocks", "gs2_div6", "__habs2"):
+        assert tok in zen_cu, f"qf_moe_zen_prefill.cu missing {tok}"
+
+    fp8_py = open(os.path.join(REPO, "quasar/kernels/prefill_fp8_fusion.py"), encoding="utf-8").read()
+    assert 'eviction_policy="evict_first"' in fp8_py, "prefill_fp8_fusion.py missing evict_first"
+
+    print("[PASS] Verified v0.35.0 Wave 1: 0117 upstream (14 PRs), ZenMoE zero-MOV/zero-SMEM epilogue & prefill FP8 PDL")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3375,5 +3402,6 @@ if __name__ == "__main__":
     test_v034_wave1()
     test_v034_wave2()
     test_v034_wave3()
+    test_v035_wave1()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

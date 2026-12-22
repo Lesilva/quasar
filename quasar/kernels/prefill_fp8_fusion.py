@@ -90,25 +90,25 @@ def _per_token_fp8_quant_1pass_1tile_kernel(
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
     row_x = m.to(tl.int64) * stride_xm
     row_q = m.to(tl.int64) * stride_qm
     offs = tl.arange(0, BLOCK_K)
+    pdl_wait(USE_PDL)
     if HAS_MASK:
         mask = offs < K
-        v = tl.load(x_ptr + row_x + offs, mask=mask, other=0.0).to(tl.float32)
+        v = tl.load(x_ptr + row_x + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     else:
-        v = tl.load(x_ptr + row_x + offs).to(tl.float32)
+        v = tl.load(x_ptr + row_x + offs, eviction_policy="evict_first").to(tl.float32)
     amax = tl.max(tl.abs(v), axis=0)
     scale = tl.maximum(amax / 448.0, scale_eps)
     inv_s = 1.0 / scale
-    tl.store(s_ptr + m, scale)
     q = tl.clamp(v * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+    pdl_trigger(USE_PDL)
+    tl.store(s_ptr + m, scale)
     if HAS_MASK:
         tl.store(q_ptr + row_q + offs, q, mask=mask)
     else:
         tl.store(q_ptr + row_q + offs, q)
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -135,36 +135,34 @@ def _per_token_fp8_quant_1pass_2tile_kernel(
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
     row_x = m.to(tl.int64) * stride_xm
     row_q = m.to(tl.int64) * stride_qm
-
     offs0 = tl.arange(0, T0)
-    v0 = tl.load(x_ptr + row_x + offs0).to(tl.float32)
+    offs1 = T0 + tl.arange(0, T1)
+    pdl_wait(USE_PDL)
+
+    v0 = tl.load(x_ptr + row_x + offs0, eviction_policy="evict_first").to(tl.float32)
     amax0 = tl.max(tl.abs(v0), axis=0)
 
-    offs1 = T0 + tl.arange(0, T1)
     if HAS_MASK1:
         mask1 = offs1 < K
-        v1 = tl.load(x_ptr + row_x + offs1, mask=mask1, other=0.0).to(tl.float32)
+        v1 = tl.load(x_ptr + row_x + offs1, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
     else:
-        v1 = tl.load(x_ptr + row_x + offs1).to(tl.float32)
+        v1 = tl.load(x_ptr + row_x + offs1, eviction_policy="evict_first").to(tl.float32)
     amax1 = tl.max(tl.abs(v1), axis=0)
 
     amax = tl.maximum(amax0, amax1)
     scale = tl.maximum(amax / 448.0, scale_eps)
     inv_s = 1.0 / scale
-    tl.store(s_ptr + m, scale)
-
     q0 = tl.clamp(v0 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(q_ptr + row_q + offs0, q0)
-
     q1 = tl.clamp(v1 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+    pdl_trigger(USE_PDL)
+    tl.store(s_ptr + m, scale)
+    tl.store(q_ptr + row_q + offs0, q0)
     if HAS_MASK1:
         tl.store(q_ptr + row_q + offs1, q1, mask=mask1)
     else:
         tl.store(q_ptr + row_q + offs1, q1)
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -380,42 +378,40 @@ def _fused_silu_mul_fp8_2tile_kernel(
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
     row_x = m.to(tl.int64) * stride_xm
     row_q = m.to(tl.int64) * stride_qm
-
     offs0 = tl.arange(0, T0)
-    gate0 = tl.load(x_ptr + row_x + offs0).to(tl.float32)
-    up0 = tl.load(x_ptr + row_x + I + offs0).to(tl.float32)
+    offs1 = T0 + tl.arange(0, T1)
+    pdl_wait(USE_PDL)
+
+    gate0 = tl.load(x_ptr + row_x + offs0, eviction_policy="evict_first").to(tl.float32)
+    up0 = tl.load(x_ptr + row_x + I + offs0, eviction_policy="evict_first").to(tl.float32)
     y0 = (gate0 * tl.sigmoid(gate0)) * up0
     amax0 = tl.max(tl.abs(y0), axis=0)
 
-    offs1 = T0 + tl.arange(0, T1)
     if HAS_MASK1:
         mask1 = offs1 < I
-        gate1 = tl.load(x_ptr + row_x + offs1, mask=mask1, other=0.0).to(tl.float32)
-        up1 = tl.load(x_ptr + row_x + I + offs1, mask=mask1, other=0.0).to(tl.float32)
+        gate1 = tl.load(x_ptr + row_x + offs1, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        up1 = tl.load(x_ptr + row_x + I + offs1, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
         y1 = tl.where(mask1, (gate1 * tl.sigmoid(gate1)) * up1, 0.0)
     else:
-        gate1 = tl.load(x_ptr + row_x + offs1).to(tl.float32)
-        up1 = tl.load(x_ptr + row_x + I + offs1).to(tl.float32)
+        gate1 = tl.load(x_ptr + row_x + offs1, eviction_policy="evict_first").to(tl.float32)
+        up1 = tl.load(x_ptr + row_x + I + offs1, eviction_policy="evict_first").to(tl.float32)
         y1 = (gate1 * tl.sigmoid(gate1)) * up1
     amax1 = tl.max(tl.abs(y1), axis=0)
 
     amax = tl.maximum(amax0, amax1)
     scale = tl.maximum(amax / 448.0, scale_eps)
     inv_s = 1.0 / scale
-    tl.store(s_ptr + m, scale)
-
     q0 = tl.clamp(y0 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(q_ptr + row_q + offs0, q0)
-
     q1 = tl.clamp(y1 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+    pdl_trigger(USE_PDL)
+    tl.store(s_ptr + m, scale)
+    tl.store(q_ptr + row_q + offs0, q0)
     if HAS_MASK1:
         tl.store(q_ptr + row_q + offs1, q1, mask=mask1)
     else:
         tl.store(q_ptr + row_q + offs1, q1)
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -609,7 +605,6 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
 
     m64 = m.to(tl.int64)
     base_x = m64 * stride_xm
@@ -624,20 +619,12 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
 
     if HAS_G_MASK and HAS_D_MASK:
         mask = (g_offs[:, None] < G) & (d_offs[None, :] < D)
-        x = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
-        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
     elif HAS_G_MASK:
         mask = g_offs[:, None] < G
-        x = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
-        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
     elif HAS_D_MASK:
         mask = d_offs[None, :] < D
-        x = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
-        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
-    else:
-        x = tl.load(x_ptrs).to(tl.float32)
-        z = tl.load(z_ptrs).to(tl.float32)
 
+    # Pre-wait PDL: load static RMSNorm weight before waiting for upstream GDN output.
     if WEIGHT_SHARED:
         if HAS_D_MASK:
             w = tl.load(w_ptr + d_offs, mask=d_offs < D, other=0.0).to(tl.float32)[None, :]
@@ -649,6 +636,15 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
             w = tl.load(w_ptrs, mask=mask, other=0.0).to(tl.float32)
         else:
             w = tl.load(w_ptrs).to(tl.float32)
+
+    pdl_wait(USE_PDL)
+
+    if HAS_G_MASK or HAS_D_MASK:
+        x = tl.load(x_ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        z = tl.load(z_ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    else:
+        x = tl.load(x_ptrs, eviction_policy="evict_first").to(tl.float32)
+        z = tl.load(z_ptrs, eviction_policy="evict_first").to(tl.float32)
 
     if IS_SIGMOID:
         gate = tl.sigmoid(z)
@@ -671,14 +667,13 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
     amax = tl.max(tl.abs(y))
     scale = tl.maximum(amax / 448.0, scale_eps)
     inv_s = 1.0 / scale
-    tl.store(s_ptr + m, scale)
-
     q = tl.clamp(y * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+    pdl_trigger(USE_PDL)
+    tl.store(s_ptr + m, scale)
     if HAS_G_MASK or HAS_D_MASK:
         tl.store(q_ptrs, q, mask=mask)
     else:
         tl.store(q_ptrs, q)
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -719,7 +714,6 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
 
     m64 = m.to(tl.int64)
     base_x = m64 * stride_xm
@@ -727,25 +721,28 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
     base_q = m64 * stride_qm
 
     d_offs = tl.arange(0, BLOCK_D)
+    # Pre-wait PDL: load static shared RMSNorm weight before waiting for upstream GDN output.
     if WEIGHT_SHARED:
         if HAS_D_MASK:
             w_shared = tl.load(w_ptr + d_offs, mask=d_offs < D, other=0.0).to(tl.float32)[None, :]
         else:
             w_shared = tl.load(w_ptr + d_offs).to(tl.float32)[None, :]
 
-    # --- Tile 0: groups [0, G0) (always in-bounds in G) ---
     g0_offs = tl.arange(0, G0)
     x0_ptrs = x_ptr + base_x + g0_offs[:, None] * stride_xg + d_offs[None, :]
     z0_ptrs = z_ptr + base_z + g0_offs[:, None] * stride_zg + d_offs[None, :]
     q0_ptrs = q_ptr + base_q + g0_offs[:, None] * D + d_offs[None, :]
 
+    pdl_wait(USE_PDL)
+
+    # --- Tile 0: groups [0, G0) (always in-bounds in G) ---
     if HAS_D_MASK:
         d_mask = d_offs[None, :] < D
-        x0 = tl.load(x0_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-        z0 = tl.load(z0_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+        x0 = tl.load(x0_ptrs, mask=d_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        z0 = tl.load(z0_ptrs, mask=d_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     else:
-        x0 = tl.load(x0_ptrs).to(tl.float32)
-        z0 = tl.load(z0_ptrs).to(tl.float32)
+        x0 = tl.load(x0_ptrs, eviction_policy="evict_first").to(tl.float32)
+        z0 = tl.load(z0_ptrs, eviction_policy="evict_first").to(tl.float32)
 
     if WEIGHT_SHARED:
         w0 = w_shared
@@ -781,19 +778,19 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
 
     if HAS_G1_MASK and HAS_D_MASK:
         mask1 = (g1_offs[:, None] < G) & (d_offs[None, :] < D)
-        x1 = tl.load(x1_ptrs, mask=mask1, other=0.0).to(tl.float32)
-        z1 = tl.load(z1_ptrs, mask=mask1, other=0.0).to(tl.float32)
+        x1 = tl.load(x1_ptrs, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        z1 = tl.load(z1_ptrs, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
     elif HAS_G1_MASK:
         mask1 = g1_offs[:, None] < G
-        x1 = tl.load(x1_ptrs, mask=mask1, other=0.0).to(tl.float32)
-        z1 = tl.load(z1_ptrs, mask=mask1, other=0.0).to(tl.float32)
+        x1 = tl.load(x1_ptrs, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        z1 = tl.load(z1_ptrs, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
     elif HAS_D_MASK:
         mask1 = d_offs[None, :] < D
-        x1 = tl.load(x1_ptrs, mask=mask1, other=0.0).to(tl.float32)
-        z1 = tl.load(z1_ptrs, mask=mask1, other=0.0).to(tl.float32)
+        x1 = tl.load(x1_ptrs, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        z1 = tl.load(z1_ptrs, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
     else:
-        x1 = tl.load(x1_ptrs).to(tl.float32)
-        z1 = tl.load(z1_ptrs).to(tl.float32)
+        x1 = tl.load(x1_ptrs, eviction_policy="evict_first").to(tl.float32)
+        z1 = tl.load(z1_ptrs, eviction_policy="evict_first").to(tl.float32)
 
     if WEIGHT_SHARED:
         w1 = w_shared
@@ -825,20 +822,20 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
     amax = tl.maximum(amax0, amax1)
     scale = tl.maximum(amax / 448.0, scale_eps)
     inv_s = 1.0 / scale
+    q0 = tl.clamp(y0 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+    q1 = tl.clamp(y1 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+    pdl_trigger(USE_PDL)
     tl.store(s_ptr + m, scale)
 
-    q0 = tl.clamp(y0 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     if HAS_D_MASK:
         tl.store(q0_ptrs, q0, mask=d_mask)
     else:
         tl.store(q0_ptrs, q0)
 
-    q1 = tl.clamp(y1 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     if HAS_G1_MASK or HAS_D_MASK:
         tl.store(q1_ptrs, q1, mask=mask1)
     else:
         tl.store(q1_ptrs, q1)
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -870,7 +867,6 @@ def _fused_rms_norm_gated_fp8_streaming_kernel(
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
 
     m64 = m.to(tl.int64)
     base_x = m64 * stride_xm
@@ -884,6 +880,8 @@ def _fused_rms_norm_gated_fp8_streaming_kernel(
             w_shared = tl.load(w_ptr + d_offs, mask=d_offs < D, other=0.0).to(tl.float32)[None, :]
         else:
             w_shared = tl.load(w_ptr + d_offs).to(tl.float32)[None, :]
+
+    pdl_wait(USE_PDL)
 
     amax = 0.0
     for g0 in range(0, G, TILE_G):
