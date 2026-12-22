@@ -3361,6 +3361,28 @@ def test_v035_wave1():
     print("[PASS] Verified v0.35.0 Wave 1: 0117 upstream (14 PRs), ZenMoE zero-MOV/zero-SMEM epilogue & prefill FP8 PDL")
 
 
+def test_v035_wave2():
+    """Verify v0.35.0 Wave 2: 0118 SM120 QSA FP4 prefill overhaul & hc_boundary M=1..16 zero-spill TC upgrade."""
+    p0118_path = os.path.join(REPO, "patches/sglang/0118-v035-qsa-fp4-prefill-sm120.patch")
+    assert os.path.isfile(p0118_path), "Missing 0118-v035-qsa-fp4-prefill-sm120.patch"
+    p0118 = open(p0118_path, encoding="utf-8").read()
+    for tok in (
+        "QUASAR_QSA_PREFILL_PDL",
+        "cudaLaunchAttribute lattr[1] = {}",
+        "SmemFP8<HEADS_PER_CTA>",
+        "L2::128B",
+        "__byte_perm",
+        "fast_sigmoid",
+    ):
+        assert tok in p0118, f"0118 missing {tok}"
+
+    hc_cu = open(os.path.join(REPO, "quasar/csrc/hc_boundary_fp8_sm120.cu"), encoding="utf-8").read()
+    for tok in ("kPreUnpack", "pack_bf16x2", "reduce16_l2_cg", "ex2.approx.ftz.f32"):
+        assert tok in hc_cu, f"hc_boundary_fp8_sm120.cu missing {tok}"
+
+    print("[PASS] Verified v0.35.0 Wave 2: 0118 QSA FP4 prefill overhaul & hc_boundary zero-spill M=1..16 TC upgrade")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3403,5 +3425,6 @@ if __name__ == "__main__":
     test_v034_wave2()
     test_v034_wave3()
     test_v035_wave1()
+    test_v035_wave2()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

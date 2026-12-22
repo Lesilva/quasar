@@ -110,10 +110,17 @@ __device__ __forceinline__ void pdl_trigger(bool enable) {
                : "memory")
 #endif
 
-// Coherent 32B streaming load issued before PDL wait so ptxas does not sink it past the wait.
-__device__ __forceinline__ u32x8 load32_stream_now(void const* ptr) {
+// Coherent 32B streaming load (non-.nc) for K0 norm_w so ptxas never sinks it past pdl_wait.
+__device__ __forceinline__ u32x8 load32_stream_coherent(void const* ptr) {
   u32x8 r;
   QF_HCB_LOAD32(".L1::no_allocate.L2::256B", r, ptr);
+  return r;
+}
+
+// Coherent 32B read-only streaming load issued before PDL wait so ptxas does not sink it past the wait.
+__device__ __forceinline__ u32x8 load32_stream_now(void const* ptr) {
+  u32x8 r;
+  QF_HCB_LOAD32(".nc.L1::no_allocate.L2::256B", r, ptr);
   return r;
 }
 
@@ -123,10 +130,10 @@ __device__ __forceinline__ u32x8 load32_stream_nc(void const* ptr) {
   return r;
 }
 
-// 16B streaming load for R=320 tail chunk in K2.
+// 16B read-only streaming load for R=320 tail chunk in K2.
 __device__ __forceinline__ uint4 load16_stream_now(void const* ptr) {
   uint4 r;
-  asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+  asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                : "l"(ptr)
                : "memory");
@@ -165,12 +172,23 @@ __device__ __forceinline__ float high_bf16(uint32_t pair) {
   return __uint_as_float(pair & 0xffff0000u);
 }
 
-__device__ __forceinline__ float sigmoid_f32(float x) {
-  return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+  __nv_bfloat162 const rounded = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<uint32_t const*>(&rounded);
+}
+
+// Fast SM120 sigmoid matching Triton tl.sigmoid (ex2.approx.ftz.f32 + rcp.approx.ftz.f32):
+// ~22-bit FP32 accuracy (>15 bits past BF16 mantissa, cos > 0.999999) while eliminating
+// the ~150-insn IEEE __fdiv_rn slowpath subroutine + CALL.REL.NOINC.
+__device__ __forceinline__ float fast_sigmoid(float x) {
+  float e, inv;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.4426950408889634f));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(1.0f + e));
+  return inv;
 }
 
 __device__ __forceinline__ float gate_scale(float dot) {
-  return 2.0f / (1.0f + expf(-dot * kInvStreams));
+  return 2.0f * fast_sigmoid(dot * kInvStreams);
 }
 
 template <bool GATE_PARTIAL>
@@ -233,15 +251,92 @@ __device__ __forceinline__ u32x8 convert_bf16x16_to_f16x16(u32x8 const& in) {
   return out;
 }
 
-// Low-M FP16 m16n8k16 step (A rows 8..15 are zero; zero registers needed for high).
+// Low-M FP16 m16n8k16 step using K-interleaved 4-reg tuples {v[0],v[1],v[2],v[3]}:
+// Step 0 consumes the contiguous 4-reg tuple directly from LDG.256/LDS.128 with ZERO MOVs!
+// Rows 8..15 (v[1],v[3] in step 0; v[0],v[2] in step 1) are finite unused values (acc[0..1] exact).
 __device__ __forceinline__ void mma16_low_f16(float (&acc)[4], u32x8 const& a, u32x8 const& b) {
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
+  for (int p = 0; p < 2; ++p) {
+    int const k = 4 * p;
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %5}, {%7, %8}, {%0, %1, %2, %3};"
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-        : "r"(a.v[2 * i]), "r"(0u), "r"(a.v[2 * i + 1]), "r"(b.v[2 * i]), "r"(b.v[2 * i + 1]));
+        : "r"(a.v[k + 0]), "r"(a.v[k + 1]), "r"(a.v[k + 2]), "r"(a.v[k + 3]),
+          "r"(b.v[k + 0]), "r"(b.v[k + 2]));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a.v[k + 1]), "r"(a.v[k + 0]), "r"(a.v[k + 3]), "r"(a.v[k + 2]),
+          "r"(b.v[k + 1]), "r"(b.v[k + 3]));
+  }
+}
+
+// Low-M on-the-fly 1-op FP8->FP16 unpack + K-interleaved 8x m16n8k16 MMAs (128 K-cols).
+__device__ __forceinline__ void mma16_low_fp8_k128(
+    float (&acc)[4], u32x8 const& low0, u32x8 const& low1, u32x8 const& w_raw) {
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int const k = 4 * p;
+    uint32_t b0, b1, b2, b3;
+    e4m3x4_to_f16x4(w_raw.v[2 * p], b0, b1);
+    e4m3x4_to_f16x4(w_raw.v[2 * p + 1], b2, b3);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(low0.v[k + 0]), "r"(low0.v[k + 1]), "r"(low0.v[k + 2]), "r"(low0.v[k + 3]),
+          "r"(b0), "r"(b2));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(low0.v[k + 1]), "r"(low0.v[k + 0]), "r"(low0.v[k + 3]), "r"(low0.v[k + 2]),
+          "r"(b1), "r"(b3));
+  }
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int const k = 4 * p;
+    uint32_t b0, b1, b2, b3;
+    e4m3x4_to_f16x4(w_raw.v[4 + 2 * p], b0, b1);
+    e4m3x4_to_f16x4(w_raw.v[4 + 2 * p + 1], b2, b3);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(low1.v[k + 0]), "r"(low1.v[k + 1]), "r"(low1.v[k + 2]), "r"(low1.v[k + 3]),
+          "r"(b0), "r"(b2));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(low1.v[k + 1]), "r"(low1.v[k + 0]), "r"(low1.v[k + 3]), "r"(low1.v[k + 2]),
+          "r"(b1), "r"(b3));
+  }
+}
+
+// Low-M on-the-fly 1-op FP8->FP16 unpack + K-interleaved 4x m16n8k16 MMAs (64 K-cols, R=320 tail).
+__device__ __forceinline__ void mma16_low_fp8_k64(float (&acc)[4], u32x8 const& low, uint4 const& w_raw) {
+  uint32_t const words[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int const k = 4 * p;
+    uint32_t b0, b1, b2, b3;
+    e4m3x4_to_f16x4(words[2 * p], b0, b1);
+    e4m3x4_to_f16x4(words[2 * p + 1], b2, b3);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(low.v[k + 0]), "r"(low.v[k + 1]), "r"(low.v[k + 2]), "r"(low.v[k + 3]),
+          "r"(b0), "r"(b2));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(low.v[k + 1]), "r"(low.v[k + 0]), "r"(low.v[k + 3]), "r"(low.v[k + 2]),
+          "r"(b1), "r"(b3));
   }
 }
 
@@ -391,39 +486,66 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
   int const first = (is_inject ? (blockIdx.x - kDownBlocks) : blockIdx.x) * kLowMRowsPerBlock;
   int const col32 = warp * (kDownChunks32 * kSpan32) + quarter * kVecFp8;
 
-  // Pre-wait: issue ALL loads back-to-back for max MLP, then unpack into w_f16[8] (64 regs).
+  // Pre-wait: for H=2048 (0 spills pre-unpacked), keep full w_f16 pre-unpack hidden behind
+  // pdl_wait()+norm for zero MMA-loop unpack latency; for H>=2560, hold compact 32B FP8 w_raw[4]
+  // (32 regs instead of 64) to eliminate 96B spills while preserving 100% pre-wait MLP.
+  constexpr bool kPreUnpack = (kHidden == 2048);
   u32x8 const scale = load32_stream_now(norm_w + tid * kVecBf16);
-  u32x8 w_f16[2 * kDownChunks32];
-  if (!is_inject) {
-    u32x8 raw[kDownChunks32];
-    uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
+  u32x8 w_raw[kPreUnpack ? 1 : kDownChunks32];
+  u32x8 w_f16[kPreUnpack ? (2 * kDownChunks32) : 1];
+  bf16 const* ip = inject_bf16 + static_cast<int64_t>(first + (group < kLowMRowsPerBlock ? group : 0)) * kWidth + col32;
+  if constexpr (kPreUnpack) {
+    if (!is_inject) {
+      u32x8 raw[kDownChunks32];
+      uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
 #pragma unroll
-    for (int c = 0; c < kDownChunks32; ++c) {
-      raw[c] = (group < kLowMRowsPerBlock) ? load32_stream_now(wp + c * kSpan32) : u32x8{};
-    }
-    pdl_trigger(PDL);
+      for (int c = 0; c < kDownChunks32; ++c) {
+        raw[c] = (group < kLowMRowsPerBlock) ? load32_stream_now(wp + c * kSpan32) : u32x8{};
+      }
+      pdl_trigger(PDL);
 #pragma unroll
-    for (int c = 0; c < kDownChunks32; ++c) {
-      if (group < kLowMRowsPerBlock) {
-        unpack_fp8x32_to_f16x32(raw[c], w_f16[2 * c], w_f16[2 * c + 1]);
-      } else {
-        w_f16[2 * c] = u32x8{};
-        w_f16[2 * c + 1] = u32x8{};
+      for (int c = 0; c < kDownChunks32; ++c) {
+        if (group < kLowMRowsPerBlock) {
+          unpack_fp8x32_to_f16x32(raw[c], w_f16[2 * c], w_f16[2 * c + 1]);
+        } else {
+          w_f16[2 * c] = u32x8{};
+          w_f16[2 * c + 1] = u32x8{};
+        }
+      }
+    } else {
+#pragma unroll
+      for (int c = 0; c < kDownChunks32; ++c) {
+        w_f16[2 * c] = (group < kLowMRowsPerBlock) ? load32_stream_now(ip + c * kSpan32) : u32x8{};
+        w_f16[2 * c + 1] = (group < kLowMRowsPerBlock) ? load32_stream_now(ip + c * kSpan32 + kVecBf16) : u32x8{};
+      }
+      pdl_trigger(PDL);
+#pragma unroll
+      for (int c = 0; c < 2 * kDownChunks32; ++c) {
+        if (group < kLowMRowsPerBlock) {
+          w_f16[c] = convert_bf16x16_to_f16x16(w_f16[c]);
+        }
       }
     }
   } else {
-    bf16 const* ip = inject_bf16 + static_cast<int64_t>(first + group) * kWidth + col32;
+    if (!is_inject) {
+      uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
 #pragma unroll
-    for (int c = 0; c < kDownChunks32; ++c) {
-      w_f16[2 * c] = (group < kLowMRowsPerBlock) ? load32_stream_now(ip + c * kSpan32) : u32x8{};
-      w_f16[2 * c + 1] = (group < kLowMRowsPerBlock) ? load32_stream_now(ip + c * kSpan32 + kVecBf16) : u32x8{};
-    }
-    pdl_trigger(PDL);
-#pragma unroll
-    for (int c = 0; c < 2 * kDownChunks32; ++c) {
-      if (group < kLowMRowsPerBlock) {
-        w_f16[c] = convert_bf16x16_to_f16x16(w_f16[c]);
+      for (int c = 0; c < kDownChunks32; ++c) {
+        if (group < kLowMRowsPerBlock) {
+          w_raw[c] = load32_stream_now(wp + c * kSpan32);
+        }
       }
+      pdl_trigger(PDL);
+    } else {
+      // Only 2 inject CTAs total: preload chunks 0..1 (4 u32x8 = 32 regs) pre-wait; stream 2..3 in MMA.
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        if (group < kLowMRowsPerBlock) {
+          w_raw[2 * c] = load32_stream_now(ip + c * kSpan32);
+          w_raw[2 * c + 1] = load32_stream_now(ip + c * kSpan32 + kVecBf16);
+        }
+      }
+      pdl_trigger(PDL);
     }
   }
 
@@ -438,10 +560,7 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
     for (int i = 0; i < 8; ++i) {
       uint32_t const r = value.v[i];
       uint32_t const b = block.v[i];
-      __nv_bfloat162 const rounded =
-          __floats2bfloat162_rn(low_bf16(r) + a * low_bf16(b), high_bf16(r) + a * high_bf16(b));
-      __nv_bfloat162_raw const raw = rounded;
-      value.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+      value.v[i] = pack_bf16x2(fmaf(a, low_bf16(b), low_bf16(r)), fmaf(a, high_bf16(b), high_bf16(r)));
     }
     if (blockIdx.x == 0) {
       store32(x_out + tid * kVecBf16, value);
@@ -453,13 +572,16 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
     }
   }
 
-  float sum = 0.0f;
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float const a = low_bf16(value.v[i]);
     float const b = high_bf16(value.v[i]);
-    sum = __fadd_rn(sum, __fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b)));
+    sum0 = fmaf(a, a, sum0);
+    sum1 = fmaf(b, b, sum1);
   }
+  float sum = __fadd_rn(sum0, sum1);
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) {
     sum = __fadd_rn(sum, __shfl_xor_sync(kFull, sum, d));
@@ -480,11 +602,9 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
           float const lo23 = __fadd_rn(low_bf16(v2.v[i]), low_bf16(v3.v[i]));
           float const hi01 = __fadd_rn(high_bf16(value.v[i]), high_bf16(v1.v[i]));
           float const hi23 = __fadd_rn(high_bf16(v2.v[i]), high_bf16(v3.v[i]));
-          __nv_bfloat162 const rounded = __floats2bfloat162_rn(
+          aux_v.v[i] = pack_bf16x2(
               __fmul_rn(__fadd_rn(lo01, lo23), kInvStreams),
               __fmul_rn(__fadd_rn(hi01, hi23), kInvStreams));
-          __nv_bfloat162_raw const raw = rounded;
-          aux_v.v[i] = (uint32_t{raw.y} << 16) | raw.x;
         }
         store32(aux_out + tid * kVecBf16, aux_v);
       }
@@ -497,17 +617,15 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
   if constexpr (kStreamWarps == 5) {
     total = __fadd_rn(total, part[4]);
   }
-  float const factor = rsqrtf(__fadd_rn(__fmul_rn(total, kInvHidden), eps));
+  float const factor = rsqrtf(fmaf(total, kInvHidden, eps));
 
   u32x8 val_f16;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     uint32_t const pair = value.v[i];
-    __nv_bfloat162 const rounded = __floats2bfloat162_rn(
-        __fmul_rn(__fmul_rn(low_bf16(pair), factor), __fadd_rn(1.0f, low_bf16(scale.v[i]))),
-        __fmul_rn(__fmul_rn(high_bf16(pair), factor), __fadd_rn(1.0f, high_bf16(scale.v[i]))));
-    __nv_bfloat162_raw const raw = rounded;
-    uint32_t const bf2 = (uint32_t{raw.y} << 16) | raw.x;
+    float const sf0 = fmaf(low_bf16(scale.v[i]), factor, factor);
+    float const sf1 = fmaf(high_bf16(scale.v[i]), factor, factor);
+    uint32_t const bf2 = pack_bf16x2(__fmul_rn(low_bf16(pair), sf0), __fmul_rn(high_bf16(pair), sf1));
     value.v[i] = bf2;
     val_f16.v[i] = bf16x2_to_f16x2(bf2);
   }
@@ -519,12 +637,38 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
 
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   int const smem_base = warp * (kDownChunks32 * 8) + quarter * 2;
+  if constexpr (kPreUnpack) {
 #pragma unroll
-  for (int c = 0; c < kDownChunks32; ++c) {
-    u32x8 const a0 = (group == 0) ? s_value[smem_base + c * 8] : u32x8{};
-    u32x8 const a1 = (group == 0) ? s_value[smem_base + c * 8 + 1] : u32x8{};
-    mma16_low_f16(acc, a0, w_f16[2 * c]);
-    mma16_low_f16(acc, a1, w_f16[2 * c + 1]);
+    for (int c = 0; c < kDownChunks32; ++c) {
+      u32x8 const a0 = s_value[smem_base + c * 8];
+      u32x8 const a1 = s_value[smem_base + c * 8 + 1];
+      mma16_low_f16(acc, a0, w_f16[2 * c]);
+      mma16_low_f16(acc, a1, w_f16[2 * c + 1]);
+    }
+  } else if (!is_inject) {
+#pragma unroll
+    for (int c = 0; c < kDownChunks32; ++c) {
+      // smem_base is independent of group -> 8-way hardware SMEM broadcast, 0 bank conflicts, 0 branch!
+      u32x8 const a0 = s_value[smem_base + c * 8];
+      u32x8 const a1 = s_value[smem_base + c * 8 + 1];
+      mma16_low_fp8_k128(acc, a0, a1, w_raw[c]);
+    }
+  } else {
+#pragma unroll
+    for (int c = 0; c < kDownChunks32; ++c) {
+      u32x8 const a0 = s_value[smem_base + c * 8];
+      u32x8 const a1 = s_value[smem_base + c * 8 + 1];
+      u32x8 w0, w1;
+      if (c < 2) {
+        w0 = convert_bf16x16_to_f16x16(w_raw[2 * c]);
+        w1 = convert_bf16x16_to_f16x16(w_raw[2 * c + 1]);
+      } else {
+        w0 = convert_bf16x16_to_f16x16(load32_stream_nc(ip + c * kSpan32));
+        w1 = convert_bf16x16_to_f16x16(load32_stream_nc(ip + c * kSpan32 + kVecBf16));
+      }
+      mma16_low_f16(acc, a0, w0);
+      mma16_low_f16(acc, a1, w1);
+    }
   }
 
   if (group == 0 && quarter == 0) {
@@ -532,33 +676,26 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
   }
   __syncthreads();
 
-  if (tid == 0) {
-    float2 st[kStreams];
+  // Warp-0 parallel shuffle reduction (1 LDS.64/lane instead of 16..20 serialized LDS.64 on tid=0).
+  if (warp == 0) {
+    float2 v = (lane < kSlices) ? s_part[lane] : make_float2(0.0f, 0.0f);
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-      int const b = s * kStreamWarps;
-      float2 s01 = make_float2(__fadd_rn(s_part[b + 0].x, s_part[b + 1].x),
-                               __fadd_rn(s_part[b + 0].y, s_part[b + 1].y));
-      float2 s23 = make_float2(__fadd_rn(s_part[b + 2].x, s_part[b + 3].x),
-                               __fadd_rn(s_part[b + 2].y, s_part[b + 3].y));
-      st[s] = make_float2(__fadd_rn(s01.x, s23.x), __fadd_rn(s01.y, s23.y));
-      if constexpr (kStreamWarps == 5) {
-        st[s] = make_float2(__fadd_rn(st[s].x, s_part[b + 4].x), __fadd_rn(st[s].y, s_part[b + 4].y));
-      }
+    for (int d = 16; d > 0; d >>= 1) {
+      v.x = __fadd_rn(v.x, __shfl_xor_sync(kFull, v.x, d));
+      v.y = __fadd_rn(v.y, __shfl_xor_sync(kFull, v.y, d));
     }
-    float2 r02 = make_float2(__fadd_rn(st[0].x, st[2].x), __fadd_rn(st[0].y, st[2].y));
-    float2 r13 = make_float2(__fadd_rn(st[1].x, st[3].x), __fadd_rn(st[1].y, st[3].y));
-    float2 tot = make_float2(__fadd_rn(r02.x, r13.x), __fadd_rn(r02.y, r13.y));
-    if (is_inject) {
-      gate_out[first] = tot.x;
-      gate_out[first + 1] = tot.y;
-    } else {
-      float const a = __fmul_rn(__fmul_rn(tot.x, s_down[first]), kInvStreams);
-      float const b = __fmul_rn(__fmul_rn(tot.y, s_down[first + 1]), kInvStreams);
-      store_t_pair<T_IS_FP16>(
-          reinterpret_cast<uint16_t*>(t_out) + first,
-          __fmul_rn(a, sigmoid_f32(a)),
-          __fmul_rn(b, sigmoid_f32(b)));
+    if (lane == 0) {
+      if (is_inject) {
+        gate_out[first] = v.x;
+        gate_out[first + 1] = v.y;
+      } else {
+        float const a = __fmul_rn(__fmul_rn(v.x, __ldg(s_down + first)), kInvStreams);
+        float const b = __fmul_rn(__fmul_rn(v.y, __ldg(s_down + first + 1)), kInvStreams);
+        store_t_pair<T_IS_FP16>(
+            reinterpret_cast<uint16_t*>(t_out) + first,
+            __fmul_rn(a, fast_sigmoid(a)),
+            __fmul_rn(b, fast_sigmoid(b)));
+      }
     }
   }
 }
@@ -594,11 +731,10 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_fp8_kernel(
   int const stream = blockIdx.x % kStreams;
   int64_t const offset = static_cast<int64_t>(blockIdx.x) * kHidden + tid * kVecBf16;
 
-  // Trigger K1 immediately so K1/K2 launch onto idle SMs and stream weights in parallel.
+  // Pre-wait independent work: load norm_w (coherent so ptxas keeps it strictly before pdl_wait),
+  // trigger K1 immediately, and sequentially warm L2 for down/inject/up.
+  u32x8 const scale = load32_stream_coherent(norm_w + stream * kHidden + tid * kVecBf16);
   pdl_trigger(PDL);
-
-  // Pre-wait independent work: load norm_w and sequentially warm L2 for down/inject/up.
-  u32x8 const scale = load32_stream_now(norm_w + stream * kHidden + tid * kVecBf16);
   if constexpr (PREFETCH) {
     int const total_threads = gridDim.x * kThreads;
     int const begin = (blockIdx.x * kThreads + tid) * kPrefetchStep;
@@ -623,21 +759,21 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_fp8_kernel(
     for (int i = 0; i < 8; ++i) {
       uint32_t const r = value.v[i];
       uint32_t const b = block.v[i];
-      __nv_bfloat162 const rounded =
-          __floats2bfloat162_rn(low_bf16(r) + a * low_bf16(b), high_bf16(r) + a * high_bf16(b));
-      __nv_bfloat162_raw const raw = rounded;
-      value.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+      value.v[i] = pack_bf16x2(fmaf(a, low_bf16(b), low_bf16(r)), fmaf(a, high_bf16(b), high_bf16(r)));
     }
     store32(x_out + offset, value);
   }
 
-  float sum = 0.0f;
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float const a = low_bf16(value.v[i]);
     float const b = high_bf16(value.v[i]);
-    sum = __fadd_rn(sum, __fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b)));
+    sum0 = fmaf(a, a, sum0);
+    sum1 = fmaf(b, b, sum1);
   }
+  float sum = __fadd_rn(sum0, sum1);
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) {
     sum = __fadd_rn(sum, __shfl_xor_sync(kFull, sum, d));
@@ -650,15 +786,13 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_fp8_kernel(
   if constexpr (kWarps >= 6) total = __fadd_rn(total, s_square[5]);
   if constexpr (kWarps >= 7) total = __fadd_rn(total, s_square[6]);
   if constexpr (kWarps >= 8) total = __fadd_rn(total, s_square[7]);
-  float const factor = rsqrtf(__fadd_rn(__fmul_rn(total, kInvHidden), eps));
+  float const factor = rsqrtf(fmaf(total, kInvHidden, eps));
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     uint32_t const pair = value.v[i];
-    __nv_bfloat162 const rounded = __floats2bfloat162_rn(
-        __fmul_rn(__fmul_rn(low_bf16(pair), factor), __fadd_rn(1.0f, low_bf16(scale.v[i]))),
-        __fmul_rn(__fmul_rn(high_bf16(pair), factor), __fadd_rn(1.0f, high_bf16(scale.v[i]))));
-    __nv_bfloat162_raw const raw = rounded;
-    value.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+    float const sf0 = fmaf(low_bf16(scale.v[i]), factor, factor);
+    float const sf1 = fmaf(high_bf16(scale.v[i]), factor, factor);
+    value.v[i] = pack_bf16x2(__fmul_rn(low_bf16(pair), sf0), __fmul_rn(high_bf16(pair), sf1));
   }
   store32(normed + offset, value);
 }
@@ -691,9 +825,8 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kern
   int const tid = threadIdx.x;
   int const m = blockIdx.x;
 
+  u32x8 const scale0 = load32_stream_coherent(norm_w + tid * kVecBf16);
   pdl_trigger(PDL);
-
-  u32x8 const scale0 = load32_stream_now(norm_w + tid * kVecBf16);
   if constexpr (PREFETCH) {
     int const total_threads = gridDim.x * kThreads;
     int const begin = (blockIdx.x * kThreads + tid) * kPrefetchStep;
@@ -729,23 +862,23 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kern
       for (int i = 0; i < 8; ++i) {
         uint32_t const r = value.v[i];
         uint32_t const b = block.v[i];
-        __nv_bfloat162 const rounded =
-            __floats2bfloat162_rn(low_bf16(r) + a * low_bf16(b), high_bf16(r) + a * high_bf16(b));
-        __nv_bfloat162_raw const raw = rounded;
-        value.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+        value.v[i] = pack_bf16x2(fmaf(a, low_bf16(b), low_bf16(r)), fmaf(a, high_bf16(b), high_bf16(r)));
       }
       store32(x_out + offset, value);
     }
 
-    float sum = 0.0f;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       float const lo = low_bf16(value.v[i]);
       float const hi = high_bf16(value.v[i]);
       aux_lo[i] = __fadd_rn(aux_lo[i], lo);
       aux_hi[i] = __fadd_rn(aux_hi[i], hi);
-      sum = __fadd_rn(sum, __fadd_rn(__fmul_rn(lo, lo), __fmul_rn(hi, hi)));
+      sum0 = fmaf(lo, lo, sum0);
+      sum1 = fmaf(hi, hi, sum1);
     }
+    float sum = __fadd_rn(sum0, sum1);
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
       sum = __fadd_rn(sum, __shfl_xor_sync(kFull, sum, d));
@@ -758,15 +891,13 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kern
     if constexpr (kWarps >= 6) total = __fadd_rn(total, s_square[5]);
     if constexpr (kWarps >= 7) total = __fadd_rn(total, s_square[6]);
     if constexpr (kWarps >= 8) total = __fadd_rn(total, s_square[7]);
-    float const factor = rsqrtf(__fadd_rn(__fmul_rn(total, kInvHidden), eps));
+    float const factor = rsqrtf(fmaf(total, kInvHidden, eps));
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       uint32_t const pair = value.v[i];
-      __nv_bfloat162 const rounded = __floats2bfloat162_rn(
-          __fmul_rn(__fmul_rn(low_bf16(pair), factor), __fadd_rn(1.0f, low_bf16(scale.v[i]))),
-          __fmul_rn(__fmul_rn(high_bf16(pair), factor), __fadd_rn(1.0f, high_bf16(scale.v[i]))));
-      __nv_bfloat162_raw const raw = rounded;
-      value.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+      float const sf0 = fmaf(low_bf16(scale.v[i]), factor, factor);
+      float const sf1 = fmaf(high_bf16(scale.v[i]), factor, factor);
+      value.v[i] = pack_bf16x2(__fmul_rn(low_bf16(pair), sf0), __fmul_rn(high_bf16(pair), sf1));
     }
     store32(normed + offset, value);
     if (stream + 1 < kStreams) {
@@ -777,17 +908,13 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kern
   u32x8 aux_v;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    __nv_bfloat162 const rounded =
-        __floats2bfloat162_rn(__fmul_rn(aux_lo[i], kInvStreams), __fmul_rn(aux_hi[i], kInvStreams));
-    __nv_bfloat162_raw const raw = rounded;
-    aux_v.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+    aux_v.v[i] = pack_bf16x2(__fmul_rn(aux_lo[i], kInvStreams), __fmul_rn(aux_hi[i], kInvStreams));
   }
   store32(aux_out + static_cast<int64_t>(m) * aux_stride + tid * kVecBf16, aux_v);
 }
 
-// K1: Rowwise-FP8 down projection + optional BF16 inject CTA (4 rows/CTA, 16 warps).
-// Uses 32B v8.b32 FP8 loads (128B cache-line coalescing across quarter=0..3) and
-// native FP16 MMA with pre-wait FP8->FP16 unpack (zero weight dequant after pdl_wait!).
+// K1 fallback: Rowwise-FP8 down projection + optional BF16 inject CTA (4 rows/CTA, 16 warps).
+// Compact pre-wait FP8 storage + on-the-fly 1-op FP8->FP16 unpack -> 0 local spills on all shapes.
 template <int kHidden, int kRank, bool FULL_LOW, bool HIGH, bool T_IS_FP16, bool PDL>
 __global__ void __launch_bounds__(kTileDownThreads) boundary_down_tile_fp8_kernel(
     bf16 const* __restrict__ normed,
@@ -798,9 +925,12 @@ __global__ void __launch_bounds__(kTileDownThreads) boundary_down_tile_fp8_kerne
     float* __restrict__ gate_out,
     int rows) {
   constexpr int kWidth = kStreams * kHidden;
-  constexpr int kDownChunks32 = kWidth / kTileSlices / kSpan32;  // 4 (H=2048), 5 (H=2560), 6 (H=3072)
+  constexpr int kDownChunks32 = kWidth / kTileSlices / kSpan32;  // 4 (H=2048), 5 (H=2560), 6 (H=3072), 8 (H=4096)
   constexpr int R = kTileRankRows;
-  constexpr bool kPreUnpack = (kDownChunks32 == 4) || (kDownChunks32 == 5 && !HIGH);
+  // Cap pre-wait FP8 register queue at 4 chunks (32 regs) when HIGH=true or H>=3072 to keep
+  // 0 local spills within 128-reg launch_bounds(512), software-pipelining tail chunks into the ring.
+  constexpr int kPreChunks = (kDownChunks32 <= 4) ? kDownChunks32 : (HIGH ? 4 : 5);
+  constexpr int kInjPreChunks = kPreChunks / 2;
   static_assert(kWidth % (kTileSlices * kSpan32) == 0);
 
   __shared__ float2 s_part[kTileSlices][HIGH ? kMaxRows : 8][R / 2];
@@ -820,122 +950,59 @@ __global__ void __launch_bounds__(kTileDownThreads) boundary_down_tile_fp8_kerne
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   bf16 const* low_ptr = normed + static_cast<int64_t>(has_low ? group : 0) * kWidth + col32;
   bf16 const* high_ptr = normed + static_cast<int64_t>(has_high ? (group + 8) : 0) * kWidth + col32;
+  uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + (group < R ? group : 0)) * kWidth + col32;
+  bf16 const* ip = inject_bf16 + static_cast<int64_t>(group < R ? group : 0) * kWidth + col32;
 
-  if constexpr (kPreUnpack) {
-    // Pre-wait: issue ALL loads back-to-back (max MLP!), trigger K2, then unpack to w_f16.
-    // Both down_fp8 (32B FP8 -> 2x FP16x16) and inject_bf16 (2x 32B BF16 -> 2x FP16x16)
-    // land in the exact same w_f16 register array -> ZERO branch & ZERO weight dequant post-wait!
-    u32x8 w_f16[2 * kDownChunks32];
-    if (!is_inject) {
-      u32x8 raw[kDownChunks32];
-      uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
+  u32x8 w_raw[kPreChunks];
+  if (!is_inject) {
 #pragma unroll
-      for (int c = 0; c < kDownChunks32; ++c) {
-        raw[c] = (group < R) ? load32_stream_now(wp + c * kSpan32) : u32x8{};
-      }
-      pdl_trigger(PDL);
-#pragma unroll
-      for (int c = 0; c < kDownChunks32; ++c) {
-        if (group < R) {
-          unpack_fp8x32_to_f16x32(raw[c], w_f16[2 * c], w_f16[2 * c + 1]);
-        } else {
-          w_f16[2 * c] = u32x8{};
-          w_f16[2 * c + 1] = u32x8{};
-        }
-      }
-    } else {
-      bf16 const* ip = inject_bf16 + static_cast<int64_t>(group) * kWidth + col32;
-#pragma unroll
-      for (int c = 0; c < kDownChunks32; ++c) {
-        w_f16[2 * c] = (group < R) ? load32_stream_now(ip + c * kSpan32) : u32x8{};
-        w_f16[2 * c + 1] = (group < R) ? load32_stream_now(ip + c * kSpan32 + kVecBf16) : u32x8{};
-      }
-      pdl_trigger(PDL);
-#pragma unroll
-      for (int c = 0; c < 2 * kDownChunks32; ++c) {
-        if (group < R) {
-          w_f16[c] = convert_bf16x16_to_f16x16(w_f16[c]);
-        }
-      }
-    }
-
-    pdl_wait(PDL);
-
-#pragma unroll
-    for (int c = 0; c < kDownChunks32; ++c) {
-      u32x8 low0_raw = has_low ? load32(low_ptr + c * kSpan32) : u32x8{};
-      u32x8 low1_raw = has_low ? load32(low_ptr + c * kSpan32 + kVecBf16) : u32x8{};
-      if constexpr (HIGH) {
-        u32x8 high0_raw = has_high ? load32(high_ptr + c * kSpan32) : u32x8{};
-        u32x8 high1_raw = has_high ? load32(high_ptr + c * kSpan32 + kVecBf16) : u32x8{};
-        u32x8 const low0 = has_low ? convert_bf16x16_to_f16x16(low0_raw) : u32x8{};
-        u32x8 const high0 = has_high ? convert_bf16x16_to_f16x16(high0_raw) : u32x8{};
-        mma16_tile_f16(acc, low0, high0, w_f16[2 * c]);
-        u32x8 const low1 = has_low ? convert_bf16x16_to_f16x16(low1_raw) : u32x8{};
-        u32x8 const high1 = has_high ? convert_bf16x16_to_f16x16(high1_raw) : u32x8{};
-        mma16_tile_f16(acc, low1, high1, w_f16[2 * c + 1]);
-      } else {
-        u32x8 const low0 = has_low ? convert_bf16x16_to_f16x16(low0_raw) : u32x8{};
-        mma16_low_f16(acc, low0, w_f16[2 * c]);
-        u32x8 const low1 = has_low ? convert_bf16x16_to_f16x16(low1_raw) : u32x8{};
-        mma16_low_f16(acc, low1, w_f16[2 * c + 1]);
-      }
+    for (int c = 0; c < kPreChunks; ++c) {
+      if (group < R) w_raw[c] = load32_stream_now(wp + c * kSpan32);
     }
   } else {
-    // High-K / High-M path (H=2560 M>8, or H=3072): hold compact 32B FP8 weights across pdl_wait
-    // (40-48 regs -> zero spills!) and unpack with 8 hardware cvt.rn.f16x2.e4m3x2 per 16-col step.
-    constexpr int kInjPreChunks = kDownChunks32 / 2;
-    u32x8 w_raw[kDownChunks32];
-    bf16 const* ip = inject_bf16 + static_cast<int64_t>(group < R ? group : 0) * kWidth + col32;
-    if (!is_inject) {
-      uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
 #pragma unroll
-      for (int c = 0; c < kDownChunks32; ++c) {
-        w_raw[c] = (group < R) ? load32_stream_now(wp + c * kSpan32) : u32x8{};
-      }
-    } else {
-      // Pre-load first kInjPreChunks * 2 BF16 vectors (4 or 6 u32x8s) into w_raw before pdl_wait!
-#pragma unroll
-      for (int c = 0; c < kInjPreChunks; ++c) {
-        w_raw[2 * c] = (group < R) ? load32_stream_now(ip + c * kSpan32) : u32x8{};
-        w_raw[2 * c + 1] = (group < R) ? load32_stream_now(ip + c * kSpan32 + kVecBf16) : u32x8{};
+    for (int c = 0; c < kInjPreChunks; ++c) {
+      if (group < R) {
+        w_raw[2 * c] = load32_stream_now(ip + c * kSpan32);
+        w_raw[2 * c + 1] = load32_stream_now(ip + c * kSpan32 + kVecBf16);
       }
     }
+  }
 
-    pdl_trigger(PDL);
-    pdl_wait(PDL);
+  pdl_trigger(PDL);
+  pdl_wait(PDL);
 
 #pragma unroll
-    for (int c = 0; c < kDownChunks32; ++c) {
-      u32x8 low0_raw = has_low ? load32(low_ptr + c * kSpan32) : u32x8{};
-      u32x8 low1_raw = has_low ? load32(low_ptr + c * kSpan32 + kVecBf16) : u32x8{};
-      u32x8 high0_raw{}, high1_raw{};
+  for (int c = 0; c < kDownChunks32; ++c) {
+    u32x8 const low0 = convert_bf16x16_to_f16x16(load32(low_ptr + c * kSpan32));
+    u32x8 const low1 = convert_bf16x16_to_f16x16(load32(low_ptr + c * kSpan32 + kVecBf16));
+    u32x8 high0{}, high1{};
+    if constexpr (HIGH) {
+      high0 = convert_bf16x16_to_f16x16(load32(high_ptr + c * kSpan32));
+      high1 = convert_bf16x16_to_f16x16(load32(high_ptr + c * kSpan32 + kVecBf16));
+    }
+    if (!is_inject) {
+      int const slot = (kPreChunks == kDownChunks32) ? c : (c % kPreChunks);
       if constexpr (HIGH) {
-        high0_raw = has_high ? load32(high_ptr + c * kSpan32) : u32x8{};
-        high1_raw = has_high ? load32(high_ptr + c * kSpan32 + kVecBf16) : u32x8{};
-      }
-      u32x8 w0, w1;
-      if (!is_inject) {
-        if (group < R) {
-          unpack_fp8x32_to_f16x32(w_raw[c], w0, w1);
-        } else {
-          w0 = u32x8{};
-          w1 = u32x8{};
-        }
-      } else if (c < kInjPreChunks) {
-        w0 = (group < R) ? convert_bf16x16_to_f16x16(w_raw[2 * c]) : u32x8{};
-        w1 = (group < R) ? convert_bf16x16_to_f16x16(w_raw[2 * c + 1]) : u32x8{};
+        mma16_tile_fp8_k128(acc, low0, low1, high0, high1, w_raw[slot]);
       } else {
-        u32x8 i0 = (group < R) ? load32_stream_nc(ip + c * kSpan32) : u32x8{};
-        u32x8 i1 = (group < R) ? load32_stream_nc(ip + c * kSpan32 + kVecBf16) : u32x8{};
-        w0 = (group < R) ? convert_bf16x16_to_f16x16(i0) : u32x8{};
-        w1 = (group < R) ? convert_bf16x16_to_f16x16(i1) : u32x8{};
+        mma16_low_fp8_k128(acc, low0, low1, w_raw[slot]);
       }
-      u32x8 const low0 = has_low ? convert_bf16x16_to_f16x16(low0_raw) : u32x8{};
-      u32x8 const low1 = has_low ? convert_bf16x16_to_f16x16(low1_raw) : u32x8{};
+      if constexpr (kPreChunks < kDownChunks32) {
+        if (c + kPreChunks < kDownChunks32 && group < R) {
+          w_raw[slot] = load32_stream_nc(wp + (c + kPreChunks) * kSpan32);
+        }
+      }
+    } else {
+      u32x8 w0, w1;
+      if (c < kInjPreChunks) {
+        w0 = convert_bf16x16_to_f16x16(w_raw[2 * c]);
+        w1 = convert_bf16x16_to_f16x16(w_raw[2 * c + 1]);
+      } else {
+        w0 = (group < R) ? convert_bf16x16_to_f16x16(load32_stream_nc(ip + c * kSpan32)) : u32x8{};
+        w1 = (group < R) ? convert_bf16x16_to_f16x16(load32_stream_nc(ip + c * kSpan32 + kVecBf16)) : u32x8{};
+      }
       if constexpr (HIGH) {
-        u32x8 const high0 = has_high ? convert_bf16x16_to_f16x16(high0_raw) : u32x8{};
-        u32x8 const high1 = has_high ? convert_bf16x16_to_f16x16(high1_raw) : u32x8{};
         mma16_tile_f16(acc, low0, high0, w0);
         mma16_tile_f16(acc, low1, high1, w1);
       } else {
@@ -972,22 +1039,21 @@ __global__ void __launch_bounds__(kTileDownThreads) boundary_down_tile_fp8_kerne
       gate_out[row * kStreams + 2 * pair] = sum[0].x;
       gate_out[row * kStreams + 2 * pair + 1] = sum[0].y;
     } else {
-      float const sc0 = s_down[first + 2 * pair];
-      float const sc1 = s_down[first + 2 * pair + 1];
+      float const sc0 = __ldg(s_down + first + 2 * pair);
+      float const sc1 = __ldg(s_down + first + 2 * pair + 1);
       float const a = __fmul_rn(__fmul_rn(sum[0].x, sc0), kInvStreams);
       float const b = __fmul_rn(__fmul_rn(sum[0].y, sc1), kInvStreams);
       store_t_pair<T_IS_FP16>(
           reinterpret_cast<uint16_t*>(t_out) + row * kRank + first + 2 * pair,
-          __fmul_rn(a, sigmoid_f32(a)),
-          __fmul_rn(b, sigmoid_f32(b)));
+          __fmul_rn(a, fast_sigmoid(a)),
+          __fmul_rn(b, fast_sigmoid(b)));
     }
   }
 }
 
-// K2: Rowwise-FP8 up projection + sigmoid-gated mean across 4 HC streams.
-// Uses 32B v8.b32 FP8 loads (128B/4-lanes = 1 full cache line per instruction),
-// pre-wait FP8->FP16 unpack into w_f16 (0 weight dequant after pdl_wait!), and
-// post-reduction rowwise scale multiply (s_up applied once per output column).
+// K2 (M=1 fast-path & fallback): Rowwise-FP8 up projection + sigmoid-gated mean across 4 HC streams.
+// Zero SMEM, zero __syncthreads(), 256/320 CTAs (100% SM120 coverage at M=1), compact pre-wait FP8
+// loads (.nc.L1::no_allocate.L2::256B), on-the-fly 1-op unpack, single-chunk t_in streaming, fast_sigmoid.
 template <int kHidden, int kRank, bool FULL_LOW, bool HIGH, bool T_IS_FP16, bool PDL>
 __global__ void __launch_bounds__(kUpWarps * 32) up_mix_fp8_kernel(
     void const* __restrict__ t_in,
@@ -997,9 +1063,8 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_mix_fp8_kernel(
     bf16* __restrict__ out,
     int rows) {
   constexpr int kWidth = kStreams * kHidden;
-  constexpr int kUpChunks32 = kRank / kSpan32;           // 2 (R=256, 320), 3 (R=384)
-  constexpr bool kUpTail16 = (kRank % kSpan32) != 0;     // false (256, 384), true (320)
-  constexpr int kUpChunks16 = kRank / kSpan16;           // 4 (256), 5 (320), 6 (384)
+  constexpr int kUpChunks32 = kRank / kSpan32;           // 2 (R=256, 320), 3 (R=384), 4 (R=512)
+  constexpr bool kUpTail16 = (kRank % kSpan32) != 0;     // false (256, 384, 512), true (320)
   static_assert(kRank % kSpan16 == 0);
 
   int const tid = threadIdx.x;
@@ -1009,7 +1074,7 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_mix_fp8_kernel(
   int const base = (blockIdx.x * kUpWarps + (tid >> 5)) * 2;
   int const source = (group & 3) * kHidden + base + (group >> 2);
 
-  // Pre-wait: issue ALL up_fp8 32B loads back-to-back (max MLP!), trigger downstream, then unpack!
+  // Pre-wait: issue ALL up_fp8 compact 32B loads back-to-back (max MLP!), then trigger downstream!
   u32x8 raw[kUpChunks32];
   uint4 raw_tail{};
   uint8_t const* wp_row = up_fp8 + static_cast<int64_t>(source) * kRank;
@@ -1028,93 +1093,82 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_mix_fp8_kernel(
 
   // Downstream projection (qkv_proj / in_proj_qkvz / router) starts streaming weights now!
   pdl_trigger(PDL);
-
-  u32x8 w_f16[kUpChunks16];
-#pragma unroll
-  for (int c = 0; c < kUpChunks32; ++c) {
-    unpack_fp8x32_to_f16x32(raw[c], w_f16[2 * c], w_f16[2 * c + 1]);
-  }
-  if constexpr (kUpTail16) {
-    w_f16[2 * kUpChunks32] = unpack_fp8x16_to_f16x16(raw_tail.x, raw_tail.y, raw_tail.z, raw_tail.w);
-  }
-
   pdl_wait(PDL);
 
   bool const has_low = FULL_LOW ? true : (group < rows);
   bool const has_high = HIGH ? (group + 8 < rows) : false;
-  uint16_t const* t_low_row = reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(has_low ? group : 0) * kRank;
+  uint16_t const* t_low_row =
+      reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(has_low ? group : 0) * kRank;
   uint16_t const* t_high_row =
       reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(has_high ? (group + 8) : 0) * kRank;
 
-  u32x8 low[kUpChunks16];
-  u32x8 high[kUpChunks16];
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
   for (int c = 0; c < kUpChunks32; ++c) {
     int const off0 = c * kSpan32 + quarter * kVecFp8;
     int const off1 = off0 + kVecBf16;
-    low[2 * c] = has_low ? load32(t_low_row + off0) : u32x8{};
-    low[2 * c + 1] = has_low ? load32(t_low_row + off1) : u32x8{};
+    u32x8 low0 = load32(t_low_row + off0);
+    u32x8 low1 = load32(t_low_row + off1);
+    if constexpr (!T_IS_FP16) {
+      low0 = convert_bf16x16_to_f16x16(low0);
+      low1 = convert_bf16x16_to_f16x16(low1);
+    }
     if constexpr (HIGH) {
-      high[2 * c] = has_high ? load32(t_high_row + off0) : u32x8{};
-      high[2 * c + 1] = has_high ? load32(t_high_row + off1) : u32x8{};
+      u32x8 high0 = load32(t_high_row + off0);
+      u32x8 high1 = load32(t_high_row + off1);
+      if constexpr (!T_IS_FP16) {
+        high0 = convert_bf16x16_to_f16x16(high0);
+        high1 = convert_bf16x16_to_f16x16(high1);
+      }
+      mma16_tile_fp8_k128(acc, low0, low1, high0, high1, raw[c]);
+    } else {
+      mma16_low_fp8_k128(acc, low0, low1, raw[c]);
     }
   }
   if constexpr (kUpTail16) {
     int const off_tail = kUpChunks32 * kSpan32 + quarter * kVecBf16;
-    low[2 * kUpChunks32] = has_low ? load32(t_low_row + off_tail) : u32x8{};
-    if constexpr (HIGH) {
-      high[2 * kUpChunks32] = has_high ? load32(t_high_row + off_tail) : u32x8{};
+    u32x8 low_t = load32(t_low_row + off_tail);
+    if constexpr (!T_IS_FP16) {
+      low_t = convert_bf16x16_to_f16x16(low_t);
     }
-  }
-  if constexpr (!T_IS_FP16) {
-#pragma unroll
-    for (int c = 0; c < kUpChunks16; ++c) {
-      if (has_low) low[c] = convert_bf16x16_to_f16x16(low[c]);
-      if constexpr (HIGH) {
-        if (has_high) high[c] = convert_bf16x16_to_f16x16(high[c]);
+    if constexpr (HIGH) {
+      u32x8 high_t = load32(t_high_row + off_tail);
+      if constexpr (!T_IS_FP16) {
+        high_t = convert_bf16x16_to_f16x16(high_t);
       }
+      mma16_tile_fp8_k64(acc, low_t, high_t, raw_tail);
+    } else {
+      mma16_low_fp8_k64(acc, low_t, raw_tail);
     }
   }
 
-  float value[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+  float value00 = 0.0f;
+  float value01 = 0.0f;
   if (has_low) {
     bf16 const* row = normed + static_cast<int64_t>(group) * kWidth + column;
-    value[0][0] = __bfloat162float(row[stream * kHidden]);
-    value[0][1] = __bfloat162float(row[(stream + 1) * kHidden]);
+    value00 = __bfloat162float(row[stream * kHidden]);
+    value01 = __bfloat162float(row[(stream + 1) * kHidden]);
   }
-  if constexpr (HIGH) {
-    if (has_high) {
-      bf16 const* row = normed + static_cast<int64_t>(group + 8) * kWidth + column;
-      value[1][0] = __bfloat162float(row[stream * kHidden]);
-      value[1][1] = __bfloat162float(row[(stream + 1) * kHidden]);
-    }
-  }
-
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-  for (int c = 0; c < kUpChunks16; ++c) {
-    if constexpr (HIGH) {
-      mma16_tile_f16(acc, low[c], high[c], w_f16[c]);
-    } else {
-      mma16_low_f16(acc, low[c], w_f16[c]);
-    }
-  }
-
-  float mixed = __fadd_rn(
-      __fmul_rn(sigmoid_f32(__fmul_rn(acc[0], sc0)), value[0][0]),
-      __fmul_rn(sigmoid_f32(__fmul_rn(acc[1], sc1)), value[0][1]));
+  float mixed = fmaf(fast_sigmoid(__fmul_rn(acc[0], sc0)), value00,
+                     __fmul_rn(fast_sigmoid(__fmul_rn(acc[1], sc1)), value01));
   mixed = __fadd_rn(mixed, __shfl_xor_sync(kFull, mixed, 1));
   bool const writer = (quarter & 1) == 0;
   if (has_low && writer) {
-    out[group * kHidden + column] = __float2bfloat16_rn(__fmul_rn(mixed, kInvStreams));
+    out[static_cast<int64_t>(group) * kHidden + column] = __float2bfloat16_rn(__fmul_rn(mixed, kInvStreams));
   }
   if constexpr (HIGH) {
-    float upper = __fadd_rn(
-        __fmul_rn(sigmoid_f32(__fmul_rn(acc[2], sc0)), value[1][0]),
-        __fmul_rn(sigmoid_f32(__fmul_rn(acc[3], sc1)), value[1][1]));
+    float value10 = 0.0f;
+    float value11 = 0.0f;
+    if (has_high) {
+      bf16 const* row = normed + static_cast<int64_t>(group + 8) * kWidth + column;
+      value10 = __bfloat162float(row[stream * kHidden]);
+      value11 = __bfloat162float(row[(stream + 1) * kHidden]);
+    }
+    float upper = fmaf(fast_sigmoid(__fmul_rn(acc[2], sc0)), value10,
+                       __fmul_rn(fast_sigmoid(__fmul_rn(acc[3], sc1)), value11));
     upper = __fadd_rn(upper, __shfl_xor_sync(kFull, upper, 1));
     if (has_high && writer) {
-      out[(group + 8) * kHidden + column] = __float2bfloat16_rn(__fmul_rn(upper, kInvStreams));
+      out[static_cast<int64_t>(group + 8) * kHidden + column] = __float2bfloat16_rn(__fmul_rn(upper, kInvStreams));
     }
   }
 }
@@ -1167,7 +1221,25 @@ inline bool get_m16_workspace(int dev, cudaStream_t stream, float*& partials, ui
   return true;
 }
 
-template <int kHidden, int kRank, bool T_IS_FP16, bool PDL>
+template <int kPartialStride>
+__device__ __forceinline__ float2 reduce16_l2_cg(float const* __restrict__ p_block, int off) {
+  float2 acc4[4];
+#pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    float2 const v0 = load_f32x2_cg(p_block + (g * 4 + 0) * kPartialStride + off);
+    float2 const v1 = load_f32x2_cg(p_block + (g * 4 + 1) * kPartialStride + off);
+    float2 const v2 = load_f32x2_cg(p_block + (g * 4 + 2) * kPartialStride + off);
+    float2 const v3 = load_f32x2_cg(p_block + (g * 4 + 3) * kPartialStride + off);
+    float2 const s01 = make_float2(__fadd_rn(v0.x, v1.x), __fadd_rn(v0.y, v1.y));
+    float2 const s23 = make_float2(__fadd_rn(v2.x, v3.x), __fadd_rn(v2.y, v3.y));
+    acc4[g] = make_float2(__fadd_rn(s01.x, s23.x), __fadd_rn(s01.y, s23.y));
+  }
+  float2 const t01 = make_float2(__fadd_rn(acc4[0].x, acc4[1].x), __fadd_rn(acc4[0].y, acc4[1].y));
+  float2 const t23 = make_float2(__fadd_rn(acc4[2].x, acc4[3].x), __fadd_rn(acc4[2].y, acc4[3].y));
+  return make_float2(__fadd_rn(t01.x, t23.x), __fadd_rn(t01.y, t23.y));
+}
+
+template <int kHidden, int kRank, bool T_IS_FP16, bool PDL, bool HIGH = true>
 __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)) * 32) boundary_down_m16_fp8_kernel(
     bf16 const* __restrict__ normed,
     uint8_t const* __restrict__ down_fp8,
@@ -1182,12 +1254,13 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
   constexpr int kM16Warps = kWidth / (kM16SplitK * kSpan32);  // 4 (H=2048), 5 (H=2560), 6 (H=3072), 8 (H=4096)
   constexpr int kM16Threads = kM16Warps * 32;                 // 128, 160, 192, 256
   constexpr int kNBlocks = kRank / kM16RankTile;              // 8, 10, 12, 16
-  constexpr int kPartialStride = kMaxRows * kM16RankTile;     // 512 floats per (nb, sk) slice
+  constexpr int kRowsCap = HIGH ? kMaxRows : 8;
+  constexpr int kPartialStride = kRowsCap * kM16RankTile;     // 256 (M<=8) or 512 (M=9..16) floats per (nb, sk) slice
   static_assert(kWidth == kM16SplitK * kM16Warps * kSpan32);
   static_assert(kRank % kM16RankTile == 0);
   static_assert(kNBlocks + 1 <= kMaxM16NBlocks);
 
-  __shared__ float2 s_part[kM16Warps][kMaxRows][kM16RankTile / 2];
+  __shared__ float2 s_part[kM16Warps][kRowsCap][kM16RankTile / 2];
   __shared__ uint32_t s_is_last;
 
   int const tid = threadIdx.x;
@@ -1201,7 +1274,7 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
   int const first = nb * kM16RankTile;
   int const col32 = (sk * kM16Warps + warp) * kSpan32 + quarter * kVecFp8;
 
-  // Pre-PDL-wait: issue ALL 4 FP8 weight tile loads back-to-back (4x DRAM MLP), then trigger K2.
+  // Pre-PDL-wait: issue ALL 4 FP8 weight tile loads back-to-back (4x DRAM MLP, .nc), then trigger K2.
   u32x8 w_raw[4];
   if (!is_inject) {
     uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
@@ -1212,8 +1285,10 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
     pdl_trigger(PDL);
   } else {
     bf16 const* ip = inject_bf16 + static_cast<int64_t>(group < kStreams ? group : 0) * kWidth + col32;
-    w_raw[0] = (group < kStreams) ? load32_stream_now(ip) : u32x8{};
-    w_raw[1] = (group < kStreams) ? load32_stream_now(ip + kVecBf16) : u32x8{};
+    if (group < kStreams) {
+      w_raw[0] = load32_stream_now(ip);
+      w_raw[1] = load32_stream_now(ip + kVecBf16);
+    }
     pdl_trigger(PDL);
     if (group < kStreams) {
       w_raw[0] = convert_bf16x16_to_f16x16(w_raw[0]);
@@ -1223,20 +1298,27 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
 
   pdl_wait(PDL);
 
-  // rows >= 9: group in 0..7 is always valid. Load & convert normed ONCE across all 4 N-tiles (32 rows).
-  bool const has_high = (group + 8 < rows);
-  bf16 const* low_ptr = normed + static_cast<int64_t>(group) * kWidth + col32;
-  bf16 const* high_ptr = normed + static_cast<int64_t>(has_high ? (group + 8) : 0) * kWidth + col32;
-
+  // Load & convert normed ONCE across all 4 N-tiles (32 output rows) with zero branch divergence.
+  int const low_row = HIGH ? group : ((group < rows) ? group : 0);
+  bf16 const* low_ptr = normed + static_cast<int64_t>(low_row) * kWidth + col32;
   u32x8 const low0_raw = load32(low_ptr);
   u32x8 const low1_raw = load32(low_ptr + kVecBf16);
-  u32x8 const high0_raw = has_high ? load32(high_ptr) : u32x8{};
-  u32x8 const high1_raw = has_high ? load32(high_ptr + kVecBf16) : u32x8{};
+
+  bool const has_high = HIGH ? (group + 8 < rows) : false;
+  u32x8 high0_raw{}, high1_raw{};
+  if constexpr (HIGH) {
+    bf16 const* high_ptr = normed + static_cast<int64_t>(has_high ? (group + 8) : 0) * kWidth + col32;
+    high0_raw = load32(high_ptr);
+    high1_raw = load32(high_ptr + kVecBf16);
+  }
 
   u32x8 const low0 = convert_bf16x16_to_f16x16(low0_raw);
   u32x8 const low1 = convert_bf16x16_to_f16x16(low1_raw);
-  u32x8 const high0 = has_high ? convert_bf16x16_to_f16x16(high0_raw) : u32x8{};
-  u32x8 const high1 = has_high ? convert_bf16x16_to_f16x16(high1_raw) : u32x8{};
+  u32x8 high0{}, high1{};
+  if constexpr (HIGH) {
+    high0 = convert_bf16x16_to_f16x16(high0_raw);
+    high1 = convert_bf16x16_to_f16x16(high1_raw);
+  }
 
   float acc[4][4] = {
       {0.0f, 0.0f, 0.0f, 0.0f},
@@ -1248,22 +1330,35 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
   if (!is_inject) {
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-      mma16_tile_fp8_k128(acc[r], low0, low1, high0, high1, w_raw[r]);
+      if constexpr (HIGH) {
+        mma16_tile_fp8_k128(acc[r], low0, low1, high0, high1, w_raw[r]);
+      } else {
+        mma16_low_fp8_k128(acc[r], low0, low1, w_raw[r]);
+      }
     }
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
       s_part[warp][group][r * 4 + quarter] = make_float2(acc[r][0], acc[r][1]);
-      if (has_high) {
-        s_part[warp][group + 8][r * 4 + quarter] = make_float2(acc[r][2], acc[r][3]);
+      if constexpr (HIGH) {
+        if (has_high) {
+          s_part[warp][group + 8][r * 4 + quarter] = make_float2(acc[r][2], acc[r][3]);
+        }
       }
     }
   } else {
-    mma16_tile_f16(acc[0], low0, high0, w_raw[0]);
-    mma16_tile_f16(acc[0], low1, high1, w_raw[1]);
+    if constexpr (HIGH) {
+      mma16_tile_f16(acc[0], low0, high0, w_raw[0]);
+      mma16_tile_f16(acc[0], low1, high1, w_raw[1]);
+    } else {
+      mma16_low_f16(acc[0], low0, w_raw[0]);
+      mma16_low_f16(acc[0], low1, w_raw[1]);
+    }
     if (quarter < 2) {
       s_part[warp][group][quarter] = make_float2(acc[0][0], acc[0][1]);
-      if (has_high) {
-        s_part[warp][group + 8][quarter] = make_float2(acc[0][2], acc[0][3]);
+      if constexpr (HIGH) {
+        if (has_high) {
+          s_part[warp][group + 8][quarter] = make_float2(acc[0][2], acc[0][3]);
+        }
       }
     }
   }
@@ -1275,17 +1370,32 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
 
   if (!is_inject) {
     int const total_pairs = rows * (kM16RankTile / 2);
-    for (int idx = tid; idx < total_pairs; idx += kM16Threads) {
-      int const row = idx >> 4;
-      int const pair = idx & 15;
-      float2 sum = s_part[0][row][pair];
+    if constexpr (!HIGH) {
+      if (tid < total_pairs) {
+        int const row = tid >> 4;
+        int const pair = tid & 15;
+        float2 sum = s_part[0][row][pair];
 #pragma unroll
-      for (int w = 1; w < kM16Warps; ++w) {
-        float2 const v = s_part[w][row][pair];
-        sum.x = __fadd_rn(sum.x, v.x);
-        sum.y = __fadd_rn(sum.y, v.y);
+        for (int w = 1; w < kM16Warps; ++w) {
+          float2 const v = s_part[w][row][pair];
+          sum.x = __fadd_rn(sum.x, v.x);
+          sum.y = __fadd_rn(sum.y, v.y);
+        }
+        store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
       }
-      store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
+    } else {
+      for (int idx = tid; idx < total_pairs; idx += kM16Threads) {
+        int const row = idx >> 4;
+        int const pair = idx & 15;
+        float2 sum = s_part[0][row][pair];
+#pragma unroll
+        for (int w = 1; w < kM16Warps; ++w) {
+          float2 const v = s_part[w][row][pair];
+          sum.x = __fadd_rn(sum.x, v.x);
+          sum.y = __fadd_rn(sum.y, v.y);
+        }
+        store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
+      }
     }
   } else {
     int const total_pairs = rows * 2;
@@ -1321,49 +1431,35 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
   __syncthreads();
   if (!s_is_last) return;
 
-  // Last CTA for this N-block reduces all kM16SplitK partials in deterministic order s=0..15.
+  // Last CTA reduces all 16 L2 partials with 4-way parallel load MLP in deterministic order.
   if (!is_inject) {
     int const total_pairs = rows * (kM16RankTile / 2);
     for (int idx = tid; idx < total_pairs; idx += kM16Threads) {
       int const row = idx >> 4;
       int const pair = idx & 15;
-      int const off = row * kM16RankTile + 2 * pair;
-      float2 tot = load_f32x2_cg(p_block + off);
-#pragma unroll
-      for (int s = 1; s < kM16SplitK; ++s) {
-        float2 const v = load_f32x2_cg(p_block + s * kPartialStride + off);
-        tot.x = __fadd_rn(tot.x, v.x);
-        tot.y = __fadd_rn(tot.y, v.y);
-      }
+      float2 const tot = reduce16_l2_cg<kPartialStride>(p_block, row * kM16RankTile + 2 * pair);
       float const sc0 = __ldg(s_down + first + 2 * pair);
       float const sc1 = __ldg(s_down + first + 2 * pair + 1);
       float const a = __fmul_rn(__fmul_rn(tot.x, sc0), kInvStreams);
       float const b = __fmul_rn(__fmul_rn(tot.y, sc1), kInvStreams);
       store_t_pair<T_IS_FP16>(
           reinterpret_cast<uint16_t*>(t_out) + row * kRank + first + 2 * pair,
-          __fmul_rn(a, sigmoid_f32(a)),
-          __fmul_rn(b, sigmoid_f32(b)));
+          __fmul_rn(a, fast_sigmoid(a)),
+          __fmul_rn(b, fast_sigmoid(b)));
     }
   } else {
     int const total_pairs = rows * 2;
     if (tid < total_pairs) {
       int const row = tid >> 1;
       int const pair = tid & 1;
-      int const off = row * kM16RankTile + 2 * pair;
-      float2 tot = load_f32x2_cg(p_block + off);
-#pragma unroll
-      for (int s = 1; s < kM16SplitK; ++s) {
-        float2 const v = load_f32x2_cg(p_block + s * kPartialStride + off);
-        tot.x = __fadd_rn(tot.x, v.x);
-        tot.y = __fadd_rn(tot.y, v.y);
-      }
+      float2 const tot = reduce16_l2_cg<kPartialStride>(p_block, row * kM16RankTile + 2 * pair);
       gate_out[row * kStreams + 2 * pair] = tot.x;
       gate_out[row * kStreams + 2 * pair + 1] = tot.y;
     }
   }
 }
 
-template <int kHidden, int kRank, bool T_IS_FP16, bool PDL>
+template <int kHidden, int kRank, bool T_IS_FP16, bool PDL, bool HIGH = true>
 __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
     void const* __restrict__ t_in,
     uint8_t const* __restrict__ up_fp8,
@@ -1375,10 +1471,11 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
   constexpr int kUpChunks32 = kRank / kSpan32;        // 2 (R=256, 320), 3 (R=384), 4 (R=512)
   constexpr bool kUpTail16 = (kRank % kSpan32) != 0;  // true (R=320), false otherwise
   constexpr int kPreChunks32 = (kUpChunks32 <= 3) ? kUpChunks32 : 2;
+  constexpr int kRowsCap = HIGH ? kMaxRows : 8;
   static_assert(kRank % kSpan16 == 0);
   static_assert(kHidden % 16 == 0);
 
-  __shared__ float s_gate[kStreams][kMaxRows][18];
+  __shared__ float s_gate[kStreams][kRowsCap][18];
 
   int const tid = threadIdx.x;
   int const warp = tid >> 5;       // HC stream s in 0..3
@@ -1392,7 +1489,7 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
   uint8_t const* wp0 = up_fp8 + static_cast<int64_t>(row0) * kRank;
   uint8_t const* wp1 = up_fp8 + static_cast<int64_t>(row1) * kRank;
 
-  // Pre-wait: stream compact FP8 weights (half the regs of unpacked FP16!) + 4 rowwise scales.
+  // Pre-wait: stream compact FP8 weights (.nc, half the regs of unpacked FP16!) + 4 rowwise scales.
   u32x8 w0_buf[kPreChunks32];
   u32x8 w1_buf[kPreChunks32];
   uint4 w0_tail{};
@@ -1419,8 +1516,9 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
   pdl_trigger(PDL);
   pdl_wait(PDL);
 
-  bool const has_high = (group + 8 < rows);
-  uint16_t const* t_low = reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(group) * kRank;
+  int const low_row = HIGH ? group : ((group < rows) ? group : 0);
+  uint16_t const* t_low = reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(low_row) * kRank;
+  bool const has_high = HIGH ? (group + 8 < rows) : false;
   uint16_t const* t_high =
       reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(has_high ? (group + 8) : 0) * kRank;
 
@@ -1433,19 +1531,24 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
     int const off1 = off0 + kVecBf16;
     u32x8 low0 = load32(t_low + off0);
     u32x8 low1 = load32(t_low + off1);
-    u32x8 high0 = has_high ? load32(t_high + off0) : u32x8{};
-    u32x8 high1 = has_high ? load32(t_high + off1) : u32x8{};
     if constexpr (!T_IS_FP16) {
       low0 = convert_bf16x16_to_f16x16(low0);
       low1 = convert_bf16x16_to_f16x16(low1);
-      if (has_high) {
+    }
+    int const slot = (kPreChunks32 == kUpChunks32) ? c : (c & 1);
+    if constexpr (HIGH) {
+      u32x8 high0 = load32(t_high + off0);
+      u32x8 high1 = load32(t_high + off1);
+      if constexpr (!T_IS_FP16) {
         high0 = convert_bf16x16_to_f16x16(high0);
         high1 = convert_bf16x16_to_f16x16(high1);
       }
+      mma16_tile_fp8_k128(acc0, low0, low1, high0, high1, w0_buf[slot]);
+      mma16_tile_fp8_k128(acc1, low0, low1, high0, high1, w1_buf[slot]);
+    } else {
+      mma16_low_fp8_k128(acc0, low0, low1, w0_buf[slot]);
+      mma16_low_fp8_k128(acc1, low0, low1, w1_buf[slot]);
     }
-    int const slot = (kPreChunks32 == kUpChunks32) ? c : (c & 1);
-    mma16_tile_fp8_k128(acc0, low0, low1, high0, high1, w0_buf[slot]);
-    mma16_tile_fp8_k128(acc1, low0, low1, high0, high1, w1_buf[slot]);
     // Software-pipeline chunks 2..3 for R=512 into the just-consumed ring slot (zero extra regs!).
     if constexpr (kPreChunks32 < kUpChunks32) {
       if (c + kPreChunks32 < kUpChunks32) {
@@ -1458,26 +1561,35 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
   if constexpr (kUpTail16) {
     int const off_tail = kUpChunks32 * kSpan32 + quarter * kVecBf16;
     u32x8 low_t = load32(t_low + off_tail);
-    u32x8 high_t = has_high ? load32(t_high + off_tail) : u32x8{};
     if constexpr (!T_IS_FP16) {
       low_t = convert_bf16x16_to_f16x16(low_t);
-      if (has_high) high_t = convert_bf16x16_to_f16x16(high_t);
     }
-    mma16_tile_fp8_k64(acc0, low_t, high_t, w0_tail);
-    mma16_tile_fp8_k64(acc1, low_t, high_t, w1_tail);
+    if constexpr (HIGH) {
+      u32x8 high_t = load32(t_high + off_tail);
+      if constexpr (!T_IS_FP16) {
+        high_t = convert_bf16x16_to_f16x16(high_t);
+      }
+      mma16_tile_fp8_k64(acc0, low_t, high_t, w0_tail);
+      mma16_tile_fp8_k64(acc1, low_t, high_t, w1_tail);
+    } else {
+      mma16_low_fp8_k64(acc0, low_t, w0_tail);
+      mma16_low_fp8_k64(acc1, low_t, w1_tail);
+    }
   }
 
-  // Stage sigmoid-activated gates in 4.6 KB bank-conflict-free SMEM.
+  // Stage fast-sigmoid gates in bank-conflict-free SMEM (2.3 KB for M<=8, 4.6 KB for M=9..16).
   int const c0 = quarter * 2;
-  s_gate[warp][group][c0] = sigmoid_f32(__fmul_rn(acc0[0], sc00));
-  s_gate[warp][group][c0 + 1] = sigmoid_f32(__fmul_rn(acc0[1], sc01));
-  s_gate[warp][group][c0 + 8] = sigmoid_f32(__fmul_rn(acc1[0], sc10));
-  s_gate[warp][group][c0 + 9] = sigmoid_f32(__fmul_rn(acc1[1], sc11));
-  if (has_high) {
-    s_gate[warp][group + 8][c0] = sigmoid_f32(__fmul_rn(acc0[2], sc00));
-    s_gate[warp][group + 8][c0 + 1] = sigmoid_f32(__fmul_rn(acc0[3], sc01));
-    s_gate[warp][group + 8][c0 + 8] = sigmoid_f32(__fmul_rn(acc1[2], sc10));
-    s_gate[warp][group + 8][c0 + 9] = sigmoid_f32(__fmul_rn(acc1[3], sc11));
+  s_gate[warp][group][c0] = fast_sigmoid(__fmul_rn(acc0[0], sc00));
+  s_gate[warp][group][c0 + 1] = fast_sigmoid(__fmul_rn(acc0[1], sc01));
+  s_gate[warp][group][c0 + 8] = fast_sigmoid(__fmul_rn(acc1[0], sc10));
+  s_gate[warp][group][c0 + 9] = fast_sigmoid(__fmul_rn(acc1[1], sc11));
+  if constexpr (HIGH) {
+    if (has_high) {
+      s_gate[warp][group + 8][c0] = fast_sigmoid(__fmul_rn(acc0[2], sc00));
+      s_gate[warp][group + 8][c0 + 1] = fast_sigmoid(__fmul_rn(acc0[3], sc01));
+      s_gate[warp][group + 8][c0 + 8] = fast_sigmoid(__fmul_rn(acc1[2], sc10));
+      s_gate[warp][group + 8][c0 + 9] = fast_sigmoid(__fmul_rn(acc1[3], sc11));
+    }
   }
   __syncthreads();
 
@@ -1490,16 +1602,16 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
     uint32_t const p1 = *reinterpret_cast<uint32_t const*>(nrow + kHidden);
     uint32_t const p2 = *reinterpret_cast<uint32_t const*>(nrow + 2 * kHidden);
     uint32_t const p3 = *reinterpret_cast<uint32_t const*>(nrow + 3 * kHidden);
-    float const sum0 = __fadd_rn(
-        __fadd_rn(__fmul_rn(s_gate[0][row][col], low_bf16(p0)),
-                  __fmul_rn(s_gate[1][row][col], low_bf16(p1))),
-        __fadd_rn(__fmul_rn(s_gate[2][row][col], low_bf16(p2)),
-                  __fmul_rn(s_gate[3][row][col], low_bf16(p3))));
-    float const sum1 = __fadd_rn(
-        __fadd_rn(__fmul_rn(s_gate[0][row][col + 1], high_bf16(p0)),
-                  __fmul_rn(s_gate[1][row][col + 1], high_bf16(p1))),
-        __fadd_rn(__fmul_rn(s_gate[2][row][col + 1], high_bf16(p2)),
-                  __fmul_rn(s_gate[3][row][col + 1], high_bf16(p3))));
+    float const sum0 = fmaf(
+        s_gate[0][row][col], low_bf16(p0),
+        fmaf(s_gate[1][row][col], low_bf16(p1),
+             fmaf(s_gate[2][row][col], low_bf16(p2),
+                  __fmul_rn(s_gate[3][row][col], low_bf16(p3)))));
+    float const sum1 = fmaf(
+        s_gate[0][row][col + 1], high_bf16(p0),
+        fmaf(s_gate[1][row][col + 1], high_bf16(p1),
+             fmaf(s_gate[2][row][col + 1], high_bf16(p2),
+                  __fmul_rn(s_gate[3][row][col + 1], high_bf16(p3)))));
     __nv_bfloat162 const out2 = __floats2bfloat162_rn(__fmul_rn(sum0, kInvStreams), __fmul_rn(sum1, kInvStreams));
     *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(row) * kHidden + j0 + col) = out2;
   }
@@ -1522,13 +1634,15 @@ __global__ void __launch_bounds__(256) boundary_apply_sm120_kernel(
   int const tid = threadIdx.x;
   int const width = kStreams * hidden;
 
+  // Hoist row pointer calculation before PDL wait.
+  bf16 const* r_row = r + static_cast<int64_t>(m) * width + stream * hidden;
+  bf16 const* y_row = y + static_cast<int64_t>(m) * hidden;
+  bf16* o_row = out + static_cast<int64_t>(m) * width + stream * hidden;
+
   pdl_trigger(PDL);
   pdl_wait(PDL);
 
   float const a = gate_scale(read_gate_dot<GATE_PARTIAL>(gate, m, stream));
-  bf16 const* r_row = r + static_cast<int64_t>(m) * width + stream * hidden;
-  bf16 const* y_row = y + static_cast<int64_t>(m) * hidden;
-  bf16* o_row = out + static_cast<int64_t>(m) * width + stream * hidden;
 
   for (int col = tid * kVecBf16; col < hidden; col += blockDim.x * kVecBf16) {
     u32x8 rv = load32(r_row + col);
@@ -1537,10 +1651,7 @@ __global__ void __launch_bounds__(256) boundary_apply_sm120_kernel(
     for (int i = 0; i < 8; ++i) {
       uint32_t const rp = rv.v[i];
       uint32_t const yp = yv.v[i];
-      __nv_bfloat162 const rounded =
-          __floats2bfloat162_rn(low_bf16(rp) + a * low_bf16(yp), high_bf16(rp) + a * high_bf16(yp));
-      __nv_bfloat162_raw const raw = rounded;
-      rv.v[i] = (uint32_t{raw.y} << 16) | raw.x;
+      rv.v[i] = pack_bf16x2(fmaf(a, low_bf16(yp), low_bf16(rp)), fmaf(a, high_bf16(yp), high_bf16(rp)));
     }
     store32(o_row + col, rv);
   }
@@ -1642,12 +1753,12 @@ void launch_tiled(cudaStream_t stream, BoundaryArgs const& a) {
       a.t_buf, a.up_fp8, a.s_up, a.normed, a.out, a.rows);
 }
 
-template <int kHidden, int kRank, bool COMBINE, bool GATE_PARTIAL, bool T_IS_FP16, bool PDL>
+template <int kHidden, int kRank, bool COMBINE, bool GATE_PARTIAL, bool HIGH, bool T_IS_FP16, bool PDL>
 void launch_m16_tc(cudaStream_t stream, BoundaryArgs const& a) {
   float* partials = nullptr;
   uint32_t* counters = nullptr;
   if (!get_m16_workspace(a.dev, stream, partials, counters)) {
-    launch_tiled<kHidden, kRank, COMBINE, GATE_PARTIAL, true, true, T_IS_FP16, PDL>(stream, a);
+    launch_tiled<kHidden, kRank, COMBINE, GATE_PARTIAL, false, HIGH, T_IS_FP16, PDL>(stream, a);
     return;
   }
   launch_k0<kHidden, kRank, COMBINE, GATE_PARTIAL, T_IS_FP16, PDL>(stream, a);
@@ -1655,11 +1766,11 @@ void launch_m16_tc(cudaStream_t stream, BoundaryArgs const& a) {
   int const n_blocks = (kRank / kM16RankTile) + (a.has_inject ? 1 : 0);
   launch_pdl(
       stream, dim3(n_blocks, kM16SplitK), dim3(kM16Warps * 32), PDL,
-      boundary_down_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL>,
+      boundary_down_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL, HIGH>,
       a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows);
   launch_pdl(
       stream, dim3(kHidden / 16), dim3(kStreams * 32), PDL,
-      up_mix_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL>,
+      up_mix_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL, HIGH>,
       a.t_buf, a.up_fp8, a.s_up, a.normed, a.out, a.rows);
 }
 
@@ -1671,12 +1782,10 @@ void dispatch_rows(cudaStream_t stream, BoundaryArgs const& a) {
       return;
     }
   }
-  if (a.rows < 8) {
-    launch_tiled<kHidden, kRank, COMBINE, GATE_PARTIAL, false, false, T_IS_FP16, PDL>(stream, a);
-  } else if (a.rows == 8) {
-    launch_tiled<kHidden, kRank, COMBINE, GATE_PARTIAL, true, false, T_IS_FP16, PDL>(stream, a);
+  if (a.rows <= 8) {
+    launch_m16_tc<kHidden, kRank, COMBINE, GATE_PARTIAL, false, T_IS_FP16, PDL>(stream, a);
   } else {
-    launch_m16_tc<kHidden, kRank, COMBINE, GATE_PARTIAL, T_IS_FP16, PDL>(stream, a);
+    launch_m16_tc<kHidden, kRank, COMBINE, GATE_PARTIAL, true, T_IS_FP16, PDL>(stream, a);
   }
 }
 
