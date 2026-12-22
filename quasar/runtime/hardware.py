@@ -796,13 +796,25 @@ def recommend_profile_plan(
         default_ctx = max_pos if max_pos >= 262144 else (1048576 if eff_vram >= 90.0 else 524288)
 
         # Estimate active GPU weight footprint (post-PLE offload) for fit & KV sizing.
-        quant_factor = 0.58 if "fp4" in str(quant).lower() else (1.05 if "fp8" in str(quant).lower() else 2.05)
-        scale_ratio = (hs / 2560.0) * (num_layers / 52.0)
-        # Reference: Qwen3.8-85B NVFP4 post-PLE is ~69.5 GiB; smaller H<=2048 Qwen4 is ~22-35 GiB.
-        if hs <= 2048:
+        quant_l = str(quant).lower()
+        quant_factor = 0.58 if "fp4" in quant_l else (1.05 if "fp8" in quant_l else 2.05)
+        num_exp = cfg_meta.get("num_experts")
+        moe_i = cfg_meta.get("moe_intermediate_size")
+        if num_exp is not None and moe_i is not None and int(num_exp) > 0 and int(moe_i) > 0:
+            # Direct parameter-derived estimate (post-PLE offload) when config.json supplies E & I:
+            # NVFP4 MoE = 0.5625 B/param (4-bit + 1B/16 scale); dense attn/GDN/shared/head stay FP8/BF16.
+            moe_bpp = 0.5625 if "fp4" in quant_l else quant_factor
+            dense_bpp = 1.05 if ("fp4" in quant_l or "fp8" in quant_l) else 2.05
+            vocab = int(cfg_meta.get("vocab_size") or 248320)
+            moe_bytes = num_layers * int(num_exp) * 3 * hs * int(moe_i) * moe_bpp
+            dense_bytes = (num_layers * 12 * hs * hs + vocab * hs) * dense_bpp
+            est_weights_gib = (moe_bytes + dense_bytes) / float(1024 ** 3)
+        elif hs <= 2048:
             est_weights_gib = 24.0 * (num_layers / 48.0) * (quant_factor / 0.58)
         else:
-            est_weights_gib = 66.0 * min(scale_ratio, 1.35) * (quant_factor / 0.58)
+            # Reference: Qwen3.8-85B NVFP4 post-PLE is ~69.5 GiB; allow scaling up to 2.5x for H=4096+.
+            scale_ratio = (hs / 2560.0) * (num_layers / 52.0)
+            est_weights_gib = 64.0 * min(scale_ratio, 2.5) * (quant_factor / 0.58)
 
         # PLE offload: enable whenever PLE exists and GPU VRAM isn't comfortably multi-GPU / B200.
         ple_offload = bool(has_ple and (eff_vram < 140.0 or hw.is_uma))
@@ -816,7 +828,12 @@ def recommend_profile_plan(
         min_fit_vram = max(28.0, est_weights_gib + 6.0)
         fits = eff_vram >= min_fit_vram
         if not fits:
-            needed_tp = 2 if (hw.per_gpu_vram_gib * 2.0 >= min_fit_vram) else 4
+            if hw.per_gpu_vram_gib * 2.0 >= min_fit_vram:
+                needed_tp = 2
+            elif hw.per_gpu_vram_gib * 4.0 >= min_fit_vram:
+                needed_tp = 4
+            else:
+                needed_tp = 8
             warnings.append(
                 f"Qwen4 Flash-Next (H={hs}, L={num_layers}, quant={quant}, est. {est_weights_gib:.1f} GiB post-PLE) "
                 f"needs >= {min_fit_vram:.0f} GiB effective VRAM (have {eff_vram:.1f} GiB at tp={tp}); "

@@ -67,6 +67,31 @@ __device__ __forceinline__ void cp_async16_pred(void* smem, const void* gmem, in
                  :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_bytes) : "memory");
 }
 
+__device__ __forceinline__ void cp_async16_pred_l2_128b(void* smem, const void* gmem, int src_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;"
+                 :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_bytes) : "memory");
+#else
+    cp_async16_pred(smem, gmem, src_bytes);
+#endif
+}
+
+__device__ __forceinline__ float fast_exp2(float x) {
+    float out;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float fast_rcp(float x) {
+    float out;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float fast_sigmoid(float x) {
+    return fast_rcp(1.0f + fast_exp2(-x * kLog2e));
+}
+
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -125,7 +150,7 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 }
 
 __device__ __forceinline__ uint32_t bf16x2_to_f16x2(const __nv_bfloat16* p) {
-    __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(p);
+    __nv_bfloat162 b2 = __ldg(reinterpret_cast<const __nv_bfloat162*>(p));
     float2 f = __bfloat1622float2(b2);
     __half2 h = __floats2half2_rn(f.x, f.y);
     return *reinterpret_cast<const uint32_t*>(&h);
@@ -258,21 +283,34 @@ qsa_sm120_fp4_verify_kernel(
         l_cur[hs] = 0.f;
     }
 
+    // Loop-invariant cp.async address bases: col16=(tid+c*128)&7=tid&7, is_v=((tid+c*128)>>3)&1=(tid>>3)&1.
+    // Replaces 4 live 64-bit pointers + 576 64-bit multiplies/tile with 2 live pointers + bit-shifts.
+    const int st_kv_row0 = tid >> 4;
+    const int st_is_v    = (tid >> 3) & 1;
+    const int st_col16   = tid & 7;
+    const uint8_t* codes_src_base = (st_is_v ? v_codes : k_codes) + st_col16 * 16;
+    uint8_t* codes_dst_base       = (st_is_v ? raw_v : raw_k) + st_kv_row0 * kKVRow + st_col16 * 16;
+    const int sc_kv_row           = tid >> 1;
+    const int sc_is_v             = tid & 1;
+    const uint8_t* sc_src_base    = sc_is_v ? v_scales : k_scales;
+    uint8_t* sc_dst_base          = (tid < 64) ? ((sc_is_v ? raw_v : raw_k) + sc_kv_row * kKVRow + 128) : nullptr;
+
     auto resolve_tile = [&](int it, int rslot) {
         if (tid < kVT) {
             const int e = split_start + it * kVT + tid;
             int32_t pos = -1;
             if (e < split_end) {
                 if constexpr (IS_BLOCK_IDX) {
-                    const int32_t blk = idx_row[e >> 2];
+                    const int32_t blk = __ldg(idx_row + (e >> 2));
                     pos = (blk >= 0) ? (blk * 4 + (e & 3)) : -1;
                 } else {
-                    pos = idx_row[e];
+                    pos = __ldg(idx_row + e);
                 }
             }
             const bool valid = (pos >= 0 && pos < seq_len);
             const uint32_t mask = __ballot_sync(0xffffffffu, valid);
-            s_slot[rslot * kVT + tid] = valid ? static_cast<int64_t>(r2t_row[pos]) : 0LL;
+            const int64_t slot = valid ? static_cast<int64_t>(__ldg(r2t_row + pos)) : 0LL;
+            s_slot[rslot * kVT + tid] = slot * heads_kv + kvh;
             if (tid == 0) {
                 s_valid[rslot] = mask;
             }
@@ -283,26 +321,19 @@ qsa_sm120_fp4_verify_kernel(
         const uint32_t vmask = s_valid[rslot];
         if (vmask == 0u) return;
         const int64_t* sl = s_slot + rslot * kVT;
+        const int buf_byte_off = buf * kVT * kKVRow;
+        uint8_t* dst_base = codes_dst_base + buf_byte_off;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const int item   = tid + c * 128;
-            const int kv_row = item >> 4;
-            const int is_v   = (item >> 3) & 1;
-            const int col16  = item & 7;
-            const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
-            const int64_t srow = sl[kv_row] * heads_kv + kvh;
-            const uint8_t* src = (is_v ? v_codes : k_codes) + srow * 128 + col16 * 16;
-            uint8_t* dst = (is_v ? raw_v : raw_k) + (buf * kVT + kv_row) * kKVRow + col16 * 16;
-            cp_async16_pred(dst, src, sz);
+            const int kv_row   = st_kv_row0 + c * 8;
+            const int sz       = ((vmask >> kv_row) & 1u) ? 16 : 0;
+            const int64_t srow = sl[kv_row];
+            cp_async16_pred_l2_128b(dst_base + c * 8 * kKVRow, codes_src_base + (srow << 7), sz);
         }
         if (tid < 64) {
-            const int kv_row = tid >> 1;
-            const int is_v   = tid & 1;
-            const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
-            const int64_t srow = sl[kv_row] * heads_kv + kvh;
-            const uint8_t* src = (is_v ? v_scales : k_scales) + srow * 16;
-            uint8_t* dst = (is_v ? raw_v : raw_k) + (buf * kVT + kv_row) * kKVRow + 128;
-            cp_async16_pred(dst, src, sz);
+            const int sz       = ((vmask >> sc_kv_row) & 1u) ? 16 : 0;
+            const int64_t srow = sl[sc_kv_row];
+            cp_async16_pred(sc_dst_base + buf_byte_off, sc_src_base + (srow << 4), sz);
         }
     };
 
@@ -424,35 +455,35 @@ qsa_sm120_fp4_verify_kernel(
 
 #pragma unroll
         for (int hs = 0; hs < N_SLICE; ++hs) {
+            const float* sp0 = s_partial + (0 * N_SLICE + hs) * (kVT * 8);
+            const float* sp1 = s_partial + (1 * N_SLICE + hs) * (kVT * 8);
+            const float* sp2 = s_partial + (2 * N_SLICE + hs) * (kVT * 8);
+            const float* sp3 = s_partial + (3 * N_SLICE + hs) * (kVT * 8);
             float sc[8];
             float mx = -INFINITY;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                if ((vmask >> kv_idx[i]) & 1u) {
-                    const int off = sr_idx[i] * 8 + g;
-                    const float sum =
-                        s_partial[(0 * N_SLICE + hs) * (kVT * 8) + off] +
-                        s_partial[(1 * N_SLICE + hs) * (kVT * 8) + off] +
-                        s_partial[(2 * N_SLICE + hs) * (kVT * 8) + off] +
-                        s_partial[(3 * N_SLICE + hs) * (kVT * 8) + off];
-                    sc[i] = sum * eff_scale_log2;
-                    mx = fmaxf(mx, sc[i]);
-                } else {
-                    sc[i] = -INFINITY;
-                }
+                const int off = sr_idx[i] * 8 + g;
+                const float sum = sp0[off] + sp1[off] + sp2[off] + sp3[off];
+                const float val = ((vmask >> kv_idx[i]) & 1u) ? (sum * eff_scale_log2) : -INFINITY;
+                sc[i] = val;
+                mx = fmaxf(mx, val);
             }
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
 
             const float m_new  = fmaxf(m_cur[hs], mx);
             const float m_safe = (m_new > -1.0e30f) ? m_new : 0.f;
-            const float alpha  = (m_cur[hs] > -1.0e30f) ? exp2f(m_cur[hs] - m_safe) : 0.f;
+            const float alpha  = (m_cur[hs] == m_new)
+                                     ? 1.0f
+                                     : ((m_cur[hs] > -1.0e30f) ? fast_exp2(m_cur[hs] - m_safe) : 0.f);
 
             float pv[8];
             float ps = 0.f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                pv[i] = ((vmask >> kv_idx[i]) & 1u) ? exp2f(sc[i] - m_safe) : 0.f;
+                // Invalid entries carry sc[i] = -INFINITY and m_safe is finite -> ex2(-Inf) = 0.0f branchless!
+                pv[i] = fast_exp2(sc[i] - m_safe);
                 ps += pv[i];
             }
             ps += __shfl_xor_sync(0xffffffffu, ps, 1);
@@ -498,9 +529,9 @@ qsa_sm120_fp4_verify_kernel(
 
 #pragma unroll
             for (int kb = 0; kb < 4; ++kb) {
-                const int sh = kb * 8;
-                const uint16_t s01_b = static_cast<uint16_t>(((sv0 >> sh) & 0xFFu) | (((sv1 >> sh) & 0xFFu) << 8));
-                const uint16_t s23_b = static_cast<uint16_t>(((sv2 >> sh) & 0xFFu) | (((sv3 >> sh) & 0xFFu) << 8));
+                const uint32_t psel = static_cast<uint32_t>(kb) | (static_cast<uint32_t>(4 + kb) << 4);
+                const uint16_t s01_b = static_cast<uint16_t>(__byte_perm(sv0, sv1, psel));
+                const uint16_t s23_b = static_cast<uint16_t>(__byte_perm(sv2, sv3, psel));
                 const uint32_t sc01 = e4m3x2_to_f16x2(s01_b);
                 const uint32_t sc23 = e4m3x2_to_f16x2(s23_b);
 
@@ -576,21 +607,21 @@ qsa_sm120_fp4_verify_kernel(
     __syncthreads();
 
     if constexpr (SINGLE_SPLIT) {
-        const float vg = *v_global_scale;
+        const float vg = __ldg(v_global_scale);
         const bool has_gate = (gate_ptr != nullptr);
         for (int hl = 0; hl < group; ++hl) {
             const int head = kvh * group + hl;
             const float l_tot = ml_smem[2 * hl + 1];
-            const float inv_l = (any_valid && l_tot > 0.f) ? (vg / l_tot) : 0.f;
+            const float inv_l = (any_valid && l_tot > 0.f) ? (vg * fast_rcp(l_tot)) : 0.f;
             float v0 = any_valid ? (o_smem[hl * kOStride + 2 * tid] * inv_l) : 0.f;
             float v1 = any_valid ? (o_smem[hl * kOStride + 2 * tid + 1] * inv_l) : 0.f;
             if (has_gate) {
                 const __nv_bfloat16* gp = gate_ptr +
                     static_cast<int64_t>(row) * gate_stride_row +
                     static_cast<int64_t>(head) * gate_stride_head + 2 * tid;
-                const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gp));
-                v0 *= 1.0f / (1.0f + expf(-gf.x));
-                v1 *= 1.0f / (1.0f + expf(-gf.y));
+                const float2 gf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(gp)));
+                v0 *= fast_sigmoid(gf.x);
+                v1 *= fast_sigmoid(gf.y);
             }
             *reinterpret_cast<uint32_t*>(
                 out_ptr + (static_cast<int64_t>(row) * heads_q + head) * kHD + 2 * tid) = pack_bf16(v0, v1);
@@ -632,8 +663,9 @@ qsa_sm120_fp4_merge_gated_kernel(
     const int rh  = blockIdx.x;
     const int tid = threadIdx.x;
 
-    // Pre-wait independent work: output_gate is produced by qkv_proj BEFORE verify_kernel,
-    // so load & sigmoid it while verify_kernel drains its epilogue.
+    // Pre-wait independent work: output_gate is produced by qkv_proj BEFORE verify_kernel
+    // and v_global_scale is static, so load & fast_sigmoid while verify_kernel drains its epilogue.
+    const float vg = __ldg(v_global_scale);
     float sg0 = 1.0f, sg1 = 1.0f;
     if (gate_ptr != nullptr) {
         const int row  = rh / heads_q;
@@ -641,9 +673,9 @@ qsa_sm120_fp4_merge_gated_kernel(
         const __nv_bfloat16* gp = gate_ptr +
             static_cast<int64_t>(row) * gate_stride_row +
             static_cast<int64_t>(head) * gate_stride_head + 2 * tid;
-        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gp));
-        sg0 = 1.0f / (1.0f + expf(-gf.x));
-        sg1 = 1.0f / (1.0f + expf(-gf.y));
+        const float2 gf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(gp)));
+        sg0 = fast_sigmoid(gf.x);
+        sg1 = fast_sigmoid(gf.y);
     }
 
     pdl_wait();
@@ -672,8 +704,8 @@ qsa_sm120_fp4_merge_gated_kernel(
             m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, off));
         }
         const float m_safe = (m_max > -1.0e30f) ? m_max : 0.f;
-        const float w0 = (tid < num_splits && l0 > 0.f) ? exp2f(m0 - m_safe) : 0.f;
-        const float w1 = (tid + 32 < num_splits && l1 > 0.f) ? exp2f(m1 - m_safe) : 0.f;
+        const float w0 = (tid < num_splits && l0 > 0.f) ? fast_exp2(m0 - m_safe) : 0.f;
+        const float w1 = (tid + 32 < num_splits && l1 > 0.f) ? fast_exp2(m1 - m_safe) : 0.f;
         if (tid < num_splits) s_w[tid] = w0;
         if (tid + 32 < num_splits) s_w[tid + 32] = w1;
 
@@ -683,7 +715,7 @@ qsa_sm120_fp4_merge_gated_kernel(
             l_tot += __shfl_xor_sync(0xffffffffu, l_tot, off);
         }
         if (tid == 0) {
-            s_inv_l = (l_tot > 0.f) ? ((*v_global_scale) / l_tot) : 0.f;
+            s_inv_l = (l_tot > 0.f) ? (vg * fast_rcp(l_tot)) : 0.f;
         }
     }
     __syncthreads();
@@ -695,22 +727,19 @@ qsa_sm120_fp4_merge_gated_kernel(
     const float inv_l = s_inv_l;
     if (inv_l != 0.f) {
         const int64_t base = static_cast<int64_t>(rh) * num_splits;
+        const float2* acc_p = reinterpret_cast<const float2*>(acc_in + base * kHD + 2 * tid);
         for (int s = 0; s < num_splits; ++s) {
             const float ws = s_w[s];
             if (ws > 0.f) {
-                const float2 p = *reinterpret_cast<const float2*>(
-                    acc_in + (base + s) * kHD + 2 * tid);
+                const float2 p = __ldg(acc_p + s * (kHD / 2));
                 acc0 = fmaf(ws, p.x, acc0);
                 acc1 = fmaf(ws, p.y, acc1);
             }
         }
-        acc0 *= inv_l;
-        acc1 *= inv_l;
-    }
-
-    if (gate_ptr != nullptr) {
-        acc0 *= sg0;
-        acc1 *= sg1;
+        const float scale0 = (gate_ptr != nullptr) ? (inv_l * sg0) : inv_l;
+        const float scale1 = (gate_ptr != nullptr) ? (inv_l * sg1) : inv_l;
+        acc0 *= scale0;
+        acc1 *= scale1;
     }
 
     __nv_bfloat16* op = out_ptr + static_cast<int64_t>(rh) * kHD + 2 * tid;
@@ -750,10 +779,17 @@ int choose_num_splits(int rows, int heads_kv, int group, int topk, int sm_count)
         int forced = std::atoi(env_force);
         if (forced > 0) return forced;
     }
-    (void)heads_kv;
     (void)sm_count;
     int splits;
-    if (rows <= 8) {
+    if (rows <= 2) {
+        // C1 decode (rows=1..2): 16 splits only occupies 32..64 CTAs on 188 SMs!
+        // Use 32 splits (64 splits for rows=1 & topk>=4096) keeping >=2 KV tiles/CTA for cp.async overlap.
+        if (rows == 1 && topk >= 4096 && heads_kv <= 2) {
+            splits = 64;
+        } else {
+            splits = std::min(32, (topk + 63) / 64);
+        }
+    } else if (rows <= 8) {
         splits = std::min(16, (topk + 31) / 32);
     } else if (rows <= 32) {
         splits = std::min(8, (topk + 63) / 64);
@@ -859,9 +895,29 @@ at::Tensor qsa_sm120_fp4_verify(
         ? static_cast<int>(num_splits_override)
         : choose_num_splits(rows, heads_kv, group, topk, g_ws.sm_count);
     num_splits = std::max(1, std::min(64, num_splits));
-    int chunk = ((topk + num_splits - 1) / num_splits + 15) & ~15;
-    chunk = std::max(16, chunk);
+    // Align chunk to kVT=32 (exact KV tile width) to avoid half-empty 16-token tail tiles on every split.
+    int chunk = ((topk + num_splits - 1) / num_splits + (kVT - 1)) & ~(kVT - 1);
+    chunk = std::max(kVT, chunk);
     num_splits = std::max(1, (topk + chunk - 1) / chunk);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (num_splits > 1) {
+        const int64_t req_partials = static_cast<int64_t>(rows) * heads_q * num_splits;
+        if (g_ws.cap_partials > 0 && req_partials > g_ws.cap_partials) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                const int max_fit = static_cast<int>(
+                    g_ws.cap_partials / (static_cast<int64_t>(rows) * heads_q));
+                if (max_fit >= 1 && max_fit < num_splits) {
+                    num_splits = max_fit;
+                    chunk = ((topk + num_splits - 1) / num_splits + (kVT - 1)) & ~(kVT - 1);
+                    chunk = std::max(kVT, chunk);
+                    num_splits = std::max(1, (topk + chunk - 1) / chunk);
+                }
+            }
+        }
+    }
 
     float* m_ptr = nullptr;
     float* l_ptr = nullptr;
@@ -884,7 +940,6 @@ at::Tensor qsa_sm120_fp4_verify(
     if (r2t_i32.stride(1) != 1)    r2t_i32  = r2t_i32.contiguous();
     if (idx_i32.stride(1) != 1)    idx_i32  = idx_i32.contiguous();
 
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const auto* q_p = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     const auto* kc_p = reinterpret_cast<const uint8_t*>(k_codes.data_ptr());
     const auto* vc_p = reinterpret_cast<const uint8_t*>(v_codes.data_ptr());

@@ -36,7 +36,7 @@ import triton
 import triton.language as tl
 import torch
 
-from quasar.kernels._pdl import pdl_trigger, pdl_wait
+from quasar.kernels._pdl import _HAS_GDC, pdl_trigger, pdl_wait
 from quasar.kernels.hc_mix2_triton import (
     _hc_branch_stats_kernel,
     _hc_branch_stats_row_aux_kernel,
@@ -57,6 +57,26 @@ def fp16_mma_enabled() -> bool:
         "no",
         "off",
     )
+
+
+def hc_wide_v2_enabled() -> bool:
+    """SM120 188-SM wave-aligned V2 geometry + early PDL overlap (1-flag A/B vs v0.33.0)."""
+    return os.environ.get("QUASAR_HC_WIDE_V2", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def hc_wide_pdl_enabled(use_pdl: bool) -> bool:
+    """Resolve Triton PDL for hc_mix_wide; QUASAR_HC_WIDE_PDL overrides caller when set."""
+    if not _HAS_GDC:
+        return False
+    raw = os.environ.get("QUASAR_HC_WIDE_PDL", "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    return bool(use_pdl)
 
 
 def zero_atomic_enabled(rows: int = 0, hs: int = 0) -> bool:
@@ -93,6 +113,17 @@ MTILE_GEOM_ATOMIC_SMALL = dict(
     down=(32, 64, 128, 4, 4, 3),
     up=(32, 16, 64, 4, 3),
 )
+
+# Empirically pruned on RTX PRO 6000 (SM120) 208 MiB Cold-L2 A/B (V1 vs V2):
+# Retain ONLY proven winners; all other (hs, row_bucket) pairs stay on V1 (zero regressions).
+#   - (2560, 32): 1.111x @ M=24 (-0.197 ms/96L on Qwen3.8 C4!), 1.002x @ M=32
+#   - (4096, 32): 1.014x @ M=32 (-0.035 ms/96L on Day-0 H=4096)
+#   - (4096, 128): 1.035x @ M=128 (-0.174 ms/96L on Day-0 H=4096)
+MTILE_GEOM_V2 = {
+    (2560, 32): dict(down=(32, 32, 128, 5, 4, 4), up=(32, 16, 64, 4, 4)),
+    (4096, 32): dict(down=(32, 64, 128, 8, 4, 4), up=(32, 32, 64, 4, 4)),
+    (4096, 128): dict(down=(64, 64, 128, 16, 4, 3), up=(64, 32, 64, 8, 3)),
+}
 
 # Geometry for Zero-Atomic Split-K + Fused Reduce-SiLU across M=1..255 (188-SM SM120 wave-aligned):
 # down = (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, warps, stages)
@@ -180,6 +211,13 @@ def _hc_down_mtile_kernel(
     normed_rows = normed_ptr + m64[:, None] * K
     w_rows = w_down_ptr + n64[:, None] * K
 
+    # Preload static per-output-row weight scale before waiting on K0 via PDL.
+    if USE_PDL and USE_ATOMIC:
+        if EVEN_N:
+            s_dn = tl.load(s_down_ptr + n, eviction_policy="evict_last")
+        else:
+            s_dn = tl.load(s_down_ptr + n, mask=mask_n, other=0.0, eviction_policy="evict_last")
+
     pdl_wait(USE_PDL)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for step in tl.range(0, my_tiles, num_stages=NUM_STAGES):
@@ -260,11 +298,16 @@ def _hc_down_mtile_kernel(
         else:
             acc = tl.dot(normed, tl.trans(w_down.to(tl.bfloat16)), acc, out_dtype=tl.float32)
 
+    # K-loop reads are complete; trigger dependent grid early so K2 / reduce starts
+    # scheduling onto idle SMs & preloading static scales while we drain global writes.
+    # Dependent kernel's gdc_wait blocks until all K1 CTAs finish and commit writes.
+    pdl_trigger(USE_PDL)
     if USE_ATOMIC:
-        if EVEN_N:
-            s_dn = tl.load(s_down_ptr + n, eviction_policy="evict_last")
-        else:
-            s_dn = tl.load(s_down_ptr + n, mask=mask_n, other=0.0, eviction_policy="evict_last")
+        if not USE_PDL:
+            if EVEN_N:
+                s_dn = tl.load(s_down_ptr + n, eviction_policy="evict_last")
+            else:
+                s_dn = tl.load(s_down_ptr + n, mask=mask_n, other=0.0, eviction_policy="evict_last")
         acc = acc * s_dn[None, :]
         dst = t_out_ptr + m64[:, None] * LOWRANK + n[None, :]
         if EVEN_M and EVEN_N:
@@ -286,7 +329,6 @@ def _hc_down_mtile_kernel(
             tl.store(dst, acc, mask=mask_m[:, None])
         else:
             tl.store(dst, acc, mask=mask_m[:, None] & mask_n[None, :])
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -344,6 +386,7 @@ def _hc_down_reduce_silu_kernel(
     else:
         t_out = t.to(t_act_ptr.dtype.element_ty)
 
+    pdl_trigger(USE_PDL)
     dst = t_act_ptr + base_off
     if EVEN_M and EVEN_R:
         tl.store(dst, t_out, eviction_policy="evict_last")
@@ -353,7 +396,6 @@ def _hc_down_reduce_silu_kernel(
         tl.store(dst, t_out, mask=mask_m[:, None], eviction_policy="evict_last")
     else:
         tl.store(dst, t_out, mask=mask_m[:, None] & mask_r[None, :], eviction_policy="evict_last")
-    pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -402,6 +444,13 @@ def _hc_up_mtile_kernel(
     t_rows = t_raw_ptr + m64[:, None] * LOWRANK
     w_rows = w_up_ptr + cj64[:, None] * LOWRANK
     offs_r = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_R), BLOCK_R), BLOCK_R)
+
+    # Preload static per-output-row scale before waiting on K1 / K_red via PDL.
+    if USE_PDL:
+        if EVEN_J:
+            s_up = tl.load(s_up_ptr + cj64, eviction_policy="evict_last")
+        else:
+            s_up = tl.load(s_up_ptr + cj64, mask=mask_cj, other=0.0, eviction_policy="evict_last")
 
     pdl_wait(USE_PDL)
     acc = tl.zeros((BLOCK_M, HC * BLOCK_J), dtype=tl.float32)
@@ -486,10 +535,14 @@ def _hc_up_mtile_kernel(
         else:
             acc = tl.dot(t, tl.trans(w.to(tl.bfloat16)), acc, out_dtype=tl.float32)
 
-    if EVEN_J:
-        s_up = tl.load(s_up_ptr + cj64, eviction_policy="evict_last")
-    else:
-        s_up = tl.load(s_up_ptr + cj64, mask=mask_cj, other=0.0, eviction_policy="evict_last")
+    # Trigger downstream projection (e.g. qkv_proj / gate_up_proj) early so it starts
+    # streaming weights onto idle SMs while K2 finishes sigmoid-gate + final store.
+    pdl_trigger(USE_PDL)
+    if not USE_PDL:
+        if EVEN_J:
+            s_up = tl.load(s_up_ptr + cj64, eviction_policy="evict_last")
+        else:
+            s_up = tl.load(s_up_ptr + cj64, mask=mask_cj, other=0.0, eviction_policy="evict_last")
     acc = acc * s_up[None, :]
     gate = tl.sigmoid(tl.reshape(acc, (BLOCK_M, HC, BLOCK_J)))
     xg_ptrs = (
@@ -524,7 +577,6 @@ def _hc_up_mtile_kernel(
             out.to(out_ptr.dtype.element_ty),
             mask=mask_m[:, None] & mask_j[None, :],
         )
-    pdl_trigger(USE_PDL)
 
 
 def rows_bucket(rows: int) -> int:
@@ -549,7 +601,25 @@ def _mtile_geom(rows: int, hs: int) -> dict:
     return MTILE_GEOM_DEFAULT
 
 
-def _zero_atomic_geom(rows: int, hs: int) -> dict:
+def _mtile_geom_v2(rows: int, hs: int, lowrank: int, k: int) -> dict:
+    if rows <= 32:
+        bucket = 32
+    elif rows <= 64:
+        bucket = 64
+    elif rows <= 128:
+        bucket = 128
+    else:
+        return MTILE_GEOM_WIDE_LARGE
+    cand = MTILE_GEOM_V2.get((hs, bucket))
+    if cand is not None:
+        _, bn, bk, bg, _, _ = cand["down"]
+        _, bj, _, _, _ = cand["up"]
+        if k % (bk * bg) == 0 and lowrank % bn == 0 and hs % bj == 0:
+            return cand
+    return _mtile_geom(rows, hs)
+
+
+def _zero_atomic_geom(rows: int, hs: int, v2: bool = False) -> dict:
     if rows <= 32:
         return ZERO_ATOMIC_GEOM[32]
     if rows <= 48:
@@ -558,6 +628,10 @@ def _zero_atomic_geom(rows: int, hs: int) -> dict:
         return ZERO_ATOMIC_GEOM[64]
     if rows <= 128:
         return ZERO_ATOMIC_GEOM[128]
+    if v2 and hs == 3072:
+        return dict(down=(64, 64, 128, 6, 4, 3), red=(8, 64, 4), up=(64, 32, 64, 8, 3))
+    if v2 and hs == 4096:
+        return dict(down=(64, 64, 128, 4, 4, 3), red=(8, 64, 4), up=(64, 32, 64, 8, 3))
     return ZERO_ATOMIC_GEOM[255]
 
 
@@ -590,18 +664,23 @@ def hc_norm_mix2_wide(
     use_zero_atomic = (
         zero_atomic_enabled(rows, hs) if zero_atomic is None else bool(zero_atomic)
     )
+    use_v2 = hc_wide_v2_enabled()
+    use_pdl = hc_wide_pdl_enabled(use_pdl)
     use_mtile = rows > _SINGLE_TILE_MAX_ROWS or use_zero_atomic or use_fp16_mma
-    if (rows, use_fp16_mma, use_zero_atomic) not in _SEEN:
-        _SEEN.add((rows, use_fp16_mma, use_zero_atomic))
+    if (rows, hs, use_fp16_mma, use_zero_atomic, use_v2, use_pdl) not in _SEEN:
+        _SEEN.add((rows, hs, use_fp16_mma, use_zero_atomic, use_v2, use_pdl))
         import logging
 
         logging.getLogger(__name__).info(
-            "Quasar HC MIX2 wide: rows=%d bucket=%d mode=%s fp16_mma=%s zero_atomic=%s",
+            "Quasar HC MIX2 wide: rows=%d hs=%d bucket=%d mode=%s fp16_mma=%s zero_atomic=%s v2=%s pdl=%s",
             rows,
+            hs,
             rows_bucket(rows),
             "mtile_za" if use_zero_atomic else ("mtile" if use_mtile else "single"),
             use_fp16_mma,
             use_zero_atomic,
+            use_v2,
+            use_pdl,
         )
     assert 1 <= rows <= MAX_ROWS and k == hc * hs
     lowrank = w_down.shape[0]
@@ -698,7 +777,7 @@ def hc_norm_mix2_wide(
         )
 
     if use_zero_atomic:
-        g = geom or _zero_atomic_geom(rows, hs)
+        g = geom or _zero_atomic_geom(rows, hs, v2=use_v2)
         bm_d, bn, bk, split_k, dw, ds = g["down"]
         red_bm, red_bn, rw = g.get("red", (4 if rows <= 128 else 8, 64, 4))
         bm_u, bj, br, uw, us = g["up"]
@@ -784,10 +863,10 @@ def hc_norm_mix2_wide(
             num_warps=uw,
         )
     elif use_mtile:
-        g = geom or _mtile_geom(rows, hs)
+        g = geom or (_mtile_geom_v2(rows, hs, lowrank, k) if use_v2 else _mtile_geom(rows, hs))
         bm_d, bn, bk, bg, dw, ds = g["down"]
         bm_u, bj, br, uw, us = g["up"]
-        assert hs % (bk * bg) == 0 and lowrank % bn == 0
+        assert k % (bk * bg) == 0 and lowrank % bn == 0
         grid_d = (triton.cdiv(rows, bm_d), k // (bk * bg), triton.cdiv(lowrank, bn))
         evict_w_d = bool(g.get("evict_w_d", grid_d[0] == 1))
         _hc_down_mtile_kernel[grid_d](

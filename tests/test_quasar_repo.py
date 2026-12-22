@@ -3300,6 +3300,40 @@ def test_v034_wave2():
     print("[PASS] Verified v0.34.0 Wave 2: Day-0 ZenMoE H=4096/TP=2 (12 shapes), hc_boundary M=9..16 TC, PDL Wide-N/Long-K & 4-warp qf_moe_tc")
 
 
+def test_v034_wave3():
+    """Verify v0.34.0 Wave 3: 0116 upstream (12 PRs incl. #57369 PDL & #57301 GDN), qf_moe_tc pipelining/1-pass combine, wide_gemm H=3072/4096, hardware.py VRAM, hc_mix_wide V2 & QSA verify."""
+    # 1. 0116 upstream backports (12 PRs)
+    p0116 = open(os.path.join(REPO, "patches/sglang/0116-upstream-v034-wave2.patch"), encoding="utf-8").read()
+    for tok in (
+        "get_or_create_global_graph_capture_stream",
+        "dense_verify",
+        "available_size",
+        "down_block_shape",
+        "_triton_scaled_mm_deterministic",
+    ):
+        assert tok in p0116, f"0116 missing {tok}"
+
+    # 2. qf_moe_tc Stage-1/2 continuous pipelining + 1-pass combine + wide_gemm H=4096 + hardware.py
+    tc_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_tc.cu"), encoding="utf-8").read()
+    for tok in ("G2PipeSlot", "G1PipeSlot", "s_warp_dot[16]"):
+        assert tok in tc_cu, f"qf_moe_tc.cu missing {tok}"
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in ("(24576, 4096, 64)", "(248320, 4096, 128)", "(13312, 3072, 64)"):
+        assert tok in wg_py, f"wide_gemm.py missing {tok}"
+    hw_py = open(os.path.join(REPO, "quasar/runtime/hardware.py"), encoding="utf-8").read()
+    assert "moe_intermediate_size" in hw_py
+
+    # 3. hc_mix_wide V2 + QSA SM120 FP4 verify optimizations
+    hcw_py = open(os.path.join(REPO, "quasar/kernels/hc_mix_wide.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_HC_WIDE_V2", "MTILE_GEOM_V2", "QUASAR_HC_WIDE_PDL"):
+        assert tok in hcw_py, f"hc_mix_wide.py missing {tok}"
+    qsa_cu = open(os.path.join(REPO, "quasar/csrc/qsa_sm120_fp4_verify.cu"), encoding="utf-8").read()
+    for tok in ("__byte_perm", "L2::128B", "fast_sigmoid"):
+        assert tok in qsa_cu, f"qsa_sm120_fp4_verify.cu missing {tok}"
+
+    print("[PASS] Verified v0.34.0 Wave 3: 0116 upstream (12 PRs), qf_moe_tc pipeline+combine, wide_gemm H=3072/4096, hardware VRAM, hc_mix_wide V2 & QSA verify")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3340,5 +3374,6 @@ if __name__ == "__main__":
     test_v033_wave1_and_wave2()
     test_v034_wave1()
     test_v034_wave2()
+    test_v034_wave3()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
