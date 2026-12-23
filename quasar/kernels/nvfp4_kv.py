@@ -92,6 +92,8 @@ def _compact_kv_nvfp4_vec(
     half_offs = tl.arange(0, HALF_D)
     sf_offs = tl.arange(0, SF_D)
     dim_offs = tl.arange(0, DIM)
+    kg = tl.load(k_g)
+    vg = tl.load(v_g)
 
     pdl_wait(USE_PDL)
 
@@ -107,8 +109,6 @@ def _compact_kv_nvfp4_vec(
         other=0,
     ).to(tl.int64)
 
-    kg = tl.load(k_g)
-    vg = tl.load(v_g)
     v_mask = valid[:, None]
     dst = (pack_start + cols)[:, None].to(tl.int64) * (HEADS * DIM) + head * DIM + dim_offs[None, :]
 
@@ -298,11 +298,12 @@ def _gather_dequant_vec(
     half_offs = tl.arange(0, HALF_D)
     sf_offs = tl.arange(0, SF_D)
     dim_offs = tl.arange(0, DIM)
+    gv = tl.load(g)
+    dst = rows[:, None].to(tl.int64) * (HEADS * DIM) + head * DIM + dim_offs[None, :]
 
     pdl_wait(USE_PDL)
 
     slots = tl.load(index + rows, mask=row_mask, other=0).to(tl.int64)
-    gv = tl.load(g)
     r_mask = row_mask[:, None]
     b = tl.load(
         data + slots[:, None] * (HEADS * HALF_D) + head * HALF_D + half_offs[None, :],
@@ -321,7 +322,6 @@ def _gather_dequant_vec(
     )
     s_pair = tl.reshape(tl.broadcast_to(s[:, :, None], (BLOCK_N, SF_D, 8)), (BLOCK_N, HALF_D))
     x = tl.interleave(_e2m1_to_f32(b & 15) * s_pair, _e2m1_to_f32((b >> 4) & 15) * s_pair)
-    dst = rows[:, None].to(tl.int64) * (HEADS * DIM) + head * DIM + dim_offs[None, :]
     tl.store(out + dst, x.to(out.dtype.element_ty), mask=r_mask)
 
     pdl_trigger(USE_PDL)
@@ -436,14 +436,14 @@ def _gather_dequant_kv_vec(
     half_offs = tl.arange(0, HALF_D)
     sf_offs = tl.arange(0, SF_D)
     dim_offs = tl.arange(0, DIM)
+    kg = tl.load(k_g)
+    vg = tl.load(v_g)
+    dst = rows[:, None].to(tl.int64) * (HEADS * DIM) + head * DIM + dim_offs[None, :]
 
     pdl_wait(USE_PDL)
 
     slots = tl.load(index + rows, mask=row_mask, other=0).to(tl.int64)
-    kg = tl.load(k_g)
-    vg = tl.load(v_g)
     r_mask = row_mask[:, None]
-    dst = rows[:, None].to(tl.int64) * (HEADS * DIM) + head * DIM + dim_offs[None, :]
 
     kb = tl.load(
         k_fp4 + slots[:, None] * (HEADS * HALF_D) + head * HALF_D + half_offs[None, :],
@@ -602,14 +602,6 @@ def _quantize_and_store_nvfp4_kv_kernel(
 
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < M
-
-    pdl_wait(USE_PDL)
-
-    slots = tl.load(
-        loc_ptr + rows.to(tl.int64) * loc_stride, mask=row_mask, other=-1
-    ).to(tl.int64)
-    valid = row_mask & (slots >= 0)
-
     sf_offs = tl.arange(0, SF_PAD)
     half_offs = tl.arange(0, SF_PAD * 8)
     dim_offs = tl.arange(0, SF_PAD * 16)
@@ -640,13 +632,20 @@ def _quantize_and_store_nvfp4_kv_kernel(
             + dim_offs[None, :].to(tl.int64) * sd
         )
 
+    rcp_g = _rcp_approx_ftz(g)
+    rcp_6 = _rcp_approx_ftz(tl.full((), 6.0, dtype=tl.float32))
+    loc_offs = rows.to(tl.int64) * loc_stride
+
+    pdl_wait(USE_PDL)
+
+    slots = tl.load(loc_ptr + loc_offs, mask=row_mask, other=-1).to(tl.int64)
+    valid = row_mask & (slots >= 0)
+
     load_mask = valid[:, None] if EVEN_D else (valid[:, None] & (dim_offs[None, :] < HD))
     x = tl.load(src_ptr + src_offs, mask=load_mask, other=0.0).to(tl.float32)
     x_blk = tl.reshape(x, (BLOCK_M, SF_PAD, 16))
     vec_max = tl.max(tl.abs(x_blk), axis=2)
 
-    rcp_g = _rcp_approx_ftz(g)
-    rcp_6 = _rcp_approx_ftz(tl.full(vec_max.shape, 6.0, dtype=tl.float32))
     sf_fp8 = tl.minimum(rcp_g * (vec_max * rcp_6), 448.0).to(tl.float8e4nv)
     sf_u8 = sf_fp8.to(tl.uint8, bitcast=True)
     sf_f32 = sf_fp8.to(tl.float32)
@@ -680,13 +679,36 @@ def _quantize_and_store_nvfp4_kv_kernel(
     pdl_trigger(USE_PDL)
 
 
-def _quant_store_block_m(m: int, sf_pad: int) -> int:
+def _quant_store_launch_config(m: int, sf_pad: int) -> tuple[int, int]:
+    """Select ``(BLOCK_M, num_warps)`` for SM120 zero-SMEM/zero-barrier small-M and wide prefill.
+
+    On SM120, single-warp (``num_warps=1``) tiles with ``BLOCK_M * sf_pad <= 32`` keep
+    block-16 max reductions in warp shuffles with 0 B shared memory, 0 ``BAR.SYNC``,
+    128-bit BF16 loads, 32/64-bit packed FP4 stores, and 2x higher CTA saturation for
+    ``M <= 512`` (decode, NEXTN/DFlash verify, and short chunks).
+    """
     max_bm = max(1, min(16, 4096 // (sf_pad * 16)))
+    if sf_pad >= 16:
+        if m <= 64:
+            return 1, 1
+        if m <= 512:
+            return min(2, max_bm), 1
+        return max_bm, 4
+    if sf_pad == 8:
+        if m <= 128:
+            return min(2, max_bm), 1
+        if m <= 512:
+            return min(4, max_bm), 1
+        return max_bm, 4
     if m <= 64:
-        return min(2, max_bm)
+        return min(2, max_bm), 4
     if m <= 256:
-        return min(4, max_bm)
-    return max_bm
+        return min(4, max_bm), 4
+    return max_bm, 4
+
+
+def _quant_store_block_m(m: int, sf_pad: int) -> int:
+    return _quant_store_launch_config(m, sf_pad)[0]
 
 
 def quantize_and_store_nvfp4_kv_fused(
@@ -737,7 +759,7 @@ def quantize_and_store_nvfp4_kv_fused(
     k_g_val = 1.0 if (has_k_ptr or k_scale is None) else float(k_scale)
     v_g_val = 1.0 if (has_v_ptr or v_scale is None) else float(v_scale)
 
-    block_m = _quant_store_block_m(m, sf_pad)
+    block_m, num_warps = _quant_store_launch_config(m, sf_pad)
     grid = (triton.cdiv(m, block_m), hkv, 2)
     _quantize_and_store_nvfp4_kv_kernel[grid](
         cache_k,
@@ -778,5 +800,5 @@ def quantize_and_store_nvfp4_kv_fused(
         BLOCK_M=block_m,
         USE_PDL=PDL,
         launch_pdl=PDL,
-        num_warps=4,
+        num_warps=num_warps,
     )

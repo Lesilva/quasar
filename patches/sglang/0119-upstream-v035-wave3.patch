@@ -1,0 +1,1709 @@
+diff --git a/benchmark/bench_adaptive_speculative.py b/benchmark/bench_adaptive_speculative.py
+index 2a4ca0e..05f8af8 100644
+--- a/benchmark/bench_adaptive_speculative.py
++++ b/benchmark/bench_adaptive_speculative.py
+@@ -50,6 +50,10 @@ def build_phase_plan(workload: str, num_requests: int):
+     ]
+ 
+ 
++def _accept_length(completion_tokens: int, spec_verify_ct: int) -> float:
++    return completion_tokens / spec_verify_ct if spec_verify_ct > 0 else float("nan")
++
++
+ def send_request(base_url: str, prompt: str, max_tokens: int = 256):
+     start = time.perf_counter()
+     try:
+@@ -74,15 +78,12 @@ def send_request(base_url: str, prompt: str, max_tokens: int = 256):
+     meta = data.get("meta_info", {})
+     completion_tokens = meta.get("completion_tokens", 0)
+     spec_verify_ct = meta.get("spec_verify_ct", 0)
+-    accept_len = (
+-        completion_tokens / spec_verify_ct if spec_verify_ct > 0 else float("nan")
+-    )
+ 
+     return {
+         "latency": latency,
+         "completion_tokens": completion_tokens,
+         "spec_verify_ct": spec_verify_ct,
+-        "accept_length": accept_len,
++        "accept_length": _accept_length(completion_tokens, spec_verify_ct),
+     }
+ 
+ 
+@@ -116,16 +117,21 @@ def run_phase(
+         return {"phase": phase_name, "error": True}
+ 
+     total_tokens = sum(r["completion_tokens"] for r in ok)
+-    total_verify = sum(r["spec_verify_ct"] for r in ok)
++    # Keep requests without verify steps in throughput and latency.
++    verified = [r for r in ok if r["spec_verify_ct"] > 0]
++    spec_tokens = sum(r["completion_tokens"] for r in verified)
++    total_verify = sum(r["spec_verify_ct"] for r in verified)
+     avg_latency = sum(r["latency"] for r in ok) / len(ok)
+     throughput = total_tokens / elapsed
+-    avg_accept_len = total_tokens / total_verify if total_verify > 0 else float("nan")
++    avg_accept_len = _accept_length(spec_tokens, total_verify)
+ 
+     stats = {
+         "phase": phase_name,
+         "num_requests": len(ok),
+         "num_errors": len(errors),
+         "total_tokens": total_tokens,
++        "spec_tokens": spec_tokens,
++        "total_verify": total_verify,
+         "elapsed_s": round(elapsed, 2),
+         "throughput_tok_s": round(throughput, 2),
+         "avg_latency_s": round(avg_latency, 3),
+@@ -151,7 +157,8 @@ def summarize_phases(phase_stats):
+     total_requests = sum(s["num_requests"] for s in ok_stats)
+ 
+     weighted_latency = sum(s["avg_latency_s"] * s["num_requests"] for s in ok_stats)
+-    weighted_accept = sum(s["avg_accept_length"] * s["num_requests"] for s in ok_stats)
++    spec_tokens = sum(s["spec_tokens"] for s in ok_stats)
++    total_verify = sum(s["total_verify"] for s in ok_stats)
+ 
+     return {
+         "num_requests": total_requests,
+@@ -159,7 +166,7 @@ def summarize_phases(phase_stats):
+         "elapsed_s": round(total_elapsed, 2),
+         "throughput_tok_s": round(total_tokens / total_elapsed, 2),
+         "avg_latency_s": round(weighted_latency / total_requests, 3),
+-        "avg_accept_length": round(weighted_accept / total_requests, 3),
++        "avg_accept_length": round(_accept_length(spec_tokens, total_verify), 3),
+     }
+ 
+ 
+diff --git a/python/sglang/kernels/aot/csrc/elementwise/activation.cu b/python/sglang/kernels/aot/csrc/elementwise/activation.cu
+index 43617f8..474fe87 100644
+--- a/python/sglang/kernels/aot/csrc/elementwise/activation.cu
++++ b/python/sglang/kernels/aot/csrc/elementwise/activation.cu
+@@ -15,9 +15,12 @@
+  */
+ 
+ #include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAException.h>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <torch/all.h>
+ 
++#include <cstdint>
++
+ #ifndef USE_ROCM
+ 
+ #include <flashinfer/activation.cuh>
+@@ -82,13 +85,24 @@ __device__ __forceinline__ T gelu_tanh(const T& x) {
+   return detail::from_f32<T>(f32_val * cdf);
+ }
+ 
++inline void check_act_and_mul_alignment(const at::Tensor& out, const at::Tensor& input) {
++  TORCH_CHECK(
++      reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,
++      "input must be 16-byte aligned for vectorized activation");
++  TORCH_CHECK(
++      reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 16 == 0,
++      "out must be 16-byte aligned for vectorized activation");
++}
++
+ void silu_and_mul(at::Tensor& out, at::Tensor& input) {
++  if (input.numel() == 0) return;
++  check_act_and_mul_alignment(out, input);
+   int d = input.size(-1) / 2;
+   int64_t num_tokens = input.numel() / input.size(-1);
+   dim3 grid(num_tokens);
+ 
+-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
++  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+ 
+   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {
+     uint32_t vec_size = 16 / sizeof(c_type);
+@@ -102,15 +116,18 @@ void silu_and_mul(at::Tensor& out, at::Tensor& input) {
+ #endif
+     return true;
+   });
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+ void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
++  if (input.numel() == 0) return;
++  check_act_and_mul_alignment(out, input);
+   int d = input.size(-1) / 2;
+   int64_t num_tokens = input.numel() / input.size(-1);
+   dim3 grid(num_tokens);
+ 
+-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
++  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+ 
+   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {
+     uint32_t vec_size = 16 / sizeof(c_type);
+@@ -124,15 +141,18 @@ void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
+ #endif
+     return true;
+   });
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+ void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
++  if (input.numel() == 0) return;
++  check_act_and_mul_alignment(out, input);
+   int d = input.size(-1) / 2;
+   int64_t num_tokens = input.numel() / input.size(-1);
+   dim3 grid(num_tokens);
+ 
+-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
++  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+ 
+   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {
+     uint32_t vec_size = 16 / sizeof(c_type);
+@@ -147,6 +167,7 @@ void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
+ 
+     return true;
+   });
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+ #if USE_ROCM
+diff --git a/python/sglang/kernels/aot/csrc/gemm/per_token_group_quant_8bit.cu b/python/sglang/kernels/aot/csrc/gemm/per_token_group_quant_8bit.cu
+index 4489aab..d35c580 100644
+--- a/python/sglang/kernels/aot/csrc/gemm/per_token_group_quant_8bit.cu
++++ b/python/sglang/kernels/aot/csrc/gemm/per_token_group_quant_8bit.cu
+@@ -1,7 +1,9 @@
+ #include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAException.h>
+ #include <cuda_fp8.h>
+ 
+ #include <cmath>
++#include <cstdint>
+ #include <flashinfer/vec_dtypes.cuh>
+ 
+ #include "utils.h"
+@@ -130,6 +132,13 @@ void sgl_per_token_group_quant_8bit(
+   CHECK_EQ(input.numel() % group_size, 0);
+   CHECK_EQ(output_s.dim(), 2);
+ 
++  if (num_groups == 0) {
++    return;
++  }
++  TORCH_CHECK(
++      reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,
++      "input must be 16-byte aligned for vectorized 8-bit group quantization");
++
+   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+ 
+   constexpr int THREADS_PER_GROUP = 16;
+@@ -212,6 +221,7 @@ void sgl_per_token_group_quant_8bit(
+     }
+     return false;
+   });
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
+ 
+ #undef LAUNCH_KERNEL
+ }
+diff --git a/python/sglang/kernels/aot/csrc/gemm/per_token_quant_fp8.cu b/python/sglang/kernels/aot/csrc/gemm/per_token_quant_fp8.cu
+index 9fcfea5..9d7f749 100644
+--- a/python/sglang/kernels/aot/csrc/gemm/per_token_quant_fp8.cu
++++ b/python/sglang/kernels/aot/csrc/gemm/per_token_quant_fp8.cu
+@@ -1,4 +1,5 @@
+ #include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAException.h>
+ 
+ #include <cmath>
+ #include <flashinfer/vec_dtypes.cuh>
+@@ -247,6 +248,9 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
+   const int64_t num_tokens = input_sizes[0];
+   const int64_t hidden_dim = input_sizes[1];
+   TORCH_CHECK(hidden_dim % 4 == 0, "Hidden dimension must be divisible by 4, but got ", hidden_dim);
++  if (num_tokens == 0 || hidden_dim == 0) {
++    return;
++  }
+ 
+   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+   const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+@@ -311,4 +315,5 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
+     }
+     return true;
+   });
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+diff --git a/python/sglang/kernels/aot/csrc/moe/moe_sum.cu b/python/sglang/kernels/aot/csrc/moe/moe_sum.cu
+index 904a24d..f7f3386 100644
+--- a/python/sglang/kernels/aot/csrc/moe/moe_sum.cu
++++ b/python/sglang/kernels/aot/csrc/moe/moe_sum.cu
+@@ -1,6 +1,7 @@
+ #include <ATen/ATen.h>
+ #include <ATen/MemoryOverlap.h>
+ #include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAException.h>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <torch/all.h>
+ 
+@@ -38,13 +39,16 @@ void moe_sum(
+     torch::Tensor& output)  // [num_tokens, hidden_size]
+ {
+   const int hidden_size = input.size(-1);
++  if (output.numel() == 0 || hidden_size == 0) {
++    return;
++  }
+   const auto num_tokens = output.numel() / hidden_size;
+   const int topk = input.size(1);
+ 
+   dim3 grid(num_tokens);
+   dim3 block(std::min(hidden_size, 1024));
+   const at::cuda::OptionalCUDAGuard device_guard(device_of(output));
+-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(output.get_device());
+ 
+   switch (topk) {
+     case 2:
+@@ -72,6 +76,7 @@ void moe_sum(
+       at::sum_out(output, input, 1);
+       break;
+   }
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+ void apply_gguf_moe_weights(torch::Tensor& outputs, const torch::Tensor& weights, const torch::Tensor& ids) {
+diff --git a/python/sglang/kernels/aot/csrc/moe/moe_topk_sigmoid_kernels.cu b/python/sglang/kernels/aot/csrc/moe/moe_topk_sigmoid_kernels.cu
+index 81c584b..99fc24e 100644
+--- a/python/sglang/kernels/aot/csrc/moe/moe_topk_sigmoid_kernels.cu
++++ b/python/sglang/kernels/aot/csrc/moe/moe_topk_sigmoid_kernels.cu
+@@ -526,6 +526,14 @@ void topk_sigmoid(
+   const int num_tokens = static_cast<int>(gating_output.size(0));
+   const int topk = static_cast<int>(topk_weights.size(-1));
+ 
++  // No tokens on this DP rank, no need to do anything
++  if (num_tokens == 0) {
++    return;
++  }
++
++  TORCH_CHECK(num_experts > 0, "num_experts must be greater than 0");
++  TORCH_CHECK(topk > 0, "topk must be greater than 0");
++
+   const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
+   const bool needs_workspace = !is_pow_2 || num_experts > 256;
+   const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
+@@ -589,4 +597,7 @@ void topk_sigmoid(
+   } else {
+     TORCH_CHECK(false, "Unsupported gating_output dtype: ", dtype);
+   }
++
++  auto launch_error = cudaGetLastError();
++  TORCH_CHECK(launch_error == cudaSuccess, "topk_sigmoid launch error: ", cudaGetErrorString(launch_error));
+ }
+diff --git a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+index 32fa771..0bbf415 100644
+--- a/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
++++ b/python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+@@ -9,55 +9,64 @@
+ namespace sglang {
+ 
+ #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+-#if CUDA_VERSION >= 13000
+-using CudaMemcpyBatchPtr = const void*;
+-using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
+-    CudaMemcpyBatchPtr*,
+-    CudaMemcpyBatchPtr*,
+-    const size_t*,
+-    size_t,
+-    cudaMemcpyAttributes*,
+-    size_t*,
+-    size_t,
+-    cudaStream_t);
+-#else
+-using CudaMemcpyBatchPtr = void*;
+-using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
+-    CudaMemcpyBatchPtr*,
+-    CudaMemcpyBatchPtr*,
+-    size_t*,
+-    size_t,
+-    cudaMemcpyAttributes*,
+-    size_t*,
+-    size_t,
+-    size_t*,
+-    cudaStream_t);
+-#endif
++// CUDA 13.0 removed failIdx from cudaMemcpyBatchAsync. Dispatch by the runtime
++// version of the libcudart that exports the dlsym'd symbol, not compile-time CUDA_VERSION.
++using CudaMemcpyBatchAsyncFnV13 = cudaError_t (*)(
++    void* const*, const void* const*, const size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, cudaStream_t);
++using CudaMemcpyBatchAsyncFnV12 =
++    cudaError_t (*)(void**, void**, size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, size_t*, cudaStream_t);
+ 
+-inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncFn {
+-  static CudaMemcpyBatchAsyncFn cuda_memcpy_batch_async = []() {
++struct CudaMemcpyBatchAsyncEntry {
++  void* symbol = nullptr;
++  int runtime_version = 0;
++};
++
++inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncEntry {
++  static const auto entry = []() -> CudaMemcpyBatchAsyncEntry {
+     void* symbol = dlsym(RTLD_DEFAULT, "cudaMemcpyBatchAsync");
+-    return reinterpret_cast<CudaMemcpyBatchAsyncFn>(symbol);
++    Dl_info info{};
++    if (symbol == nullptr || dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
++      return {};
++    }
++
++    // The JIT module may link a different libcudart. Query the DSO that owns the copy symbol.
++    void* handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
++    if (handle == nullptr) {
++      return {};
++    }
++    void* version_symbol = dlsym(handle, "cudaRuntimeGetVersion");
++    Dl_info version_info{};
++    CudaMemcpyBatchAsyncEntry result;
++    if (version_symbol != nullptr && dladdr(version_symbol, &version_info) != 0 &&
++        version_info.dli_fbase == info.dli_fbase) {
++      auto get_version = reinterpret_cast<decltype(&cudaRuntimeGetVersion)>(version_symbol);
++      if (get_version(&result.runtime_version) == cudaSuccess) {
++        result.symbol = symbol;
++      }
++    }
++    dlclose(handle);
++    return result;
+   }();
+-  return cuda_memcpy_batch_async;
++  return entry;
+ }
+ 
+ inline auto call_cuda_memcpy_batch_async(
+-    CudaMemcpyBatchAsyncFn copy_fn,
+-    CudaMemcpyBatchPtr* dsts,
+-    CudaMemcpyBatchPtr* srcs,
++    const CudaMemcpyBatchAsyncEntry& entry,
++    void** dsts,
++    void** srcs,
+     size_t* sizes,
+     size_t count,
+     cudaMemcpyAttributes* attrs,
+     size_t* attrs_idxs,
+     size_t num_attrs,
+     cudaStream_t stream) -> cudaError_t {
+-#if CUDA_VERSION >= 13000
+-  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
+-#else
++  if (entry.runtime_version >= 13000) {
++    auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV13>(entry.symbol);
++    return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
++  }
++  auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV12>(entry.symbol);
+   size_t fail_idx = std::numeric_limits<size_t>::max();
+-  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
+-#endif
++  return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
+ }
+ #endif
+ 
+@@ -185,9 +194,13 @@ inline bool try_copy_page_first_pages_batch(
+   return false;
+ #else
+   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
++  // cudaMemcpyBatchAsync forbids the legacy default stream. Use cudaMemcpyAsync on the same stream instead.
++  if (stream == nullptr || stream == cudaStreamLegacy) {
++    return false;
++  }
+   constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
+-  thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
+-  thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
++  thread_local std::vector<void*> batch_srcs;
++  thread_local std::vector<void*> batch_dsts;
+   thread_local std::vector<size_t> batch_sizes;
+ 
+   int driver_version = 0;
+@@ -196,8 +209,8 @@ inline bool try_copy_page_first_pages_batch(
+     return false;
+   }
+ 
+-  auto copy_fn = get_cuda_memcpy_batch_async();
+-  if (copy_fn == nullptr) {
++  const auto copy_fn = get_cuda_memcpy_batch_async();
++  if (copy_fn.symbol == nullptr || copy_fn.runtime_version < 12080) {
+     return false;
+   }
+ 
+@@ -237,7 +250,7 @@ inline bool try_copy_page_first_pages_batch(
+     return false;
+   }
+ 
+-  std::vector<size_t> attrs_idxs(1, 0);
++  size_t attrs_idx = 0;
+   cudaMemcpyAttributes attrs{};
+   attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+   attrs.srcLocHint.type = cudaMemLocationTypeDevice;
+@@ -253,7 +266,7 @@ inline bool try_copy_page_first_pages_batch(
+       batch_sizes.data(),
+       batch_sizes.size(),
+       &attrs,
+-      attrs_idxs.data(),
++      &attrs_idx,
+       1,
+       stream);
+   if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver || err == cudaErrorInvalidValue) {
+diff --git a/python/sglang/kernels/ops/embeddings/__init__.py b/python/sglang/kernels/ops/embeddings/__init__.py
+index 9c9145f..bd3d5a1 100644
+--- a/python/sglang/kernels/ops/embeddings/__init__.py
++++ b/python/sglang/kernels/ops/embeddings/__init__.py
+@@ -76,3 +76,12 @@ register_kernel(
+         capabilities=CUDA_ONLY,
+     )
+ )
++
++register_kernel(
++    KernelSpec(
++        op="embeddings.packed_mean_pool",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.embeddings.mean_pool:packed_mean_pool",
++        capabilities=CUDA_ONLY,
++    )
++)
+diff --git a/python/sglang/kernels/ops/embeddings/mean_pool.py b/python/sglang/kernels/ops/embeddings/mean_pool.py
+new file mode 100644
+index 0000000..09f251c
+--- /dev/null
++++ b/python/sglang/kernels/ops/embeddings/mean_pool.py
+@@ -0,0 +1,267 @@
++"""Low-memory CUDA Triton kernel for packed-sequence MEAN pooling."""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
++_MAX_SPLITS = 32
++_TARGET_CTAS = 128
++
++
++@triton.jit
++def _packed_mean_pool_single_stage_kernel(
++    hidden_ptr,
++    seq_lens_ptr,
++    end_indices_ptr,
++    out_ptr,
++    stride_t,
++    stride_d,
++    stride_out_b,
++    stride_out_d,
++    hidden_size,
++    BLOCK_T: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    req_id = tl.program_id(0).to(tl.int64)
++    pid_d = tl.program_id(1).to(tl.int64)
++
++    seq_len = tl.load(seq_lens_ptr + req_id).to(tl.int64)
++    end = tl.load(end_indices_ptr + req_id).to(tl.int64)
++    start = end - seq_len
++
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
++    mask_d = offs_d < hidden_size
++
++    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
++    t = tl.zeros((), dtype=tl.int64)
++    while t < seq_len:
++        offs_t = t + tl.arange(0, BLOCK_T).to(tl.int64)
++        mask_t = offs_t < seq_len
++        ptrs = (
++            hidden_ptr
++            + (start + offs_t[:, None]) * stride_t
++            + offs_d[None, :] * stride_d
++        )
++        vals = tl.load(ptrs, mask=mask_t[:, None] & mask_d[None, :], other=0.0).to(
++            tl.float32
++        )
++        acc += tl.sum(vals, axis=0)
++        t += BLOCK_T
++
++    denom = tl.where(seq_len > 0, seq_len.to(tl.float32), 1.0)
++    mean = tl.where(seq_len > 0, acc / denom, 0.0)
++    out_ptrs = out_ptr + req_id * stride_out_b + offs_d * stride_out_d
++    tl.store(out_ptrs, mean.to(out_ptr.dtype.element_ty), mask=mask_d)
++
++
++@triton.jit
++def _packed_mean_pool_split_stage1_kernel(
++    hidden_ptr,
++    seq_lens_ptr,
++    end_indices_ptr,
++    partials_ptr,
++    stride_t,
++    stride_d,
++    stride_p_b,
++    stride_p_s,
++    stride_p_d,
++    hidden_size,
++    NUM_SPLITS: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    req_id = tl.program_id(0).to(tl.int64)
++    pid_s = tl.program_id(1).to(tl.int64)
++    pid_d = tl.program_id(2).to(tl.int64)
++
++    seq_len = tl.load(seq_lens_ptr + req_id).to(tl.int64)
++    end = tl.load(end_indices_ptr + req_id).to(tl.int64)
++    start = end - seq_len
++
++    chunk = tl.cdiv(seq_len, NUM_SPLITS)
++    s_start = tl.minimum(pid_s * chunk, seq_len)
++    s_end = tl.minimum(s_start + chunk, seq_len)
++
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
++    mask_d = offs_d < hidden_size
++
++    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
++    t = s_start
++    while t < s_end:
++        offs_t = t + tl.arange(0, BLOCK_T).to(tl.int64)
++        mask_t = offs_t < s_end
++        ptrs = (
++            hidden_ptr
++            + (start + offs_t[:, None]) * stride_t
++            + offs_d[None, :] * stride_d
++        )
++        vals = tl.load(ptrs, mask=mask_t[:, None] & mask_d[None, :], other=0.0).to(
++            tl.float32
++        )
++        acc += tl.sum(vals, axis=0)
++        t += BLOCK_T
++
++    p_ptrs = (
++        partials_ptr + req_id * stride_p_b + pid_s * stride_p_s + offs_d * stride_p_d
++    )
++    tl.store(p_ptrs, acc, mask=mask_d)
++
++
++@triton.jit
++def _packed_mean_pool_split_stage2_kernel(
++    partials_ptr,
++    seq_lens_ptr,
++    out_ptr,
++    stride_p_b,
++    stride_p_s,
++    stride_p_d,
++    stride_out_b,
++    stride_out_d,
++    hidden_size,
++    NUM_SPLITS: tl.constexpr,
++    SPLIT_BLOCK: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    req_id = tl.program_id(0).to(tl.int64)
++    pid_d = tl.program_id(1).to(tl.int64)
++
++    seq_len = tl.load(seq_lens_ptr + req_id).to(tl.int64)
++    offs_s = tl.arange(0, SPLIT_BLOCK).to(tl.int64)
++    mask_s = offs_s < NUM_SPLITS
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
++    mask_d = offs_d < hidden_size
++
++    p_ptrs = (
++        partials_ptr
++        + req_id * stride_p_b
++        + offs_s[:, None] * stride_p_s
++        + offs_d[None, :] * stride_p_d
++    )
++    partials = tl.load(p_ptrs, mask=mask_s[:, None] & mask_d[None, :], other=0.0)
++    total = tl.sum(partials, axis=0)
++
++    denom = tl.where(seq_len > 0, seq_len.to(tl.float32), 1.0)
++    mean = tl.where(seq_len > 0, total / denom, 0.0)
++    out_ptrs = out_ptr + req_id * stride_out_b + offs_d * stride_out_d
++    tl.store(out_ptrs, mean.to(out_ptr.dtype.element_ty), mask=mask_d)
++
++
++def can_use_packed_mean_pool(
++    hidden_states: torch.Tensor,
++    extend_seq_lens: torch.Tensor,
++) -> bool:
++    """Return True when packed_mean_pool supports the given tensors."""
++    return (
++        torch.version.hip is None
++        and hidden_states.is_cuda
++        and extend_seq_lens.is_cuda
++        and hidden_states.device == extend_seq_lens.device
++        and hidden_states.ndim == 2
++        and extend_seq_lens.ndim == 1
++        and hidden_states.dtype in _SUPPORTED_DTYPES
++        and not hidden_states.requires_grad
++    )
++
++
++def packed_mean_pool(
++    hidden_states: torch.Tensor,
++    extend_seq_lens: torch.Tensor,
++) -> torch.Tensor:
++    """Mean-pool packed 2-D hidden states per request in FP32 without O(N*H) temporaries.
++
++    All launch parameters depend only on static tensor shapes, so the kernel
++    captures and replays cleanly inside CUDA Graphs when ``extend_seq_lens``
++    values change in place.
++    """
++    assert hidden_states.ndim == 2, (
++        f"Expected 2-D hidden_states, got {hidden_states.ndim}-D"
++    )
++    assert extend_seq_lens.ndim == 1, (
++        f"Expected 1-D extend_seq_lens, got {extend_seq_lens.ndim}-D"
++    )
++
++    total_tokens, hidden_size = hidden_states.shape
++    batch_size = extend_seq_lens.shape[0]
++    out = torch.empty(
++        (batch_size, hidden_size),
++        dtype=hidden_states.dtype,
++        device=hidden_states.device,
++    )
++    if batch_size == 0 or hidden_size == 0:
++        return out
++
++    end_indices = torch.cumsum(extend_seq_lens.to(torch.int64), dim=0)
++
++    block_d = (
++        128 if hidden_size >= 128 else max(16, triton.next_power_of_2(hidden_size))
++    )
++    block_t = 32
++    num_d_blocks = triton.cdiv(hidden_size, block_d)
++
++    num_splits = 1
++    if total_tokens >= 512 and batch_size * num_d_blocks < _TARGET_CTAS:
++        num_splits = min(
++            _MAX_SPLITS,
++            max(1, _TARGET_CTAS // max(1, batch_size * num_d_blocks)),
++            max(1, total_tokens // 64),
++        )
++
++    with torch.cuda.device(hidden_states.device):
++        if num_splits <= 1:
++            _packed_mean_pool_single_stage_kernel[(batch_size, num_d_blocks)](
++                hidden_states,
++                extend_seq_lens,
++                end_indices,
++                out,
++                hidden_states.stride(0),
++                hidden_states.stride(1),
++                out.stride(0),
++                out.stride(1),
++                hidden_size,
++                BLOCK_T=block_t,
++                BLOCK_D=block_d,
++                num_warps=4,
++            )
++        else:
++            partials = torch.empty(
++                (batch_size, num_splits, hidden_size),
++                dtype=torch.float32,
++                device=hidden_states.device,
++            )
++            _packed_mean_pool_split_stage1_kernel[
++                (batch_size, num_splits, num_d_blocks)
++            ](
++                hidden_states,
++                extend_seq_lens,
++                end_indices,
++                partials,
++                hidden_states.stride(0),
++                hidden_states.stride(1),
++                partials.stride(0),
++                partials.stride(1),
++                partials.stride(2),
++                hidden_size,
++                NUM_SPLITS=num_splits,
++                BLOCK_T=block_t,
++                BLOCK_D=block_d,
++                num_warps=4,
++            )
++            _packed_mean_pool_split_stage2_kernel[(batch_size, num_d_blocks)](
++                partials,
++                extend_seq_lens,
++                out,
++                partials.stride(0),
++                partials.stride(1),
++                partials.stride(2),
++                out.stride(0),
++                out.stride(1),
++                hidden_size,
++                NUM_SPLITS=num_splits,
++                SPLIT_BLOCK=triton.next_power_of_2(num_splits),
++                BLOCK_D=block_d,
++                num_warps=4,
++            )
++    return out
+diff --git a/python/sglang/kernels/ops/speculative/multi_layer_eagle.py b/python/sglang/kernels/ops/speculative/multi_layer_eagle.py
+index afe6986..038847b 100644
+--- a/python/sglang/kernels/ops/speculative/multi_layer_eagle.py
++++ b/python/sglang/kernels/ops/speculative/multi_layer_eagle.py
+@@ -323,7 +323,10 @@ def _wide_row_softmax_partials_kernel(
+     if HAS_TEMPS:
+         z = z / tl.load(temperatures_ptr + row)
+     m = tl.max(z, axis=0)
+-    s = tl.sum(tl.exp(z - m), axis=0)
++    # A block that is all -inf (masked logits, or only padding past vocab) has
++    # no mass; shift by 0 there instead of evaluating -inf - (-inf) = NaN.
++    safe_m = tl.where(m == -float("inf"), 0.0, m)
++    s = tl.sum(tl.exp(z - safe_m), axis=0)
+     tl.store(partial_max_ptr + row * nblocks + blk, m)
+     tl.store(partial_sum_ptr + row * nblocks + blk, s)
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/layers/rotary_embedding/utils.py b/python/sglang/multimodal_gen/runtime/layers/rotary_embedding/utils.py
+index 46164a1..e5115ba 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/rotary_embedding/utils.py
++++ b/python/sglang/multimodal_gen/runtime/layers/rotary_embedding/utils.py
+@@ -174,6 +174,8 @@ def apply_flashinfer_rope_qk_inplace(
+         and k.is_cuda
+         and cos_sin_cache.is_cuda
+         and q_heads == k_heads
++        and q.dtype in (torch.float16, torch.bfloat16)
++        and k.dtype == q.dtype
+     )
+ 
+     if not use_flashinfer:
+diff --git a/python/sglang/multimodal_gen/runtime/managers/scheduler.py b/python/sglang/multimodal_gen/runtime/managers/scheduler.py
+index adf2d5b..d70cef2 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/scheduler.py
++++ b/python/sglang/multimodal_gen/runtime/managers/scheduler.py
+@@ -1259,7 +1259,18 @@ class Scheduler(
+         output_items = self._count_first_dim(output_batch.output)
+         output_path_items = self._count_first_dim(output_batch.output_file_paths)
+ 
+-        if output_items is None and output_path_items is None:
++        # Non-output ranks neither keep tensor outputs nor save files, so an
++        # empty result is expected there; only metadata needs to be split.
++        is_empty_non_output_rank = (
++            output_batch.output is None
++            and output_batch.output_file_paths is None
++            and not self.worker.is_output_rank
++        )
++        if (
++            output_items is None
++            and output_path_items is None
++            and not is_empty_non_output_rank
++        ):
+             logger.warning(
+                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
+             )
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index c952c55..c32527e 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -1381,6 +1381,14 @@ def _deterministic_attention_backend(view: Any) -> dict:
+             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
+         )
+         return {"attention_backend": backend}
++    elif view.attention_backend == "dsa":
++        if not _deterministic_dsa_accepted(view):
++            raise ValueError(
++                "The dsa attention backend is supported for deterministic inference only "
++                "on CUDA with --dsa-topk-backend sgl-kernel and FlashMLA DSA backends "
++                "(prefill: flashmla_sparse/flashmla_kv/flashmla_auto, decode: "
++                "flashmla_sparse/flashmla_kv)."
++            )
+     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
+         # User explicitly specified an incompatible attention backend
+         raise ValueError(
+@@ -1390,6 +1398,21 @@ def _deterministic_attention_backend(view: Any) -> dict:
+     return {}
+ 
+ 
++def _deterministic_dsa_accepted(view: Any) -> bool:
++    if get_platform().is_cuda:
++        return (
++            view.dsa_prefill_backend
++            in ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
++            and view.dsa_decode_backend in ("flashmla_sparse", "flashmla_kv")
++            and view.dsa_topk_backend == "sgl-kernel"
++            and (
++                view.speculative_algorithm is None
++                or view.speculative_dsa_topk_backend == "sgl-kernel"
++            )
++        )
++    return False
++
++
+ @register_post_process
+ def _attention_backend_default(view: Any) -> dict:
+     if view.prefill_attention_backend is not None and (
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 23cf437..dc0caca 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -25,6 +25,7 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
+     fused_store_index_k_cache,
+ )
+ from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
++from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.compilation.compilation_config import register_split_op
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.dsa.dsa_dcp import (
+@@ -723,6 +724,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+     ):
+         if self.bf16_head_gate:
+             return self._bf16_head_gate(x)
++        if is_batch_invariant_mode_enabled():
++            # Eager: avoid torch.compile lowering aten::mm.dtype past the
++            # batch-invariant dispatcher back to batch-variant cuBLAS.
++            return self._project_head_gates(x) * (self.n_heads**-0.5)
+         return self._project_and_scale_head_gates_fp32(x)
+ 
+     def _get_logits_head_gate(
+@@ -732,6 +737,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+             return self._apply_q_scale_and_softmax_scale(
+                 self._bf16_head_gate(x), q_scale
+             )
++        if is_batch_invariant_mode_enabled():
++            # Eager: avoid torch.compile lowering aten::mm.dtype past the
++            # batch-invariant dispatcher back to batch-variant cuBLAS.
++            weights = self._project_head_gates(x) * (self.n_heads**-0.5)
++            return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+         return self._get_logits_head_gate_fp32(x, q_scale)
+ 
+     def _bf16_head_gate(self, x: torch.Tensor) -> torch.Tensor:
+@@ -781,7 +791,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+         else:
+             from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+ 
+-            if x.shape[0] <= _MERGED_K_GATE_MAX_M:
++            if (
++                not is_batch_invariant_mode_enabled()
++                and x.shape[0] <= _MERGED_K_GATE_MAX_M
++            ):
+                 kw = tiny_gemm_bf16(x, self._wk_gate_weight)
+             else:
+                 kw = torch.mm(x, self._wk_gate_weight.t())
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py b/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+index 560baa3..f04e7be 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+ 
+ import torch
+ 
++from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.environ import envs
+ from sglang.srt.runtime_context import get_exec, get_spec
+ 
+@@ -17,6 +18,12 @@ _FLASHINFER_TIE_BREAK_VALUES = {
+ }
+ 
+ 
++def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
++    sentinel = torch.iinfo(indices.dtype).max
++    out = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
++    return out.masked_fill(out == sentinel, -1)
++
++
+ class TopkTransformMethod(IntEnum):
+     # Transform topk indices to indices to the page table (page_size = 1)
+     PAGED = auto()
+@@ -379,7 +386,24 @@ def _topk_transform_v2_paged(
+ 
+     page_size = attn_metadata.page_size
+     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+-    topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
++    raw = (
++        logits.new_empty((num_rows, topk), dtype=torch.int32)
++        if is_batch_invariant_mode_enabled()
++        else None
++    )
++    topk_transform_paged_v2(
++        logits,
++        lengths,
++        page_table,
++        out,
++        page_size,
++        plan,
++        out_raw_indices=raw,
++        deterministic=is_batch_invariant_mode_enabled(),
++    )
++    if raw is not None:
++        order = raw.masked_fill(raw < 0, torch.iinfo(raw.dtype).max).argsort(dim=-1)
++        return out.gather(-1, order)
+     return out
+ 
+ 
+@@ -406,7 +430,10 @@ def _topk_transform_v2_packed(
+     are masked); the caller must not reuse it. ``lengths`` must be NON-NEGATIVE,
+     for the same reason as in :func:`_topk_transform_v2_paged`.
+     """
+-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2
++    from sglang.kernels.ops.attention.dsv4.topk import (
++        topk_transform_packed_v2,
++        topk_transform_ragged_v2,
++    )
+ 
+     num_rows = logits.shape[0]
+     assert (
+@@ -419,6 +446,31 @@ def _topk_transform_v2_packed(
+     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
+ 
+     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
++    if is_batch_invariant_mode_enabled():
++        topk_transform_ragged_v2(
++            logits,
++            lengths,
++            out_offsets=torch.zeros(num_rows, dtype=torch.int32, device=logits.device),
++            out_indices=out,
++            row_starts=row_starts.to(torch.int32),
++            deterministic=True,
++        )
++        raw = _sort_valid_indices(out)
++        pt = attn_metadata.real_page_table
++        if pt.shape[1] == 0:
++            return torch.full_like(raw, -1)
++        req_rows = (
++            torch.arange(num_rows, dtype=torch.int64, device=logits.device)
++            if row_to_batch is None
++            else row_to_batch.to(torch.int64)
++        )
++        pos = raw.clamp(min=0)
++        page_size = attn_metadata.page_size
++        slots = pt[req_rows.unsqueeze(1), pos // page_size] * page_size + (
++            pos % page_size
++        )
++        return torch.where(raw >= 0, slots, -1)
++
+     topk_transform_packed_v2(
+         logits,
+         lengths,
+@@ -458,7 +510,10 @@ def _topk_transform_v2_ragged(
+         out_offsets=topk_indices_offset,
+         out_indices=out,
+         row_starts=row_starts,
++        deterministic=is_batch_invariant_mode_enabled(),
+     )
++    if is_batch_invariant_mode_enabled():
++        return _sort_valid_indices(out)
+     return out
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
+index 8f1a7b4..c413f62 100644
+--- a/python/sglang/srt/layers/attention/dsa_backend.py
++++ b/python/sglang/srt/layers/attention/dsa_backend.py
+@@ -16,6 +16,7 @@ from typing import (
+ 
+ import torch
+ 
++from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.configs.model_config import (
+     dsa_draft_shards_under_dcp,
+     get_dsa_index_topk,
+@@ -5601,9 +5602,14 @@ class DeepseekSparseAttnBackend(
+         is_blackwell = self._is_blackwell
+ 
+         # Decide MHA vs MLA
+-        if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
+-            # Can't branch on seq_lens_cpu in graph replay, force MHA off to
+-            # guarantee correctness.
++        if (
++            is_in_tc_piecewise_cuda_graph()
++            or is_in_breakable_cuda_graph()
++            or is_batch_invariant_mode_enabled()
++        ):
++            # Can't branch on batch-wide seq_lens_cpu in graph replay or
++            # batch-invariant mode: disable dense MHA so short prompts never
++            # switch between dense MHA and sparse MLA across batches.
+             self.use_mha = False
+         elif (
+             forward_batch and forward_batch.forward_mode.is_extend_without_speculative()
+@@ -5639,7 +5645,9 @@ class DeepseekSparseAttnBackend(
+ 
+         # Set MLA implementation only if not using MHA
+         if not self.use_mha and self.enable_auto_select_prefill_impl:
+-            if self.dsa_kv_cache_store_fp8:
++            if is_batch_invariant_mode_enabled():
++                self.dsa_prefill_impl = "flashmla_sparse"
++            elif self.dsa_kv_cache_store_fp8:
+                 if (
+                     is_blackwell()
+                     and forward_batch is not None
+@@ -5735,6 +5743,30 @@ class DeepseekSparseAttnBackend(
+             topk=self.dsa_index_topk,
+         )
+ 
++        if is_batch_invariant_mode_enabled() and num_splits is not None:
++            # Pin 1 split per request so FlashMLA decode does not vary its
++            # split-KV reduction tree with batch size.
++            bs = cache_seqlens.shape[0]
++            num_sm_parts = flashmla_metadata.shape[0]
++            num_blocks = (
++                self.dsa_index_topk + self.physical_page_size - 1
++            ) // self.physical_page_size
++            cols = flashmla_metadata.shape[1]
++            rows = [
++                [bs, bs - 1, 0, num_blocks] + [0] * (cols - 4)
++                for _ in range(num_sm_parts)
++            ]
++            active = min(bs, num_sm_parts)
++            for p in range(active):
++                rows[p][0] = p * bs // active
++                rows[p][1] = (p + 1) * bs // active - 1
++            flashmla_metadata = torch.tensor(
++                rows, dtype=flashmla_metadata.dtype, device=flashmla_metadata.device
++            ).reshape(num_sm_parts, cols)
++            num_splits = torch.arange(
++                bs + 1, dtype=num_splits.dtype, device=num_splits.device
++            )
++
+         return DSAFlashMLAMetadata(
+             flashmla_metadata=flashmla_metadata,
+             num_splits=num_splits,
+diff --git a/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py b/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+index 7f6c697..34b0265 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
++++ b/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+@@ -579,40 +579,62 @@ class DeepGemmRunnerCore(MoeRunnerCore):
+             )
+             del gateup_output
+         else:
+-            from sglang.kernels.ops.quantization.fp8_kernel import (
+-                sglang_per_token_group_quant_fp8,
+-            )
+-
+-            if not _is_musa:
+-                down_input = torch.empty(
+-                    (all_tokens, N // 2),
+-                    device=gateup_output.device,
+-                    dtype=torch.bfloat16,
++            if (
++                _is_cuda
++                and not _is_hip
++                and not _is_musa
++                and all_tokens > 0
++                and gateup_output.dtype in (torch.bfloat16, torch.float16)
++                and self.swiglu_limit is None
++                and scale_block_size == 128
++                and (
++                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or N // 2 > scale_block_size
+                 )
+-                if self.swiglu_limit is not None:
+-                    # Fuse the SwiGLU limit with the activation. The quantizing
+-                    # sibling only supports a group size of 128.
+-                    silu_and_mul_clamp(
+-                        gateup_output.view(-1, N), down_input, self.swiglu_limit
+-                    )
+-                else:
+-                    _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
++            ):
++                down_input_fp8, down_input_scale = per_token_group_quant(
++                    gateup_output.view(-1, N),
++                    group_size=scale_block_size,
++                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                    fuse_silu_and_mul=True,
++                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                    silu_and_mul_mode="dense",
++                )
++                del gateup_output
+             else:
+-                if self.swiglu_limit is not None:
+-                    gateup_output = _apply_swiglu_limit(
+-                        gateup_output, swiglu_limit=self.swiglu_limit
++                from sglang.kernels.ops.quantization.fp8_kernel import (
++                    sglang_per_token_group_quant_fp8,
++                )
++
++                if not _is_musa:
++                    down_input = torch.empty(
++                        (all_tokens, N // 2),
++                        device=gateup_output.device,
++                        dtype=torch.bfloat16,
+                     )
+-                down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
+-            del gateup_output
++                    if self.swiglu_limit is not None:
++                        # Fuse the SwiGLU limit with the activation. The quantizing
++                        # sibling only supports a group size of 128.
++                        silu_and_mul_clamp(
++                            gateup_output.view(-1, N), down_input, self.swiglu_limit
++                        )
++                    else:
++                        _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
++                else:
++                    if self.swiglu_limit is not None:
++                        gateup_output = _apply_swiglu_limit(
++                            gateup_output, swiglu_limit=self.swiglu_limit
++                        )
++                    down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
++                del gateup_output
+ 
+-            down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
+-                down_input,
+-                scale_block_size,
+-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+-            )
+-            del down_input
++                down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
++                    down_input,
++                    scale_block_size,
++                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                )
++                del down_input
+         if trace_deepep_v2_contig:
+             torch.cuda.synchronize()
+             logger.warning("DeepEP v2 expanded contig activation returned")
+diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
+index 05176fb..8a5ac41 100644
+--- a/python/sglang/srt/layers/moe/topk.py
++++ b/python/sglang/srt/layers/moe/topk.py
+@@ -575,8 +575,10 @@ def _simulate_balanced_routing(
+ 
+     Round-robin deals each shard's slots ``t * k + j`` over the ``num_ranks``
+     EP ranks in order, with shard ``r`` starting at rank ``r`` (spread evenly
+-    when there are fewer shards than ranks) and at expert ``r`` within every
+-    rank. Nothing cross-shard is read, so the result is the same under eager,
++    when there are fewer shards than ranks) and at a rotated local expert
++    within every rank (widened when ``num_experts`` exceeds the span covered
++    by unit expert stepping plus ``rank_rotation``). Nothing cross-shard is
++    read, so the result is the same under eager,
+     CUDA-graph replay and two-batch overlap. Per-EP-rank load: a shard's own
+     load differs by at most one slot across ranks, and is exact when its
+     ``tokens * k`` is a multiple of ``num_ranks``; the total over shards is
+@@ -605,7 +607,16 @@ def _simulate_balanced_routing(
+     rank_rotation = (
+         token_shard_rank * max(num_ranks, num_token_shards)
+     ) // num_token_shards
+-    expert_rotation = token_shard_rank * num_ranks
++    # Unit expert stepping combined with rank_rotation already spans
++    # num_token_shards * num_ranks + max(num_ranks, num_token_shards) slots;
++    # only widen beyond that span, snapping below the uniform slot target so
++    # rank_rotation's starting rank (mod num_ranks) is preserved.
++    unit_span = num_token_shards * num_ranks + max(num_ranks, num_token_shards)
++    if num_experts > unit_span:
++        target = (token_shard_rank * num_experts) // num_token_shards
++        expert_rotation = ((target - rank_rotation) // num_ranks) * num_ranks
++    else:
++        expert_rotation = token_shard_rank * num_ranks
+     deal_offset = (
+         (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
+     )
+diff --git a/python/sglang/srt/layers/pooler.py b/python/sglang/srt/layers/pooler.py
+index 67eced1..ec0e9d8 100644
+--- a/python/sglang/srt/layers/pooler.py
++++ b/python/sglang/srt/layers/pooler.py
+@@ -66,6 +66,14 @@ def pool_hidden_states(
+         return hidden_states[first_token_flat_indices]
+     elif pooling_type == PoolingType.MEAN:
+         prompt_lens = forward_batch.extend_seq_lens
++        if hidden_states.is_cuda and torch.version.hip is None:
++            from sglang.kernels.ops.embeddings.mean_pool import (
++                can_use_packed_mean_pool,
++                packed_mean_pool,
++            )
++
++            if can_use_packed_mean_pool(hidden_states, prompt_lens):
++                return packed_mean_pool(hidden_states, prompt_lens)
+         end_indices = torch.cumsum(prompt_lens, dim=0) - 1
+         # fp32: a fp16/bf16 batch-wide cumsum swamps short requests after long ones.
+         cumulative_hidden_states = torch.cumsum(
+diff --git a/python/sglang/srt/layers/quantization/modelopt_quant.py b/python/sglang/srt/layers/quantization/modelopt_quant.py
+index 4709fbd..e0e3ff0 100755
+--- a/python/sglang/srt/layers/quantization/modelopt_quant.py
++++ b/python/sglang/srt/layers/quantization/modelopt_quant.py
+@@ -308,7 +308,14 @@ class ModelOptQuantConfig(QuantizationConfig):
+         packed_modules_mapping: Optional[Dict[str, List[str]]],
+     ):
+         super().__init__()
+-        self.packed_modules_mapping = packed_modules_mapping
++        # Default only when absent: a model may pass an empty dict it fills with
++        # fused shard names during construction (e.g. Dots3's
++        # `packed_modules_mapping = {}` plus `fused_qkv_a_g_proj_with_mqa`), and
++        # `or {}` would swap that reference for a fresh dict the model never
++        # populates.
++        self.packed_modules_mapping = (
++            {} if packed_modules_mapping is None else packed_modules_mapping
++        )
+         self.exclude_modules = exclude_modules or []
+         self.kv_cache_quant_algo = kv_cache_quant_algo
+         self.use_per_token_activation = False
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 456e534..271895a 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1351,9 +1351,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         self.prefix_lens = self.prefix_lens + running_prefix_lens
+         self.extend_lens = self.extend_lens + [1] * running_bs
+         self.extend_num_tokens = self.extend_num_tokens + running_bs
+-        # TODO (lianmin): Revisit this. It should be seq_len - 1
++        # A decode row's input token is the previous output token, whose logprob was
++        # returned with it: start its logprobs at its extend length (none).
+         self.extend_logprob_start_lens = (
+-            self.extend_logprob_start_lens + [0] * running_bs
++            self.extend_logprob_start_lens + [1] * running_bs
+         )
+         self.is_prefill_only = False
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 044efee..b5758d3 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5567,13 +5567,14 @@ class Scheduler(
+         if (
+             self.is_mixed_chunk
+             and not running_batch.is_empty()
+-            and not (new_batch.return_logprob or running_batch.return_logprob)
+             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
+             and new_batch.input_embeds is None
+             # Beam member rows are not supported inside a mixed extend batch.
+             and all(r.beam_group is None for r in running_batch.reqs)
++            # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
++            # is_prefill_only batch; mixing would sample them.
++            and not any(r.is_prefill_only for r in new_batch.reqs)
+         ):
+-            # TODO (lianmin): support return_logprob + mixed chunked prefill
+             finishing_reqs = self._reqs_finishing_inflight(running_batch)
+             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+             if finishing_reqs:
+diff --git a/python/sglang/srt/mem_cache/common.py b/python/sglang/srt/mem_cache/common.py
+index 6374509..1807a03 100644
+--- a/python/sglang/srt/mem_cache/common.py
++++ b/python/sglang/srt/mem_cache/common.py
+@@ -135,10 +135,14 @@ def _req_radix_key(
+     req: Req,
+     token_ids: array[int],
+     max_prefix_len: Optional[int] = None,
++    *,
++    shared_only: bool = False,
+ ) -> RadixKey:
+     # A reused prefix may carry stale or unwritten SWA (the unified_kv ring, decoder
+     # bounded replay); cap the match so the window is re-prefilled.
+-    reprefill_tail = tree_cache.window_reprefill_tail_tokens(req)
++    reprefill_tail = tree_cache.window_reprefill_tail_tokens(
++        None if shared_only else req
++    )
+     key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
+     if max_prefix_len is not None:
+         key_limit = (
+@@ -165,17 +169,17 @@ def storage_prefetch_end(
+ ) -> int:
+     """Raw-token end of the L3 prefetch span for ``req`` (before page alignment).
+ 
+-    The span must stop where the match key stops. :func:`_req_radix_key` caps
+-    the key at ``len - swa_reprefill_tail_tokens()``: a prefetch commits its
+-    only SWA host window to the span's last page, so a span reaching past that
+-    cap puts the window beyond the boundary the matcher may consume. The
+-    boundary node then carries no SWA host value and admission drops the whole
+-    transfer, after the L3 read has already been paid for.
++    Even when a private match can use a longer key, stop at the shared
++    replay limit so the last prefetched page carries the SWA window
++    that admission can consume.
+ 
+     ``prefetch_from_storage`` still floors the result to ``page_size``.
+     """
+     token_ids = req.full_untruncated_fill_ids
+-    return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
++    # Storage can only restore shared tree rows, even on a private miss.
++    return len(
++        _req_radix_key(tree_cache, req, token_ids, max_prefix_len, shared_only=True)
++    )
+ 
+ 
+ def prefill_load_tokens(
+@@ -195,7 +199,9 @@ def prefill_load_tokens(
+ 
+ def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
+     tree_cache.touch_prefix(
+-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
++        _req_radix_key(
++            tree_cache, req, req.origin_input_ids + req.output_ids, shared_only=True
++        )
+     )
+ 
+ 
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 73707d7..4a6fbf8 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3001,6 +3001,8 @@ class KVCacheConfigurator:
+         if qsa_profile is None:
+             pool_class = HybridLinearKVPool
+             extra_args["use_mla"] = self.use_mla_backend
++            if not self.use_mla_backend:
++                extra_args["v_head_dim"] = self.model_config.v_head_dim
+         else:
+             pool_class = QSATokenToKVPool
+             extra_args.update(
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index a662c3d..695deb3 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -4503,6 +4503,7 @@ class HybridLinearKVPool(KVCache):
+         start_layer: Optional[int] = None,
+         full_kv_pool_class: Optional[type] = None,
+         quant_method=None,
++        v_head_dim: Optional[int] = None,
+         # When provided (shared-KV-pool path), use this pool for the
+         # full-attention layers instead of constructing one internally.
+         full_kv_pool: Optional[KVCache] = None,
+@@ -4547,6 +4548,7 @@ class HybridLinearKVPool(KVCache):
+                 dtype=dtype,
+                 head_num=head_num,
+                 head_dim=head_dim,
++                v_head_dim=v_head_dim,
+                 layer_num=self.full_layer_nums,
+                 device=device,
+                 enable_memory_saver=enable_memory_saver,
+diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
+index ed030d2..fa4aa79 100644
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -785,9 +785,20 @@ class UnifiedRadixCache(BasePrefixCache):
+         ],
+     )
+     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
++        # A failed private match can release the row, so capture eligibility
++        # before matching. The shared tree always needs its own replay tail.
++        private_key = self.decoder_swa_bounded_replay and self.session.will_lend_record(
++            params.req
++        )
+         result = self.session.try_match_prefix(params)
+         if result is not None:
+             return result
++        if private_key:
++            end = max(
++                0, len(params.key.token_ids) - self.window_reprefill_tail_tokens()
++            )
++            if end < len(params.key):
++                params = replace(params, key=params.key[:end])
+         return self._match_tree(params)
+ 
+     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index c515a3f..073627e 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -1813,6 +1813,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+         ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
+ 
+     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
++        if tensor.shape[0] == size:
++            return tensor
+         if value == 0:
+             return torch.cat(
+                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 94fd80d..b6c2136 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -242,6 +242,7 @@ from sglang.srt.model_executor.runner import (
+     EagerRunner,
+     get_batch_sizes_to_capture,
+ )
++from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
+ from sglang.srt.model_executor.weight_checker import WeightChecker
+ from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
+ from sglang.srt.observability.profile_utils import build_step_span_name
+@@ -2312,6 +2313,9 @@ class ModelRunner:
+         forward_batch: ForwardBatch,
+         pp_proxy_tensors: Optional[PPProxyTensors],
+     ) -> ModelRunnerOutput:
++        if (unpacked := unpack_mm_input_embeds(pp_proxy_tensors)) is not None:
++            pp_proxy_tensors, forward_batch.mm_input_embeds = unpacked
++
+         # The model's hooks must see this model's values.
+         self.last_aux_ready_event = None
+         prepare = getattr(self.model, "prepare_for_forward", None)
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index 2fd41cb..3d160e4 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -301,11 +301,19 @@ def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
+     config it builds it with; every LoadConfig a model is built from starts
+     from these."""
+     from sglang.srt.configs.modelopt_config import ModelOptConfig
+-
++    from sglang.srt.model_loader.loader import filter_extra_config_for_load_format
++
++    target_load_format = get_model().load_format
++    resolved_load_format = load_format or target_load_format
++    extra_config = get_model().model_loader_extra_config
++    if load_format is not None and resolved_load_format != target_load_format:
++        extra_config = filter_extra_config_for_load_format(
++            extra_config, resolved_load_format
++        )
+     return dict(
+-        load_format=load_format or get_model().load_format,
++        load_format=resolved_load_format,
+         download_dir=get_model().download_dir,
+-        model_loader_extra_config=get_model().model_loader_extra_config,
++        model_loader_extra_config=extra_config,
+         remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
+         modelopt_config=ModelOptConfig(
+             quant=get_model().modelopt_quant,
+diff --git a/python/sglang/srt/model_executor/runner/eager_runner.py b/python/sglang/srt/model_executor/runner/eager_runner.py
+index 949853b..52bf9f5 100644
+--- a/python/sglang/srt/model_executor/runner/eager_runner.py
++++ b/python/sglang/srt/model_executor/runner/eager_runner.py
+@@ -47,6 +47,7 @@ from sglang.srt.model_executor.forward_context import (
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
+ from sglang.srt.model_executor.runner.base_runner import BaseRunner
++from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
+ from sglang.srt.model_executor.runner_utils.shared_read_event import (
+     maybe_publish_prefill_shared_read_done,
+ )
+@@ -354,7 +355,7 @@ class EagerRunner(BaseRunner):
+                     forward_batch,
+                     **kwargs,
+                 )
+-        return ret
++        return pack_mm_input_embeds(output=ret, batch=forward_batch)
+ 
+     def _execute_extend_cp(
+         self, forward_batch: ForwardBatch, kwargs: dict
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index 5558030..8c3e89e 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -169,6 +169,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
+ from sglang.srt.model_executor.runner_utils.pool import (
+     get_or_create_global_graph_capture_stream,
+ )
++from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
+ from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+ from sglang.srt.model_executor.runner_utils.shared_read_event import (
+     maybe_publish_prefill_shared_read_done,
+@@ -2692,12 +2693,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                 num_tokens=static_num_tokens,
+                 raw_num_tokens=raw_num_tokens,
+             ):
+-                return self.model_runner.model.forward(
++                output = self.model_runner.model.forward(
+                     tail_batch.input_ids,
+                     tail_batch.positions,
+                     tail_batch,
+                     **model_kwargs,
+                 )
++                return pack_mm_input_embeds(output=output, batch=tail_batch)
+         finally:
+             self.layer_model.forward = original_layer_forward
+ 
+@@ -2843,6 +2845,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                     shape_key,
+                     **kwargs,
+                 )
++                return self._finalize_execute_output(output)
+             else:
+                 output = self._execute_tc_piecewise(
+                     static_forward_batch,
+@@ -2850,4 +2853,5 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                     raw_num_tokens,
+                     **kwargs,
+                 )
++            output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
+             return self._finalize_execute_output(output)
+diff --git a/python/sglang/srt/model_executor/runner_utils/pp_proxy.py b/python/sglang/srt/model_executor/runner_utils/pp_proxy.py
+new file mode 100644
+index 0000000..00bdbdd
+--- /dev/null
++++ b/python/sglang/srt/model_executor/runner_utils/pp_proxy.py
+@@ -0,0 +1,40 @@
++# Copyright 2023-2026 SGLang Team
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ==============================================================================
++from __future__ import annotations
++
++import torch
++
++from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
++
++
++def pack_mm_input_embeds(*, output, batch: ForwardBatch):
++    if (
++        not isinstance(output, PPProxyTensors)
++        or batch.mm_input_embeds is None
++        or batch.spec_algorithm is None
++        or not batch.spec_algorithm.is_eagle()
++        or not batch.forward_mode.is_extend_without_speculative()
++    ):
++        return output
++    return PPProxyTensors({**output.tensors, "mm_input_embeds": batch.mm_input_embeds})
++
++
++def unpack_mm_input_embeds(
++    proxy: PPProxyTensors | None,
++) -> tuple[PPProxyTensors, torch.Tensor] | None:
++    if proxy is None or "mm_input_embeds" not in proxy.tensors:
++        return None
++    tensors = proxy.tensors.copy()
++    embeds = tensors.pop("mm_input_embeds")
++    return PPProxyTensors(tensors), embeds
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index 12d96ba..d6a5a97 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -426,6 +426,70 @@ class BaseModelLoader(ABC):
+         raise NotImplementedError
+ 
+ 
++_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS = frozenset(
++    {"enable_multithread_load", "num_threads"}
++)
++_DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
++    "max_inflight_bytes": frozenset(
++        {
++            LoadFormat.AUTO,
++            LoadFormat.SAFETENSORS,
++            LoadFormat.MISTRAL,
++            LoadFormat.FLASH_RL,
++            LoadFormat.PRESHARDED,
++            LoadFormat.LAYERED,
++        }
++    ),
++    "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
++}
++
++
++def default_loader_allowed_extra_config_keys(load_format: LoadFormat) -> set[str]:
++    allowed = set(_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS)
++    for key, formats in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS.items():
++        if load_format in formats:
++            allowed.add(key)
++    return allowed
++
++
++def filter_extra_config_for_load_format(
++    extra_config: dict | str | None, load_format: str | LoadFormat
++) -> dict | str | None:
++    """Drop known format-specific keys that belong only to another load format.
++
++    Used when a secondary runner (for example, a draft runner using
++    ``--speculative-draft-load-format auto``) overrides the target's
++    ``--load-format`` (for example, ``fastsafetensors`` with
++    ``{"enable_gds": false}``). Unknown keys stay intact so validation still
++    rejects typos.
++    """
++    if not extra_config:
++        return extra_config
++    try:
++        resolved = (
++            load_format
++            if isinstance(load_format, LoadFormat)
++            else LoadFormat(load_format)
++        )
++    except ValueError:
++        return extra_config
++    if resolved == LoadFormat.INSTANTTENSOR:
++        return extra_config
++    was_str = isinstance(extra_config, str)
++    parsed = json.loads(extra_config) if was_str else extra_config
++    if not isinstance(parsed, dict):
++        return extra_config
++    filtered = {
++        key: value
++        for key, value in parsed.items()
++        if key not in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS
++        or resolved in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS[key]
++    }
++    if len(filtered) == len(parsed):
++        return extra_config
++    return json.dumps(filtered) if was_str else filtered
++
++
+ def _validate_default_loader_extra_config(
+     *, extra_config: dict, load_format: LoadFormat
+ ) -> None:
+@@ -434,17 +498,8 @@ def _validate_default_loader_extra_config(
+         # options, so newer versions can add parameters without a SGLang update.
+         return
+ 
+-    allowed_keys = {"enable_multithread_load", "num_threads"}
+-    if load_format in (
+-        LoadFormat.AUTO,
+-        LoadFormat.SAFETENSORS,
+-        LoadFormat.MISTRAL,
+-        LoadFormat.FLASH_RL,
+-    ):
+-        # Only the buffered multithreaded safetensors iterator honors it.
+-        allowed_keys.add("max_inflight_bytes")
++    allowed_keys = default_loader_allowed_extra_config_keys(load_format)
+     if load_format == LoadFormat.FASTSAFETENSORS:
+-        allowed_keys.add("enable_gds")
+         if "enable_gds" in extra_config and not isinstance(
+             extra_config["enable_gds"], bool
+         ):
+diff --git a/python/sglang/srt/models/embedding_gemma2.py b/python/sglang/srt/models/embedding_gemma2.py
+index caa5baf..e0ea630 100644
+--- a/python/sglang/srt/models/embedding_gemma2.py
++++ b/python/sglang/srt/models/embedding_gemma2.py
+@@ -372,12 +372,8 @@ class EmbeddingGemma2VocabParallelEmbedding(VocabParallelEmbedding):
+         self.embed_scale: torch.Tensor
+ 
+     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+-        if self.mm_token_ids:
+-            for mm_id in self.mm_token_ids:
+-                if (input_ids == mm_id).any():
+-                    input_ids = torch.where(
+-                        input_ids == mm_id, self.pad_token_id, input_ids
+-                    )
++        for mm_id in self.mm_token_ids:
++            input_ids = torch.where(input_ids == mm_id, self.pad_token_id, input_ids)
+         return super().forward(input_ids) * self.embed_scale.to(
+             cast(torch.dtype, self.weight.dtype)
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 9b50e3d..819ebb2 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3596,11 +3596,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             residual_batch.start(forward_batch)
+         else:
+             assert pp_proxy_tensors is not None
+-            # Only the first stage embeds multimodal inputs; the last stage needs
+-            # them for the MTP draft prefill, so relay them with the hidden states.
+-            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
+-            if mm_input_embeds is not None:
+-                forward_batch.mm_input_embeds = mm_input_embeds
+             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
+                 pp_proxy_tensors, forward_batch
+             )
+@@ -3762,10 +3757,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         if not self.pp_group.is_last_rank:
+             # The streams ride in the widened hidden state: the FFN write-back
+             # already wrote them, so to_pp sends no separate residual.
+-            proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
+-            if forward_batch.mm_input_embeds is not None:
+-                proxy_tensors["mm_input_embeds"] = forward_batch.mm_input_embeds
+-            return proxy_tensors
++            return residual_batch.to_pp(hidden_states, forward_batch)
+ 
+         hc_hidden_states = hidden_states
+         hidden_states = residual_batch.final_norm(
+diff --git a/scripts/convert_otel_2_perfetto.py b/scripts/convert_otel_2_perfetto.py
+index 492a7c1..dab3ba0 100644
+--- a/scripts/convert_otel_2_perfetto.py
++++ b/scripts/convert_otel_2_perfetto.py
+@@ -261,7 +261,8 @@ def generate_perfetto_span_layout(engine_root_spans, slot_meta_data):
+         )
+ 
+     engine_root_spans = sorted(
+-        engine_root_spans, key=lambda x: int(x["spans"][0]["startTimeUnixNano"])
++        (root for root in engine_root_spans if root["spans"]),
++        key=lambda x: int(x["spans"][0]["startTimeUnixNano"]),
+     )
+     graph = {}
+     for root_span in engine_root_spans:
+@@ -287,7 +288,7 @@ def __convert_to_perfetto_events(span):
+         for event in span["events"]:
+             attributes_dict = {
+                 attr.get("key"): next(iter(attr.get("value", {}).values()), None)
+-                for attr in event["attributes"]
++                for attr in (event.get("attributes") or ())
+             }
+             perfetto_event = {
+                 "ph": "i",

@@ -1,0 +1,1255 @@
+diff --git a/python/sglang/kernels/jit/csrc/attention/qsa_sm120_mqa_decode.cuh b/python/sglang/kernels/jit/csrc/attention/qsa_sm120_mqa_decode.cuh
+new file mode 100644
+index 0000000..b834257
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/attention/qsa_sm120_mqa_decode.cuh
+@@ -0,0 +1,716 @@
++#pragma once
++
++// Quasar v0.35.0 — Native SM120/SM121 QSA Decode & Grouped Verify MQA Indexer Kernel.
++//
++// Replaces the unpipelined TileLang QSA decode/grouped-verify MQA kernels on SM120/SM121 with:
++//   - Multi-stage cp.async.cg.shared.global.L2::256B software pipeline (zero sub-page
++//     serialization, hardware zero-fill on tail/invalid sub-pages, L1 kept clean for Q/PageTable)
++//   - Q operands pinned permanently in MMA B-fragment registers (0 Q SMEM, 0 Q LDSM in K-loop)
++//   - ContextLens & effective row lengths cached in registers once before the K-loop
++//   - Precomputed inv_scale multiply (0 MUFU.RCP in hot loop)
++//   - Bank-conflict-free XOR-swizzled K SMEM + ldmatrix.m8n8.x4 + native m16n8k32 FP8 / m16n8k16 BF16 MMA
++//   - Warp-level ReLU + head-sum + 16-lane coalesced STG.E logits store (zero SMEM staging)
++//   - Exact runtime SM-multiple split-K grid (zero tail-wave imbalance on 188 SMs, CUDA-Graph-safe)
++//   - SM120 Programmatic Dependent Launch (PDL) with zero-initialized cudaLaunchAttribute + pre-wait hoisting
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <cstdint>
++#include <type_traits>
++
++namespace sglang::qsa_sm120_mqa {
++
++// ---------------------------------------------------------------------------
++// SM120 / SM121 Low-level PTX primitives
++// ---------------------------------------------------------------------------
++
++__device__ __forceinline__ void pdl_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
++}
++
++__device__ __forceinline__ void pdl_trigger() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
++#endif
++}
++
++__device__ __forceinline__ uint32_t smem_u32addr(const void* smem_ptr) {
++  return static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
++}
++
++__device__ __forceinline__ void cp_async_cg_16b_l2_256(
++    uint32_t smem_addr, const void* gmem_ptr, int src_bytes) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile(
++      "cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;\n"
++      :
++      : "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
++      : "memory");
++#endif
++}
++
++__device__ __forceinline__ void cp_async_commit() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("cp.async.commit_group;\n" ::: "memory");
++#endif
++}
++
++template <int N>
++__device__ __forceinline__ void cp_async_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
++#endif
++}
++
++__device__ __forceinline__ void ldmatrix_x4(
++    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
++  asm volatile(
++      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
++      : "r"(smem_addr));
++}
++
++template <typename T>
++__device__ __forceinline__ void mma_m16n8(
++    float& d0,
++    float& d1,
++    float& d2,
++    float& d3,
++    uint32_t a0,
++    uint32_t a1,
++    uint32_t a2,
++    uint32_t a3,
++    uint32_t b0,
++    uint32_t b1) {
++  if constexpr (std::is_same_v<T, __nv_fp8_e4m3>) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++  } else {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++  }
++}
++
++// Bank-conflict-free 16B-chunk XOR swizzle for SMEM rows of width kRowBytes (64, 128, or 256 bytes).
++template <int kRowBytes>
++__device__ __forceinline__ int swizzle_16b_chunk(int row, int chunk_16b) {
++  if constexpr (kRowBytes >= 128) {
++    return chunk_16b ^ (row & 7);
++  } else {
++    // kRowBytes == 64 (4 x 16B chunks): rows r and r+1 differ by 16 banks, so XOR by (row >> 1) & 3.
++    return chunk_16b ^ ((row >> 1) & 3);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Kernel argument block (passed via __grid_constant__)
++// ---------------------------------------------------------------------------
++
++template <typename T>
++struct MqaDecodeArgs {
++  const T* q;
++  const T* k_cache;
++  const int32_t* page_table;
++  const int32_t* context_lens;
++  float* logits;
++  int64_t q_stride_row;
++  int64_t q_stride_head;
++  int64_t pt_stride_row;
++  int64_t logits_stride_row;
++  int32_t batch;
++  int32_t num_pages;
++  int32_t max_pages;
++  int32_t max_model_len;
++  int32_t min_scored_len;
++  int32_t page_size_shift;  // 3 (8), 4 (16), 5 (32), 6 (64)
++  int32_t page_size_mask;   // page_size - 1
++  float inv_scale;
++};
++
++// ---------------------------------------------------------------------------
++// Main SM120/SM121 Pipelined QSA Decode / Grouped Verify MQA Kernel
++// ---------------------------------------------------------------------------
++//
++// Template parameters:
++//   T            : __nv_fp8_e4m3 | __nv_bfloat16
++//   kHeadDim     : 64 | 128
++//   kScoreHeads  : 1 | 2 | 4 | 8
++//   kGroupRows   : 1 | 2 | 3 | 4 | 8
++//   kNWarps      : 1 (128 threads: 4 M-warps) or 2 (256 threads: 4 M-warps x 2 N-warps)
++//   kStages      : 2 or 3 cp.async pipeline stages
++
++template <typename T, int kHeadDim, int kScoreHeads, int kGroupRows, int kNWarps, int kStages>
++__global__ void __launch_bounds__(128 * kNWarps, (std::is_same_v<T, __nv_fp8_e4m3> && kNWarps == 1 && kGroupRows <= 4) ? 4 : 2)
++qsa_mqa_decode_sm120_kernel(const __grid_constant__ MqaDecodeArgs<T> args) {
++  static_assert(kHeadDim == 64 || kHeadDim == 128, "kHeadDim must be 64 or 128");
++  static_assert(
++      kScoreHeads == 1 || kScoreHeads == 2 || kScoreHeads == 4 || kScoreHeads == 8,
++      "kScoreHeads must be 1, 2, 4, or 8");
++  static_assert(kNWarps == 1 || kNWarps == 2, "kNWarps must be 1 or 2");
++  static_assert(kStages >= 2 && kStages <= 3, "kStages must be 2 or 3");
++
++  constexpr int kGroup = 64;
++  constexpr int kThreads = 128 * kNWarps;
++  constexpr int kElemBytes = static_cast<int>(sizeof(T));
++  constexpr int kRowBytes = kHeadDim * kElemBytes;
++  constexpr int kStageBytes = kGroup * kRowBytes;
++  constexpr int kChunksPerRow = kRowBytes / 16;          // 4, 8, or 16
++  constexpr int kTotalChunks = kGroup * kChunksPerRow;   // 256, 512, or 1024
++  constexpr int kChunksPerThread = kTotalChunks / kThreads;
++  constexpr int kKTiles = kRowBytes / 32;                // 2, 4, or 8 (each k-tile = 32B)
++
++  constexpr int kCols = kGroupRows * kScoreHeads;
++  constexpr int kTotalNTiles = (kCols + 7) / 8;
++  static_assert(kTotalNTiles % kNWarps == 0 || kNWarps == 1, "kTotalNTiles must split evenly across kNWarps");
++  constexpr int kNTilesPerWarp = (kTotalNTiles + kNWarps - 1) / kNWarps;
++
++  // ---------------- Pre-wait hoisted ALU (zero global memory reads!) ----------------
++  const int request = static_cast<int>(blockIdx.x);
++  const int cta = static_cast<int>(blockIdx.y);
++  const int ctas_per_req = static_cast<int>(gridDim.y);
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp_id = tid >> 5;
++  const int lane = tid & 31;
++  const int warp_m = warp_id & 3;         // 0..3 -> 16 keys each
++  const int warp_n = warp_id >> 2;        // 0 or 1
++  const int group_id = lane >> 2;         // 0..7
++  const int tid_in_grp = lane & 3;        // 0..3
++  const int row_base = request * kGroupRows;
++
++  // Dynamic SMEM base for K ring buffer: [kStages][kGroup][kRowBytes]
++  extern __shared__ __align__(128) uint8_t smem_buf[];
++  const uint32_t smem_base = smem_u32addr(smem_buf);
++
++  // Precompute cp.async SMEM destination offsets and (row_in_grp, byte_in_row) per chunk
++  int cp_row_in_grp[kChunksPerThread];
++  int cp_byte_in_row = (tid & (kChunksPerRow - 1)) * 16;
++  uint32_t cp_smem_off[kChunksPerThread];
++  {
++    const int chunk_col = tid & (kChunksPerRow - 1);
++    const int rows_per_iter = kThreads / kChunksPerRow;
++    const int row0 = tid / kChunksPerRow;
++#pragma unroll
++    for (int c = 0; c < kChunksPerThread; ++c) {
++      const int r = row0 + c * rows_per_iter;
++      cp_row_in_grp[c] = r;
++      const int sw_c = swizzle_16b_chunk<kRowBytes>(r, chunk_col);
++      cp_smem_off[c] = static_cast<uint32_t>(r * kRowBytes + sw_c * 16);
++    }
++  }
++
++  // Precompute ldmatrix.x4 SMEM source offsets for every k-tile (constant across all steps!)
++  uint32_t ldm_off[kKTiles];
++  {
++    const int r_in_grp = warp_m * 16 + (lane & 15);
++    const int half_k = lane >> 4;
++#pragma unroll
++    for (int ki = 0; ki < kKTiles; ++ki) {
++      const int c_chunk = ki * 2 + half_k;
++      const int sw_c = swizzle_16b_chunk<kRowBytes>(r_in_grp, c_chunk);
++      ldm_off[ki] = static_cast<uint32_t>(r_in_grp * kRowBytes + sw_c * 16);
++    }
++  }
++
++  // ---------------- SM120 PDL wait before reading producer outputs ----------------
++  pdl_wait();
++
++  // ---------------- Resolve covering PageTable row (no local array -> 0 stack/spills) ----------------
++  int32_t max_ctx_len = 0;
++  int32_t table_row = min(row_base + kGroupRows - 1, args.batch - 1);
++  if (table_row >= 0 && table_row < args.batch) {
++    max_ctx_len = __ldg(args.context_lens + table_row);
++  }
++#pragma unroll
++  for (int qi = 0; qi < kGroupRows - 1; ++qi) {
++    const int r = row_base + qi;
++    const int32_t cl = (r < args.batch) ? __ldg(args.context_lens + r) : 0;
++    if (cl > max_ctx_len) {
++      max_ctx_len = cl;
++      table_row = r;
++    }
++  }
++
++  const int num_groups = (max_ctx_len + kGroup - 1) >> 6;
++  if (max_ctx_len <= args.min_scored_len || cta >= num_groups) {
++    pdl_trigger();
++    return;
++  }
++
++  const int num_steps = (num_groups - cta + ctas_per_req - 1) / ctas_per_req;
++  const int32_t* pt_row = args.page_table + static_cast<int64_t>(table_row) * args.pt_stride_row;
++  const uint8_t* k_cache_u8 = reinterpret_cast<const uint8_t*>(args.k_cache);
++  const int64_t page_stride_bytes = (static_cast<int64_t>(1) << args.page_size_shift) * kRowBytes;
++
++  // ---------------- Pin Q permanently into MMA B-fragment registers ----------------
++  // ZERO Q SMEM and ZERO Q LDSM inside the K-loop!
++  uint32_t q_reg[kNTilesPerWarp][kKTiles][2];
++  {
++    const uint8_t* q_u8 = reinterpret_cast<const uint8_t*>(args.q);
++    const int64_t q_row_bytes = args.q_stride_row * kElemBytes;
++    const int64_t q_head_bytes = args.q_stride_head * kElemBytes;
++#pragma unroll
++    for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++      const int col = (warp_n * kNTilesPerWarp + nt) * 8 + group_id;
++      const int qi = col / kScoreHeads;
++      const int h = col % kScoreHeads;
++      const int r = row_base + qi;
++      const bool valid_q = (col < kCols) && (r < args.batch);
++      const uint8_t* q_ptr = valid_q ? (q_u8 + r * q_row_bytes + h * q_head_bytes) : nullptr;
++#pragma unroll
++      for (int ki = 0; ki < kKTiles; ++ki) {
++        if (valid_q) {
++          const int off0 = ki * 32 + tid_in_grp * 4;
++          const int off1 = off0 + 16;
++          q_reg[nt][ki][0] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + off0));
++          q_reg[nt][ki][1] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + off1));
++        } else {
++          q_reg[nt][ki][0] = 0u;
++          q_reg[nt][ki][1] = 0u;
++        }
++      }
++    }
++  }
++
++  // Helper lambda: issue cp.async.cg.L2::256B for one 64-key group into stage slot
++  auto issue_k_group = [&](int group_idx, int stage_idx) __attribute__((always_inline)) {
++    const uint32_t stage_base = smem_base + static_cast<uint32_t>(stage_idx * kStageBytes);
++    const int grp_tok_base = group_idx * kGroup;
++#pragma unroll
++    for (int c = 0; c < kChunksPerThread; ++c) {
++      const int r_in_grp = cp_row_in_grp[c];
++      const int tok_pos = grp_tok_base + r_in_grp;
++      const int pg_idx = tok_pos >> args.page_size_shift;
++      const int row_in_pg = tok_pos & args.page_size_mask;
++      int32_t phys_pg = -1;
++      if (tok_pos < max_ctx_len && pg_idx < args.max_pages) {
++        phys_pg = __ldg(pt_row + pg_idx);
++      }
++      const bool valid = (phys_pg >= 0 && phys_pg < args.num_pages);
++      const uint8_t* src_ptr =
++          valid ? (k_cache_u8 + static_cast<int64_t>(phys_pg) * page_stride_bytes +
++                   static_cast<int64_t>(row_in_pg) * kRowBytes + cp_byte_in_row)
++                : k_cache_u8;
++      cp_async_cg_16b_l2_256(stage_base + cp_smem_off[c], src_ptr, valid ? 16 : 0);
++    }
++    cp_async_commit();
++  };
++
++  // ---------------- Precompute epilogue lane-to-row routing (100% register-resident) ----------------
++  float* out_row_ptr[kNTilesPerWarp];
++  int32_t out_row_eff_len[kNTilesPerWarp];
++  float* out_row_ptr1[kScoreHeads == 1 ? kNTilesPerWarp : 1];
++  int32_t out_row_eff_len1[kScoreHeads == 1 ? kNTilesPerWarp : 1];
++  if constexpr (kScoreHeads == 4) {
++    const int half_lane = lane >> 4;  // 0 -> row0, 1 -> row1
++#pragma unroll
++    for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++      const int qi = (warp_n * kNTilesPerWarp + nt) * 2 + half_lane;
++      const int r = row_base + qi;
++      if (qi < kGroupRows && r < args.batch) {
++        const int32_t cl = __ldg(args.context_lens + r);
++        out_row_ptr[nt] = args.logits + static_cast<int64_t>(r) * args.logits_stride_row;
++        out_row_eff_len[nt] = (cl > args.min_scored_len) ? min(cl, args.max_model_len) : 0;
++      } else {
++        out_row_ptr[nt] = nullptr;
++        out_row_eff_len[nt] = 0;
++      }
++    }
++  } else if constexpr (kScoreHeads == 8) {
++#pragma unroll
++    for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++      const int qi = warp_n * kNTilesPerWarp + nt;
++      const int r = row_base + qi;
++      if (qi < kGroupRows && r < args.batch) {
++        const int32_t cl = __ldg(args.context_lens + r);
++        out_row_ptr[nt] = args.logits + static_cast<int64_t>(r) * args.logits_stride_row;
++        out_row_eff_len[nt] = (cl > args.min_scored_len) ? min(cl, args.max_model_len) : 0;
++      } else {
++        out_row_ptr[nt] = nullptr;
++        out_row_eff_len[nt] = 0;
++      }
++    }
++  } else if constexpr (kScoreHeads == 2) {
++#pragma unroll
++    for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++      const int qi = (warp_n * kNTilesPerWarp + nt) * 4 + tid_in_grp;
++      const int r = row_base + qi;
++      if (qi < kGroupRows && r < args.batch) {
++        const int32_t cl = __ldg(args.context_lens + r);
++        out_row_ptr[nt] = args.logits + static_cast<int64_t>(r) * args.logits_stride_row;
++        out_row_eff_len[nt] = (cl > args.min_scored_len) ? min(cl, args.max_model_len) : 0;
++      } else {
++        out_row_ptr[nt] = nullptr;
++        out_row_eff_len[nt] = 0;
++      }
++    }
++  } else {
++#pragma unroll
++    for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++      const int qi0 = (warp_n * kNTilesPerWarp + nt) * 8 + tid_in_grp * 2;
++      const int qi1 = qi0 + 1;
++      const int r0 = row_base + qi0;
++      const int r1 = row_base + qi1;
++      if (qi0 < kGroupRows && r0 < args.batch) {
++        const int32_t cl0 = __ldg(args.context_lens + r0);
++        out_row_ptr[nt] = args.logits + static_cast<int64_t>(r0) * args.logits_stride_row;
++        out_row_eff_len[nt] = (cl0 > args.min_scored_len) ? min(cl0, args.max_model_len) : 0;
++      } else {
++        out_row_ptr[nt] = nullptr;
++        out_row_eff_len[nt] = 0;
++      }
++      if (qi1 < kGroupRows && r1 < args.batch) {
++        const int32_t cl1 = __ldg(args.context_lens + r1);
++        out_row_ptr1[nt] = args.logits + static_cast<int64_t>(r1) * args.logits_stride_row;
++        out_row_eff_len1[nt] = (cl1 > args.min_scored_len) ? min(cl1, args.max_model_len) : 0;
++      } else {
++        out_row_ptr1[nt] = nullptr;
++        out_row_eff_len1[nt] = 0;
++      }
++    }
++  }
++
++  // ---------------- Prologue: prime (kStages - 1) groups into flight ----------------
++  const int preload_steps = min(kStages - 1, num_steps);
++#pragma unroll
++  for (int s = 0; s < kStages - 1; ++s) {
++    if (s < preload_steps) {
++      issue_k_group(s * ctas_per_req + cta, s);
++    }
++  }
++
++  // ---------------- Main Pipelined Loop over 64-key groups ----------------
++  for (int step = 0; step < num_steps; ++step) {
++    const int cur_stage = step % kStages;
++    const int next_step = step + (kStages - 1);
++    const int next_stage = next_step % kStages;
++
++    // Issue next async K-group BEFORE waiting on current stage when kStages == 3?
++    // Wait: safe order is wait for cur_stage -> syncthreads -> compute MMA -> syncthreads -> issue next_stage
++    // OR issue next_stage into a FREE slot (next_stage != cur_stage because kStages >= 2, and
++    // for step >= 1, next_stage was finished in step - 1 and already synchronized!).
++    if (next_step < num_steps) {
++      issue_k_group(next_step * ctas_per_req + cta, next_stage);
++      cp_async_wait<kStages - 1>();
++    } else {
++      const int remaining_in_flight = num_steps - 1 - step;
++      if (remaining_in_flight <= 0) {
++        cp_async_wait<0>();
++      } else if constexpr (kStages == 3) {
++        if (remaining_in_flight == 1) {
++          cp_async_wait<1>();
++        } else {
++          cp_async_wait<2>();
++        }
++      } else {
++        cp_async_wait<1>();
++      }
++    }
++    __syncthreads();
++
++    // Tensor Core GEMM: [64, D] x [D, N]^T -> acc[kNTilesPerWarp][4]
++    float acc[kNTilesPerWarp][4];
++#pragma unroll
++    for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++      acc[nt][0] = 0.0f;
++      acc[nt][1] = 0.0f;
++      acc[nt][2] = 0.0f;
++      acc[nt][3] = 0.0f;
++    }
++
++    const uint32_t cur_smem_base = smem_base + static_cast<uint32_t>(cur_stage * kStageBytes);
++#pragma unroll
++    for (int ki = 0; ki < kKTiles; ++ki) {
++      uint32_t a0, a1, a2, a3;
++      ldmatrix_x4(a0, a1, a2, a3, cur_smem_base + ldm_off[ki]);
++#pragma unroll
++      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++        mma_m16n8<T>(
++            acc[nt][0],
++            acc[nt][1],
++            acc[nt][2],
++            acc[nt][3],
++            a0,
++            a1,
++            a2,
++            a3,
++            q_reg[nt][ki][0],
++            q_reg[nt][ki][1]);
++      }
++    }
++
++    // Release cur_stage SMEM before any future cp.async overwrites it (not needed on final step)
++    if (next_step + 1 < num_steps) {
++      __syncthreads();
++    }
++
++    // ---------------- Epilogue: ReLU + Head-Sum + InvScale + Coalesced STG ----------------
++    const int group = step * ctas_per_req + cta;
++    const int grp_pos_base = group * kGroup + warp_m * 16;
++
++    if constexpr (kScoreHeads == 4) {
++      // Primary path: 2 query rows per n8 tile, 1 warp shuffle, 100% coalesced 16-lane STG.E!
++      const int src_lane = ((lane & 7) << 2) | ((lane >> 4) << 1);
++      const int pos_out = grp_pos_base + (lane & 15);
++      const bool take_hi = (lane & 8) != 0;
++#pragma unroll
++      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++        float s0 = fmaxf(acc[nt][0], 0.0f) + fmaxf(acc[nt][1], 0.0f);
++        float s1 = fmaxf(acc[nt][2], 0.0f) + fmaxf(acc[nt][3], 0.0f);
++        s0 = (s0 + __shfl_xor_sync(0xffffffffu, s0, 1)) * args.inv_scale;
++        s1 = (s1 + __shfl_xor_sync(0xffffffffu, s1, 1)) * args.inv_scale;
++        const float v0 = __shfl_sync(0xffffffffu, s0, src_lane);
++        const float v1 = __shfl_sync(0xffffffffu, s1, src_lane);
++        const float out_val = take_hi ? v1 : v0;
++        if (pos_out < out_row_eff_len[nt]) {
++          out_row_ptr[nt][pos_out] = out_val;
++        }
++      }
++    } else if constexpr (kScoreHeads == 8) {
++      // 1 query row per n8 tile, 2 warp shuffles, 16-lane coalesced STG.E (lanes 0..15)
++      const int src_lane = (lane & 7) << 2;
++      const int pos_out = grp_pos_base + (lane & 15);
++      const bool take_hi = (lane & 8) != 0;
++#pragma unroll
++      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++        float s0 = fmaxf(acc[nt][0], 0.0f) + fmaxf(acc[nt][1], 0.0f);
++        float s1 = fmaxf(acc[nt][2], 0.0f) + fmaxf(acc[nt][3], 0.0f);
++        s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
++        s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
++        s0 = (s0 + __shfl_xor_sync(0xffffffffu, s0, 2)) * args.inv_scale;
++        s1 = (s1 + __shfl_xor_sync(0xffffffffu, s1, 2)) * args.inv_scale;
++        const float v0 = __shfl_sync(0xffffffffu, s0, src_lane);
++        const float v1 = __shfl_sync(0xffffffffu, s1, src_lane);
++        if (lane < 16 && pos_out < out_row_eff_len[nt]) {
++          out_row_ptr[nt][pos_out] = take_hi ? v1 : v0;
++        }
++      }
++    } else if constexpr (kScoreHeads == 2) {
++      // 4 query rows per n8 tile (each tid_in_grp owns 1 query row!), zero reduction shuffles
++      const int pos0 = grp_pos_base + group_id;
++      const int pos1 = pos0 + 8;
++#pragma unroll
++      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++        const float s0 = (fmaxf(acc[nt][0], 0.0f) + fmaxf(acc[nt][1], 0.0f)) * args.inv_scale;
++        const float s1 = (fmaxf(acc[nt][2], 0.0f) + fmaxf(acc[nt][3], 0.0f)) * args.inv_scale;
++        const int32_t el = out_row_eff_len[nt];
++        if (pos0 < el) out_row_ptr[nt][pos0] = s0;
++        if (pos1 < el) out_row_ptr[nt][pos1] = s1;
++      }
++    } else {
++      // kScoreHeads == 1: 8 query rows per n8 tile (each lane owns 2 query rows)
++      const int pos0 = grp_pos_base + group_id;
++      const int pos1 = pos0 + 8;
++#pragma unroll
++      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
++        const int32_t el0 = out_row_eff_len[nt];
++        if (pos0 < el0) out_row_ptr[nt][pos0] = fmaxf(acc[nt][0], 0.0f) * args.inv_scale;
++        if (pos1 < el0) out_row_ptr[nt][pos1] = fmaxf(acc[nt][2], 0.0f) * args.inv_scale;
++        const int32_t el1 = out_row_eff_len1[nt];
++        if (pos0 < el1) out_row_ptr1[nt][pos0] = fmaxf(acc[nt][1], 0.0f) * args.inv_scale;
++        if (pos1 < el1) out_row_ptr1[nt][pos1] = fmaxf(acc[nt][3], 0.0f) * args.inv_scale;
++      }
++    }
++  }
++
++  pdl_trigger();
++}
++
++// ---------------------------------------------------------------------------
++// Host launch helper with per-instantiation SMEM config + SM120 PDL
++// ---------------------------------------------------------------------------
++
++template <typename T, int kHeadDim, int kScoreHeads, int kGroupRows, int kNWarps, int kStages>
++inline void launch_qsa_mqa_impl(
++    const MqaDecodeArgs<T>& args, int grid_x, int grid_y, bool use_pdl, cudaStream_t stream) {
++  constexpr int kRowBytes = kHeadDim * static_cast<int>(sizeof(T));
++  constexpr int kSmemBytes = kStages * 64 * kRowBytes;
++  constexpr int kThreads = 128 * kNWarps;
++  auto kernel = qsa_mqa_decode_sm120_kernel<T, kHeadDim, kScoreHeads, kGroupRows, kNWarps, kStages>;
++
++  // Unique per-template-instantiation static guard for dynamic SMEM opt-in (>48 KB only)
++  if constexpr (kSmemBytes > 48 * 1024) {
++    static bool s_smem_configured = false;
++    if (!s_smem_configured) {
++      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
++      s_smem_configured = true;
++    }
++  }
++
++  const dim3 grid(static_cast<uint32_t>(grid_x), static_cast<uint32_t>(grid_y), 1u);
++  const dim3 block(static_cast<uint32_t>(kThreads), 1u, 1u);
++
++  if (use_pdl) {
++    cudaLaunchConfig_t cfg = {};
++    cfg.gridDim = grid;
++    cfg.blockDim = block;
++    cfg.dynamicSmemBytes = static_cast<size_t>(kSmemBytes);
++    cfg.stream = stream;
++    cudaLaunchAttribute lattr[1] = {};
++    lattr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++    lattr[0].val.programmaticStreamSerializationAllowed = 1;
++    cfg.attrs = lattr;
++    cfg.numAttrs = 1;
++    cudaLaunchKernelEx(&cfg, kernel, args);
++  } else {
++    kernel<<<grid, block, static_cast<size_t>(kSmemBytes), stream>>>(args);
++  }
++}
++
++template <typename T, int kHeadDim, int kScoreHeads>
++inline void dispatch_group_rows(
++    const MqaDecodeArgs<T>& args,
++    int group_rows,
++    int grid_y,
++    bool use_pdl,
++    cudaStream_t stream) {
++  const int grid_x = (args.batch + group_rows - 1) / group_rows;
++  // FP8 uses 3 stages (24 KB SMEM @ D=128 -> 4 CTAs/SM); BF16 uses 2 stages (32 KB SMEM -> 3 CTAs/SM)
++  constexpr int kStages = std::is_same_v<T, __nv_fp8_e4m3> ? 3 : 2;
++  // Use 2 N-warps (256 threads) when total N-tiles >= 4 (keeps Q regs <= 32, zero spills!)
++  constexpr bool kIsFp8 = std::is_same_v<T, __nv_fp8_e4m3>;
++
++  auto run_gr = [&](auto gr_tag) {
++    constexpr int kGR = decltype(gr_tag)::value;
++    constexpr int kNT = (kGR * kScoreHeads + 7) / 8;
++    constexpr int kNW = ((kNT >= 4 && (kNT % 2 == 0)) || (!kIsFp8 && kNT >= 2 && (kNT % 2 == 0))) ? 2 : 1;
++    launch_qsa_mqa_impl<T, kHeadDim, kScoreHeads, kGR, kNW, kStages>(args, grid_x, grid_y, use_pdl, stream);
++  };
++
++  switch (group_rows) {
++    case 1: run_gr(std::integral_constant<int, 1>{}); break;
++    case 2: run_gr(std::integral_constant<int, 2>{}); break;
++    case 3: run_gr(std::integral_constant<int, 3>{}); break;
++    case 4: run_gr(std::integral_constant<int, 4>{}); break;
++    case 8: run_gr(std::integral_constant<int, 8>{}); break;
++    default:
++      sglang::host::RuntimeCheck(false, "qsa_sm120_mqa_decode: unsupported group_rows ", group_rows);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// TVM-FFI entry point
++// ---------------------------------------------------------------------------
++
++template <typename T, int kHeadDim, int kScoreHeads>
++void qsa_mqa_decode_sm120_tvm(
++    tvm::ffi::TensorView q,
++    tvm::ffi::TensorView k_cache,
++    tvm::ffi::TensorView page_table,
++    tvm::ffi::TensorView context_lens,
++    tvm::ffi::TensorView logits,
++    int64_t max_model_len,
++    int64_t min_scored_len,
++    int64_t group_rows,
++    int64_t ctas_per_group,
++    double inv_scale,
++    bool use_pdl) {
++  using namespace sglang::host;
++
++  auto batch = SymbolicSize{"batch"};
++  auto q_heads = SymbolicSize{"q_heads"};
++  auto q_s0 = SymbolicSize{"q_s0"};
++  auto q_s1 = SymbolicSize{"q_s1"};
++  auto pages = SymbolicSize{"pages"};
++  auto page_size = SymbolicSize{"page_size"};
++  auto max_pages = SymbolicSize{"max_pages"};
++  auto pt_s0 = SymbolicSize{"pt_s0"};
++  auto logits_width = SymbolicSize{"logits_width"};
++  auto logits_s0 = SymbolicSize{"logits_s0"};
++  auto device = SymbolicDevice{};
++  device.set_options<kDLGPU>();
++
++  TensorMatcher({batch, q_heads, kHeadDim})
++      .with_strides({q_s0, q_s1, 1})
++      .with_dtype<T>()
++      .with_device(device)
++      .verify(q);
++  TensorMatcher({pages, page_size, 1, kHeadDim})
++      .with_dtype<T>()
++      .with_device(device)
++      .verify(k_cache);
++  TensorMatcher({batch, max_pages})
++      .with_strides({pt_s0, 1})
++      .with_dtype<int32_t>()
++      .with_device(device)
++      .verify(page_table);
++  TensorMatcher({batch})
++      .with_dtype<int32_t>()
++      .with_device(device)
++      .verify(context_lens);
++  TensorMatcher({batch, logits_width})
++      .with_strides({logits_s0, 1})
++      .with_dtype<float>()
++      .with_device(device)
++      .verify(logits);
++
++  const int64_t B = batch.unwrap();
++  const int64_t QH = q_heads.unwrap();
++  const int64_t P = pages.unwrap();
++  const int64_t PS = page_size.unwrap();
++  const int64_t MP = max_pages.unwrap();
++  const int64_t LW = logits_width.unwrap();
++
++  if (B == 0 || max_model_len <= 0 || MP == 0 || P == 0) {
++    return;
++  }
++
++  RuntimeCheck(QH >= kScoreHeads, "q_heads must be >= kScoreHeads");
++  RuntimeCheck(
++      PS == 8 || PS == 16 || PS == 32 || PS == 64,
++      "page_size must be 8, 16, 32, or 64, got ", PS);
++  RuntimeCheck(LW >= max_model_len, "logits width must be >= max_model_len");
++  RuntimeCheck(
++      (reinterpret_cast<uintptr_t>(k_cache.data_ptr()) & 15u) == 0u,
++      "k_cache must be 16-byte aligned");
++  RuntimeCheck(
++      (reinterpret_cast<uintptr_t>(q.data_ptr()) & 3u) == 0u,
++      "q must be 4-byte aligned");
++  RuntimeCheck(ctas_per_group > 0, "ctas_per_group must be positive");
++
++  int32_t ps_shift = 4;
++  if (PS == 8) ps_shift = 3;
++  else if (PS == 16) ps_shift = 4;
++  else if (PS == 32) ps_shift = 5;
++  else ps_shift = 6;
++
++  MqaDecodeArgs<T> args;
++  args.q = static_cast<const T*>(q.data_ptr());
++  args.k_cache = static_cast<const T*>(k_cache.data_ptr());
++  args.page_table = static_cast<const int32_t*>(page_table.data_ptr());
++  args.context_lens = static_cast<const int32_t*>(context_lens.data_ptr());
++  args.logits = static_cast<float*>(logits.data_ptr());
++  args.q_stride_row = q_s0.unwrap();
++  args.q_stride_head = q_s1.unwrap();
++  args.pt_stride_row = pt_s0.unwrap();
++  args.logits_stride_row = logits_s0.unwrap();
++  args.batch = static_cast<int32_t>(B);
++  args.num_pages = static_cast<int32_t>(P);
++  args.max_pages = static_cast<int32_t>(MP);
++  args.max_model_len = static_cast<int32_t>(max_model_len);
++  args.min_scored_len = static_cast<int32_t>(min_scored_len);
++  args.page_size_shift = ps_shift;
++  args.page_size_mask = static_cast<int32_t>(PS - 1);
++  args.inv_scale = static_cast<float>(inv_scale);
++
++  const cudaStream_t stream = LaunchKernel::resolve_device(device.unwrap());
++  dispatch_group_rows<T, kHeadDim, kScoreHeads>(
++      args, static_cast<int>(group_rows), static_cast<int>(ctas_per_group), use_pdl, stream);
++}
++
++}  // namespace sglang::qsa_sm120_mqa
+diff --git a/python/sglang/kernels/ops/attention/qsa_mqa_sm120.py b/python/sglang/kernels/ops/attention/qsa_mqa_sm120.py
+new file mode 100644
+index 0000000..53d6279
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qsa_mqa_sm120.py
+@@ -0,0 +1,225 @@
++"""SM120/SM121 native CUDA QSA Decode & Grouped Verify MQA Indexer kernel wrapper.
++
++Replaces the unpipelined TileLang QSA decode/grouped-verify MQA kernels on
++Blackwell SM120/SM121 with a multi-stage ``cp.async.cg.shared.global.L2::256B``
++pipeline, register-pinned Q operands (zero Q SMEM / zero Q LDSM in the K-loop),
++native ``m16n8k32`` FP8 / ``m16n8k16`` BF16 MMA, warp-coalesced ``STG.E`` logits
++stores, exact SM-multiple split-K grid sizing, and SM120 PDL overlap.
++"""
++
++from __future__ import annotations
++
++import functools
++import math
++import os
++from typing import TYPE_CHECKING, Optional
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++from sglang.srt.utils.device import is_cuda, is_hip
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_SUPPORTED_DTYPES = (torch.float8_e4m3fn, torch.bfloat16)
++_SUPPORTED_HEAD_DIMS = (64, 128)
++_SUPPORTED_SCORE_HEADS = (1, 2, 4, 8)
++_SUPPORTED_PAGE_SIZES = (8, 16, 32, 64)
++_SUPPORTED_GROUP_ROWS = (1, 2, 3, 4, 8)
++
++
++def _sm120_qsa_mqa_decode_enabled() -> bool:
++    return os.environ.get("QUASAR_SM120_QSA_MQA_DECODE", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _sm120_qsa_mqa_pdl_enabled() -> bool:
++    if os.environ.get("QUASAR_SM120_QSA_MQA_PDL", "1").strip().lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    return bool(is_arch_support_pdl())
++
++
++def _sm120_qsa_mqa_waves(scoring_dtype: torch.dtype) -> int:
++    raw = os.environ.get("QUASAR_SM120_QSA_MQA_WAVES", "").strip()
++    if raw:
++        try:
++            v = int(raw)
++            if v > 0:
++                return v
++        except ValueError:
++            pass
++    # FP8 uses 24 KB SMEM (4 CTAs/SM resident on SM120); BF16 uses 32 KB (3 CTAs/SM -> 2 waves).
++    return 4 if scoring_dtype == torch.float8_e4m3fn else 2
++
++
++def _device_index(device: torch.device) -> int:
++    if device.index is not None:
++        return device.index
++    return torch.cuda.current_device() if device.type == "cuda" else 0
++
++
++@functools.lru_cache(maxsize=None)
++def _device_capability(device_index: int) -> tuple[int, int]:
++    return torch.cuda.get_device_capability(device_index)
++
++
++@functools.lru_cache(maxsize=None)
++def _num_sms(device_index: int) -> int:
++    return torch.cuda.get_device_properties(device_index).multi_processor_count
++
++
++@functools.lru_cache(maxsize=16)
++def _jit_qsa_mqa_decode_sm120_module(
++    dtype: torch.dtype, head_dim: int, score_heads: int
++) -> Module:
++    """Compile and cache the SM120/SM121 QSA MQA decode kernel for one specialization."""
++    args = make_cpp_args(dtype, head_dim, score_heads)
++    return load_jit(
++        "qsa_mqa_decode_sm120",
++        *args,
++        cuda_files=["attention/qsa_sm120_mqa_decode.cuh"],
++        cuda_wrappers=[
++            ("run", f"sglang::qsa_sm120_mqa::qsa_mqa_decode_sm120_tvm<{args}>")
++        ],
++        extra_cuda_cflags=["-O3", "--use_fast_math"],
++    )
++
++
++def can_use_qsa_mqa_decode_sm120(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    scoring_dtype: torch.dtype,
++    score_heads: int,
++    group_rows: int,
++) -> bool:
++    """Return True when the native SM120/SM121 pipelined CUDA MQA decode kernel applies."""
++    if not _sm120_qsa_mqa_decode_enabled():
++        return False
++    if not (is_cuda() and not is_hip() and q.is_cuda and k_cache.is_cuda):
++        return False
++    cap = _device_capability(_device_index(q.device))
++    if cap not in ((12, 0), (12, 1)):
++        return False
++    if scoring_dtype not in _SUPPORTED_DTYPES:
++        return False
++    if int(q.shape[-1]) not in _SUPPORTED_HEAD_DIMS:
++        return False
++    if score_heads not in _SUPPORTED_SCORE_HEADS or score_heads > int(q.shape[1]):
++        return False
++    if int(k_cache.shape[1]) not in _SUPPORTED_PAGE_SIZES:
++        return False
++    if group_rows not in _SUPPORTED_GROUP_ROWS:
++        return False
++    if k_cache.dtype == scoring_dtype and k_cache.is_contiguous():
++        if (k_cache.data_ptr() & 15) != 0:
++            return False
++    return True
++
++
++def _choose_ctas_per_group(
++    batch: int,
++    group_rows: int,
++    max_model_len: int,
++    scoring_dtype: torch.dtype,
++    device: torch.device,
++) -> int:
++    num_req_groups = max(1, (batch + group_rows - 1) // group_rows)
++    max_groups = max(1, (max_model_len + 63) // 64)
++    target_ctas = _sm120_qsa_mqa_waves(scoring_dtype) * _num_sms(_device_index(device))
++    wanted = (target_ctas + num_req_groups - 1) // num_req_groups
++    return max(1, min(max_groups, wanted))
++
++
++def qsa_mqa_decode_sm120(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    page_table: torch.Tensor,
++    context_lens: torch.Tensor,
++    logits: torch.Tensor,
++    max_model_len: int,
++    score_scale: Optional[float] = None,
++    *,
++    scoring_dtype: torch.dtype,
++    min_scored_len: int = 0,
++    group_rows: int = 1,
++    score_heads: int = 4,
++) -> torch.Tensor:
++    """Launch the native SM120/SM121 pipelined QSA decode/grouped-verify MQA kernel.
++
++    Writes directly into ``logits`` (shape ``[batch, logits_width]``, fp32, contiguous
++    along dim 1) and returns ``logits[:, :max_model_len]``.
++    """
++    batch = int(q.shape[0])
++    head_dim = int(q.shape[2])
++    if batch == 0 or max_model_len <= 0 or int(page_table.shape[1]) == 0 or int(k_cache.shape[0]) == 0:
++        return logits[:, :max_model_len]
++
++    # Zero-copy fast path: accept strided/head-padded Q directly when dtype & alignment match.
++    elem_bytes = 1 if scoring_dtype == torch.float8_e4m3fn else 2
++    q_in = q
++    if (
++        q_in.dtype != scoring_dtype
++        or q_in.stride(2) != 1
++        or (q_in.data_ptr() & 3) != 0
++        or (batch > 1 and ((q_in.stride(0) * elem_bytes) & 3) != 0)
++        or (int(q_in.shape[1]) > 1 and ((q_in.stride(1) * elem_bytes) & 3) != 0)
++    ):
++        q_in = q_in.to(scoring_dtype).contiguous()
++
++    k_in = (
++        k_cache
++        if (k_cache.dtype == scoring_dtype and k_cache.is_contiguous() and (k_cache.data_ptr() & 15) == 0)
++        else k_cache.to(scoring_dtype).contiguous()
++    )
++    pt_in = (
++        page_table
++        if (page_table.device == q.device and page_table.dtype == torch.int32 and page_table.stride(1) == 1)
++        else page_table.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    cl_in = (
++        context_lens
++        if (context_lens.device == q.device and context_lens.dtype == torch.int32 and context_lens.is_contiguous())
++        else context_lens.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++
++    ctas_per_group = _choose_ctas_per_group(
++        batch, group_rows, max_model_len, scoring_dtype, q.device
++    )
++    inv_scale = float(1.0 / (score_scale or math.sqrt(head_dim)))
++    use_pdl = _sm120_qsa_mqa_pdl_enabled()
++
++    mod = _jit_qsa_mqa_decode_sm120_module(scoring_dtype, head_dim, score_heads)
++    mod.run(
++        q_in,
++        k_in,
++        pt_in,
++        cl_in,
++        logits,
++        int(max_model_len),
++        int(min_scored_len),
++        int(group_rows),
++        int(ctas_per_group),
++        inv_scale,
++        use_pdl,
++    )
++    return logits[:, :max_model_len]
++
++
++__all__ = [
++    "can_use_qsa_mqa_decode_sm120",
++    "qsa_mqa_decode_sm120",
++]
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index d39c3d9..7bfd677 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -157,7 +157,7 @@ def _prefill_num_stages(
+         return 3
+     itemsize = torch.empty((), dtype=dtype).element_size()
+     for stages in (3, 2, 1):
+-        lds_bytes = (block_q * heads + stages * block_n) * head_dim * itemsize
++        lds_bytes = (block_q * heads + stages * block_n) * head_dim * itemsize + block_q * 4
+         if lds_bytes <= _GFX942_LDS_BYTES:
+             return stages
+     return 1
+@@ -289,6 +289,7 @@ if HAS_TILELANG:
+             ):
+                 q_shared = T.alloc_shared([block_q * heads, head_dim], dtype)
+                 k_shared = T.alloc_shared([block_n, head_dim], dtype)
++                starts_shared = T.alloc_shared([block_q], T.int32)
+                 scores = T.alloc_fragment([block_n, block_q * heads], T.float32)
+                 scores_3d = T.reshape(scores, (block_n, block_q, heads))
+                 reduced = T.alloc_fragment([block_n, block_q], T.float32)
+@@ -297,8 +298,9 @@ if HAS_TILELANG:
+                 end_max = T.alloc_var(T.int32)
+                 start_min = 2147483647
+                 end_max = -2147483648
++                T.copy(Starts[row_base : row_base + block_q], starts_shared)
+                 for qi in T.serial(block_q):
+-                    start_min = T.min(start_min, T.min(Starts[row_base + qi], keys))
++                    start_min = T.min(start_min, T.min(starts_shared[qi], keys))
+                     end_max = T.max(end_max, T.min(Ends[row_base + qi], keys))
+                 num_tiles = T.ceildiv(end_max - start_min, block_n)
+                 tiles_per_split = T.ceildiv(num_tiles, key_splits)
+@@ -321,7 +323,7 @@ if HAS_TILELANG:
+                         scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
+                     T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                     for qi, n in T.Parallel(block_q, block_n):
+-                        column = key_base + n - Starts[row_base + qi]
++                        column = key_base + n - starts_shared[qi]
+                         # A row block can straddle requests; keep each row to
+                         # its own window.
+                         if column >= 0:
+@@ -389,7 +391,7 @@ if HAS_TILELANG:
+             PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
+             ContextLens: T.Tensor([batch], T.int32),  # type: ignore
+             Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+-            Scale: T.float32,
++            InvScale: T.float32,
+         ):
+             # groups_per_cta == 0: a fixed number of CTAs per row strides over that
+             # row's groups, so the grid does not scale with the page-table width.
+@@ -458,7 +460,7 @@ if HAS_TILELANG:
+                             for token in T.Parallel(GROUP):
+                                 position = group * GROUP + token
+                                 if position < context_len:
+-                                    Logits[bx, position] = reduced[token] / Scale
++                                    Logits[bx, position] = reduced[token] * InvScale
+ 
+         return kernel
+ 
+@@ -514,7 +516,7 @@ if HAS_TILELANG:
+             PageTable: T.Tensor([batch, max_pages], T.int32),
+             ContextLens: T.Tensor([batch], T.int32),
+             Logits: T.Tensor([batch, max_model_len], T.float32),
+-            Scale: T.float32,
++            InvScale: T.float32,
+         ):
+             with T.Kernel(
+                 T.ceildiv(batch, group_rows), ctas_per_row, threads=threads
+@@ -613,7 +615,7 @@ if HAS_TILELANG:
+                                     and position < ContextLens[row_base + qi]
+                                 ):
+                                     Logits[row_base + qi, position] = (
+-                                        reduced[token, qi] / Scale
++                                        reduced[token, qi] * InvScale
+                                     )
+ 
+         return kernel
+@@ -654,8 +656,20 @@ def tilelang_qsa_mqa_prefill(
+     k_2d = k[:, 0]
+     if k_2d.dtype != scoring_dtype or not k_2d.is_contiguous():
+         k_2d = k_2d.to(scoring_dtype).contiguous()
+-    starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+-    ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    starts = (
++        row_starts
++        if row_starts.device == q.device
++        and row_starts.dtype == torch.int32
++        and row_starts.is_contiguous()
++        else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    ends = (
++        row_ends
++        if row_ends.device == q.device
++        and row_ends.dtype == torch.int32
++        and row_ends.is_contiguous()
++        else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    )
+     if padding:
+         q_padded = torch.cat([q_padded, q_padded.new_zeros(padding, heads, head_dim)])
+         starts = torch.cat([starts, starts[-1:].expand(padding)])
+@@ -788,8 +802,20 @@ def tilelang_qsa_mqa_prefill_relative(
+     k_2d = k[:, 0]
+     if k_2d.dtype != scoring_dtype or not k_2d.is_contiguous():
+         k_2d = k_2d.to(scoring_dtype).contiguous()
+-    starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+-    ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    starts = (
++        row_starts
++        if row_starts.device == q.device
++        and row_starts.dtype == torch.int32
++        and row_starts.is_contiguous()
++        else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    ends = (
++        row_ends
++        if row_ends.device == q.device
++        and row_ends.dtype == torch.int32
++        and row_ends.is_contiguous()
++        else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    )
+     if padding:
+         q_padded = torch.cat([q_padded, q_padded.new_zeros(padding, heads, head_dim)])
+         starts = torch.cat([starts, starts[-1:].expand(padding)])
+@@ -1014,6 +1040,28 @@ def tilelang_qsa_mqa_decode(
+     else:
+         ctas = 1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
+         launch_kwargs = gfx95_launch
++    q_in = q_kernel.unsqueeze(1)
++    if not q_in.is_contiguous():
++        q_in = q_in.contiguous()
++    k_in = (
++        k_cache
++        if k_cache.dtype == scoring_dtype and k_cache.is_contiguous()
++        else k_cache.to(scoring_dtype).contiguous()
++    )
++    pt_in = (
++        page_table
++        if page_table.device == q.device
++        and page_table.dtype == torch.int32
++        and page_table.is_contiguous()
++        else page_table.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    cl_in = (
++        context_lens
++        if context_lens.device == q.device
++        and context_lens.dtype == torch.int32
++        and context_lens.is_contiguous()
++        else context_lens.to(device=q.device, dtype=torch.int32).contiguous()
++    )
+     kernel(
+         heads=kernel_heads,
+         head_dim=head_dim,
+@@ -1023,12 +1071,12 @@ def tilelang_qsa_mqa_decode(
+         dtype=_TILELANG_DTYPES[scoring_dtype],
+         **launch_kwargs,
+     )(
+-        q_kernel.unsqueeze(1).contiguous(),
+-        k_cache.to(scoring_dtype).contiguous(),
+-        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
+-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
++        q_in,
++        k_in,
++        pt_in,
++        cl_in,
+         logits,
+-        float(score_scale or math.sqrt(head_dim)),
++        float(1.0 / (score_scale or math.sqrt(head_dim))),
+     )
+     return logits[:, :max_model_len]
+ 
+@@ -1046,6 +1094,43 @@ def qsa_mqa_prefill(
+         from sgl_kernel_npu.operators.indexer import qsa_mqa_packed
+ 
+         return qsa_mqa_packed(q, k, row_starts, row_ends)
++    if q.is_cuda:
++        _validate_decode_inputs(q, k_cache, page_table, context_lens)
++        scoring_dtype = _scoring_dtype(q, k_cache)
++        query_heads = int(q.shape[1])
++        score_heads = query_heads if num_query_heads is None else num_query_heads
++        group_rows = (
++            _select_grouped_decode_rows(rows_per_request, int(q.shape[0]), score_heads)
++            or 1
++        )
++        from sglang.kernels.ops.attention.qsa_mqa_sm120 import (
++            can_use_qsa_mqa_decode_sm120,
++            qsa_mqa_decode_sm120,
++        )
++
++        if can_use_qsa_mqa_decode_sm120(
++            q, k_cache, scoring_dtype, score_heads, group_rows
++        ):
++            logits = torch.empty(
++                (q.shape[0], qsa_logits_width(max_model_len)),
++                dtype=torch.float32,
++                device=q.device,
++            )
++            if min_scored_len <= 0:
++                logits.fill_(-float("inf"))
++            return qsa_mqa_decode_sm120(
++                q,
++                k_cache,
++                page_table,
++                context_lens,
++                logits,
++                max_model_len,
++                score_scale,
++                scoring_dtype=scoring_dtype,
++                min_scored_len=min_scored_len,
++                group_rows=group_rows,
++                score_heads=score_heads,
++            )
+     if q.is_cuda and HAS_TILELANG:
+         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+@@ -1063,6 +1148,43 @@ def qsa_mqa_prefill_relative(
+     out: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
++    if q.is_cuda:
++        _validate_decode_inputs(q, k_cache, page_table, context_lens)
++        scoring_dtype = _scoring_dtype(q, k_cache)
++        query_heads = int(q.shape[1])
++        score_heads = query_heads if num_query_heads is None else num_query_heads
++        group_rows = (
++            _select_grouped_decode_rows(rows_per_request, int(q.shape[0]), score_heads)
++            or 1
++        )
++        from sglang.kernels.ops.attention.qsa_mqa_sm120 import (
++            can_use_qsa_mqa_decode_sm120,
++            qsa_mqa_decode_sm120,
++        )
++
++        if can_use_qsa_mqa_decode_sm120(
++            q, k_cache, scoring_dtype, score_heads, group_rows
++        ):
++            logits = torch.empty(
++                (q.shape[0], qsa_logits_width(max_model_len)),
++                dtype=torch.float32,
++                device=q.device,
++            )
++            if min_scored_len <= 0:
++                logits.fill_(-float("inf"))
++            return qsa_mqa_decode_sm120(
++                q,
++                k_cache,
++                page_table,
++                context_lens,
++                logits,
++                max_model_len,
++                score_scale,
++                scoring_dtype=scoring_dtype,
++                min_scored_len=min_scored_len,
++                group_rows=group_rows,
++                score_heads=score_heads,
++            )
+     if q.is_cuda and HAS_TILELANG:
+         return tilelang_qsa_mqa_prefill_relative(
+             q,
+@@ -1103,6 +1225,43 @@ def qsa_mqa_decode(
+         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
+ 
+         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
++    if q.is_cuda:
++        _validate_decode_inputs(q, k_cache, page_table, context_lens)
++        scoring_dtype = _scoring_dtype(q, k_cache)
++        query_heads = int(q.shape[1])
++        score_heads = query_heads if num_query_heads is None else num_query_heads
++        group_rows = (
++            _select_grouped_decode_rows(rows_per_request, int(q.shape[0]), score_heads)
++            or 1
++        )
++        from sglang.kernels.ops.attention.qsa_mqa_sm120 import (
++            can_use_qsa_mqa_decode_sm120,
++            qsa_mqa_decode_sm120,
++        )
++
++        if can_use_qsa_mqa_decode_sm120(
++            q, k_cache, scoring_dtype, score_heads, group_rows
++        ):
++            logits = torch.empty(
++                (q.shape[0], qsa_logits_width(max_model_len)),
++                dtype=torch.float32,
++                device=q.device,
++            )
++            if min_scored_len <= 0:
++                logits.fill_(-float("inf"))
++            return qsa_mqa_decode_sm120(
++                q,
++                k_cache,
++                page_table,
++                context_lens,
++                logits,
++                max_model_len,
++                score_scale,
++                scoring_dtype=scoring_dtype,
++                min_scored_len=min_scored_len,
++                group_rows=group_rows,
++                score_heads=score_heads,
++            )
+     if q.is_cuda and HAS_TILELANG:
+         return tilelang_qsa_mqa_decode(
+             q,

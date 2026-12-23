@@ -172,10 +172,24 @@ __device__ __forceinline__ void e4m3x4_to_f16x4(uint32_t packed4, uint32_t& h0, 
 #endif
 }
 
-// Convert BF16x2 -> FP16x2 clamped to [-65504, 65504] so extreme BF16 outliers never overflow to Inf.
+// Convert BF16x2 -> FP16x2 clamped to FP16 range so extreme BF16 outliers never overflow to Inf.
+// Every finite BF16 value in [-65280, +65280] is bit-identical to [-65504, +65504] (no BF16 exists
+// between 65280 [0x477F] and 65536 [0x4780]). Native SM80+/SM120 HMNMX2.BF16_V2 halves clamp ALU.
 __device__ __forceinline__ uint32_t bf16x2_to_f16x2_clamped(uint32_t bf2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t const lo_c = 0xc77fc77fu;
+    uint32_t const hi_c = 0x477f477fu;
+    uint32_t c;
+    asm("max.bf16x2 %0, %1, %2;\n\t"
+        "min.bf16x2 %0, %0, %3;"
+        : "=r"(c)
+        : "r"(bf2), "r"(lo_c), "r"(hi_c));
+    float const f0 = low_bf16(c);
+    float const f1 = high_bf16(c);
+#else
     float const f0 = fminf(fmaxf(low_bf16(bf2), -65504.0f), 65504.0f);
     float const f1 = fminf(fmaxf(high_bf16(bf2), -65504.0f), 65504.0f);
+#endif
     __half2 const h = __floats2half2_rn(f0, f1);
     return *reinterpret_cast<uint32_t const*>(&h);
 }
@@ -193,10 +207,24 @@ __device__ __forceinline__ u32x8 convert_bf16x16_to_f16x16_clamped(u32x8 const& 
 // ~22-bit FP32 accuracy (>15 bits past BF16's 7-bit mantissa) while cutting ~45 ALU cycles
 // and ~12 scratch registers per element vs IEEE expf + div.rn.f32.
 __device__ __forceinline__ float fast_sigmoid(float z) {
-    float const e = __expf(-z);
-    float inv;
+    float e, inv;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(z * -1.4426950408889634f));
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(1.0f + e));
     return inv;
+}
+
+// Load 4 norm weights (1x FP32 float4 LDG.128 or 1x BF16 uint2 LDG.64) into 4 FP32 registers.
+// Uses byte-offset addressing so nvcc never tail-duplicates the downstream sigmoid/gate math.
+__device__ __forceinline__ void load_nw4_bytes(
+        uint8_t const* __restrict__ nw_bytes, int q_idx, bool nw_fp32, float (&w)[4]) {
+    if (nw_fp32) {
+        float4 const wf = *reinterpret_cast<float4 const*>(nw_bytes + q_idx * 16);
+        w[0] = wf.x; w[1] = wf.y; w[2] = wf.z; w[3] = wf.w;
+    } else {
+        uint2 const wb = *reinterpret_cast<uint2 const*>(nw_bytes + q_idx * 8);
+        w[0] = low_bf16(wb.x); w[1] = high_bf16(wb.x);
+        w[2] = low_bf16(wb.y); w[3] = high_bf16(wb.y);
+    }
 }
 
 // Fused group_size=128 RMSNormGated (norm_before_gate=True) on 32 BF16 elements/lane across
@@ -347,8 +375,11 @@ __device__ __forceinline__ void mma_m16n8k16_f16_half(
         : "r"(a0), "r"(0u), "r"(a2), "r"(b0), "r"(b1));
 }
 
+// Per-batch BF16 MMA step (64 K-cols). Keeps only ONE xv (8 regs) live at a time so NB=2
+// static kernels (<32,2,2,false>, <10,1,2,false>, <16,1,2,true>) achieve 0 local spills and
+// full occupancy without inflating KC=2 HALF_N register counts.
 template <bool HALF_N>
-__device__ __forceinline__ void mma_step_bf16_k64(
+__device__ __forceinline__ void mma_step_bf16_k64_one(
         float (&acc)[4], u32x8 const& lo, u32x8 const& hi, u32x8 const& b) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -510,23 +541,37 @@ __global__ void __launch_bounds__(KS * 32) bf16_gemv_static_kernel(
     }
 
     // Consume pre-wait chunks (kEarly chunks).
+    // For KC==1 NB>1 (tight 40-reg budget in <16,1,2,true> and <10,1,2,false>), stream one batch
+    // tile b at a time to keep only 1 xv (8 regs) live and eliminate all local spills.
+    constexpr bool kStreamBatchX = (NB > 1) && (KC == 1);
 #pragma unroll
     for (int c = 0; c < kEarly; ++c) {
-        u32x8 xv[NB];
+        if constexpr (kStreamBatchX) {
 #pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            int const m_row = group + 8 * b;
-            bool const ok = m_row < rows;
-            bf16 const* xp = x + static_cast<int64_t>(ok ? m_row : 0) * x_stride + col0 + c * kSpan;
-            xv[b] = ok ? load_u32x8(xp) : zero_u32x8();
-        }
+            for (int b = 0; b < NB; ++b) {
+                int const m_row = group + 8 * b;
+                bool const ok = m_row < rows;
+                bf16 const* xp = x + static_cast<int64_t>(ok ? m_row : 0) * x_stride + col0 + c * kSpan;
+                u32x8 const xvb = ok ? load_u32x8(xp) : zero_u32x8();
+                mma_step_bf16_k64_one<HALF_N>(acc[b], wl[c], wh[HALF_N ? 0 : c], xvb);
+            }
+        } else {
+            u32x8 xv[NB];
 #pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            mma_step_bf16_k64<HALF_N>(acc[b], wl[c], wh[HALF_N ? 0 : c], xv[b]);
+            for (int b = 0; b < NB; ++b) {
+                int const m_row = group + 8 * b;
+                bool const ok = m_row < rows;
+                bf16 const* xp = x + static_cast<int64_t>(ok ? m_row : 0) * x_stride + col0 + c * kSpan;
+                xv[b] = ok ? load_u32x8(xp) : zero_u32x8();
+            }
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                mma_step_bf16_k64_one<HALF_N>(acc[b], wl[c], wh[HALF_N ? 0 : c], xv[b]);
+            }
         }
     }
 
-    // Stream remaining chunks (if KC > 2) one chunk at a time to avoid register spilling.
+    // Stream remaining chunks (if KC > kEarly) one chunk at a time to avoid register spilling.
 #pragma unroll
     for (int c = kEarly; c < KC; ++c) {
         u32x8 const wlc = lo_ok ? load_u32x8_nc(lo_ptr + c * kSpan) : zero_u32x8();
@@ -534,17 +579,28 @@ __global__ void __launch_bounds__(KS * 32) bf16_gemv_static_kernel(
         if constexpr (!HALF_N) {
             whc = hi_ok ? load_u32x8_nc(hi_ptr + c * kSpan) : zero_u32x8();
         }
-        u32x8 xv[NB];
+        if constexpr (kStreamBatchX) {
 #pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            int const m_row = group + 8 * b;
-            bool const ok = m_row < rows;
-            bf16 const* xp = x + static_cast<int64_t>(ok ? m_row : 0) * x_stride + col0 + c * kSpan;
-            xv[b] = ok ? load_u32x8(xp) : zero_u32x8();
-        }
+            for (int b = 0; b < NB; ++b) {
+                int const m_row = group + 8 * b;
+                bool const ok = m_row < rows;
+                bf16 const* xp = x + static_cast<int64_t>(ok ? m_row : 0) * x_stride + col0 + c * kSpan;
+                u32x8 const xvb = ok ? load_u32x8(xp) : zero_u32x8();
+                mma_step_bf16_k64_one<HALF_N>(acc[b], wlc, whc, xvb);
+            }
+        } else {
+            u32x8 xv[NB];
 #pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            mma_step_bf16_k64<HALF_N>(acc[b], wlc, whc, xv[b]);
+            for (int b = 0; b < NB; ++b) {
+                int const m_row = group + 8 * b;
+                bool const ok = m_row < rows;
+                bf16 const* xp = x + static_cast<int64_t>(ok ? m_row : 0) * x_stride + col0 + c * kSpan;
+                xv[b] = ok ? load_u32x8(xp) : zero_u32x8();
+            }
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                mma_step_bf16_k64_one<HALF_N>(acc[b], wlc, whc, xv[b]);
+            }
         }
     }
 
@@ -653,7 +709,7 @@ __global__ void __launch_bounds__(KS * 32) bf16_gemv_generic_kernel(
 
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
-            mma_step_bf16_k64<HALF_N>(acc[b], wl_cur, wh_cur, xv[b]);
+            mma_step_bf16_k64_one<HALF_N>(acc[b], wl_cur, wh_cur, xv[b]);
         }
         wl_cur = wl_nxt;
         if constexpr (!HALF_N) wh_cur = wh_nxt;
@@ -844,6 +900,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_kernel(
         }
     }
 
+#pragma unroll 1
     for (int c = warp; c < num_chunks; c += KS) {
         int64_t const k_off = static_cast<int64_t>(c) * 128;
         int const c_next = c + KS;
@@ -991,7 +1048,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
     uint4 wl_cur = zero_uint4();
     uint4 wh_cur = zero_uint4();
     if (warp < num_chunks) {
-        int64_t const k_off0 = static_cast<int64_t>(warp) * 64;
+        int const k_off0 = warp * 64;
         wl_cur = lo_ok ? load_u32x4_now(lo_ptr + k_off0) : zero_uint4();
         wh_cur = hi_ok ? load_u32x4_now(hi_ptr + k_off0) : zero_uint4();
     }
@@ -1005,7 +1062,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
     }
 
     for (int c = warp; c < num_chunks; c += KS) {
-        int64_t const k_off = static_cast<int64_t>(c) * 64;
+        int const k_off = c * 64;
         int const c_next = c + KS;
         bool const has_next = (c_next < num_chunks);
 
@@ -1021,7 +1078,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
         uint4 wl_nxt = zero_uint4();
         uint4 wh_nxt = zero_uint4();
         if (has_next) {
-            int64_t const k_off_next = static_cast<int64_t>(c_next) * 64;
+            int const k_off_next = c_next * 64;
             wl_nxt = lo_ok ? load_u32x4_nc(lo_ptr + k_off_next) : zero_uint4();
             wh_nxt = hi_ok ? load_u32x4_nc(hi_ptr + k_off_next) : zero_uint4();
         }
@@ -1427,6 +1484,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_ker
     if (early_trigger) pdl_trigger(pdl);
     pdl_wait(pdl);
 
+#pragma unroll 1
     for (int k_base = 0; k_base < k; k_base += 512) {
         int const col = k_base + col0;
         bool const col_ok = (col < k);
@@ -1464,38 +1522,33 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_ker
 
         if (col_ok) {
             float const inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
-            u32x8 const zv = load_u32x8(z + col);
-            int64_t const nw_off = nw_full ? static_cast<int64_t>(col) : static_cast<int64_t>(sub_in_grp * 16);
+            uint2 const* zq = reinterpret_cast<uint2 const*>(z + col);
+            int const nw_off = nw_full ? col : (sub_in_grp * 16);
+            uint8_t const* const nw_bytes =
+                reinterpret_cast<uint8_t const*>(norm_w) +
+                (static_cast<int64_t>(nw_off) << (nw_fp32 ? 2 : 1));
 
-            if (nw_fp32) {
-                float const* wf = reinterpret_cast<float const*>(norm_w) + nw_off;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    float const w0 = wf[2 * i];
-                    float const w1 = wf[2 * i + 1];
-                    float const z0 = low_bf16(zv.v[i]);
-                    float const z1 = high_bf16(zv.v[i]);
+            for (int q = 0; q < 4; ++q) {
+                uint2 const zv = zq[q];
+                uint32_t const zp[2] = {zv.x, zv.y};
+                float nw[4];
+                load_nw4_bytes(nw_bytes, q, nw_fp32, nw);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int const i = 2 * q + j;
+                    float const z0 = low_bf16(zp[j]);
+                    float const z1 = high_bf16(zp[j]);
                     float const s0 = fast_sigmoid(z0);
                     float const s1 = fast_sigmoid(z1);
                     float const g0 = sigmoid_gate ? s0 : (z0 * s0);
                     float const g1 = sigmoid_gate ? s1 : (z1 * s1);
-                    xf_lo[i] = __bfloat162float(__float2bfloat16_rn(xf_lo[i] * inv_rms * w0 * g0));
-                    xf_hi[i] = __bfloat162float(__float2bfloat16_rn(xf_hi[i] * inv_rms * w1 * g1));
-                }
-            } else {
-                u32x8 const wv = load_u32x8(reinterpret_cast<bf16 const*>(norm_w) + nw_off);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    float const w0 = low_bf16(wv.v[i]);
-                    float const w1 = high_bf16(wv.v[i]);
-                    float const z0 = low_bf16(zv.v[i]);
-                    float const z1 = high_bf16(zv.v[i]);
-                    float const s0 = fast_sigmoid(z0);
-                    float const s1 = fast_sigmoid(z1);
-                    float const g0 = sigmoid_gate ? s0 : (z0 * s0);
-                    float const g1 = sigmoid_gate ? s1 : (z1 * s1);
-                    xf_lo[i] = __bfloat162float(__float2bfloat16_rn(xf_lo[i] * inv_rms * w0 * g0));
-                    xf_hi[i] = __bfloat162float(__float2bfloat16_rn(xf_hi[i] * inv_rms * w1 * g1));
+                    __nv_bfloat162 const bf2 = __floats2bfloat162_rn(
+                        xf_lo[i] * inv_rms * nw[2 * j] * g0,
+                        xf_hi[i] * inv_rms * nw[2 * j + 1] * g1);
+                    uint32_t const packed = *reinterpret_cast<uint32_t const*>(&bf2);
+                    xf_lo[i] = low_bf16(packed);
+                    xf_hi[i] = high_bf16(packed);
                 }
             }
 
@@ -1519,11 +1572,9 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_ker
                 acc1[r] = s1;
             }
         }
-        if (has_next) {
 #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                w_cur[r] = w_nxt[r];
-            }
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            w_cur[r] = w_nxt[r];
         }
     }
 
@@ -1545,7 +1596,10 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_ker
 }
 
 // Deterministic PDL reduction kernel for split-K norm-gated FP8 GEMV (zero atomics, zero div/mod, CUDA-graph safe).
-__global__ void __launch_bounds__(256) fp8_gemv_splitk_reduce_kernel(
+// Templated on static SK in {2, 3, 4} to eliminate nvcc's 16x unrolled loop bloat (64->~22 regs, 408->~45 insns)
+// and issue all SK partial loads back-to-back for full L2/HBM MLP.
+template <int SK>
+__global__ void __launch_bounds__(128) fp8_gemv_splitk_reduce_kernel(
         float const* __restrict__ ws,
         float const* __restrict__ scale,
         void* __restrict__ out,
@@ -1557,20 +1611,35 @@ __global__ void __launch_bounds__(256) fp8_gemv_splitk_reduce_kernel(
         bool pdl,
         bool out_fp32) {
     int const batch = static_cast<int>(blockIdx.y);
-    int const n_idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int const n_idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     bool const active = (batch < rows && n_idx < n);
     float const sc = active ? (per_channel ? scale[n_idx] : scale[0]) : 0.0f;
     int64_t const total = static_cast<int64_t>(rows) * n;
     int64_t const base_off = static_cast<int64_t>(batch) * n + n_idx;
     pdl_wait(pdl);
     pdl_trigger(pdl);
-    if (active) {
-        float sum = ws[base_off];
+    if (!active) return;
+
+    float sum;
+    if constexpr (SK > 0) {
+        float v[SK];
+#pragma unroll
+        for (int s = 0; s < SK; ++s) {
+            v[s] = ws[static_cast<int64_t>(s) * total + base_off];
+        }
+        sum = v[0];
+#pragma unroll
+        for (int s = 1; s < SK; ++s) {
+            sum = __fadd_rn(sum, v[s]);
+        }
+    } else {
+        sum = ws[base_off];
+#pragma unroll 1
         for (int s = 1; s < split_k; ++s) {
             sum = __fadd_rn(sum, ws[static_cast<int64_t>(s) * total + base_off]);
         }
-        store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
     }
+    store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
 }
 
 // ============================================================================
@@ -1785,10 +1854,24 @@ inline void launch_fp8_k128_norm_gated(
                        rows, n, num_chunks, split_k, eps,
                        per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
         }
-        int const red_blocks_x = (n + 255) / 256;
-        launch_pdl(stream, dim3(red_blocks_x, rows), dim3(256), pdl,
-                   fp8_gemv_splitk_reduce_kernel,
-                   ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
+        int const red_blocks_x = (n + 127) / 128;
+        if (split_k == 2) {
+            launch_pdl(stream, dim3(red_blocks_x, rows), dim3(128), pdl,
+                       fp8_gemv_splitk_reduce_kernel<2>,
+                       ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
+        } else if (split_k == 3) {
+            launch_pdl(stream, dim3(red_blocks_x, rows), dim3(128), pdl,
+                       fp8_gemv_splitk_reduce_kernel<3>,
+                       ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
+        } else if (split_k == 4) {
+            launch_pdl(stream, dim3(red_blocks_x, rows), dim3(128), pdl,
+                       fp8_gemv_splitk_reduce_kernel<4>,
+                       ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(red_blocks_x, rows), dim3(128), pdl,
+                       fp8_gemv_splitk_reduce_kernel<0>,
+                       ws_ptr, scale, out, out_stride, rows, n, split_k, per_channel, pdl, out_fp32);
+        }
         return;
     }
     bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
@@ -2103,7 +2186,8 @@ at::Tensor qf_pdl_fp8_gemv(
         int const num_chunks = k / 128;
         if (n <= 3072) {
             mode = (k >= 6144 || m > 8) ? 2 : 1;
-        } else if (n <= 4096 && k >= 12288) {
+        } else if (n <= 5120) {
+            // Keep >= 188 CTAs on 188-SM SM120 (e.g. Day-0 H=4096: TN=16 -> 256 CTAs vs TN=32 -> 128 CTAs).
             mode = 2;
         } else if (n <= 24576) {
             if (m > 8 && n >= 12288 && k <= 4096 && (num_chunks % 4 == 0)) {
@@ -2215,6 +2299,9 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
     if (!nw_fp32) {
         TORCH_CHECK((reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) & 31u) == 0u,
                     "qf_pdl_fp8_gemv_norm_gated: BF16 norm_weight must be 32-byte aligned");
+    } else {
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) & 15u) == 0u,
+                    "qf_pdl_fp8_gemv_norm_gated: FP32 norm_weight must be 16-byte aligned");
     }
 
     at::Tensor y = resolve_out_tensor(x, out, m, n);

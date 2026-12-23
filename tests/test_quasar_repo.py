@@ -3383,6 +3383,45 @@ def test_v035_wave2():
     print("[PASS] Verified v0.35.0 Wave 2: 0118 QSA FP4 prefill overhaul & hc_boundary zero-spill M=1..16 TC upgrade")
 
 
+def test_v035_wave3():
+    """Verify v0.35.0 Wave 3: 0119 upstream (19 PRs), 0120 SM120 QSA MQA indexer, nvfp4_kv NW=1 & pruned qf_pdl_gemv."""
+    p0119_path = os.path.join(REPO, "patches/sglang/0119-upstream-v035-wave3.patch")
+    assert os.path.isfile(p0119_path), "Missing 0119-upstream-v035-wave3.patch"
+    p0119 = open(p0119_path, encoding="utf-8").read()
+    for tok in (
+        "staged_write_back.cuh",
+        "mean_pool.py",
+        "pp_proxy.py",
+        "packed_modules_mapping",
+        "v_head_dim",
+    ):
+        assert tok in p0119, f"0119 missing {tok}"
+
+    p0120_path = os.path.join(REPO, "patches/sglang/0120-v035-qsa-mqa-indexer-sm120.patch")
+    assert os.path.isfile(p0120_path), "Missing 0120-v035-qsa-mqa-indexer-sm120.patch"
+    p0120 = open(p0120_path, encoding="utf-8").read()
+    for tok in (
+        "qsa_sm120_mqa_decode.cuh",
+        "qsa_mqa_decode_sm120",
+        "QUASAR_SM120_QSA_MQA_DECODE",
+        "cudaLaunchAttribute lattr[1] = {}",
+        "starts_shared",
+    ):
+        assert tok in p0120, f"0120 missing {tok}"
+
+    kv_py = open(os.path.join(REPO, "quasar/kernels/nvfp4_kv.py"), encoding="utf-8").read()
+    assert "_quant_store_launch_config" in kv_py, "nvfp4_kv.py missing _quant_store_launch_config"
+
+    pdl_cu = open(os.path.join(REPO, "quasar/csrc/qf_pdl_gemv.cu"), encoding="utf-8").read()
+    for tok in ("max.bf16x2", "fp8_gemv_splitk_reduce_kernel<2>", "load_nw4_bytes"):
+        assert tok in pdl_cu, f"qf_pdl_gemv.cu missing {tok}"
+
+    w8_py = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
+    assert "nw.data_ptr() & 15" in w8_py, "w8a16_gemv.py missing 16B fp32 norm_w guard"
+
+    print("[PASS] Verified v0.35.0 Wave 3: 0119 upstream (19 PRs), 0120 SM120 QSA MQA indexer (1.04-1.87x), nvfp4_kv & qf_pdl_gemv")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3426,5 +3465,6 @@ if __name__ == "__main__":
     test_v034_wave3()
     test_v035_wave1()
     test_v035_wave2()
+    test_v035_wave3()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

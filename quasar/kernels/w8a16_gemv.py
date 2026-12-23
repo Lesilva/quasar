@@ -1285,6 +1285,7 @@ def _can_cuda_pdl_fp8_gemv_norm_gated(
         or (z.data_ptr() & 31) != 0
         or (w.data_ptr() & 31) != 0
         or (nw.dtype is torch.bfloat16 and (nw.data_ptr() & 31) != 0)
+        or (nw.dtype is torch.float32 and (nw.data_ptr() & 15) != 0)
         or not _is_sm120_device(x.device)
     ):
         return False
