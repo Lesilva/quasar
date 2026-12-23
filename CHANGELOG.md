@@ -4,6 +4,56 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.35.0] - 2026-12-23
+
+### Highlights
+- **First Sub-7.0 s `128K` (`18,320 tok/s`) & First `>17,000 tok/s` `386K` (`17,042 tok/s`) on `Qwen3.8` (85B), First Sub-12 s `386K` (`32,836 tok/s`) & `1,134 tok/s` `C4` Agent on `Qwen4-35B`, and All-Time Lowest `C16` Latency on Both Flagships**: On a single `RTX PRO 6000 Blackwell (96 GB · 350 W)`, **`Qwen3.8 Flash-Next (85B-A10B)` (`1.70M` KV, 4-bucket `[512..4096]`)** achieves its **first sub-7.0 s `128K` diverse needle prefill (`18,320.0 tok/s`, `6.988 s`, `2.47 ms` TPOT)**, breaks **`17,000+ tok/s` on `386K` for the first time (`17,041.8 tok/s`, `22.816 s`, `2.58 ms` TPOT)**, sets new all-time `C16` records (**`C16 T=0.7 1,276.5 tok/s` @ `28.57 ms` `ITL95` — all-time lowest!**, **`C16 T=0.0 1,325.0 tok/s` @ `10.64 ms` `TPOT` — all-time lowest!**), lifts **`16K` Coding Agent `C4 T3` to `647.7 tok/s`** (`9.89×` cache) and **`C8 T2` to `837.9 tok/s` (`20.41 ms` `ITL95`)**, and adds **`+40 MiB` extra post-`386K` free VRAM (`2,385 → 2,213 MiB`)** with **`eval-kl` `94.79%` Top-1 (`PASS`)**. **`Qwen4-35B-A3B-NVFP4` (`8.0M` KV, 4-bucket)** breaks **sub-12 s on `386K` diverse needle prefill (`32,836.4 tok/s`, `11.834 s`, `2.04 ms` TPOT = `490 tok/s` decode!)**, sustains **`36,424.1 tok/s` (`3.516 s`)** on `128K`, hits **`1.55 ms` `C1` TPOT (`643.2 tok/s` decode)** and **`3.75 ms` `C8` TPOT (`1,794.5 tok/s`)**, sets new `16K` Coding Agent records (**`C4 T2 1,134.4 tok/s` @ `100.5 ms` / `6.00×` cache**, **`C8 T1 584.0 ms`**), and passes direct `v0.34.0 → v0.35.0` **`eval-kl` at `96.88%` Top-1 (`Mean Sym-KL 0.0201`, `PASS`)** with `0` runtime errors.
+- **Native SM120 3-Stage `cp.async` QSA Decode & Grouped-Verify MQA Indexer (`1.04×–1.87×`, 0 Spills)**: Replaced TileLang's zero-`cp.async` QSA MQA indexer with a native SM120 CUDA kernel featuring 3-stage `cp.async.L2::256B` staging, SM-multiple split-K saturation (`4×188` CTAs), zero spills (`46–60` regs across all 20 instantiations), and full SM120 PDL — delivering **`1.75×–1.87×` at `B=1 L=386K` (`30.72 → 16.38 µs`)**, **`1.40×` at `L=128K`**, **`1.25×` at `L=16K`**, and **`1.04×–1.20×` across `B=4..16`** (up to `1,425 GB/s`, `max|sm120-tl| = 0.00`, `top512_overlap = 1.0000`, `0 bit diff` CUDA Graph replay), plus shared-memory `starts` hoisting in prefill relative MQA.
+- **Zero-Spill SM120 QSA NVFP4 Prefill Overhaul (`1.046×` Geomean, up to `1.293×` at `128K`)**: Eliminated **100% of register spills across all 25/25 kernels** (`128–204 B → 0 B` on `sm_120a`/`sm_121a`) with `-20.7% to -23.4%` fewer SASS instructions, `cp.async.cg.L2::128B`, hardware `__byte_perm` + `cvt.rn.f16x2.e4m3x2/e2m1x2`, PTX `fast_sigmoid`, 4× wider `uint4` compaction (`8×` fewer barriers), and end-to-end SM120 PDL — accelerating `128K` prefill **`1.233×–1.293×`** (`T=512`), **`1.071×–1.153×`** (`T=2048`), `WIDE rescue` **`1.073×–1.106×`**, and `ExactV` **`1.059×–1.159×`** (`min_cos = 1.000000`, `0 bit diff` CUDA Graph replay).
+- **Zero-MOV / Zero-SMEM `ZenMoE-SM120` Prefill & Zero-Spill Tensor-Core HyperConnection Boundary**: Removed `93%–96%` of `ldmatrix_x4` lane-swizzle `MOV`s and moved the `gemm1` SwiGLU + NVFP4 epilogue completely into registers (`-70.4% to -70.9%` SASS instructions, zero barriers, Stage-0 pre-wait `w2` `cp.async`, `0` spills across all 165 kernels — saving **`-1.77 ms/48L`** on `Qwen3.8` Zipf, **`-0.57 ms/40L`** on `Qwen4-35B`, and **`-0.89..-1.77 ms`** Day-0 on `H=3072/4096`); eliminated **all 40 spilling kernels (`4,896 B → 0 B`)** and **480 `__fdiv_rn` `CALL`s → `0`** across all 276 `hc_boundary_fp8_sm120` instantiations (`Qwen3.8 M=1 Aux=Y 1.321×`, `M=4/16 Aux=Y 1.093×–1.106×`, `Qwen4-35B M=1 Aux=N 1.030×`, `M=4/16 Aux=Y 1.125×`, Day-0 `H=3072` `14/14` rows `1.011×–1.252×`); plus zero-SMEM `NW=1` `nvfp4_kv` (`1.25×` at `HD=256`) and templated split-K / `HMNMX2.BF16_V2` / Day-0 `H=4096` `qf_pdl_gemv` (up to **`1.146×`**).
+- **33 Upstream SGLang Speculative, QSA, HiCache & Serving Improvements**: Integrated 33 upstream SGLang PRs spanning fused DFlash draft KV ring preparation (`#58248`), SM121 TP4/TP8 QSA decode (`#56782`), unified decode `append_in_page` + TRTLLM-MHA in-graph page-table translation (`#60340`/`#60342`), SM120 DSV4.1 static verify sharding (`#60078`), draft-extend top1/DSA fusion (`#56648`), `wide_row_softmax_triton` all-`-inf` NaN protection (`#55692`), zero-copy no-padding skip (`#54110`), CUDA 12/13 HiCache staged write-back ABI compatibility (`#57604`), deterministic DSA (`#59563`), and 23 additional serving, cache, and parser fixes.
+
+### Performance Summary (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model | Workload (True SSE, `0` errors) | `v0.34.0` | **`v0.35.0`** |
+|---|---|---:|---:|
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `128K` / `386K` Diverse Needle HIT (`TTFT`) | `18,151` (`7.05 s`) / `16,953` (`22.92 s`) | **`18,320.0`** (**`6.988 s` sub-7 s!**) / **`17,041.8 tok/s`** (**`22.816 s` first `>17K`!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `C16 T=0.0` / `C16 T=0.7` Agg (`TPOT` / `ITL95`) | `1,302–1,326` (`10.88 ms`) / `1,244–1,248` (`29.30 ms`) | **`1,325.0`** (**`10.64 ms` TPOT!**) / **`1,276.5 tok/s`** (**`28.57 ms` ITL95 all-time best!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `16K` Agent `C4 T3` / `C8 T2` (`ITL95`) | `603.3` / `836.0 tok/s` | **`647.7 tok/s`** (**`9.89×` cache!**) / **`837.9 tok/s`** (**`20.41 ms` ITL95!**) |
+| **`Qwen3.8 Flash-Next`** (`1.70M` KV) | `eval-kl` (`v0.34→v0.35`) / Post-`386K` Free VRAM | `97.14%` / `2,173 MiB` | **`94.79%` PASS (`0.0227`)** / **`2,213 MiB`** (**`+40 MiB` free!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `128K` / `386K` Diverse Needle HIT (`TTFT`, `TPOT`) | `36,365–36,710` / `29,114` (`13.26 s`, `v0.19`) | **`36,424.1`** (`3.516 s`) / **`32,836.4 tok/s`** (**`11.834 s` sub-12 s, `2.04 ms` TPOT!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `C1` / `C8` / `C16 T=0.0` (`TPOT`) | `640` / `1,843` (`3.86 ms`) / `2,649` (`5.29 ms`) | **`643.2`** (**`1.55 ms` TPOT!**) / **`1,794.5`** (**`3.75 ms` TPOT!**) / **`2,609.0 tok/s`** (**`5.25 ms` TPOT!**) |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `16K` Agent `C4 T2` / `C8 T1` (`TTFT`) | `1,107.0` (`103 ms`) / `584.5 ms` | **`1,134.4 tok/s`** (**`100.5 ms`, `6.00×` cache!**) / **`584.0 ms` (`929.9 tok/s`)** |
+| **`Qwen4-35B-A3B-NVFP4`** (`8.0M` KV) | `eval-kl` (`v0.34→v0.35`) / Free VRAM | `97.14%` / `18.6–19.3 GiB` | **`96.88%` PASS (`Sym-KL 0.0201`)** / **`18,913 → 18,809 MiB` free** |
+
+### New Features & Improvements
+- **Blackwell SM12x QSA Indexer & Sparse Prefill Kernels**:
+  - **Native SM120 3-Stage `cp.async` QSA MQA Indexer**: Replaces TileLang's zero-`cp.async` decode & grouped-verify MQA kernel with an SM120 CUDA kernel (`L2::256B` 3-stage pipeline, `4×188` SM-multiple split-K, `46–60` regs, `0` spills / `0` `CALL` across all 20 instantiations, full PDL), delivering `1.75×–1.87×` at `B=1 L=386K`, `1.40×` at `128K`, `1.25×` at `16K`, and `1.04×–1.20×` at `B=4..16` (bit-exact `max_err = 0.0`, `top512_ov = 1.0000`, `0 bit diff` CUDA Graph replay), plus `starts` SMEM hoisting in prefill relative MQA.
+  - **Zero-Spill SM120 QSA NVFP4 Prefill Overhaul**: Eliminates all register spills across all 25/25 kernels (`128–204 B → 0 B` on `sm_120a`/`sm_121a`), trims SASS by `20.7%–23.4%`, adds `cp.async.cg.L2::128B`, hardware `__byte_perm` + `cvt.rn.f16x2.e4m3x2/e2m1x2`, PTX `fast_sigmoid`, 4× wider `uint4` compaction (`8×` fewer barriers), and full SM120 PDL (`1.046×` geomean across 22 shapes, `1.233×–1.293×` at `128K T=512`, `1.071×–1.153×` at `128K T=2048`, `1.073×–1.106×` wide rescue, `1.059×–1.159×` ExactV).
+- **Blackwell SM12x MoE, HyperConnection, GEMV & KV Kernels**:
+  - **Zero-MOV / Zero-SMEM `ZenMoE-SM120` Prefill**: Eliminates `93%–96%` of `ldmatrix_x4` lane-swizzle `MOV`s, moves the `gemm1` SwiGLU + NVFP4 epilogue completely into registers (`-70.4% to -70.9%` SASS, zero barriers), pre-waits Stage-0 `w2`/`w2_sf` `cp.async`, and adds K1 `__habs2`/`__hmax2` + `L2::256B` (`0` spills across 165 kernels; `-1.77 ms/48L` on `Qwen3.8`, `-0.57 ms/40L` on `Qwen4-35B`, `-0.89..-1.77 ms` Day-0 on `H=3072/4096`).
+  - **Zero-Spill SM120 Tensor-Core HyperConnection Boundary (`M=1..16`)**: Eliminates all 40 spilling kernels (`4,896 B → 0 B`) and all 480 `__fdiv_rn` `CALL`s → `0` across all 276 entries, upgrades `M=2..8` and `H=3072/4096 M=1` to `HIGH=false` SM120 TC PDL, and preserves `kPreUnpack` on `H=2048 M=1` (`Qwen3.8 M=1 Aux=Y 1.321×`, `M=4/16 Aux=Y 1.093×–1.106×`, `Qwen4-35B M=1 Aux=N 1.030×`, `M=4/16 Aux=Y 1.125×`, Day-0 `H=3072` `14/14` rows `1.011×–1.252×`).
+  - **SM120 PDL GEMV, Prefill FP8 & NVFP4 KV Store**: Adds templated `fp8_gemv_splitk_reduce_kernel<2/3/4>`, SM120 `HMNMX2.BF16_V2` clamping, Day-0 `H=4096 mode=2` (`256 CTAs`, up to `1.146×`), `K=640/1024` zero-spill, vectorized `m1_norm_gated` (`1.04×–1.05×`), zero-SMEM `NW=1` `LDG.E.128` `nvfp4_kv` (`1.25×` at `HD=256`), and pre-wait `w_shared` + `evict_first` + early PDL trigger in `rms_gated_fp8`.
+- **Upstream SGLang Integration (33 PRs)**:
+  - **Speculative Decoding & QSA**: Fused DFlash draft KV ring block-loc preparation (`#58248`), SM121 TP4/TP8 QSA decode (`#56782`), unified decode `append_in_page` + TRTLLM-MHA in-graph page-table translation (`#60340`, `#60342`), SM120 DSV4.1 static verify sharding (`#60078`), and draft-extend top1/DSA fusion (`#56648`).
+  - **Correctness, HiCache & Serving**: `wide_row_softmax_triton` all-`-inf` NaN protection (`#55692`), zero-copy no-padding skip (`#54110`), CUDA 12/13 HiCache staged write-back ABI compatibility (`#57604`), deterministic DSA (`#59563`), and 23 additional serving, cache, multimodal, and parser fixes.
+
+### Bug Fixes
+- **All-`-inf` Row Softmax NaN Protection**: Prevents NaN propagation in `wide_row_softmax_triton` when an entire masked row is `-inf` (`#55692`).
+- **CUDA 12/13 HiCache Staged Write-Back ABI**: Fixes HiCache staged write-back ABI mismatch across CUDA 12 and CUDA 13 toolkits (`#57604`).
+- **SM120 QSA Prefill PDL Launch Attribute Initialization**: Zero-initializes `cudaLaunchAttribute` descriptors before PDL launch so non-PDL fallback paths never trigger `cudaErrorInvalidValue`.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.35.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.34.0] - 2026-12-22
 
 ### Highlights

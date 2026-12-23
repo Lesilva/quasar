@@ -109,7 +109,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.34.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.35.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -134,25 +134,25 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，96K FR-Spec + NVFP4 草稿头 + FP8 Draft Ring）
 
-| 指标 | 实测成绩（`v0.34.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.35.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与小并发 (`T=0`, C1 / C2)** | **C1 `651–687 tok/s`** 三题均值（**`1,034.0 tok/s`** JSON，**`ITL95 5.45 ms`**）· **C2 `793.5 tok/s`（`5.85 ms` ITL95）** · **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + SM120 TC HC（`M=9..16`，`1.33×`）+ `qsa_sm120_fp4_verify`（`1.33×–1.51×`）+ NVFP4 草稿头 |
-| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,102.4–1,206.0`（`2.90–2.97 ms`！）/ `1,842.6`（`3.86 ms`）/ `2,649.2 tok/s`（`ITL95 12.94 ms`！）**（`8M` KV）· **16K Agent `C4 T2 1,107.0`（`T3 1,048.7`）/ `C8 T1 584.5 ms`（`943.2`）/ `C8 T2 1,634.1`（`ITL95 9.10 ms`！）/ `C8 T3 1,625.6 tok/s`（`97.4 ms` TTFT！）** | 连续软件流水线 `qf_moe_tc` + 4-Warp 尾声 + SM120 TC HC（`M=9..16`）+ 5 层 DFlash2 Aux 融合 + 全面重构 QSA Verify |
-| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,254.7`（`2.91 ms`！）/ `1,725.2`（`9.86 ms`）/ `2,485.3–2,523 tok/s`**（**`ITL95 7.2 / 9.5 / 13.05–13.36 ms`**）· `top_p=0.95` **`2,853.9 tok/s`** | `accept_sampling_triton` + 单调用 CUDA 保序 Softmax + SM120 TC HC + 全局捕获流 Draft PDL（`#57369`） |
-| **多模态、精度门禁 & Anthropic / Codex** | **`eval-kl` `97.14%` Top-1（`Mean Sym-KL 0.0159` 历史最佳，`6/6` PASS）** · **5/5 PASS**（双色 VL + Anthropic）+ Codex `/v1/responses` | 同时支持 `tools` + `json_schema`、鉴权与 HTTPS 抗 SSRF 加固、原生 `/v1/messages` 与 `/v1/responses` |
-| **长上下文大海捞针 (128K – 1.01M)** | **128K `36,365–36,710 tok/s`**（**`3.48–3.52 s`**，**领先 Basalt `main` `+13%`！**）· **438K `25,344 tok/s`** · **1.01M 命中 (`18,405 tok/s`)** | 全 PLE+HC + 5 层 DFlash2 Aux 融合 + 单遍 CUDA GDN Conv+QKV + 12 形状 `ZenMoE-SM120`（`H<=4096`）+ Strided-Q QSA |
-| **L2 内存 & 纯 L3 NVMe 跨重启恢复** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **纯 L3 NVMe 重启恢复 `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | 内存 L2 NVFP4 HiCache（差额回收 `#60529`）+ 流有序 Mamba 侧状态拷贝 + `--host-mlock` |
-| **KV 池 & 显存余量 (96 GB / 84 GB 6000D)** | **8.0M GPU NVFP4 KV**（96 GB 余 **`18.6–19.3 GiB` NVML** · **84 GB 6000D 余 `7.3–9.1 GiB`**） | Storage-only NVFP4 KV + FP8 E4M3 Draft Ring + 可选 `QUASAR_DFLASH_DRAFT_NVFP4`（`-79..-224 MiB`） |
+| **单路与小并发 (`T=0`, C1 / C2)** | **C1 `643–687 tok/s`**（**`1.55 ms` TPOT 新低！**，**`1,034.0 tok/s`** JSON，**`ITL95 5.45–5.60 ms`**）· **C2 `793.5 tok/s`（`5.85 ms` ITL95）** · **439.3 tok/s** (NEXTN) | Adaptive DFlash2 (`4,6,8`) + 原生 SM120 3 级 `cp.async` QSA MQA（`1.87×`）+ 零溢出 TC HC + 全面重构 QSA Verify |
+| **多 Agent 并发 (`T=0`, C4 / C8 / C16)** | **`1,199–1,206`（`41 ms` TTFT！）/ `1,795–1,843`（`3.75 ms` TPOT！）/ `2,609–2,649 tok/s`（`5.25 ms` TPOT、`ITL95 12.94 ms`！）**（`8M` KV）· **16K Agent `C4 T2 1,134.4`（`100.5 ms`、`6.00×`！）/ `C4 T3 1,048.7` / `C8 T1 584.0 ms` / `C8 T2 1,634.1`（`ITL95 9.10 ms`）/ `C8 T3 1,625.6 tok/s`（`97.4 ms` TTFT！）** | 零溢出 SM120 TC HC + 原生 SM120 QSA MQA + 流水线 `qf_moe_tc` + 模板化 Split-K PDL GEMV + 5 层 Aux 融合 |
+| **采样并发 (`T=0.7`, C4 / C8 / C16)** | **`1,108–1,255`（`2.91 ms`！）/ `1,664–1,725`（`9.86 ms`）/ `2,471–2,523 tok/s`**（**`ITL95 7.2 / 9.5 / 13.05–13.61 ms`**）· `top_p=0.95` **`2,853.9 tok/s`** | `accept_sampling_triton` + 单调用 CUDA 保序 Softmax + 零溢出 TC HC + 全局捕获流 Draft PDL |
+| **多模态、精度门禁 & Anthropic / Codex** | **`eval-kl` `96.88%–97.14%` Top-1（`Mean Sym-KL 0.0159–0.0201`，PASS）** · **5/5 PASS**（双色 VL `0.151 s` + Anthropic `0.168 s`）+ Codex `/v1/responses` | 同时支持 `tools` + `json_schema`、鉴权与 HTTPS 抗 SSRF 加固、原生 `/v1/messages` 与 `/v1/responses` |
+| **长上下文大海捞针 (128K – 1.01M)** | **128K `36,424–36,710 tok/s`**（**`3.48–3.52 s`**，**领先 Basalt `main` `+13%`！**）· **386K `32,836.4 tok/s`**（**`11.83 s` 首次 `<12 s`！`2.04 ms` TPOT = `490 tok/s`！**）· **1.01M 命中 (`18,405 tok/s`)** | 零溢出 SM120 QSA FP4 Prefill（`1.29×`）+ 原生 SM120 QSA MQA（`1.87×`）+ 零 MOV `ZenMoE-SM120` + 单遍 CUDA GDN |
+| **L2 内存 & 纯 L3 NVMe 跨重启恢复** | **L2 DRAM `0.431 s` (`338.9K tok/s`)** · **纯 L3 NVMe 重启恢复 `0.898 s` (`162.6K tok/s`, `99.97%` 命中)** | 内存 L2 NVFP4 HiCache（CUDA 12/13 ABI + 差额回收）+ 流有序 Mamba 侧状态拷贝 + `--host-mlock` |
+| **KV 池 & 显存余量 (96 GB / 84 GB 6000D)** | **8.0M GPU NVFP4 KV**（96 GB 余 **`18.8–19.3 GiB` NVML** · **84 GB 6000D 余 `7.3–9.1 GiB`**） | Storage-only NVFP4 KV + FP8 E4M3 Draft Ring + 可选 `QUASAR_DFLASH_DRAFT_NVFP4`（`-79..-224 MiB`） |
 
 ### B. `Qwen3.8 Flash-Next 524K NVFP4`（模型 ID `qwen38-flash-next`，YaRN ×2，PLE 内存卸载）
 
-| 指标 | 实测成绩（`v0.34.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.35.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与小并发解码** | **C1 `293–300.0`（`TPOT 3.33–3.41 ms`）** · **C2 `463.5–486.7 tok/s`** · **C4 `701.6 tok/s`（新高！）** | SM120 TC HC（`M=9..16`，`1.13×`）+ `qsa_sm120_fp4_verify`（`1.31×–1.77×`）+ `hc_mix_wide` V2（`1.11×` @ M=24）+ `#57301` GDN |
-| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `956.3` / `913.3`（85B 首个 `>900` `T=0.7`，`20.57 ms` ITL95！）** · **C16 `1,302.2–1,325.8 tok/s`（`10.88 ms` TPOT、`29.12 ms` ITL95）/ `1,243.9–1,247.9`** · **16K Agent `C4 T3 603.3 tok/s`（`4.06 ms` TPOT、`145.7 ms` TTFT）/ `C8 T2 836` / `C8 T3 151.2 ms`** | 软件流水线 `qf_moe_tc` + 4-Warp 尾声 + 单趟 Combine（`-0.22..-0.44 ms/step`）+ `accept_sampling_triton` + `#57369` 全局流 PDL |
-| **长上下文大海捞针 (128K / 184K / 386K / 474K)** | **128K `18,151–18,226 tok/s`（`7.03 s`）** · **184K `17,788.8 tok/s`（`10.38 s`，新高！）** · **386K `16,953.0 tok/s`（`22.92 s` 首次 `<23 s`！`2.14 ms` TPOT = `467 tok/s`！）** · **474K 命中 (`13,647 tok/s`)** | 5 层 DFlash2 Aux 融合（`-800 MiB/4K`）+ 全 PLE+HC + `L2::128B` QSA Verify + 单遍 CUDA GDN + `ZenMoE-SM120` |
-| **精度门禁、多模态 & Anthropic** | **`eval-kl` `97.14%` Top-1（`6/6 PASS`，0 WARN）** · **5/5 PASS**（双色 VL + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
-| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（**启动余 `2,383 MiB` / `386K` 后余 `2,173–2,195 MiB` — 再多 `+100 MiB` 余量！** `C16`，`mamba=64`，4 桶 Graph，`0` 报错） | 多桶 `record_stream` 显存回收 + FP8 E4M3 Draft Ring（`0.36 GB`）+ Zero-`normed` HC v2/v3b |
+| **单路与小并发解码** | **C1 `261–300.0`（`TPOT 3.33–3.83 ms`）** · **C2 `464–487 tok/s`** · **C4 `691.5–701.6 tok/s`（`51.9 ms` TTFT）** | 零溢出 SM120 TC HC（`1.32×` `M=1 Aux`）+ 原生 SM120 QSA MQA（`1.87×`）+ 全面重构 QSA Verify + 模板化 PDL GEMV |
+| **多 Agent 并发 (`T=0` / `T=0.7`)** | **C8 `959.9`（`77.1 ms` TTFT）/ `913.3`（`20.57 ms` ITL95）** · **C16 `1,325.0 tok/s`（`10.64 ms` TPOT 新低！）/ `1,276.5 tok/s`（`28.57 ms` ITL95 历史最低！）** · **16K Agent `C4 T3 647.7 tok/s`（`9.89×` 缓存！）/ `C8 T2 837.9`（`20.41 ms` ITL95！）/ `C8 T3 151–164 ms`** | 零溢出 TC HC + 原生 SM120 QSA MQA + 流水线 `qf_moe_tc` + 零 SMEM `nvfp4_kv` + 融合 Draft KV Ring 准备 |
+| **长上下文大海捞针 (128K / 184K / 386K / 474K)** | **128K `18,320.0 tok/s`（`6.988 s` 首次 `<7 s`！`2.47 ms` TPOT）** · **184K `17,607–17,789 tok/s`（`10.38–10.48 s`）** · **386K `17,041.8 tok/s`（`22.816 s` 首次破 17K！`2.14–2.58 ms` TPOT）** · **474K 命中 (`13,647 tok/s`)** | 零溢出 SM120 QSA FP4 Prefill（`1.29×`）+ 零 MOV `ZenMoE-SM120`（`-1.77 ms/48L`）+ 原生 SM120 QSA MQA（`1.87×`） |
+| **精度门禁、多模态 & Anthropic** | **`eval-kl` `94.79%–97.14%` Top-1（PASS）** · **5/5 PASS**（双色 VL `0.165 s` + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
+| **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（**启动余 `2,385 MiB` / `386K` 后余 `2,213 MiB` — 再多 `+40 MiB` 余量！** `C16`，`mamba=64`，4 桶 Graph，`0` 报错） | 多桶 `record_stream` 显存回收 + FP8 E4M3 Draft Ring（`0.36 GB`）+ Zero-`normed` HC v2/v3b |
 
 ---
 
