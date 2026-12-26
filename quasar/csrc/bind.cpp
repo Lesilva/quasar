@@ -162,7 +162,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("is_block_indices") = false,
           py::arg("pdl") = true);
     m.def("hc_boundary_fp8_sm120", &hc_boundary_fp8_sm120,
-          "SM120 AOT CUDA PDL Rowwise-FP8 HyperConnection boundary fusion (M=1..16, HC=4, H in {2048,2560,3072})",
+          "SM120 AOT CUDA PDL Rowwise-FP8 HyperConnection boundary fusion (M=1..128, HC=4, H in {2048,2560,3072,4096})",
           py::arg("x"), py::arg("y"), py::arg("gate_in"), py::arg("x_out"),
           py::arg("norm_w"), py::arg("down_fp8"), py::arg("s_down"),
           py::arg("up_fp8"), py::arg("s_up"), py::arg("inject_bf16"),

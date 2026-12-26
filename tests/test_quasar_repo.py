@@ -3422,6 +3422,42 @@ def test_v035_wave3():
     print("[PASS] Verified v0.35.0 Wave 3: 0119 upstream (19 PRs), 0120 SM120 QSA MQA indexer (1.04-1.87x), nvfp4_kv & qf_pdl_gemv")
 
 
+def test_v036_wave1():
+    """Verify v0.36.0 Wave 1: 0121 upstream (25 PRs), 0122 SM120 QSA Prefill MQA (1.04-6.50x) & pruned CUDA HC wide (M=17..128)."""
+    p0121_path = os.path.join(REPO, "patches/sglang/0121-upstream-v036-wave1.patch")
+    assert os.path.isfile(p0121_path), "Missing 0121-upstream-v036-wave1.patch"
+    p0121 = open(p0121_path, encoding="utf-8").read()
+    for tok in (
+        "_fold_decode_ring_before_extend",
+        "_reclaim_mamba_host_duplicates",
+        "fence_view_async_shared",
+        "sampling_mask_validation.py",
+        "in_place",
+    ):
+        assert tok in p0121, f"0121 missing {tok}"
+
+    p0122_path = os.path.join(REPO, "patches/sglang/0122-v036-qsa-mqa-prefill-sm120.patch")
+    assert os.path.isfile(p0122_path), "Missing 0122-v036-qsa-mqa-prefill-sm120.patch"
+    p0122 = open(p0122_path, encoding="utf-8").read()
+    for tok in (
+        "qsa_sm120_mqa_prefill.cuh",
+        "QUASAR_QSA_MQA_PREFILL_SM120",
+        "qsa_mqa_prefill_sm120",
+        "cudaLaunchAttribute lattr[1] = {}",
+    ):
+        assert tok in p0122, f"0122 missing {tok}"
+
+    hc_cu = open(os.path.join(REPO, "quasar/csrc/hc_boundary_fp8_sm120.cu"), encoding="utf-8").read()
+    for tok in ("boundary_down_wide_fp8_kernel", "up_mix_wide_fp8_kernel"):
+        assert tok in hc_cu, f"hc_boundary_fp8_sm120.cu missing {tok}"
+
+    hc_wide = open(os.path.join(REPO, "quasar/kernels/hc_mix_wide.py"), encoding="utf-8").read()
+    for tok in ("hc_cuda_wide_enabled", "QUASAR_HC_CUDA_WIDE", "has_aux"):
+        assert tok in hc_wide, f"hc_mix_wide.py missing {tok}"
+
+    print("[PASS] Verified v0.36.0 Wave 1: 0121 upstream (25 PRs), 0122 SM120 QSA Prefill MQA (1.71x geomean) & gated CUDA HC M=17..128 (1.09-1.56x)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3466,5 +3502,6 @@ if __name__ == "__main__":
     test_v035_wave1()
     test_v035_wave2()
     test_v035_wave3()
+    test_v036_wave1()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

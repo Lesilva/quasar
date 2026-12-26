@@ -42,12 +42,42 @@ from quasar.kernels.hc_mix2_triton import (
     _hc_branch_stats_row_aux_kernel,
     _hc_down_kernel,
     _hc_up_kernel,
+    _try_hc_boundary_cuda,
     _STATS_BLOCK,
     _STATS_WARPS,
 )
 
 MAX_ROWS = 255
 _SINGLE_TILE_MAX_ROWS = 64
+_CUDA_WIDE_MAX_ROWS = 128
+
+
+def hc_cuda_wide_enabled(rows: int = 0, hs: int = 0, has_aux: bool = False) -> bool:
+    """Route empirically winning M=17..128 HC boundaries to SM120 AOT CUDA PDL kernels.
+
+    RTX PRO 6000 (SM120) 208 MiB Cold-L2 Graph-PDL A/B gating (zero regressions):
+      - Aux=Y (5L DFlash2 capture): ALL 4 architectures x M=1..128 win 1.125x-1.556x (24/24).
+      - Aux=N:
+          * H=2560 (Qwen3.8):   M <= 96 (M=24 1.208x, M=32 1.125x, M=64 1.100x; M=128 -> Triton)
+          * H=2048 (Qwen4-35B): M <= 32 (M=24 1.333x, M=32 1.143x; M>=48 -> Triton)
+          * H=3072 (Day-0):     M <= 32 (M=24 1.250x, M=32 1.111x; M>=48 -> Triton)
+          * H=4096 (Day-0):     M <= 24 (M=24 1.091x; M>=32 -> Triton)
+      - Set QUASAR_HC_CUDA_WIDE=force to bypass the empirical cutoff for full-range A/B.
+    """
+    raw = os.environ.get("QUASAR_HC_CUDA_WIDE", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw == "force" or rows <= 0 or hs <= 0:
+        return True
+    if has_aux:
+        return rows <= _CUDA_WIDE_MAX_ROWS
+    if hs == 2560:
+        return rows <= 96
+    if hs in (2048, 3072):
+        return rows <= 32
+    if hs == 4096:
+        return rows <= 24
+    return rows <= 16
 
 
 def fp16_mma_enabled() -> bool:
@@ -657,9 +687,57 @@ def hc_norm_mix2_wide(
     *,
     fp16_mma=None,
     zero_atomic=None,
+    use_cuda=None,
 ):
     boundary_mode = inject_w is not None or combine is not None
     rows, k = x.shape
+    lowrank = w_down.shape[0]
+    raw_pdl_env = os.environ.get("QUASAR_HC_WIDE_PDL", "").strip().lower()
+    cuda_pdl = (
+        raw_pdl_env not in ("0", "false", "no", "off") if raw_pdl_env else bool(use_pdl)
+    )
+    want_cuda = (
+        (
+            hc_cuda_wide_enabled(rows=rows, hs=hs, has_aux=(aux_out is not None))
+            and geom is None
+            and fp16_mma is None
+            and zero_atomic is None
+        )
+        if use_cuda is None
+        else bool(use_cuda)
+    )
+    if want_cuda and 1 <= rows <= _CUDA_WIDE_MAX_ROWS and k == hc * hs:
+        cuda_res = _try_hc_boundary_cuda(
+            x,
+            norm_w,
+            eps,
+            w_down,
+            w_up,
+            s_down,
+            s_up,
+            hc,
+            hs,
+            lowrank,
+            inject_w,
+            combine,
+            x_out,
+            boundary_mode,
+            aux_out=aux_out,
+            max_rows=_CUDA_WIDE_MAX_ROWS,
+            use_pdl_override=cuda_pdl,
+        )
+        if cuda_res is not None:
+            if (rows, hs, "cuda_wide", cuda_pdl) not in _SEEN:
+                _SEEN.add((rows, hs, "cuda_wide", cuda_pdl))
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "Quasar HC MIX2 wide: rows=%d hs=%d mode=cuda_wide pdl=%s",
+                    rows,
+                    hs,
+                    cuda_pdl,
+                )
+            return cuda_res
     use_fp16_mma = fp16_mma_enabled() if fp16_mma is None else bool(fp16_mma)
     use_zero_atomic = (
         zero_atomic_enabled(rows, hs) if zero_atomic is None else bool(zero_atomic)

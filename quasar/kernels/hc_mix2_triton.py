@@ -120,9 +120,11 @@ _HC_BOUNDARY_CUDA_SHAPES = (
     (4, 2048, 256),
     (4, 2560, 320),
     (4, 3072, 384),
+    (4, 4096, 512),
 )
 _EXACT_SM120 = (12, 0)
 _HC_CUDA_LOGGED = False
+_HC_CUDA_WS_WARMED: dict[int, bool] = {}
 
 
 def hc_boundary_enabled() -> bool:
@@ -686,12 +688,15 @@ def _try_hc_boundary_cuda(
     x_out: Optional[torch.Tensor],
     boundary_mode: bool,
     aux_out: Optional[torch.Tensor] = None,
+    max_rows: Optional[int] = None,
+    use_pdl_override: Optional[bool] = None,
 ):
     global _HC_CUDA_LOGGED
     rows, k = hyper_input.shape
+    row_limit = hc_boundary_cuda_max_m() if max_rows is None else int(max_rows)
     if (
         not hc_boundary_cuda_enabled()
-        or not (1 <= rows <= hc_boundary_cuda_max_m())
+        or not (1 <= rows <= row_limit)
         or (hc, hs, lowrank) not in _HC_BOUNDARY_CUDA_SHAPES
         or not (
             hyper_input.is_cuda
@@ -710,6 +715,10 @@ def _try_hc_boundary_cuda(
             and _is_exact_sm120(hyper_input.device)
         )
     ):
+        return None
+    dev_idx = hyper_input.device.index if hyper_input.device.index is not None else 0
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    if rows > _HC_MIX2_MAX_ROWS and is_capturing and not _HC_CUDA_WS_WARMED.get(dev_idx, False):
         return None
     if aux_out is not None:
         if not (
@@ -783,6 +792,7 @@ def _try_hc_boundary_cuda(
         inj_t = norm_w
         gate_out_arg = s_down
 
+    effective_pdl = bool(PDL) if use_pdl_override is None else bool(use_pdl_override)
     if aux_out is not None:
         try:
             ext.hc_boundary_fp8_sm120(
@@ -803,34 +813,45 @@ def _try_hc_boundary_cuda(
                 float(eps),
                 has_combine,
                 has_inject,
-                bool(PDL),
+                effective_pdl,
                 True,
                 aux_out,
             )
         except TypeError:
             return None
+        except RuntimeError:
+            if rows > _HC_MIX2_MAX_ROWS:
+                return None
+            raise
     else:
-        ext.hc_boundary_fp8_sm120(
-            hyper_input,
-            y_in_c,
-            gate_in_c,
-            x_out_t,
-            norm_w,
-            w_down,
-            s_down,
-            w_up,
-            s_up,
-            inj_t,
-            normed,
-            t_buf,
-            gate_out_arg,
-            mixed,
-            float(eps),
-            has_combine,
-            has_inject,
-            bool(PDL),
-            True,
-        )
+        try:
+            ext.hc_boundary_fp8_sm120(
+                hyper_input,
+                y_in_c,
+                gate_in_c,
+                x_out_t,
+                norm_w,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                inj_t,
+                normed,
+                t_buf,
+                gate_out_arg,
+                mixed,
+                float(eps),
+                has_combine,
+                has_inject,
+                effective_pdl,
+                True,
+            )
+        except RuntimeError:
+            if rows > _HC_MIX2_MAX_ROWS:
+                return None
+            raise
+    if not is_capturing:
+        _HC_CUDA_WS_WARMED[dev_idx] = True
     if boundary_mode:
         return mixed, combined_x, normed, gate_out
     return mixed, normed
