@@ -35,6 +35,7 @@ load(
         d + "/qf_gdn_prefill_conv_qkv.cu",
         d + "/sparse_mqa_sm120.cu",
         d + "/sparse_mqa_indexer_sm120.cu",
+        d + "/qf_mxfp8_gemv.cu",
     ],
     build_directory=bd,
     verbose=True,

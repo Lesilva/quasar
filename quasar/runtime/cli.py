@@ -411,7 +411,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_WIDE_FP8LIN": "1" if is_sm120 else "0",
         "QUASAR_HC_WIDE": "1" if is_sm120 else "0",
         "QUASAR_HC_BOUNDARY": "1" if is_sm120 else "0",
-        "QUASAR_MC_TOPK": "1" if is_sm120 else "0",
+        "QUASAR_MC_TOPK": "0",
         "QUASAR_FUSED_DRAFT_SAMPLE": "0",
         "QUASAR_QSA_NVFP4_KV": "1",
         "QUASAR_QSA_INPLACE_FP4_DECODE": "1" if is_sm12x else "0",
@@ -422,6 +422,8 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_SPARSE_MQA_INDEXER_SM120": "1" if is_sm12x else "0",
         "QUASAR_GDP_CHUNK_SM120": "1" if is_sm12x else "0",
         "QUASAR_MXFP8_PIN_TACTIC": "1" if is_sm12x else "0",
+        "QUASAR_MXFP8_GEMV": "1" if is_sm12x else "0",
+        "TRITON_DEFAULT_FP_FUSION": "1",
         "SGLANG_QSA_NVFP4_KV": "1",
         "SGLANG_FP8_W8A16_GEMV": "1" if is_sm120 else "0",
         "SGLANG_SM120_ONLINE_MXFP8": "true" if is_sm120 else "false",
@@ -592,6 +594,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
             *(
                 ["--speculative-draft-attention-backend", "trtllm_mha"]
                 if use_dflash_ring and "--speculative-draft-attention-backend" not in extra
+                else []
+            ),
+            *(
+                ["--min-free-slots-delay", "1"]
+                if "--min-free-slots-delay" not in extra
                 else []
             ),
             "--speculative-use-block-verification",
@@ -805,6 +812,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "shortest-prefill-first",
                 "--prefill-decode-interval",
                 "1",
+                *(
+                    ["--prefill-decode-interval-min-bs", "4"]
+                    if "--prefill-decode-interval-min-bs" not in extra
+                    else []
+                ),
                 "--mamba-radix-cache-strategy",
                 "extra_buffer_lazy",
                 "--mamba-ssm-dtype",

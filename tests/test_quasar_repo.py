@@ -41,13 +41,14 @@ def test_csrc_present():
         "qf_pdl_gemv.cu",
         "sparse_mqa_sm120.cu",
         "sparse_mqa_indexer_sm120.cu",
+        "qf_mxfp8_gemv.cu",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 12 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 13 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -3732,6 +3733,71 @@ def test_mistral5_nano_profiles_and_params_json():
     print("[PASS] Verified Mistral 5 Nano (NemoChonk) params.json auto-detection, SM12x Marlin defaults & switch presets")
 
 
+def test_v042_mxfp8_gemv_dflash2_and_scheduler():
+    """Verify v0.42.0 SM120 MXFP8 W8A16 GEMV, upgraded Sparse-MQA Indexer, DFlash2 FP8/FR-Spec/Adaptive, and scheduler fixes."""
+    # 1. SM120 AOT PDL MXFP8 W8A16 GEMV source, Python wrapper, bindings, and patch 0022
+    mxfp8_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_gemv.cu"), encoding="utf-8").read()
+    for tok in ("mxfp8_w8a16_gemv", "mxfp8_w8a16_prealloc", "griddepcontrol"):
+        assert tok in mxfp8_cu, f"qf_mxfp8_gemv.cu missing {tok}"
+    mxfp8_py = open(os.path.join(REPO, "quasar/kernels/mxfp8_gemv.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_MXFP8_GEMV", "can_use_mxfp8_w8a16_gemv", "def mxfp8_w8a16_gemv("):
+        assert tok in mxfp8_py, f"mxfp8_gemv.py missing {tok}"
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'm.def("mxfp8_w8a16_gemv"' in bind_cpp and 'm.def("mxfp8_w8a16_prealloc"' in bind_cpp
+    build_py = open(os.path.join(REPO, "quasar/csrc/build.py"), encoding="utf-8").read()
+    assert "qf_mxfp8_gemv.cu" in build_py
+
+    # 2. Upgraded Sparse-MQA Indexer (BQ=64 ragged prefill + G=1 decode kernel)
+    idx_cu = open(os.path.join(REPO, "quasar/csrc/sparse_mqa_indexer_sm120.cu"), encoding="utf-8").read()
+    for tok in ("st.global.cs.f32", "sparse_mqa_indexer_paged_decode_g1_kernel"):
+        assert tok in idx_cu, f"sparse_mqa_indexer_sm120.cu missing {tok}"
+
+    # 3. Patches 0021, 0022, 0023
+    p21 = open(
+        os.path.join(REPO, "patches/sglang/0021-quasar-dflash2-sm120-fp8-frspec-and-adaptive-verify.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("QUASAR_DFLASH_SM120_RUNTIME", "AdaptiveVerifyConfig", "DynamicFRSpecRing", "DFlashAuxGraphRunner"):
+        assert tok in p21, f"0021 missing {tok}"
+    p22 = open(
+        os.path.join(REPO, "patches/sglang/0022-quasar-sm120-mxfp8-w8a16-gemv.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "can_use_mxfp8_w8a16_gemv" in p22
+    p23 = open(
+        os.path.join(REPO, "patches/sglang/0023-quasar-sm120-qsa-mtp-and-mistral5-opts.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("triton_3_9_0", "topk_valid_counts", "tiny_gemm.py", "QUASAR_MC_TOPK"):
+        assert tok in p23, f"0023 missing {tok}"
+
+    # 4. Dockerfile & CLI scheduler/runtime defaults
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    for tok in ("QUASAR_MXFP8_GEMV=1", "TRITON_DEFAULT_FP_FUSION=1"):
+        assert tok in dockerfile, f"Dockerfile missing {tok}"
+    env = dict(os.environ, PYTHONPATH=REPO)
+    out_mc = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "agent-venus-125b-512k", "--gpu-tier", "96g",
+            "--model-path", "/models/venus", "--enable-mixed-chunk", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--prefill-decode-interval-min-bs 4" in out_mc, out_mc
+    out_df = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b-8m", "--gpu-tier", "96g",
+            "--model-path", "/models/q4", "--spec-algo", "dflash",
+            "--draft-model-path", "/models/draft", "--enable-mixed-chunk", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--min-free-slots-delay 1" in out_df and "--prefill-decode-interval-min-bs 4" in out_df, out_df
+    print("[PASS] Verified v0.42.0 MXFP8 W8A16 GEMV, Sparse-MQA Indexer, DFlash2 SM120 runtime & scheduler fixes")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3751,5 +3817,6 @@ if __name__ == "__main__":
     test_v036_wave2()
     test_agent_venus_profiles_and_mixed_precision()
     test_mistral5_nano_profiles_and_params_json()
+    test_v042_mxfp8_gemv_dflash2_and_scheduler()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

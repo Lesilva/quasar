@@ -168,6 +168,25 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_f32(
 #endif
 }
 
+// Cache-streaming store (evict-first in L2) so multi-GB prefill logit writes do not
+// evict the 40 MB K tensor out of SM120's 128 MB L2 cache.
+__device__ __forceinline__ void st_global_cs_f32(float* ptr, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.global.cs.f32 [%0], %1;\n" ::"l"(ptr), "f"(val) : "memory");
+#else
+  *ptr = val;
+#endif
+}
+
+template <bool kStreamStore>
+__device__ __forceinline__ void store_logit_f32(float* ptr, float val) {
+  if constexpr (kStreamStore) {
+    st_global_cs_f32(ptr, val);
+  } else {
+    *ptr = val;
+  }
+}
+
 // Bank-conflict-free 16B-chunk XOR swizzle for 128B SMEM rows (8 x 16B chunks).
 __device__ __forceinline__ int swizzle_128b(int row, int chunk_16b) {
   return chunk_16b ^ (row & 7);
@@ -281,6 +300,186 @@ struct RaggedIndexerArgs {
   int32_t width;                 // >= num_keys
   bool use_pdl;
 };
+
+// ============================================================================
+// Kernel 1A: Zero-SMEM, Zero-Barrier Direct-LDG128 Tensor Core Paged Decode (G=1, H=4/8)
+// ============================================================================
+//
+// At G=1 (single query row per request), the 4-warp SMEM kernel wastes 50% of N-lanes
+// and pays 2 __syncthreads() barriers per 64-key page for only 4 MMAs (~3 CTAs/SM = 25%
+// thread occupancy). Here every warp is 100% independent (0 SMEM, 0 __syncthreads(),
+// 256 threads/CTA, 6 CTAs/SM = 100% SM120 warp occupancy = 48 warps/SM!).
+//
+// Each warp loads a 16-key sub-tile directly from paged k_cache via 100% coalesced
+// LDG.E.128 (uint4: 4 lanes x 16B = 64B half-cacheline per key, 2 transactions = full
+// 128B cacheline, zero wasted bytes) with 2x register double-buffering across sub-tiles.
+// Because dot product over D=128 is permutation-invariant, Q is permute-loaded once at
+// kernel entry to match the exact uint4 layout -> zero shuffles, zero transpose, exact
+// FP8 MMA + FP32 accumulation!
+
+template <int kHeads, bool kCleanLogits>
+__global__ void __launch_bounds__(256, 6)
+sparse_mqa_indexer_paged_decode_g1_kernel(const __grid_constant__ PagedIndexerArgs args) {
+  static_assert(kHeads == 4 || kHeads == 8, "G=1 direct kernel supports kHeads in {4, 8}");
+
+  constexpr int kWarps = 8;
+  constexpr int kThreads = 32 * kWarps;  // 256
+
+  const int row = static_cast<int>(blockIdx.x);
+  const int cta = static_cast<int>(blockIdx.y);
+  const int ctas_per_req = static_cast<int>(gridDim.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;    // 0..7
+  const int tid_in_grp = lane & 3;   // 0..3
+  const int base_lo = tid_in_grp * 16;
+  const int base_hi = 64 + base_lo;
+
+  pdl_wait(args.use_pdl);
+
+  if (row >= args.num_rows) {
+    pdl_trigger(args.use_pdl);
+    return;
+  }
+
+  const int32_t ctx_len = min(max(__ldg(args.context_lens + row), 0), args.score_width);
+  const int num_active_pages = min((ctx_len + kPageSize - 1) >> 6, args.max_pages);
+
+  if constexpr (kCleanLogits) {
+    if (num_active_pages == 0) {
+      fill_neg_inf_range<kThreads>(
+          args.logits, args.logits_stride_row, row, 1, 0, args.score_width,
+          cta, ctas_per_req, tid);
+      pdl_trigger(args.use_pdl);
+      return;
+    }
+    const int covered_end = min(args.score_width, num_active_pages * kPageSize);
+    if (covered_end < args.score_width) {
+      fill_neg_inf_range<kThreads>(
+          args.logits, args.logits_stride_row, row, 1, covered_end, args.score_width,
+          cta, ctas_per_req, tid);
+    }
+  }
+
+  const int total_sub_tiles = num_active_pages * 4;
+  const int warp_stride = ctas_per_req * kWarps;
+  const int first_sub = cta * kWarps + warp_id;
+  if (first_sub >= total_sub_tiles) {
+    pdl_trigger(args.use_pdl);
+    return;
+  }
+
+  const int32_t pt_idx = args.block_table_per_req ? __ldg(args.row_to_req + row) : row;
+  const int32_t* pt_row = args.block_table + static_cast<int64_t>(pt_idx) * args.pt_stride_row;
+  float* out_row = args.logits + static_cast<int64_t>(row) * args.logits_stride_row;
+
+  // Permute-load Q once into B-fragment registers matching K's uint4 layout.
+  uint32_t q_reg[8];
+  if (group_id < kHeads) {
+    const uint8_t* q_ptr =
+        args.q + static_cast<int64_t>(row) * args.q_stride_row +
+        static_cast<int64_t>(group_id) * args.q_stride_head;
+    q_reg[0] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_lo + 0));
+    q_reg[1] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_lo + 4));
+    q_reg[2] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_lo + 8));
+    q_reg[3] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_lo + 12));
+    q_reg[4] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_hi + 0));
+    q_reg[5] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_hi + 4));
+    q_reg[6] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_hi + 8));
+    q_reg[7] = __ldg(reinterpret_cast<const uint32_t*>(q_ptr + base_hi + 12));
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      q_reg[i] = 0u;
+    }
+  }
+
+  const int w_h0 = tid_in_grp * 2;
+  const int w_h1 = w_h0 + 1;
+  const float* w_ptr = args.weights + static_cast<int64_t>(row) * args.w_stride_row;
+  const float w_even = (w_h0 < kHeads) ? __ldg(w_ptr + w_h0) : 0.0f;
+  const float w_odd = (w_h1 < kHeads) ? __ldg(w_ptr + w_h1) : 0.0f;
+
+  const int src_lane = ((lane & 7) << 2) | ((lane >> 3) & 1);
+  const bool is_odd = (lane & 1) != 0;
+
+  auto load_sub_tile = [&](int sub_tile, uint4& v0_lo, uint4& v0_hi, uint4& v8_lo, uint4& v8_hi,
+                           float& k_sc) __attribute__((always_inline)) {
+    const int page_idx = sub_tile >> 2;
+    const int sub = sub_tile & 3;
+    const int32_t phys_pg = __ldg(pt_row + page_idx);
+    if (phys_pg >= 0 && phys_pg < args.num_pages) {
+      const uint8_t* page_ptr =
+          args.k_cache + static_cast<int64_t>(phys_pg) * args.kv_page_stride_bytes;
+      const int row0 = sub * 16 + group_id;
+      const uint8_t* r0_ptr = page_ptr + row0 * kRowBytes;
+      const uint8_t* r8_ptr = r0_ptr + 8 * kRowBytes;
+      v0_lo = __ldg(reinterpret_cast<const uint4*>(r0_ptr + base_lo));
+      v0_hi = __ldg(reinterpret_cast<const uint4*>(r0_ptr + base_hi));
+      v8_lo = __ldg(reinterpret_cast<const uint4*>(r8_ptr + base_lo));
+      v8_hi = __ldg(reinterpret_cast<const uint4*>(r8_ptr + base_hi));
+      const float* page_scales = reinterpret_cast<const float*>(page_ptr + kKeysBytesPerPage);
+      k_sc = __ldg(page_scales + sub * 16 + (lane & 15));
+    } else {
+      v0_lo = make_uint4(0u, 0u, 0u, 0u);
+      v0_hi = make_uint4(0u, 0u, 0u, 0u);
+      v8_lo = make_uint4(0u, 0u, 0u, 0u);
+      v8_hi = make_uint4(0u, 0u, 0u, 0u);
+      k_sc = 0.0f;
+    }
+  };
+
+  // Prime first sub-tile into registers
+  uint4 c0_lo, c0_hi, c8_lo, c8_hi;
+  float c_sc;
+  load_sub_tile(first_sub, c0_lo, c0_hi, c8_lo, c8_hi, c_sc);
+
+  for (int sub_tile = first_sub; sub_tile < total_sub_tiles; sub_tile += warp_stride) {
+    // Software-pipelined prefetch of the next 16-key sub-tile into registers
+    const int next_sub = sub_tile + warp_stride;
+    uint4 n0_lo, n0_hi, n8_lo, n8_hi;
+    float n_sc = 0.0f;
+    if (next_sub < total_sub_tiles) {
+      load_sub_tile(next_sub, n0_lo, n0_hi, n8_lo, n8_hi, n_sc);
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    mma_m16n8k32_e4m3_f32(acc0, acc1, acc2, acc3, c0_lo.x, c8_lo.x, c0_lo.y, c8_lo.y, q_reg[0], q_reg[1]);
+    mma_m16n8k32_e4m3_f32(acc0, acc1, acc2, acc3, c0_lo.z, c8_lo.z, c0_lo.w, c8_lo.w, q_reg[2], q_reg[3]);
+    mma_m16n8k32_e4m3_f32(acc0, acc1, acc2, acc3, c0_hi.x, c8_hi.x, c0_hi.y, c8_hi.y, q_reg[4], q_reg[5]);
+    mma_m16n8k32_e4m3_f32(acc0, acc1, acc2, acc3, c0_hi.z, c8_hi.z, c0_hi.w, c8_hi.w, q_reg[6], q_reg[7]);
+
+    const float s0 = fmaf(fmaxf(acc0, 0.0f), w_even, fmaxf(acc1, 0.0f) * w_odd);
+    const float s1 = fmaf(fmaxf(acc2, 0.0f), w_even, fmaxf(acc3, 0.0f) * w_odd);
+    float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
+    if constexpr (kHeads == 8) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    }
+    const float val = __shfl_sync(0xffffffffu, sum, src_lane) * c_sc;
+
+    if (lane < 16) {
+      const int pos_out = sub_tile * 16 + lane;
+      if constexpr (kCleanLogits) {
+        if (pos_out < args.score_width) {
+          out_row[pos_out] = (pos_out < ctx_len) ? val : -INFINITY;
+        }
+      } else {
+        if (pos_out < ctx_len) {
+          out_row[pos_out] = val;
+        }
+      }
+    }
+
+    c0_lo = n0_lo;
+    c0_hi = n0_hi;
+    c8_lo = n8_lo;
+    c8_hi = n8_hi;
+    c_sc = n_sc;
+  }
+
+  pdl_trigger(args.use_pdl);
+}
 
 // ============================================================================
 // Kernel 1: Paged Decode / Speculative Grouped Verify (group_rows in 1..8)
@@ -1043,26 +1242,35 @@ sparse_mqa_indexer_paged_prefill_kernel(const __grid_constant__ PagedIndexerArgs
 //
 // Scores contiguous packed keys (k_fp8 [K, 128], k_scales [K]) against queries
 // q [M, H, 128] with per-row visible key window [starts[r], ends[r]).
-// 2 M-warps x 4 N-warps = 256 threads/CTA, BN=64, BQ=128/H (BQ=32 for H=4!).
-// 3-stage cp.async K pipeline (24 KB SMEM -> 2-4 CTAs/SM), k_scales prefetched via __ldg
-// ahead of the MMA loop so scale loads hide behind all 32 Tensor Core MMAs.
+// Supports two CTA shapes via kNWarps:
+//   - kNWarps = 8 (512 threads, H=4, M >= 64): BQ=64 x BN=64 (256x64 TC tile = 512 FLOP/B on K,
+//     2x higher K reuse, 1 cp.async.16B per thread with zero loader loop).
+//   - kNWarps = 4 (256 threads, H in {4, 8, 16}): BQ=128/H x BN=64 (128x64 TC tile).
+// Microarchitecture optimizations (SM120/SM121):
+//   - 4-stage circular cp.async K pipeline (32 KB SMEM) with ONLY ONE __syncthreads() per
+//     64-key tile (cuts barrier overhead in half & overlaps cp.async with MMA + epilogue).
+//   - ldmatrix_x4 / mma register double-buffering (only 4 extra regs, hides LDSM latency).
+//   - Interior unpredicated epilogue fast path (eliminates per-row range branches on >99%
+//     of causal long-context tiles).
+//   - L2-preserving streaming stores (st.global.cs.f32) when output > 64 MB so a 320K K
+//     tensor (40 MB) stays 100% resident in RTX PRO 6000's 128 MB L2 cache!
 
-template <int kHeads, int kStages, bool kCleanLogits>
-__global__ void __launch_bounds__(256, 2)
+template <int kHeads, int kNWarps, bool kCleanLogits, bool kStreamStore>
+__global__ void __launch_bounds__(64 * kNWarps, (kNWarps == 8) ? 1 : 2)
 sparse_mqa_indexer_ragged_prefill_kernel(const __grid_constant__ RaggedIndexerArgs args) {
   static_assert(kHeads == 4 || kHeads == 8 || kHeads == 16, "kHeads must be 4, 8, or 16");
-  static_assert(kStages == 2 || kStages == 3, "kStages must be 2 or 3");
+  static_assert(kNWarps == 4 || kNWarps == 8, "kNWarps must be 4 or 8");
 
   constexpr int kMWarps = 2;
-  constexpr int kNWarps = 4;
-  constexpr int kThreads = 32 * kMWarps * kNWarps;              // 256
+  constexpr int kStages = 4;
+  constexpr int kThreads = 32 * kMWarps * kNWarps;              // 256 or 512
   constexpr int kBlockN = 64;
-  constexpr int kCols = 128;
-  constexpr int kBlockQ = kCols / kHeads;                       // 32, 16, or 8
+  constexpr int kNTilesPerWarp = 4;
+  constexpr int kCols = kNWarps * kNTilesPerWarp * 8;           // 128 or 256
+  constexpr int kBlockQ = kCols / kHeads;                       // 64, 32, 16, or 8
   constexpr int kStageBytes = kBlockN * kRowBytes;              // 8192 B
   constexpr int kMTilesPerWarp = (kBlockN / 16) / kMWarps;      // 2
-  constexpr int kNTilesPerWarp = (kCols / 8) / kNWarps;         // 4
-  constexpr int kChunksPerThread = kTotalKeyChunks / kThreads;  // 2
+  constexpr int kChunksPerThread = kTotalKeyChunks / kThreads;  // 2 or 1
 
   const int bx = static_cast<int>(blockIdx.x);
   const int by = static_cast<int>(blockIdx.y);
@@ -1071,7 +1279,7 @@ sparse_mqa_indexer_ragged_prefill_kernel(const __grid_constant__ RaggedIndexerAr
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
   const int warp_m = warp_id % kMWarps;  // 0..1
-  const int warp_n = warp_id / kMWarps;  // 0..3
+  const int warp_n = warp_id / kMWarps;  // 0..3 or 0..7
   const int group_id = lane >> 2;        // 0..7
   const int tid_in_grp = lane & 3;       // 0..3
   const int row_base = bx * kBlockQ;
@@ -1115,25 +1323,35 @@ sparse_mqa_indexer_ragged_prefill_kernel(const __grid_constant__ RaggedIndexerAr
     return;
   }
 
-  // ---------------- Warp-parallel start_min / end_max reduction ----------------
+  // ---------------- Warp-parallel start/end bounds reduction (supports kBlockQ up to 64) ----------------
   int32_t start_min = args.num_keys;
   int32_t end_max = 0;
+  int32_t start_max = 0;
+  int32_t end_min = args.num_keys;
   {
-    if (lane < valid_rows) {
-      const int32_t s = max(0, min(__ldg(args.starts + row_base + lane), args.num_keys));
-      const int32_t e = max(0, min(__ldg(args.ends + row_base + lane), args.num_keys));
-      if (e > s) {
-        start_min = s;
-        end_max = e;
+#pragma unroll
+    for (int qi = lane; qi < kBlockQ; qi += 32) {
+      if (qi < valid_rows) {
+        const int32_t s = max(0, min(__ldg(args.starts + row_base + qi), args.num_keys));
+        const int32_t e = max(0, min(__ldg(args.ends + row_base + qi), args.num_keys));
+        start_max = max(start_max, s);
+        end_min = min(end_min, e);
+        if (e > s) {
+          start_min = min(start_min, s);
+          end_max = max(end_max, e);
+        }
       }
     }
 #pragma unroll
     for (int offset = 16; offset >= 1; offset >>= 1) {
       start_min = min(start_min, __shfl_xor_sync(0xffffffffu, start_min, offset));
       end_max = max(end_max, __shfl_xor_sync(0xffffffffu, end_max, offset));
+      start_max = max(start_max, __shfl_xor_sync(0xffffffffu, start_max, offset));
+      end_min = min(end_min, __shfl_xor_sync(0xffffffffu, end_min, offset));
     }
   }
 
+  const bool full_q_block = (valid_rows == kBlockQ);
   const int num_tiles = (end_max > start_min) ? ((end_max - start_min + kBlockN - 1) / kBlockN) : 0;
 
   if constexpr (kCleanLogits) {
@@ -1277,39 +1495,30 @@ sparse_mqa_indexer_ragged_prefill_kernel(const __grid_constant__ RaggedIndexerAr
     cp_async_commit();
   };
 
-  // ---------------- Prologue: prime (kStages - 1) tiles into flight ----------------
-  const int preload_steps = min(kStages - 1, tile_count);
+  // ---------------- Prologue: prime (kStages - 1 = 3) commit groups ----------------
+  // Empty commit groups keep the exact in-flight group count = 3 so cp_async_wait<2>()
+  // ALWAYS waits for exact group `step` with a single __syncthreads() per tile!
 #pragma unroll
   for (int s = 0; s < kStages - 1; ++s) {
-    if (s < preload_steps) {
+    if (s < tile_count) {
       issue_k_tile(start_min + (tile_begin + s) * kBlockN, s);
+    } else {
+      cp_async_commit();
     }
   }
 
-  // ---------------- Main Pipelined Loop over 64-key tiles ----------------
+  // ---------------- Main 1-Barrier Circular-Pipelined Loop over 64-key tiles ----------------
   for (int step = 0; step < tile_count; ++step) {
-    const int cur_stage = step % kStages;
-    const int next_step = step + (kStages - 1);
-    const int next_stage = next_step % kStages;
+    const int cur_stage = step & 3;
+    cp_async_wait<kStages - 2>();  // wait until <= 2 groups remain -> cur_stage is complete
+    __syncthreads();               // SINGLE barrier/tile: cur_stage ready AND prev_stage free!
 
-    if (next_step < tile_count) {
-      issue_k_tile(start_min + (tile_begin + next_step) * kBlockN, next_stage);
-      cp_async_wait<kStages - 1>();
+    const int pf_step = step + (kStages - 1);
+    if (pf_step < tile_count) {
+      issue_k_tile(start_min + (tile_begin + pf_step) * kBlockN, pf_step & 3);
     } else {
-      const int remaining_in_flight = tile_count - 1 - step;
-      if (remaining_in_flight <= 0) {
-        cp_async_wait<0>();
-      } else if constexpr (kStages == 3) {
-        if (remaining_in_flight == 1) {
-          cp_async_wait<1>();
-        } else {
-          cp_async_wait<2>();
-        }
-      } else {
-        cp_async_wait<1>();
-      }
+      cp_async_commit();
     }
-    __syncthreads();
 
     // Issue k_scale __ldg loads BEFORE the MMA loop so latency hides behind 32 MMAs!
     const int key_base = start_min + (tile_begin + step) * kBlockN;
@@ -1333,52 +1542,79 @@ sparse_mqa_indexer_ragged_prefill_kernel(const __grid_constant__ RaggedIndexerAr
       }
     }
 
+    // Double-buffered ldmatrix_x4 / mma loop (only 4 extra regs, hides LDSM latency!)
+    static_assert(kMTilesPerWarp == 2, "double-buffered ldmatrix assumes kMTilesPerWarp == 2");
     const uint32_t cur_smem_base = smem_base + static_cast<uint32_t>(cur_stage * kStageBytes);
+    uint32_t a0_cur, a1_cur, a2_cur, a3_cur;
+    uint32_t a0_nxt, a1_nxt, a2_nxt, a3_nxt;
+    ldmatrix_x4(a0_cur, a1_cur, a2_cur, a3_cur, cur_smem_base + ldm_off[0]);
 #pragma unroll
     for (int ki = 0; ki < kKTiles; ++ki) {
       const uint32_t ki_base = cur_smem_base + ldm_off[ki];
+      ldmatrix_x4(a0_nxt, a1_nxt, a2_nxt, a3_nxt, ki_base + static_cast<uint32_t>(16 * kRowBytes));
 #pragma unroll
-      for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
-        uint32_t a0, a1, a2, a3;
-        ldmatrix_x4(a0, a1, a2, a3, ki_base + static_cast<uint32_t>(mt * 16 * kRowBytes));
+      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
+        mma_m16n8k32_e4m3_f32(
+            acc[0][nt][0], acc[0][nt][1], acc[0][nt][2], acc[0][nt][3],
+            a0_cur, a1_cur, a2_cur, a3_cur,
+            q_reg[nt][ki][0], q_reg[nt][ki][1]);
+      }
+      if (ki + 1 < kKTiles) {
+        ldmatrix_x4(a0_cur, a1_cur, a2_cur, a3_cur, cur_smem_base + ldm_off[ki + 1]);
+      }
 #pragma unroll
-        for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
-          mma_m16n8k32_e4m3_f32(
-              acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3],
-              a0, a1, a2, a3,
-              q_reg[nt][ki][0], q_reg[nt][ki][1]);
-        }
+      for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
+        mma_m16n8k32_e4m3_f32(
+            acc[1][nt][0], acc[1][nt][1], acc[1][nt][2], acc[1][nt][3],
+            a0_nxt, a1_nxt, a2_nxt, a3_nxt,
+            q_reg[nt][ki][0], q_reg[nt][ki][1]);
       }
     }
 
-    if (next_step + 1 < tile_count) {
-      __syncthreads();
-    }
-
     const bool is_odd = (lane & 1) != 0;
+    const bool interior = full_q_block && (key_base >= start_max) && (key_base + kBlockN <= end_min);
 
     if constexpr (kHeads == 4) {
       const int src_lane = ((lane & 7) << 2) | ((lane >> 4) << 1) | ((lane >> 3) & 1);
+      if (interior) {
 #pragma unroll
-      for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
-        const int key_idx = warp_key_base + mt * 16 + (lane & 15);
-        const float sc = k_sc[mt];
+        for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
+          const int key_idx = warp_key_base + mt * 16 + (lane & 15);
+          const float sc = k_sc[mt];
 #pragma unroll
-        for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
-          const float s0 =
-              fmaf(fmaxf(acc[mt][nt][0], 0.0f), w_even[nt], fmaxf(acc[mt][nt][1], 0.0f) * w_odd[nt]);
-          const float s1 =
-              fmaf(fmaxf(acc[mt][nt][2], 0.0f), w_even[nt], fmaxf(acc[mt][nt][3], 0.0f) * w_odd[nt]);
-          const float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
-          const float val = __shfl_sync(0xffffffffu, sum, src_lane) * sc;
-          float* rp = out_row_ptr[nt];
-          if constexpr (kCleanLogits) {
-            if (rp != nullptr && key_idx < args.width) {
-              rp[key_idx] = (key_idx >= row_s[nt] && key_idx < row_e[nt]) ? val : -INFINITY;
-            }
-          } else {
-            if (rp != nullptr && key_idx >= row_s[nt] && key_idx < row_e[nt]) {
-              rp[key_idx] = val;
+          for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
+            const float s0 =
+                fmaf(fmaxf(acc[mt][nt][0], 0.0f), w_even[nt], fmaxf(acc[mt][nt][1], 0.0f) * w_odd[nt]);
+            const float s1 =
+                fmaf(fmaxf(acc[mt][nt][2], 0.0f), w_even[nt], fmaxf(acc[mt][nt][3], 0.0f) * w_odd[nt]);
+            const float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
+            const float val = __shfl_sync(0xffffffffu, sum, src_lane) * sc;
+            store_logit_f32<kStreamStore>(out_row_ptr[nt] + key_idx, val);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
+          const int key_idx = warp_key_base + mt * 16 + (lane & 15);
+          const float sc = k_sc[mt];
+#pragma unroll
+          for (int nt = 0; nt < kNTilesPerWarp; ++nt) {
+            const float s0 =
+                fmaf(fmaxf(acc[mt][nt][0], 0.0f), w_even[nt], fmaxf(acc[mt][nt][1], 0.0f) * w_odd[nt]);
+            const float s1 =
+                fmaf(fmaxf(acc[mt][nt][2], 0.0f), w_even[nt], fmaxf(acc[mt][nt][3], 0.0f) * w_odd[nt]);
+            const float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
+            const float val = __shfl_sync(0xffffffffu, sum, src_lane) * sc;
+            float* rp = out_row_ptr[nt];
+            if constexpr (kCleanLogits) {
+              if (rp != nullptr && key_idx < args.width) {
+                store_logit_f32<kStreamStore>(
+                    rp + key_idx, (key_idx >= row_s[nt] && key_idx < row_e[nt]) ? val : -INFINITY);
+              }
+            } else {
+              if (rp != nullptr && key_idx >= row_s[nt] && key_idx < row_e[nt]) {
+                store_logit_f32<kStreamStore>(rp + key_idx, val);
+              }
             }
           }
         }
@@ -1386,34 +1622,62 @@ sparse_mqa_indexer_ragged_prefill_kernel(const __grid_constant__ RaggedIndexerAr
     } else {
       constexpr int kRowsPerWarp = kNTilesPerWarp / kNTilesPerRow;
       const int src_lane = ((lane & 7) << 2) | ((lane >> 3) & 1);
+      if (interior) {
 #pragma unroll
-      for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
-        const int key_idx = warp_key_base + mt * 16 + (lane & 15);
-        const float sc = k_sc[mt];
+        for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
+          const int key_idx = warp_key_base + mt * 16 + (lane & 15);
+          const float sc = k_sc[mt];
 #pragma unroll
-        for (int rw = 0; rw < kRowsPerWarp; ++rw) {
-          float s0 = 0.0f;
-          float s1 = 0.0f;
+          for (int rw = 0; rw < kRowsPerWarp; ++rw) {
+            float s0 = 0.0f;
+            float s1 = 0.0f;
 #pragma unroll
-          for (int t = 0; t < kNTilesPerRow; ++t) {
-            const int nt = rw * kNTilesPerRow + t;
-            s0 = fmaf(fmaxf(acc[mt][nt][0], 0.0f), w_even[nt], s0);
-            s0 = fmaf(fmaxf(acc[mt][nt][1], 0.0f), w_odd[nt], s0);
-            s1 = fmaf(fmaxf(acc[mt][nt][2], 0.0f), w_even[nt], s1);
-            s1 = fmaf(fmaxf(acc[mt][nt][3], 0.0f), w_odd[nt], s1);
+            for (int t = 0; t < kNTilesPerRow; ++t) {
+              const int nt = rw * kNTilesPerRow + t;
+              s0 = fmaf(fmaxf(acc[mt][nt][0], 0.0f), w_even[nt], s0);
+              s0 = fmaf(fmaxf(acc[mt][nt][1], 0.0f), w_odd[nt], s0);
+              s1 = fmaf(fmaxf(acc[mt][nt][2], 0.0f), w_even[nt], s1);
+              s1 = fmaf(fmaxf(acc[mt][nt][3], 0.0f), w_odd[nt], s1);
+            }
+            float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            const float val = __shfl_sync(0xffffffffu, sum, src_lane) * sc;
+            if (lane < 16) {
+              store_logit_f32<kStreamStore>(out_row_ptr[rw] + key_idx, val);
+            }
           }
-          float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
-          sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-          const float val = __shfl_sync(0xffffffffu, sum, src_lane) * sc;
-          if (lane < 16) {
-            float* rp = out_row_ptr[rw];
-            if constexpr (kCleanLogits) {
-              if (rp != nullptr && key_idx < args.width) {
-                rp[key_idx] = (key_idx >= row_s[rw] && key_idx < row_e[rw]) ? val : -INFINITY;
-              }
-            } else {
-              if (rp != nullptr && key_idx >= row_s[rw] && key_idx < row_e[rw]) {
-                rp[key_idx] = val;
+        }
+      } else {
+#pragma unroll
+        for (int mt = 0; mt < kMTilesPerWarp; ++mt) {
+          const int key_idx = warp_key_base + mt * 16 + (lane & 15);
+          const float sc = k_sc[mt];
+#pragma unroll
+          for (int rw = 0; rw < kRowsPerWarp; ++rw) {
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+#pragma unroll
+            for (int t = 0; t < kNTilesPerRow; ++t) {
+              const int nt = rw * kNTilesPerRow + t;
+              s0 = fmaf(fmaxf(acc[mt][nt][0], 0.0f), w_even[nt], s0);
+              s0 = fmaf(fmaxf(acc[mt][nt][1], 0.0f), w_odd[nt], s0);
+              s1 = fmaf(fmaxf(acc[mt][nt][2], 0.0f), w_even[nt], s1);
+              s1 = fmaf(fmaxf(acc[mt][nt][3], 0.0f), w_odd[nt], s1);
+            }
+            float sum = (is_odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, is_odd ? s0 : s1, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            const float val = __shfl_sync(0xffffffffu, sum, src_lane) * sc;
+            if (lane < 16) {
+              float* rp = out_row_ptr[rw];
+              if constexpr (kCleanLogits) {
+                if (rp != nullptr && key_idx < args.width) {
+                  store_logit_f32<kStreamStore>(
+                      rp + key_idx, (key_idx >= row_s[rw] && key_idx < row_e[rw]) ? val : -INFINITY);
+                }
+              } else {
+                if (rp != nullptr && key_idx >= row_s[rw] && key_idx < row_e[rw]) {
+                  store_logit_f32<kStreamStore>(rp + key_idx, val);
+                }
               }
             }
           }
@@ -1473,6 +1737,28 @@ void launch_with_pdl(
 template <int kHeads, int kMaxGroupRows, bool kCleanLogits>
 void dispatch_paged_decode_impl(
     const PagedIndexerArgs& args, int sm_count, cudaStream_t stream) {
+  // For G=1 with H in {4, 8}, use the zero-SMEM, zero-barrier direct-LDG128 warp-independent
+  // Tensor Core kernel (6 CTAs/SM = 48 warps/SM = 100% SM120 occupancy vs 12 warps/SM & 2 barriers).
+  if constexpr (kMaxGroupRows == 1 && (kHeads == 4 || kHeads == 8)) {
+    const int grid_x = args.num_rows;
+    const int target_ctas = 6 * sm_count;
+    const int max_sub_ctas = std::max(1, (args.max_pages * 4 + 7) / 8);
+    int grid_y = std::max(1, (target_ctas + grid_x - 1) / grid_x);
+    grid_y = std::min(grid_y, max_sub_ctas);
+    grid_y = std::min(grid_y, 1024);
+
+    auto fn = sparse_mqa_indexer_paged_decode_g1_kernel<kHeads, kCleanLogits>;
+    launch_with_pdl(
+        stream,
+        dim3(static_cast<uint32_t>(grid_x), static_cast<uint32_t>(grid_y), 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        args.use_pdl,
+        fn,
+        args);
+    return;
+  }
+
   constexpr int kStages = 3;
   constexpr int kCols = kMaxGroupRows * kHeads;
   constexpr int kTotalNTiles = (kCols + 7) / 8;
@@ -1524,26 +1810,53 @@ void dispatch_paged_prefill_impl(
 template <int kHeads, bool kCleanLogits>
 void dispatch_ragged_prefill_impl(
     const RaggedIndexerArgs& args, int sm_count, cudaStream_t stream) {
-  constexpr int kStages = 3;
-  constexpr int kBlockQ = 128 / kHeads;
-  constexpr size_t kSmemBytes = static_cast<size_t>(kStages) * 64 * kRowBytes;
-
-  const int grid_x = (args.num_rows + kBlockQ - 1) / kBlockQ;
+  constexpr int kStages = 4;
+  constexpr size_t kSmemBytes = static_cast<size_t>(kStages) * 64 * kRowBytes;  // 32 KB
   const int num_k_tiles = std::max(1, (args.num_keys + 63) / 64);
-  const int target_ctas = 2 * sm_count;
-  int grid_y = std::max(1, (target_ctas + grid_x - 1) / grid_x);
-  grid_y = std::min(grid_y, num_k_tiles);
-  grid_y = std::min(grid_y, 512);
+  const int64_t out_bytes =
+      static_cast<int64_t>(args.num_rows) * static_cast<int64_t>(args.width) * static_cast<int64_t>(sizeof(float));
+  // Use L2-evict-first streaming stores once output exceeds half of SM120's 128 MB L2 cache
+  // so long-context K (e.g. 40 MB @ 320K) stays resident in L2 across Q-blocks!
+  const bool stream_store = out_bytes > (64LL << 20);
 
-  auto fn = sparse_mqa_indexer_ragged_prefill_kernel<kHeads, kStages, kCleanLogits>;
-  launch_with_pdl(
-      stream,
-      dim3(static_cast<uint32_t>(grid_x), static_cast<uint32_t>(grid_y), 1u),
-      dim3(256u, 1u, 1u),
-      kSmemBytes,
-      args.use_pdl,
-      fn,
-      args);
+  auto launch = [&](auto nwarps_tag, auto stream_tag) {
+    constexpr int kNW = decltype(nwarps_tag)::value;
+    constexpr bool kSS = decltype(stream_tag)::value;
+    constexpr int kBlockQ = (kNW * 32) / kHeads;
+    constexpr int kThreads = 64 * kNW;
+    const int grid_x = (args.num_rows + kBlockQ - 1) / kBlockQ;
+    const int target_ctas = ((kNW == 8) ? 2 : 2) * sm_count;
+    int grid_y = std::max(1, (target_ctas + grid_x - 1) / grid_x);
+    grid_y = std::min(grid_y, num_k_tiles);
+    grid_y = std::min(grid_y, 512);
+
+    auto fn = sparse_mqa_indexer_ragged_prefill_kernel<kHeads, kNW, kCleanLogits, kSS>;
+    launch_with_pdl(
+        stream,
+        dim3(static_cast<uint32_t>(grid_x), static_cast<uint32_t>(grid_y), 1u),
+        dim3(static_cast<uint32_t>(kThreads), 1u, 1u),
+        kSmemBytes,
+        args.use_pdl,
+        fn,
+        args);
+  };
+
+  // Use wide BQ=64 (512T, 512 FLOP/B on K) for H=4 when M >= 64 (prefill / chunked prefill).
+  if constexpr (kHeads == 4) {
+    if (args.num_rows >= 64) {
+      if (stream_store) {
+        launch(std::integral_constant<int, 8>{}, std::true_type{});
+      } else {
+        launch(std::integral_constant<int, 8>{}, std::false_type{});
+      }
+      return;
+    }
+  }
+  if (stream_store) {
+    launch(std::integral_constant<int, 4>{}, std::true_type{});
+  } else {
+    launch(std::integral_constant<int, 4>{}, std::false_type{});
+  }
 }
 
 }  // namespace

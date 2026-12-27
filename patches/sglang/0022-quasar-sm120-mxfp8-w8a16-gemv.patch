@@ -1,0 +1,43 @@
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 82534fc3..7ba136b0 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -108,6 +108,15 @@ from sglang.srt.layers.quantization.mxfp8_input import (
+     Mxfp8SwizzledInput,
+     batch_invariant_or_deterministic,
+ )
++
++try:
++    from quasar.kernels.mxfp8_gemv import (
++        can_use_mxfp8_w8a16_gemv as _can_use_quasar_mxfp8_gemv,
++        mxfp8_w8a16_gemv as _quasar_mxfp8_gemv,
++    )
++except ImportError:
++    _can_use_quasar_mxfp8_gemv = None
++    _quasar_mxfp8_gemv = None
+ from sglang.srt.layers.quantization.unquant import (
+     UnquantizedFusedMoEMethod,
+     UnquantizedLinearMethod,
+@@ -1747,6 +1756,22 @@ class Fp8LinearMethod(LinearMethodBase):
+             if self._mxfp8_below_flashinfer_min(layer):
+                 return F.linear(x, layer.mxfp8_dequant_weight.to(x.dtype), bias)
+             backend = self.mxfp8_dense_backend
++            if (
++                _can_use_quasar_mxfp8_gemv is not None
++                and not isinstance(x, (tuple, Mxfp8SwizzledInput))
++                and not backend.is_flashinfer_trtllm()
++                and not getattr(layer.weight, "is_shuffled", False)
++                and not batch_invariant_or_deterministic()
++                and hasattr(layer, "weight_scale_inv")
++                and layer.weight_scale_inv is not None
++                and layer.weight_scale_inv.dtype == torch.uint8
++                and _can_use_quasar_mxfp8_gemv(
++                    x, layer.weight, layer.weight_scale_inv, bias
++                )
++            ):
++                return _quasar_mxfp8_gemv(
++                    x, layer.weight, layer.weight_scale_inv, bias
++                )
+             extra_kwargs = {}
+             if self.mxfp8_prefill_autotune_min_tokens is not None:
+                 input_tensor = x[0] if isinstance(x, tuple) else x

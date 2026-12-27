@@ -1,0 +1,2708 @@
+# Quasar 0021: DFlash2 SM120 Online FP8 Backbone/FC/QKV-Slice + Dynamic CLOCK-2 FR-Spec Ring
+#              + Training-Free Uniform Adaptive Verify Widths (4,6,8 / min_survival / bs_caps)
+#              + Zero-Copy AuxHiddenStatePacker & 5-Layer Aux HC Boundary Fusion + SM120 Runtime Opts
+# - Consolidates v0.36.1 patches 0019, 0030, 0031, 0047, 0051, 0052, 0056, 0064, 0095 (causal),
+#   0110 (fc), and 0113 cleanly on top of SGLang bc47ea1a + Quasar 0001..0020.
+# - Every quasar.* import is guarded so non-SM120 / non-Quasar paths remain unaffected.
+diff --git a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+index 4883f7a7..0448c2d6 100644
+--- a/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
++++ b/python/sglang/kernels/ops/speculative/fused_kv_materialize.py
+@@ -298,6 +298,7 @@ class FusedKVMaterializeHelper:
+         self._v_workspace: Optional[torch.Tensor] = None
+ 
+         kv_weights = []
++        kv_scales = []
+         k_norm_weights = []
+         eps_values = []
+ 
+@@ -328,15 +329,34 @@ class FusedKVMaterializeHelper:
+                 )
+ 
+             qkv_w = attn.qkv_proj.weight
+-            kv_weight = qkv_w[attn.q_size : attn.q_size + 2 * attn.kv_size]
++            qkv_s = getattr(attn.qkv_proj, "weight_scale", None)
++            if (
++                qkv_w.dtype == torch.float8_e4m3fn
++                and qkv_s is not None
++                and qkv_s.numel() == qkv_w.shape[1]
++            ):
++                w_nk = qkv_w.t()
++                kv_weight = w_nk[attn.q_size : attn.q_size + 2 * attn.kv_size]
++                kv_scales.append(
++                    qkv_s.reshape(-1)[attn.q_size : attn.q_size + 2 * attn.kv_size]
++                )
++            else:
++                kv_weight = qkv_w[attn.q_size : attn.q_size + 2 * attn.kv_size]
+             kv_weights.append(kv_weight)
+             k_norm_weights.append(attn.k_norm.weight)
+             eps_values.append(float(attn.k_norm.variance_epsilon))
+ 
+         # Row-major [n_layers * 2 * kv_size, hidden]: hipBLASLt on a transposed copy picks a
+         # far slower kernel (gfx1250, Muse Spark TP8 [1280, 8192] at 8 rows).
+-        self.flat_kv_weight = torch.stack(kv_weights).reshape(
+-            self.n_layers * self.layer_out_dim, -1
++        self.flat_kv_weight = (
++            torch.stack(kv_weights)
++            .reshape(self.n_layers * self.layer_out_dim, -1)
++            .contiguous()
++        )
++        self.flat_kv_scale = (
++            torch.stack(kv_scales).reshape(-1).contiguous()
++            if kv_scales and len(kv_scales) == len(kv_weights)
++            else None
+         )
+         self.k_norm_weights = torch.stack(k_norm_weights).contiguous()
+         self.eps_values = torch.tensor(
+@@ -416,7 +436,7 @@ class FusedKVMaterializeHelper:
+ 
+         if ctx_hidden.device != self.device:
+             ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
+-        if ctx_hidden.dtype != self.flat_kv_weight.dtype:
++        if self.flat_kv_scale is None and ctx_hidden.dtype != self.flat_kv_weight.dtype:
+             ctx_hidden = ctx_hidden.to(self.flat_kv_weight.dtype)
+         if positions.device != self.device:
+             positions = positions.to(
+@@ -448,7 +468,16 @@ class FusedKVMaterializeHelper:
+             tmp_k = self._k_workspace[:, :total_ctx]
+             tmp_v = self._v_workspace[:, :total_ctx]
+ 
+-        if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
++        if self.flat_kv_scale is not None:
++            from quasar.kernels.sm120_online_fp8 import rowwise_fp8_linear_slice
++
++            proj_out_2d = rowwise_fp8_linear_slice(
++                ctx_hidden,
++                self.flat_kv_weight,
++                self.flat_kv_scale,
++                out=proj_out_2d,
++            )
++        elif _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
+         elif self._mm_out_supported and proj_out_2d is not None:
+             try:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 3ec03f5c..13ca51eb 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2141,6 +2141,21 @@ class Envs:
+     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
+     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
+     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
++    # Comma-separated uniform verify widths for training-free adaptive DFLASH
++    # verification pruning (D-cut), e.g. "4,6,8" or "2,4,6,8" (capped at
++    # speculative_num_draft_tokens). Empty disables adaptive verify widths.
++    SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS = EnvStr("")
++    # Optional hard verify token budget cap (bs * K_batch <= max_tokens) for
++    # DFLASH adaptive verify widths; 0 uses the roofline throughput optimum.
++    SGLANG_DFLASH_ADAPTIVE_VERIFY_MAX_TOKENS = EnvInt(0)
++    # Minimum decode batch size at which DFLASH adaptive verify widths may
++    # prune below block_size (keeps full width at low concurrency).
++    SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS = EnvInt(2)
++    # Optional per-concurrency max verify width caps, e.g. "1:12,2:8,8:6".
++    SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS = EnvStr("")
++    # Optional minimum tail prefix survival threshold in [0.0, 1.0] (e.g. 0.25)
++    # for cumulative-survival adaptive verify pruning; 0 disables.
++    SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL = EnvStr("")
+     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
+     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
+     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 5807bcb6..7386053a 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -80,6 +80,7 @@ from sglang.srt.speculative.dflash_candidate_topk import (
+ from sglang.srt.speculative.dflash_utils import (
+     can_dflash_slice_qkv_weight,
+     get_dflash_attention_sliding_window_size,
++    get_dflash_is_causal,
+     get_dflash_layer_types,
+     is_dense_head_weight,
+     is_nemotron_35_draft_config,
+@@ -158,8 +159,7 @@ def _width_adapter(in_features: int, out_features: int) -> nn.Module:
+ 
+ def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
+     """Honor explicit causality while preserving legacy layer defaults."""
+-    text_config = config.get_text_config()
+-    is_causal = getattr(text_config, "is_causal", None)
++    is_causal = get_dflash_is_causal(config)
+     if is_causal is None:
+         return default
+     return AttentionType.DECODER if is_causal else AttentionType.ENCODER_ONLY
+@@ -573,11 +573,23 @@ class DFlashAttention(nn.Module):
+         can_slice_qkv_weight, _ = can_dflash_slice_qkv_weight(self.qkv_proj)
+         if can_slice_qkv_weight:
+             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
+-            weight = self.qkv_proj.weight[kv_slice]
+             bias = (
+                 self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
+             )
+-            kv = F.linear(hidden_states, weight, bias)
++            qkv_s = getattr(self.qkv_proj, "weight_scale", None)
++            if (
++                self.qkv_proj.weight.dtype == torch.float8_e4m3fn
++                and qkv_s is not None
++                and qkv_s.numel() == self.qkv_proj.weight.shape[1]
++            ):
++                from quasar.kernels.sm120_online_fp8 import rowwise_fp8_linear_slice
++
++                w_kv = self.qkv_proj.weight.t()[kv_slice].contiguous()
++                s_kv = qkv_s.reshape(-1)[kv_slice].contiguous()
++                kv = rowwise_fp8_linear_slice(hidden_states, w_kv, s_kv, bias=bias)
++            else:
++                weight = self.qkv_proj.weight[kv_slice]
++                kv = F.linear(hidden_states, weight, bias)
+             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+         else:
+             # Fallback: compute full QKV and discard Q (keeps compatibility with quantized weights).
+@@ -1601,6 +1613,15 @@ class DFlashDraftModel(nn.Module):
+                     int(draft_config.emb_dim), int(config.vocab_size), bias=False
+                 ),
+             )
++        if quant_config is None:
++            try:
++                from quasar.kernels.sm120_online_fp8 import (
++                    install_dflash_sm120_online_fp8,
++                )
++
++                install_dflash_sm120_online_fp8(self)
++            except ImportError:
++                pass
+ 
+     def set_block_size(self, block_size: int) -> None:
+         """Adopt the block size the worker resolved.
+@@ -1676,6 +1697,10 @@ class DFlashDraftModel(nn.Module):
+             and self.fc.out_features % get_parallel().tp_size == 0
+         ):
+             projected = self._project_target_hidden_tp(target_hidden)
++        elif hasattr(getattr(self.fc, "weight", None), "_sm120_rowwise_scale"):
++            from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++            projected = rowwise_fp8_lm_head_logits(target_hidden, self.fc.weight)
+         else:
+             projected = self.fc(target_hidden)
+         return self.hidden_norm(projected)
+@@ -2046,6 +2071,12 @@ class DFlashDraftModel(nn.Module):
+         if self.corrector is not None:
+             self.corrector.refresh_derived_weights()
+         self._own_lm_head_loaded = True
++        try:
++            from quasar.kernels.sm120_online_fp8 import quantize_dflash_fc_online
++
++            quantize_dflash_fc_online(self)
++        except ImportError:
++            pass
+ 
+ 
+ class DFlashLagunaAttention(DFlashAttention):
+@@ -2147,7 +2178,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
+         num_slices = int(self.num_context_features)
+         slice_size = int(target_hidden.shape[-1]) // num_slices
+         slices = target_hidden.view(target_hidden.shape[0], num_slices, slice_size)
+-        compute_dtype = self.fc.weight.dtype
++        compute_dtype = getattr(self.fc, "params_dtype", self.fc.weight.dtype)
++        if compute_dtype not in (torch.float16, torch.bfloat16, torch.float32):
++            compute_dtype = target_hidden.dtype
+         if slices.dtype != compute_dtype:
+             slices = slices.to(compute_dtype)
+         normed = torch.empty_like(slices)
+@@ -2427,6 +2460,7 @@ class DFlash2DraftModel(DFlashDraftModel):
+         # draft proposes only hot tokens; the target still verifies over the full vocab.
+         self.hot_token_ids: Optional[torch.Tensor] = None
+         self.hot_head_weight: Optional[torch.Tensor] = None
++        self._hot_dyn_ring = None
+         # MI355X: under TP the ranks' candidates
+         # travel in one all-gather and one kernel merges them and applies the transform.
+         # The head's shard count is checked per call: the head is attached later.
+@@ -2508,18 +2542,42 @@ class DFlash2DraftModel(DFlashDraftModel):
+             top_k=self.candidate_selector.top_k,
+         )
+         weight = head.weight
+-        ids = token_ids.to(device=weight.device, dtype=torch.long)
+-        self.hot_token_ids = ids
+         # A copy of the selected rows; refresh_hot_vocab() re-copies them after
+         # online weight updates.
+         with derived_weights_region(memory_saver_adapter):
+-            self.hot_head_weight = weight[ids].contiguous()
+-            if weight.dtype == torch.float8_e4m3fn:
+-                from quasar.kernels.sm120_online_fp8 import _SCALE_ATTR, rowwise_scale_of
++            try:
++                from quasar.runtime.frspec_ring import DynamicFRSpecRing
++
++                ring = DynamicFRSpecRing(
++                    base_ids=token_ids,
++                    full_weight=weight,
++                    vocab_size=vocab_size,
++                )
++                self._hot_dyn_ring = ring
++                self.hot_token_ids = ring.hot_token_ids
++                self.hot_head_weight = ring.hot_head_weight
++            except ImportError:
++                ids = token_ids.to(device=weight.device, dtype=torch.long)
++                self.hot_token_ids = ids
++                self.hot_head_weight = weight[ids].contiguous()
++                if weight.dtype == torch.float8_e4m3fn:
++                    from quasar.kernels.sm120_online_fp8 import (
++                        _SCALE_ATTR,
++                        rowwise_scale_of,
++                    )
+ 
+-                _s = rowwise_scale_of(weight)
+-                if _s is not None:
+-                    setattr(self.hot_head_weight, _SCALE_ATTR, _s[ids].contiguous())
++                    _s = rowwise_scale_of(weight)
++                    if _s is not None:
++                        setattr(self.hot_head_weight, _SCALE_ATTR, _s[ids].contiguous())
++
++    def update_hot_vocab_from_reqs(self, reqs, *, is_extend: bool) -> int:
++        ring = self._hot_dyn_ring
++        head = self.lm_head
++        if ring is None or head is None or ring.dyn_slots <= 0:
++            return 0
++        return ring.update_from_reqs(
++            reqs, full_weight=head.weight, is_extend=is_extend
++        )
+ 
+     @torch.no_grad()
+     def refresh_hot_vocab(self) -> None:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 23854eaf..57290863 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -58,7 +58,10 @@ from sglang.srt.layers import layernorm_sp
+ from sglang.srt.layers.attention.linear.utils import (
+     pp_spec_stable_rows_enabled,
+ )
+-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
++from sglang.srt.layers.aux_hidden_states import (
++    AuxHiddenStateList,
++    AuxHiddenStatePacker,
++)
+ from sglang.srt.layers.cp.utils import (
+     cp_gather_after_forward,
+     cp_shard_hidden_states,
+@@ -77,6 +80,7 @@ from sglang.srt.layers.hyperconnection import (
+     GroupedGemmaRMSNorm,
+     HyperConnectionConfig,
+     _QuasarGate,
++    _QuasarPendingCombine,
+ )
+ from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
+ from sglang.srt.layers.layer_boundary import (
+@@ -303,6 +307,15 @@ class _QuasarPLEPendingCombine(NamedTuple):
+     aux_mean_out: Optional[torch.Tensor] = None
+ 
+ 
++def _hc_dflash_aux_fusion_enabled() -> bool:
++    return os.environ.get("QUASAR_PREFILL_HC_DFLASH_AUX", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
+ def _materialize_ple_pending_combine(
+     pending: _QuasarPLEPendingCombine,
+     hc_count: int,
+@@ -3313,7 +3326,31 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 ngram_size=self.ple_ngram_size,
+                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
+             )
+-        aux_hidden_states = AuxHiddenStateList()
++        _dflash_completed_ids = getattr(self, "_dflash_completed_layer_ids", ())
++        _layers_to_capture = getattr(self, "layers_to_capture", None) or ()
++        num_aux_captures = len(_layers_to_capture) + len(_dflash_completed_ids)
++        aux_out = (
++            forward_batch.aux_hidden_states_buffer
++            if num_aux_captures > 0
++            and not shards_rows
++            and forward_batch.aux_hidden_states_buffer is not None
++            and forward_batch.aux_hidden_states_buffer.shape
++            == (hidden_states.shape[0], num_aux_captures * self.hidden_size)
++            and forward_batch.aux_hidden_states_buffer.dtype == hidden_states.dtype
++            else None
++        )
++        aux_hidden_states = (
++            AuxHiddenStatePacker(num_aux_captures, out=aux_out)
++            if num_aux_captures > 0
++            else AuxHiddenStateList()
++        )
++        _dflash_capture_hc_ok = (
++            _is_cuda and _hc_dflash_aux_fusion_enabled() and not shards_rows
++        )
++        _dflash_completed_hc_ok = _dflash_capture_hc_ok and (
++            hidden_states.shape[0] >= 256
++            or (hidden_states.shape[0] == 1 and self.hidden_size <= 2560)
++        )
+         prepared_norm = None
+         try:
+             for i in range(self.start_layer, self.end_layer):
+@@ -3329,12 +3366,30 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                             )
+                 next_norm = None
+                 defer_to_ple = False
++                _is_completed_tap = i in _dflash_completed_ids
++                _mlp_hc_w = getattr(
++                    getattr(
++                        getattr(layer, "mlp_hyper_connection", None),
++                        "input_mix_weight_down",
++                        None,
++                    ),
++                    "weight",
++                    None,
++                )
++                _layer_fp8_hc = (
++                    _mlp_hc_w is not None and _mlp_hc_w.dtype == torch.float8_e4m3fn
++                )
++                _completed_hc_ok = not _is_completed_tap or (
++                    _dflash_completed_hc_ok and _layer_fp8_hc
++                )
+                 if i + 1 < self.end_layer:
+                     next_layer = self.layers[i + 1]
+-                    if next_layer.ple is None:
++                    if next_layer.ple is None and _completed_hc_ok:
+                         next_norm = next_layer.attn_hyper_connection.hc_norm
+                     elif (
+-                        _is_cuda
++                        next_layer.ple is not None
++                        and _completed_hc_ok
++                        and _is_cuda
+                         and ple_hc_fusion_enabled()
+                         and not shards_rows
+                         and not layernorm_sp.runs_sp(
+@@ -3344,7 +3399,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                         and (breakable_ple or ple_batch is not None)
+                     ):
+                         defer_to_ple = True
+-                elif self.pp_group.is_last_rank:
++                elif self.pp_group.is_last_rank and _completed_hc_ok:
+                     next_norm = self.hyper_connection_mixer.hc_norm
+                 with (
+                     get_global_expert_distribution_recorder().with_current_layer(i),
+@@ -3365,6 +3420,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                     )
+ 
+                 prepared_norm = norms.output
++                if _is_completed_tap:
++                    assert not shards_rows, (
++                        "DFlash2 completed-layer capture requires TP1/CP1"
++                    )
++                    assert hidden_states.shape[-1] == self.hc_count * self.hidden_size
++                    hc_view = hidden_states.unflatten(
++                        -1, (self.hc_count, self.hidden_size)
++                    )
++                    aux_slot = aux_hidden_states.slot(hc_view[..., 0, :])
++                    if isinstance(
++                        prepared_norm,
++                        (_QuasarPLEPendingCombine, _QuasarPendingCombine),
++                    ):
++                        prepared_norm = prepared_norm._replace(aux_mean_out=aux_slot)
++                    else:
++                        torch.mean(hc_view, dim=-2, out=aux_slot)
+         except Exception:
+             # Callers may catch a failed forward and reuse the model.
+             for i in range(self.start_layer, self.end_layer):
+@@ -3402,6 +3473,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             )
+         if forward_batch.forward_mode.is_idle():
+             hc_hidden_states = None
++        if (
++            isinstance(aux_hidden_states, AuxHiddenStatePacker)
++            and len(aux_hidden_states) > 0
++        ):
++            aux_hidden_states = aux_hidden_states.finalize()
+         return hidden_states, hc_hidden_states, aux_hidden_states
+ 
+ 
+@@ -3465,7 +3541,9 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+                 forward_batch,
+             )
+         self.last_hc_hidden_states = hc_hidden_states
+-        if self.layers_to_capture:
++        if getattr(self, "_dflash_completed_layer_ids", ()) or getattr(
++            self, "layers_to_capture", None
++        ):
+             return hidden_states, aux_hidden_states
+         return hidden_states
+ 
+@@ -3568,6 +3646,36 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         head = self.lm_head.weight if self.pp_group.is_last_rank else None
+         return embed, head
+ 
++    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
++        if not self.pp_group.is_last_rank:
++            return
++        if layer_ids is None:
++            raise ValueError(
++                "DFLASH requires explicit layer_ids for aux hidden capture."
++            )
++        text_cfg = getattr(self.config, "text_config", self.config)
++        # incoai/Qwen3.8-Flash-Next-DFlash2 was trained on completed HC-mean taps
++        # at [5, 15, 25, 35, 45]; RadixArk/Qwen4-35B-A3B-Dflash2 uses standard
++        # SGLang pre-layer attn_boundary.prepare taps at [val + 1 for val in layer_ids].
++        if getattr(text_cfg, "hidden_size", None) == 2560 and list(layer_ids) == [
++            5,
++            15,
++            25,
++            35,
++            45,
++        ]:
++            self.capture_aux_hidden_states = True
++            self.model._dflash_completed_layer_ids = tuple(layer_ids)
++            self.model.layers_to_capture = []
++            for layer in self.model.layers:
++                layer._is_layer_to_capture = False
++            logger.info(
++                "Quasar: Qwen3.8 DFlash2 completed-layer HC-mean capture enabled for %s",
++                list(layer_ids),
++            )
++            return
++        super().set_dflash_layers_to_capture(layer_ids)
++
+     @torch.no_grad()
+     def forward(
+         self,
+diff --git a/python/sglang/srt/speculative/dflash_adaptive_verify.py b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+new file mode 100644
+index 00000000..db53bb27
+--- /dev/null
++++ b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+@@ -0,0 +1,807 @@
++"""Training-free uniform adaptive verify widths (D-cut) for DFLASH.
++
++Dynamically selects a uniform per-step target verify width ``K_batch`` from a
++pre-captured set of candidate widths (for example ``(4, 6, 8)``) while keeping
++the draft model at its native ``block_size`` and downstream scheduler shapes
++unchanged.
++
++Key properties:
++  1. **Works on dense-window backends**: Unlike ``SGLANG_RAGGED_VERIFY_MODE=compact``
++     (which requires ``supports_ragged_verify_graph=True``), every verify step
++     stays rectangular ``[bs, K_batch]``, remaining compatible with standard
++     attention as well as hybrid GDN / Mamba / sparse-attention / PLE models
++     and target verify CUDA graphs.
++  2. **Strictly distribution-lossless**: ``K_batch`` is chosen strictly before
++     inspecting target logits, using only token-independent draft distribution
++     confidences (from ``OnlineAcceptanceEstimator``) or lagged historical
++     acceptance rates. Standard greedy / rejection sampling over the truncated
++     prefix ``candidates[:, :K_batch]`` preserves the exact target distribution
++     (analytical TVD = 0).
++  3. **Zero-stall overlap scheduling**: In the default ``lagged`` mode, mean
++     prefix survival is staged via a non-blocking D2H copy + CUDA event and
++     folded into an online EMA on subsequent steps without blocking the GPU.
++  4. **Online empirical latency calibration + survival pruning**: Tracks
++     zero-sync CPU inter-step wall-clock deltas per ``(batch_size, width)``
++     with outlier clamping and optionally trims low-survival tail slots via
++     ``SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL`` and ``_BS_CAPS``.
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++import os
++import time
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional, Sequence, Tuple
++
++from sglang.srt.environ import envs
++
++logger = logging.getLogger(__name__)
++
++# Neutral prior per-position prefix survival s_1..s_7 (E[AL] ~ 2.65 at B=8)
++# used only before the first online survival observation arrives.
++_DEFAULT_PRIOR_SURVIVAL: Tuple[float, ...] = (
++    0.62,
++    0.42,
++    0.26,
++    0.15,
++    0.09,
++    0.06,
++    0.05,
++)
++
++
++def parse_adaptive_verify_widths(
++    raw: str,
++    *,
++    max_width: int,
++    min_width: int = 2,
++) -> Tuple[int, ...]:
++    """Parse and validate ``SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS``.
++
++    Returns an empty tuple when ``raw`` is empty/whitespace (disabled).
++    Otherwise validates every width satisfies ``min_width <= w <= max_width``,
++    deduplicates and sorts ascending, and ensures ``max_width`` is included so
++    low-concurrency batches can always retain the full draft block.
++    """
++    text = (raw or "").strip()
++    if not text:
++        return ()
++
++    max_w = int(max_width)
++    min_w = int(min_width)
++    if max_w < min_w:
++        raise ValueError(
++            f"SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS={raw!r} requires "
++            f"block_size >= {min_w}, got block_size={max_w}."
++        )
++
++    parsed: set[int] = set()
++    for token in text.split(","):
++        tok = token.strip()
++        if not tok:
++            continue
++        try:
++            width = int(tok)
++        except ValueError as exc:
++            raise ValueError(
++                f"Invalid integer width {tok!r} in "
++                f"SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS={raw!r}."
++            ) from exc
++        if width < min_w or width > max_w:
++            raise ValueError(
++                f"Adaptive verify width {width} out of valid range "
++                f"[{min_w}, {max_w}] in "
++                f"SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS={raw!r}."
++            )
++        parsed.add(width)
++
++    if not parsed:
++        return ()
++
++    parsed.add(max_w)
++    return tuple(sorted(parsed))
++
++
++def parse_adaptive_verify_bs_caps(
++    raw: Optional[str],
++    *,
++    max_width: int,
++    min_width: int = 2,
++) -> Tuple[Tuple[int, int], ...]:
++    """Parse per-concurrency max verify width caps like ``'1:12,2:8,8:6'``.
++
++    Returns sorted ``((bs_threshold, max_k), ...)``. For a batch size ``bs``,
++    the largest ``bs_threshold <= bs`` caps candidate verify widths to
++    ``width <= max_k``.
++    """
++    text = (raw or "").strip()
++    if not text:
++        return ()
++    caps: Dict[int, int] = {}
++    for entry in text.split(","):
++        item = entry.strip()
++        if not item:
++            continue
++        if ":" not in item and "=" not in item:
++            raise ValueError(
++                f"Invalid SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS entry {item!r}; "
++                "expected bs:width"
++            )
++        sep = ":" if ":" in item else "="
++        bs_s, w_s = item.split(sep, 1)
++        bs_t = int(bs_s.strip())
++        w_cap = int(w_s.strip())
++        if bs_t < 1 or w_cap < int(min_width) or w_cap > int(max_width):
++            raise ValueError(
++                f"Out-of-range bs cap {item!r} for block_size={max_width}"
++            )
++        caps[bs_t] = w_cap
++    return tuple(sorted(caps.items()))
++
++
++def resolve_bs_width_cap(
++    bs: int, bs_caps: Sequence[Tuple[int, int]]
++) -> Optional[int]:
++    cap: Optional[int] = None
++    for bs_thresh, max_k in bs_caps:
++        if bs >= bs_thresh:
++            cap = max_k
++    return cap
++
++
++def _to_2d_clamped_rows(confidence: object) -> List[List[float]]:
++    """Convert a 2D sequence or tensor of probabilities into clamped floats."""
++    if hasattr(confidence, "detach") and callable(confidence.detach):
++        confidence = confidence.detach().to("cpu").tolist()
++    elif hasattr(confidence, "tolist") and callable(confidence.tolist):
++        confidence = confidence.tolist()
++
++    rows: List[List[float]] = []
++    for row in confidence:  # type: ignore[union-attr]
++        parsed: List[float] = []
++        for val in row:
++            f = float(val)
++            if math.isnan(f) or math.isinf(f) or f < 0.0:
++                f = 0.0
++            elif f > 1.0:
++                f = 1.0
++            parsed.append(f)
++        rows.append(parsed)
++    return rows
++
++
++def compute_prefix_survival(confidence: object) -> List[List[float]]:
++    """Compute prefix survival ``s_{i,k} = prod_{t=1..k} p_{i,t}``.
++
++    Guarantees ``0.0 <= s_{i,k} <= 1.0`` and non-increasing order along ``k``.
++    """
++    rows = _to_2d_clamped_rows(confidence)
++    survival: List[List[float]] = []
++    for row in rows:
++        acc = 1.0
++        s_row: List[float] = []
++        for prob in row:
++            acc *= prob
++            s_row.append(acc)
++        survival.append(s_row)
++    return survival
++
++
++def _build_prior_survival(gamma: int) -> List[float]:
++    if gamma <= 0:
++        return []
++    prior = list(_DEFAULT_PRIOR_SURVIVAL[:gamma])
++    if len(prior) < gamma:
++        tail = prior[-1] if prior else 0.05
++        prior.extend([tail * (0.65 ** (i + 1)) for i in range(gamma - len(prior))])
++    return prior
++
++
++@dataclass(frozen=True)
++class AdaptiveVerifyCostModel:
++    """Piecewise-linear GPU step latency model ``T_step(bs, total_verify_tokens)``.
++
++    Captures the memory-bound regime below ``knee_tokens`` (flat per-token
++    marginal cost, keeping full ``block_size`` at low concurrency) and the
++    compute-bound regime above ``knee_tokens`` (steeper per-token marginal cost,
++    pruning low-survival suffix tokens at medium/high concurrency).
++    """
++
++    base_ms: float = 4.50
++    draft_base_ms: float = 0.60
++    draft_per_req_ms: float = 0.015
++    per_req_ms: float = 0.045
++    knee_tokens: int = 48
++    slope_below_knee_ms: float = 0.020
++    slope_above_knee_ms: float = 0.038
++
++    def predict_step_ms(
++        self,
++        *,
++        batch_size: int,
++        total_verify_tokens: int,
++    ) -> float:
++        bs = max(1, int(batch_size))
++        n_tokens = max(bs, int(total_verify_tokens))
++        lo = min(n_tokens, self.knee_tokens)
++        hi = max(0, n_tokens - self.knee_tokens)
++        return (
++            self.base_ms
++            + self.draft_base_ms
++            + (self.draft_per_req_ms + self.per_req_ms) * bs
++            + self.slope_below_knee_ms * lo
++            + self.slope_above_knee_ms * hi
++        )
++
++
++class _EmpiricalAdaptiveCostModel:
++    """Online empirical step-time calibrated wrapper over AdaptiveVerifyCostModel.
++
++    Tracks CPU-side inter-step wall-clock deltas per ``(batch_size, width)`` with
++    zero GPU synchronization, same-batch-size gating, and outlier clamping so
++    DFLASH adaptive verify automatically learns the true hardware+model latency
++    curve without injecting probe ITL spikes.
++    """
++
++    def __init__(
++        self,
++        prior: AdaptiveVerifyCostModel,
++        *,
++        ema_alpha: float = 0.20,
++        min_obs: int = 4,
++        min_step_ms: float = 0.5,
++        max_step_ms: float = 80.0,
++    ) -> None:
++        self.prior = prior
++        self.ema_alpha = float(ema_alpha)
++        self.min_obs = int(min_obs)
++        self.min_step_ms = float(min_step_ms)
++        self.max_step_ms = float(max_step_ms)
++        self.obs_ms: Dict[Tuple[int, int], float] = {}
++        self.obs_count: Dict[Tuple[int, int], int] = {}
++
++    def observe(self, batch_size: int, width: int, dt_ms: float) -> None:
++        if not (self.min_step_ms <= dt_ms <= self.max_step_ms):
++            return
++        if math.isnan(dt_ms) or math.isinf(dt_ms):
++            return
++        key = (int(batch_size), int(width))
++        cnt = self.obs_count.get(key, 0)
++        if cnt == 0:
++            self.obs_ms[key] = float(dt_ms)
++            self.obs_count[key] = 1
++            return
++        cur = self.obs_ms[key]
++        # Reject sudden prefill / GC stalls from corrupting the decode step EMA.
++        clamped = (
++            min(cur * 2.0, max(cur * 0.5, float(dt_ms))) if cnt >= 3 else float(dt_ms)
++        )
++        alpha = self.ema_alpha if cnt >= self.min_obs else (1.0 / (cnt + 1))
++        self.obs_ms[key] = (1.0 - alpha) * cur + alpha * clamped
++        self.obs_count[key] = cnt + 1
++
++    def predict_step_ms(
++        self,
++        *,
++        batch_size: int,
++        total_verify_tokens: int,
++    ) -> float:
++        bs = max(1, int(batch_size))
++        width = max(1, int(round(max(bs, int(total_verify_tokens)) / bs)))
++        key = (bs, width)
++        if self.obs_count.get(key, 0) >= self.min_obs:
++            return self.obs_ms[key]
++        prior_ms = self.prior.predict_step_ms(
++            batch_size=bs, total_verify_tokens=total_verify_tokens
++        )
++        # Transfer observed GPU+model scale factor from the nearest calibrated width at this bs.
++        best_scale = None
++        best_dist = 1 << 30
++        for (obs_bs, obs_w), obs_cnt in self.obs_count.items():
++            if obs_bs == bs and obs_cnt >= self.min_obs:
++                dist = abs(obs_w - width)
++                if dist < best_dist:
++                    ref_prior = self.prior.predict_step_ms(
++                        batch_size=bs, total_verify_tokens=bs * obs_w
++                    )
++                    if ref_prior > 0.0:
++                        best_scale = self.obs_ms[(obs_bs, obs_w)] / ref_prior
++                        best_dist = dist
++        return prior_ms * best_scale if best_scale is not None else prior_ms
++
++
++@dataclass(frozen=True)
++class AdaptiveVerifyConfig:
++    """Configuration for DFLASH uniform adaptive verify widths."""
++
++    candidate_widths: Tuple[int, ...] = ()
++    max_verify_tokens: int = 0
++    min_batch_size: int = 2
++    bs_caps: Tuple[Tuple[int, int], ...] = ()
++    min_survival_threshold: float = 0.0
++    sync_mode: str = "lagged"  # "lagged" (0 GPU stall) | "sync"
++    ema_alpha: float = 0.25
++    switch_hysteresis: float = 0.02
++    log_interval: int = 200
++
++    @property
++    def enabled(self) -> bool:
++        return len(self.candidate_widths) > 1
++
++    @classmethod
++    def from_env(cls, *, block_size: int) -> AdaptiveVerifyConfig:
++        raw_widths = envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS.get()
++        widths = parse_adaptive_verify_widths(raw_widths, max_width=int(block_size))
++        max_tokens = int(envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_MAX_TOKENS.get())
++        if max_tokens < 0:
++            raise ValueError(
++                f"SGLANG_DFLASH_ADAPTIVE_VERIFY_MAX_TOKENS must be >= 0, "
++                f"got {max_tokens}."
++            )
++        min_bs = int(envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS.get())
++        raw_caps = (
++            envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS.get()
++            or os.environ.get("SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS", "")
++        ).strip()
++        bs_caps = parse_adaptive_verify_bs_caps(raw_caps, max_width=int(block_size))
++        if bs_caps and any(bs_t <= 1 for bs_t, _ in bs_caps):
++            # Explicit bs=1 cap (e.g. '1:12,2:8,8:6') enables adaptive selection at C1
++            # so high-predictability code/JSON gets K=12 while open reasoning adapts down.
++            min_bs = 1
++        if min_bs < 1:
++            raise ValueError(
++                f"SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS must be >= 1, got {min_bs}."
++            )
++        raw_min_surv = (
++            envs.SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL.get()
++            or os.environ.get("SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL", "")
++        ).strip()
++        min_survival = float(raw_min_surv) if raw_min_surv else 0.0
++        if not (0.0 <= min_survival <= 1.0):
++            raise ValueError(
++                "SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL must be in [0.0, 1.0], "
++                f"got {min_survival}."
++            )
++        return cls(
++            candidate_widths=widths,
++            max_verify_tokens=max_tokens,
++            min_batch_size=min_bs,
++            bs_caps=bs_caps,
++            min_survival_threshold=min_survival,
++        )
++
++
++@dataclass(frozen=True)
++class UniformVerifyPlan:
++    """Selected uniform verify width ``K_batch`` and expected throughput metrics."""
++
++    width: int
++    total_verify_tokens: int
++    expected_accepted: float
++    predicted_step_ms: float
++    predicted_tps: float
++    full_width_tps: float
++    candidate_tps: Dict[int, float] = field(default_factory=dict)
++
++
++def select_uniform_verify_width(
++    confidence: Optional[object],
++    candidate_widths: Sequence[int],
++    cost_model: Optional[AdaptiveVerifyCostModel] = None,
++    *,
++    batch_size: Optional[int] = None,
++    block_size: int = 8,
++    max_verify_tokens: int = 0,
++    min_batch_size: int = 1,
++    bs_caps: Sequence[Tuple[int, int]] = (),
++    min_survival_threshold: float = 0.0,
++    per_pos_survival: Optional[Sequence[float]] = None,
++    current_width: Optional[int] = None,
++    switch_hysteresis: float = 0.0,
++    is_survival: bool = False,
++) -> UniformVerifyPlan:
++    """Select ``K* = argmax_{K in widths} U(bs, K) / T_step(bs, bs * K)``.
++
++    ``U(bs, K) = bs + sum_{i=1..bs} sum_{t=1..K-1} s_{i,t}`` is the expected
++    accepted tokens (1 guaranteed anchor + surviving draft suffix slots).
++    """
++    model = cost_model or AdaptiveVerifyCostModel()
++    if confidence is not None:
++        survival = (
++            _to_2d_clamped_rows(confidence)
++            if is_survival
++            else compute_prefix_survival(confidence)
++        )
++        bs = len(survival)
++        gamma = len(survival[0]) if bs > 0 else max(0, int(block_size) - 1)
++        resolved_block = max(int(block_size), gamma + 1)
++        per_pos_sum = [0.0] * gamma
++        for row in survival:
++            for pos in range(gamma):
++                per_pos_sum[pos] += row[pos]
++    else:
++        bs = int(batch_size or 0)
++        resolved_block = max(1, int(block_size))
++        gamma = max(0, resolved_block - 1)
++        surv = (
++            list(per_pos_survival[:gamma])
++            if per_pos_survival is not None
++            else _build_prior_survival(gamma)
++        )
++        if len(surv) < gamma:
++            tail = surv[-1] if surv else 0.05
++            surv.extend([tail * (0.65 ** (i + 1)) for i in range(gamma - len(surv))])
++        per_pos_sum = [min(1.0, max(0.0, float(p))) * max(bs, 0) for p in surv]
++
++    if bs <= 0:
++        return UniformVerifyPlan(
++            width=resolved_block,
++            total_verify_tokens=0,
++            expected_accepted=0.0,
++            predicted_step_ms=1.0,
++            predicted_tps=0.0,
++            full_width_tps=0.0,
++            candidate_tps={},
++        )
++
++    def _expected_accepted(width: int) -> float:
++        slots = min(max(0, width - 1), len(per_pos_sum))
++        return float(bs) + sum(per_pos_sum[:slots])
++
++    full_ms = model.predict_step_ms(
++        batch_size=bs, total_verify_tokens=bs * resolved_block
++    )
++    full_acc = _expected_accepted(resolved_block)
++    full_tps = full_acc / (full_ms * 1e-3)
++
++    if bs < int(min_batch_size):
++        return UniformVerifyPlan(
++            width=resolved_block,
++            total_verify_tokens=bs * resolved_block,
++            expected_accepted=full_acc,
++            predicted_step_ms=full_ms,
++            predicted_tps=full_tps,
++            full_width_tps=full_tps,
++            candidate_tps={resolved_block: full_tps},
++        )
++
++    valid_widths = sorted(
++        {int(w) for w in candidate_widths if 2 <= int(w) <= resolved_block}
++    )
++    if not valid_widths:
++        valid_widths = [resolved_block]
++
++    feasible = list(valid_widths)
++    if max_verify_tokens > 0:
++        budget_ok = [w for w in feasible if bs * w <= max_verify_tokens]
++        feasible = budget_ok if budget_ok else [feasible[0]]
++    if bs_caps:
++        bs_cap = resolve_bs_width_cap(bs, bs_caps)
++        if bs_cap is not None:
++            cap_ok = [w for w in feasible if w <= bs_cap]
++            feasible = cap_ok if cap_ok else [feasible[0]]
++    if min_survival_threshold > 0.0 and len(feasible) > 1 and per_pos_sum:
++        # Cumulative-survival pruning: only keep candidate widths whose tail draft
++        # slot maintains mean survival above ``min_survival_threshold``, trimming
++        # low-probability tail verify FLOPs.
++        surv_ok = [feasible[0]]
++        inv_bs = 1.0 / max(1, bs)
++        for w in feasible[1:]:
++            tail_idx = min(max(0, w - 2), len(per_pos_sum) - 1)
++            if per_pos_sum[tail_idx] * inv_bs >= min_survival_threshold:
++                surv_ok.append(w)
++            else:
++                break
++        feasible = surv_ok
++
++    candidate_tps: Dict[int, float] = {}
++    plans: Dict[int, UniformVerifyPlan] = {}
++    best_width = feasible[0]
++    best_tps = -1.0
++    for width in feasible:
++        exp_acc = _expected_accepted(width)
++        step_ms = model.predict_step_ms(batch_size=bs, total_verify_tokens=bs * width)
++        tps = exp_acc / (step_ms * 1e-3)
++        candidate_tps[width] = tps
++        plans[width] = UniformVerifyPlan(
++            width=width,
++            total_verify_tokens=bs * width,
++            expected_accepted=exp_acc,
++            predicted_step_ms=step_ms,
++            predicted_tps=tps,
++            full_width_tps=full_tps,
++            candidate_tps=candidate_tps,
++        )
++        if tps > best_tps:
++            best_tps = tps
++            best_width = width
++
++    if (
++        current_width is not None
++        and current_width in plans
++        and current_width != best_width
++        and switch_hysteresis > 0.0
++    ):
++        cur_tps = plans[current_width].predicted_tps
++        if best_tps <= cur_tps * (1.0 + switch_hysteresis):
++            best_width = current_width
++
++    chosen = plans[best_width]
++    return UniformVerifyPlan(
++        width=chosen.width,
++        total_verify_tokens=chosen.total_verify_tokens,
++        expected_accepted=chosen.expected_accepted,
++        predicted_step_ms=chosen.predicted_step_ms,
++        predicted_tps=chosen.predicted_tps,
++        full_width_tps=full_tps,
++        candidate_tps=candidate_tps,
++    )
++
++
++class DFlashAdaptiveVerifyController:
++    """Stateful per-worker controller for uniform adaptive DFLASH verify widths.
++
++    In ``lagged`` mode (default), folds the previous step's non-blocking D2H
++    prefix survival summary via a CUDA event + pinned CPU buffer so overlap
++    scheduling never blocks on a host sync.
++    """
++
++    def __init__(
++        self,
++        *,
++        block_size: int,
++        config: Optional[AdaptiveVerifyConfig] = None,
++        cost_model: Optional[AdaptiveVerifyCostModel] = None,
++        log_rank: bool = True,
++    ) -> None:
++        self.block_size = int(block_size)
++        self.gamma = max(0, self.block_size - 1)
++        self.config = config or AdaptiveVerifyConfig.from_env(
++            block_size=self.block_size
++        )
++        self.cost_model = cost_model or AdaptiveVerifyCostModel()
++        self._log_rank = bool(log_rank)
++        self._online_cal_enabled = os.environ.get(
++            "QUASAR_ADAPTIVE_VERIFY_ONLINE_CAL", "1"
++        ).strip().lower() not in ("0", "false", "no", "off")
++        self._empirical_cost_model: Optional[_EmpiricalAdaptiveCostModel] = (
++            _EmpiricalAdaptiveCostModel(self.cost_model)
++            if self._online_cal_enabled
++            else None
++        )
++        self._last_step_ts: Optional[float] = None
++        self._last_step_key: Optional[Tuple[int, int]] = None
++
++        self._ema_survival: List[float] = _build_prior_survival(self.gamma)
++        self._last_width_by_bs: Dict[int, int] = {}
++
++        # Async pinned D2H staging for zero-stall lagged survival updates.
++        self._lagged_cpu_buf = None
++        self._lagged_event = None
++        self._lagged_valid_len: int = 0
++
++        # Telemetry counters.
++        self.step_count: int = 0
++        self.width_histogram: Dict[int, int] = {}
++        self.total_baseline_tokens: int = 0
++        self.total_actual_tokens: int = 0
++
++    def _poll_lagged_survival(self) -> None:
++        if self._lagged_valid_len <= 0 or self._lagged_cpu_buf is None:
++            return
++        if self._lagged_event is not None and not self._lagged_event.query():
++            return
++        vals = [
++            float(x) for x in self._lagged_cpu_buf[: self._lagged_valid_len].tolist()
++        ]
++        self._update_ema_survival(vals)
++        self._lagged_valid_len = 0
++
++    def _update_ema_survival(self, mean_survival: Sequence[float]) -> None:
++        alpha = self.config.ema_alpha
++        n = min(len(self._ema_survival), len(mean_survival))
++        for idx in range(n):
++            val = float(mean_survival[idx])
++            if not (math.isnan(val) or math.isinf(val)):
++                val = min(1.0, max(0.0, val))
++                self._ema_survival[idx] = (1.0 - alpha) * self._ema_survival[
++                    idx
++                ] + alpha * val
++
++    def _stage_survival_vector_async(self, surv_1d, valid_len: int) -> None:
++        """Copy a 1D GPU survival vector ``[valid_len]`` to pinned CPU memory."""
++        import torch
++
++        if valid_len <= 0 or self.gamma <= 0:
++            return
++        if self._lagged_cpu_buf is None or self._lagged_cpu_buf.numel() != self.gamma:
++            self._lagged_cpu_buf = torch.empty(
++                (self.gamma,), dtype=torch.float32, device="cpu", pin_memory=True
++            )
++        if self._lagged_event is None:
++            self._lagged_event = torch.cuda.Event()
++        self._lagged_cpu_buf[:valid_len].copy_(surv_1d[:valid_len], non_blocking=True)
++        self._lagged_event.record()
++        self._lagged_valid_len = valid_len
++
++    def stage_confidence_async(self, confidence) -> None:
++        """Stage mean prefix survival of ``[bs, gamma]`` confidence without stalling."""
++        if confidence is None or self.gamma == 0:
++            return
++        if hasattr(confidence, "is_cuda") and confidence.is_cuda:
++            import torch
++
++            surv = torch.cumprod(confidence.float().clamp(0.0, 1.0), dim=1).mean(dim=0)
++            self._stage_survival_vector_async(surv, min(self.gamma, int(surv.numel())))
++        else:
++            survival = compute_prefix_survival(confidence)
++            if survival:
++                bs = len(survival)
++                means = [
++                    sum(row[pos] for row in survival) / bs
++                    for pos in range(len(survival[0]))
++                ]
++                self._update_ema_survival(means)
++
++    def observe_accept_lens(
++        self, num_correct_drafts, *, verify_width: Optional[int] = None
++    ) -> None:
++        """Censored-safe EMA survival fallback for drafts without an online estimator.
++
++        Updates only positions ``0 .. (verify_width - 2)`` that were actually
++        verified on this step, avoiding downward bias on unverified tail slots.
++        """
++        if num_correct_drafts is None or self.gamma == 0:
++            return
++        graded = self.gamma if verify_width is None else max(0, int(verify_width) - 1)
++        graded = min(graded, self.gamma)
++        if graded == 0:
++            return
++        if hasattr(num_correct_drafts, "is_cuda") and num_correct_drafts.is_cuda:
++            import torch
++
++            thresholds = torch.arange(
++                graded, device=num_correct_drafts.device, dtype=num_correct_drafts.dtype
++            )
++            emp = (num_correct_drafts.reshape(-1, 1) > thresholds.view(1, -1)).float()
++            self._stage_survival_vector_async(emp.mean(dim=0), graded)
++        else:
++            vals = (
++                num_correct_drafts.detach().to("cpu").tolist()
++                if hasattr(num_correct_drafts, "detach")
++                else list(num_correct_drafts)
++            )
++            if not vals:
++                return
++            bs = len(vals)
++            means = [
++                sum(1.0 for v in vals if int(v) > pos) / bs for pos in range(graded)
++            ]
++            self._update_ema_survival(means)
++
++    def choose_width(
++        self,
++        *,
++        batch_size: int,
++        confidence=None,
++        available_widths: Optional[Sequence[int]] = None,
++    ) -> UniformVerifyPlan:
++        """Choose the uniform verify width ``K_batch`` for this decode step."""
++        widths = tuple(available_widths or self.config.candidate_widths)
++        if not self.config.enabled or batch_size <= 0:
++            return UniformVerifyPlan(
++                width=self.block_size,
++                total_verify_tokens=max(0, batch_size) * self.block_size,
++                expected_accepted=float(max(0, batch_size))
++                * (1.0 + sum(self._ema_survival)),
++                predicted_step_ms=self.cost_model.predict_step_ms(
++                    batch_size=max(1, batch_size),
++                    total_verify_tokens=max(1, batch_size) * self.block_size,
++                ),
++                predicted_tps=0.0,
++                full_width_tps=0.0,
++                candidate_tps={},
++            )
++
++        now_ts = time.perf_counter()
++        if (
++            self._empirical_cost_model is not None
++            and self._last_step_ts is not None
++            and self._last_step_key is not None
++            and self._last_step_key[0] == batch_size
++        ):
++            dt_ms = (now_ts - self._last_step_ts) * 1000.0
++            self._empirical_cost_model.observe(
++                self._last_step_key[0], self._last_step_key[1], dt_ms
++            )
++        active_cost_model = self._empirical_cost_model or self.cost_model
++        prev_width = self._last_width_by_bs.get(batch_size)
++        if self.config.sync_mode == "sync" and confidence is not None:
++            plan = select_uniform_verify_width(
++                confidence=confidence,
++                candidate_widths=widths,
++                cost_model=active_cost_model,
++                block_size=self.block_size,
++                max_verify_tokens=self.config.max_verify_tokens,
++                min_batch_size=self.config.min_batch_size,
++                bs_caps=self.config.bs_caps,
++                min_survival_threshold=self.config.min_survival_threshold,
++                current_width=prev_width,
++                switch_hysteresis=self.config.switch_hysteresis,
++            )
++            self.stage_confidence_async(confidence)
++        else:
++            self._poll_lagged_survival()
++            plan = select_uniform_verify_width(
++                confidence=None,
++                candidate_widths=widths,
++                cost_model=active_cost_model,
++                batch_size=batch_size,
++                block_size=self.block_size,
++                max_verify_tokens=self.config.max_verify_tokens,
++                min_batch_size=self.config.min_batch_size,
++                bs_caps=self.config.bs_caps,
++                min_survival_threshold=self.config.min_survival_threshold,
++                per_pos_survival=self._ema_survival,
++                current_width=prev_width,
++                switch_hysteresis=self.config.switch_hysteresis,
++            )
++            if confidence is not None:
++                self.stage_confidence_async(confidence)
++
++        self._last_step_ts = now_ts
++        self._last_step_key = (batch_size, plan.width)
++        self._last_width_by_bs[batch_size] = plan.width
++        self._record_step(batch_size=batch_size, width=plan.width)
++        return plan
++
++    def _record_step(self, *, batch_size: int, width: int) -> None:
++        self.step_count += 1
++        self.width_histogram[width] = self.width_histogram.get(width, 0) + 1
++        self.total_baseline_tokens += batch_size * self.block_size
++        self.total_actual_tokens += batch_size * width
++        if (
++            self._log_rank
++            and self.config.log_interval > 0
++            and self.step_count % self.config.log_interval == 0
++        ):
++            saved_pct = (
++                100.0
++                * (self.total_baseline_tokens - self.total_actual_tokens)
++                / max(1, self.total_baseline_tokens)
++            )
++            avg_k = sum(k * c for k, c in self.width_histogram.items()) / max(
++                1, self.step_count
++            )
++            logger.info(
++                "DFLASH adaptive verify: steps=%d bs=%d last_K=%d avg_K=%.2f "
++                "saved_verify_tokens=%.1f%% hist=%s ema_survival=%s",
++                self.step_count,
++                batch_size,
++                width,
++                avg_k,
++                saved_pct,
++                dict(sorted(self.width_histogram.items())),
++                "[" + ", ".join(f"{v:.3f}" for v in self._ema_survival) + "]",
++            )
++
++    def telemetry_summary(self) -> Dict[str, object]:
++        saved_pct = (
++            100.0
++            * (self.total_baseline_tokens - self.total_actual_tokens)
++            / max(1, self.total_baseline_tokens)
++        )
++        avg_k = sum(k * c for k, c in self.width_histogram.items()) / max(
++            1, self.step_count
++        )
++        return {
++            "step_count": self.step_count,
++            "avg_verify_width": round(avg_k, 3),
++            "width_histogram": dict(sorted(self.width_histogram.items())),
++            "total_baseline_verify_tokens": self.total_baseline_tokens,
++            "total_actual_verify_tokens": self.total_actual_tokens,
++            "verify_token_savings_pct": round(saved_pct, 2),
++            "ema_survival": [round(v, 4) for v in self._ema_survival],
++        }
+diff --git a/python/sglang/srt/speculative/dflash_aux_graph_runner.py b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+index 80606482..2023ce68 100644
+--- a/python/sglang/srt/speculative/dflash_aux_graph_runner.py
++++ b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+@@ -43,6 +43,7 @@ class DFlashAuxGraphRunner:
+         with_corrector: bool,
+         device: torch.device,
+         batched_small_copy: bool = False,
++        shared_hidden: Optional[torch.Tensor] = None,
+     ):
+         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
+         if not self.capture_bs or self.capture_bs[0] < 1:
+@@ -56,8 +57,13 @@ class DFlashAuxGraphRunner:
+         self._batched_small_copy = batched_small_copy
+         rows = self.max_bs * self.block_size
+         # Serving copies into these outside inference mode, so no inference tensors.
+-        self.hidden = torch.zeros(
+-            (rows, self.hidden_width), dtype=hidden_dtype, device=device
++        self._owns_hidden = shared_hidden is None
++        self.hidden = (
++            shared_hidden
++            if shared_hidden is not None
++            else torch.zeros(
++                (rows, self.hidden_width), dtype=hidden_dtype, device=device
++            )
+         )
+         self.cache_loc = torch.zeros((rows,), dtype=torch.int64, device=device)
+         self.positions = torch.zeros((rows,), dtype=torch.int64, device=device)
+@@ -82,13 +88,20 @@ class DFlashAuxGraphRunner:
+             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
+         )
+ 
+-    def capture(self) -> None:
++    def capture(
++        self,
++        *,
++        stream: Optional[torch.cuda.Stream] = None,
++        pool=None,
++    ) -> None:
+         # A private pool: the graphs may replay on a side stream beside other graphs.
+-        self._pool = torch.cuda.graph_pool_handle()
++        self._pool = torch.cuda.graph_pool_handle() if pool is None else pool
+         # Largest first, so smaller buckets reuse the pool's blocks.
+         # Warm-up on a fresh stream after the target decode capture
+         # removes PDL overlap from target decode graph replays.
+-        stream = get_or_create_global_graph_capture_stream()
++        if stream is None:
++            stream = get_or_create_global_graph_capture_stream()
++        self._capture_stream = stream
+         current = torch.cuda.current_stream(self.device)
+         for bs in reversed(self.capture_bs):
+             stream.wait_stream(current)
+@@ -137,7 +150,8 @@ class DFlashAuxGraphRunner:
+         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
+             for dst, src in zip(small_dsts, small_srcs):
+                 dst.copy_(src)
+-        self.hidden[:rows].copy_(target_hidden)
++        if self._owns_hidden or target_hidden.data_ptr() != self.hidden.data_ptr():
++            self.hidden[:rows].copy_(target_hidden)
+         if bucket > bs:
+             padded_rows = bucket * self.block_size
+             # The corrector writes every location it gets, so padding points at its sink row 0.
+diff --git a/python/sglang/srt/speculative/dflash_draft_ring.py b/python/sglang/srt/speculative/dflash_draft_ring.py
+index fdd3e1e7..321a3fac 100644
+--- a/python/sglang/srt/speculative/dflash_draft_ring.py
++++ b/python/sglang/srt/speculative/dflash_draft_ring.py
+@@ -30,7 +30,7 @@ its rows are relative to only from that transfer.
+ 
+ import logging
+ from contextlib import nullcontext
+-from typing import Any, Callable, List, Optional, Tuple
++from typing import Any, Callable, List, Optional, Sequence, Tuple
+ 
+ import numpy as np
+ import torch
+@@ -255,6 +255,59 @@ def draft_kv_ring_pool_rows_from_config(
+     )
+ 
+ 
++def plan_ring_extend_tail_slice(
++    *,
++    prefix_lens: Sequence[int],
++    extend_lens: Sequence[int],
++    span: int,
++    remaining_after_chunk: Optional[Sequence[int]] = None,
++) -> Tuple[List[int], List[int], List[Tuple[int, int]], int, int]:
++    """Compute per-request kept tail windows for a draft KV ring extend.
++
++    A ring with ``span`` slots per request wraps modulo ``span``: any prompt
++    position strictly before ``final_end - span`` (where ``final_end =
++    prefix_len + extend_len + remaining``) is guaranteed to be overwritten by a
++    later prompt token before decode starts (or mapped to sink row 0 within this
++    chunk). Dropping those rows before ``fc`` and draft KV materialization keeps
++    every live ring slot at decode start bitwise identical.
++
++    Returns ``(kept_prefix_lens, kept_extend_lens, token_spans, kept_tokens, total_tokens)``
++    where ``token_spans`` are coalesced ``(start, end)`` slices into the
++    request-major chunk token tensors.
++    """
++    span = int(span)
++    kept_prefix_lens: List[int] = []
++    kept_extend_lens: List[int] = []
++    token_spans: List[Tuple[int, int]] = []
++    offset = 0
++    kept_tokens = 0
++    for idx, (pre_raw, ext_raw) in enumerate(zip(prefix_lens, extend_lens)):
++        pre = int(pre_raw)
++        ext = int(ext_raw)
++        rem = (
++            max(0, int(remaining_after_chunk[idx]))
++            if remaining_after_chunk is not None
++            else 0
++        )
++        if ext <= 0 or span <= 0:
++            keep_len = 0
++        else:
++            keep_len = max(0, min(ext, span - rem))
++        drop_len = ext - keep_len
++        kept_prefix_lens.append(pre + drop_len)
++        kept_extend_lens.append(keep_len)
++        if keep_len > 0:
++            start = offset + drop_len
++            end = offset + ext
++            if token_spans and token_spans[-1][1] == start:
++                token_spans[-1] = (token_spans[-1][0], end)
++            else:
++                token_spans.append((start, end))
++            kept_tokens += keep_len
++        offset += ext
++    return kept_prefix_lens, kept_extend_lens, token_spans, kept_tokens, offset
++
++
+ class DFlashDraftKVRing:
+     def __init__(
+         self,
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index 1427a123..829ebaf9 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -450,6 +450,13 @@ def _get_dflash_config(config: Any) -> dict:
+         return {}
+ 
+ 
++def get_dflash_is_causal(config: Any) -> Optional[bool]:
++    is_causal = _cfg_get(_get_text_config(config), "is_causal")
++    if is_causal is None:
++        is_causal = _get_dflash_config(config).get("causal")
++    return is_causal
++
++
+ def is_nemotron_35_draft_config(config: Any) -> bool:
+     """Identify the published Nemotron 3.5 DFlash/DSpark draft layout.
+ 
+@@ -1014,6 +1021,13 @@ def is_dense_head_weight(weight: Any) -> bool:
+ def can_dflash_slice_qkv_weight(qkv_proj: Any) -> Tuple[bool, str]:
+     """Validate whether DFlash can slice KV weights from a fused QKV linear layer."""
+     quant_method = getattr(qkv_proj, "quant_method", None)
++    try:
++        from quasar.kernels.sm120_online_fp8 import can_quasar_slice_fp8_qkv
++
++        if can_quasar_slice_fp8_qkv(qkv_proj):
++            return True, ""
++    except ImportError:
++        pass
+     if not isinstance(quant_method, UnquantizedLinearMethod):
+         return (
+             False,
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 8a0861bb..a66a1e8a 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import contextlib
+ import functools
+ import logging
+ import math
+@@ -89,6 +90,10 @@ from sglang.srt.sampling.verify_accept import BlockAccept
+ from sglang.srt.sampling.verify_rows import VerifyRows
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
++from sglang.srt.speculative.dflash_adaptive_verify import (
++    AdaptiveVerifyConfig,
++    DFlashAdaptiveVerifyController,
++)
+ from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
+ from sglang.srt.speculative.dflash_dp import gather_draft_embedding
+ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
+@@ -100,6 +105,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
+     draft_kv_ring_holds_whole_heads,
+     draft_kv_ring_is_paged,
+     draft_kv_ring_rows_per_req_from_config,
++    plan_ring_extend_tail_slice,
+ )
+ from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
+ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+@@ -1061,9 +1067,18 @@ class DFlashWorkerV2(BaseSpecWorker):
+             lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
+         )
+         self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
++        self._aux_graph_runners_by_width: dict[int, DFlashAuxGraphRunner] = {}
+         self._logged_aux_graph_mismatch = False
+         self._mamba_commit_buffers = None
+-        k31_runtime = k31_dflash_runtime_enabled()
++        sm120_dflash_opt = (
++            is_cuda()
++            and not is_hip()
++            and torch.cuda.is_available()
++            and torch.cuda.get_device_capability() == (12, 0)
++            and os.environ.get("QUASAR_DFLASH_SM120_RUNTIME", "1").strip().lower()
++            not in ("0", "false", "no", "off")
++        )
++        k31_runtime = k31_dflash_runtime_enabled() or sm120_dflash_opt
+         self._use_commit_metadata = k31_runtime and (is_cuda() or is_hip())
+         self._use_aux_graph = (
+             is_cuda()
+@@ -1076,17 +1091,24 @@ class DFlashWorkerV2(BaseSpecWorker):
+         # budget.
+         self._megakernel_dflash_runtime = bind_dflash_runtime(self, target_model)
+         # Side stream only where KV frees wait on it (overlap scheduler, no unified
+-        # memory or HiCache), and beside a bound runtime only if it joins the aux.
++        # memory or HiCache unless draft_kv_ring isolates draft KV), and beside a
++        # bound runtime only if it joins the aux.
+         self._aux_overlap = (
+             self._use_aux_graph
+             and (
+                 self._megakernel_dflash_runtime is None
+                 or "join_aux" in self._megakernel_dflash_runtime.bindings
+             )
+-            and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
++            and (
++                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
++                or sm120_dflash_opt
++            )
+             and get_schedule().launches_before_result
+             and not get_memory().enable_unified_memory
+-            and not get_memory().enable_hierarchical_cache
++            and (
++                not get_memory().enable_hierarchical_cache
++                or get_spec().speculative_dflash_draft_kv_ring
++            )
+         )
+         self._aux_stream: Optional[torch.cuda.Stream] = None
+         self._aux_done: Optional[torch.cuda.Event] = None
+@@ -1119,7 +1141,59 @@ class DFlashWorkerV2(BaseSpecWorker):
+             mode_value=mode.value,
+             sps_report_interval=envs.SGLANG_DSPARK_LOG_SPS_PRED_INTERVAL.get(),
+         )
++        self._adaptive_verify_config = AdaptiveVerifyConfig.from_env(
++            block_size=int(self.block_size)
++        )
++        self._adaptive_verify_controller: Optional[DFlashAdaptiveVerifyController] = (
++            None
++        )
++        self._adaptive_verify_target_states: dict[int, tuple] = {}
++        if self._adaptive_verify_config.enabled:
++            if mode is not RaggedVerifyMode.STATIC:
++                raise ValueError(
++                    "SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS cannot be combined with "
++                    f"SGLANG_RAGGED_VERIFY_MODE={mode.value!r}; use static mode."
++                )
++            if get_parallel().attn_dp_enabled:
++                raise ValueError(
++                    "SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS does not support "
++                    "attention DP yet."
++                )
++            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_LEN != 1.0:
++                raise ValueError(
++                    "SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS cannot be combined with "
++                    f"SGLANG_SIMULATE_ACC_LEN={SIMULATE_ACC_LEN}."
++                )
+         if mode is RaggedVerifyMode.STATIC:
++            if (
++                self._adaptive_verify_config.enabled
++                and not self._is_domino
++                and self.corrector is None
++                and int(self.block_size) > 1
++            ):
++                self._adaptive_verify_controller = DFlashAdaptiveVerifyController(
++                    block_size=int(self.block_size),
++                    config=self._adaptive_verify_config,
++                    log_rank=get_parallel().tp_rank == 0,
++                )
++                if self.selector is not None and self._selector_sampling_enabled:
++                    self._acceptance_estimator = OnlineAcceptanceEstimator(
++                        num_positions=gamma,
++                        device=self.device,
++                        log_rank=get_parallel().tp_rank == 0,
++                    )
++                if get_parallel().tp_rank == 0:
++                    logger.info(
++                        "DFLASH uniform adaptive verify widths enabled "
++                        "(widths=%s, max_verify_tokens=%d, min_bs=%d, "
++                        "min_survival=%.3f, bs_caps=%s, online_estimator=%s).",
++                        self._adaptive_verify_config.candidate_widths,
++                        self._adaptive_verify_config.max_verify_tokens,
++                        self._adaptive_verify_config.min_batch_size,
++                        self._adaptive_verify_config.min_survival_threshold,
++                        self._adaptive_verify_config.bs_caps,
++                        self._acceptance_estimator is not None,
++                    )
+             return
+         if (
+             self.selector is None
+@@ -1449,11 +1523,92 @@ class DFlashWorkerV2(BaseSpecWorker):
+             )
+             if target_dp_enabled and not _is_npu and self.selector is not None:
+                 self._warm_eager_selector()
++        self._init_adaptive_verify_target_states()
+         if capture_decode_cuda_graph and self._use_aux_graph:
+-            # After the target decode capture fixes its batch buckets, and before
+-            # post-capture KV sizing measures the free memory.
++            # After the target decode capture (including adaptive verify widths)
++            # fixes its batch buckets and aux buffers, and before post-capture
++            # KV sizing measures the free memory.
+             self._init_aux_graph_runner()
+ 
++    def _init_adaptive_verify_target_states(self) -> None:
++        """Capture secondary target-verify states for adaptive uniform widths K < B."""
++        if self._adaptive_verify_controller is None:
++            return
++        target_model_runner = self._target_worker.model_runner
++        full_width = int(self.block_size)
++        self._adaptive_verify_target_states = {
++            full_width: (
++                target_model_runner.attn_backend,
++                target_model_runner.decode_cuda_graph_runner,
++            )
++        }
++        has_target_graphs = (
++            target_model_runner.decode_cuda_graph_runner is not None
++            and target_model_runner.decode_cuda_graph_runner
++            is not getattr(target_model_runner, "eager_runner", None)
++        )
++        for width in self._adaptive_verify_config.candidate_widths:
++            width = int(width)
++            if (
++                width >= full_width
++                or width < 2
++                or width in self._adaptive_verify_target_states
++            ):
++                continue
++            try:
++                if has_target_graphs and is_cuda():
++                    available_mem = self._tp_sync.available_memory_gb(
++                        SpecTpSyncSite.DFLASH_MEM,
++                        self.device,
++                        self.gpu_id,
++                        group=get_parallel().tp_group,
++                    )
++                    if available_mem < 2.0:
++                        if self._target_tp_rank == 0:
++                            logger.warning(
++                                "DFLASH adaptive verify skipping width=%d graph "
++                                "capture (only %.2f GB GPU memory free).",
++                                width,
++                                available_mem,
++                            )
++                        continue
++                with get_spec().override(speculative_num_draft_tokens=width):
++                    backup_init = target_model_runner.init_new_workspace
++                    try:
++                        attn_backend_k = target_model_runner._get_attention_backend(
++                            init_new_workspace=True
++                        )
++                    finally:
++                        target_model_runner.init_new_workspace = backup_init
++                    graph_runner_k = None
++                    if has_target_graphs:
++                        runner_cls = target_model_runner._decode_cuda_graph_runner_cls()
++                        graph_runner_k = runner_cls(
++                            target_model_runner,
++                            attn_backend=attn_backend_k,
++                            speculative_num_steps=None,
++                            speculative_num_draft_tokens=width,
++                        )
++                self._adaptive_verify_target_states[width] = (
++                    attn_backend_k,
++                    graph_runner_k,
++                )
++                if self._target_tp_rank == 0:
++                    logger.info(
++                        "DFLASH adaptive verify initialized target state for "
++                        "width=%d (cuda_graph=%s).",
++                        width,
++                        graph_runner_k is not None,
++                    )
++            except Exception as exc:
++                if self._target_tp_rank == 0:
++                    logger.warning(
++                        "DFLASH adaptive verify failed to initialize target state "
++                        "for width=%d (skipping width): %s",
++                        width,
++                        exc,
++                    )
++
+     def _warm_eager_selector(self) -> None:
+         # Build selector kernels before serving rather than under the watchdog.
+         hidden = torch.zeros(
+@@ -2524,14 +2679,23 @@ class DFlashWorkerV2(BaseSpecWorker):
+         gamma = block - 1
+         vocab = int(next_token_logits.shape[-1])
+         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
++        # Backed by a flat [cap_rows, vocab] buffer so views for any adaptive
++        # width gamma <= block_size - 1 stay contiguous without reallocating.
+         buffer = self._draft_probs_buf
+-        if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
+-            cap = bs if buffer is None else max(bs, buffer.shape[0] * 2)
++        needed_rows = bs * gamma
++        if buffer is None or buffer.shape[0] < needed_rows or buffer.shape[-1] != vocab:
++            max_gamma = max(gamma, int(self.block_size) - 1)
++            default_rows = bs * max_gamma
++            cap_rows = (
++                default_rows
++                if buffer is None
++                else max(default_rows, buffer.shape[0] * 2)
++            )
+             buffer = torch.zeros(
+-                (cap, gamma, vocab), dtype=torch.float32, device=candidates.device
++                (cap_rows, vocab), dtype=torch.float32, device=candidates.device
+             )
+             self._draft_probs_buf = buffer
+-        draft_probs = buffer[:bs]
++        draft_probs = buffer[:needed_rows].view(bs, gamma, vocab)
+         try:
+             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
+             num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
+@@ -3145,29 +3309,134 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 corrector_locs=corrector,
+             )
+ 
++        def _buckets_for_runner(target_graph_runner) -> list[int]:
++            runner_bs = getattr(target_graph_runner, "capture_bs", None)
++            bs_list = sorted(runner_bs) if runner_bs else decode_bs
++            b = [bs for bs in bs_list if bs < running]
++            b.append(next((bs for bs in bs_list if bs >= running), bs_list[-1]))
++            return b
++
++        self_dev = torch.device(self.device)
++
++        def _resolve_shared_hidden(
++            target_graph_runner, block_width: int, max_bs: int
++        ) -> Optional[torch.Tensor]:
++            if projected or target_graph_runner is None:
++                return None
++            target_buffers = getattr(target_graph_runner, "buffers", None)
++            target_aux = (
++                getattr(target_buffers, "aux_hidden_states", None)
++                if target_buffers is not None
++                else None
++            )
++            max_rows = max_bs * block_width
++            dev_match = (
++                target_aux is not None
++                and target_aux.device.type == self_dev.type
++                and (
++                    self_dev.index is None
++                    or target_aux.device.index == self_dev.index
++                )
++            )
++            if (
++                dev_match
++                and target_aux.ndim == 2
++                and target_aux.shape[0] >= max_rows
++                and target_aux.shape[1] == width
++                and target_aux.dtype == hidden_dtype
++                and target_aux.is_contiguous()
++                and not target_aux.is_inference()
++            ):
++                return target_aux[:max_rows]
++            return None
++
++        full_width = int(self.block_size)
++        primary_target_graph_runner = getattr(
++            target_runner, "decode_cuda_graph_runner", None
++        )
++        shared_hidden = _resolve_shared_hidden(
++            primary_target_graph_runner, full_width, buckets[-1]
++        )
++
+         with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
+             runner = DFlashAuxGraphRunner(
+                 append,
+                 capture_bs=buckets,
+-                block_size=int(self.block_size),
++                block_size=full_width,
+                 hidden_width=width,
+                 hidden_dtype=hidden_dtype,
+                 with_corrector=self.corrector is not None,
+                 device=self.device,
+                 batched_small_copy=self._batched_small_copy,
++                shared_hidden=shared_hidden,
+             )
+             runner.capture()
+         runner.capture_usage = capture.usage
+         self._aux_graph_runner = runner
++        self._aux_graph_runners_by_width = {full_width: runner}
+         logger.info(
+-            "DFLASH aux CUDA graphs captured: bs %s, block %d, "
++            "DFLASH aux CUDA graphs captured: bs %s, block %d (shared_hidden=%s), "
+             "elapsed=%.2f s, mem usage=%.2f GB, avail mem=%.2f GB",
+             runner.capture_bs,
+             runner.block_size,
++            shared_hidden is not None,
+             capture.usage.time_s,
+             capture.usage.memory_gb,
+             capture.after_mem_gb,
+         )
++        for width_k in sorted(
++            self._adaptive_verify_target_states.keys(), reverse=True
++        ):
++            width_k = int(width_k)
++            if width_k == full_width or width_k < 1:
++                continue
++            _, graph_runner_k = self._adaptive_verify_target_states[width_k]
++            buckets_k = _buckets_for_runner(graph_runner_k)
++            shared_hidden_k = _resolve_shared_hidden(
++                graph_runner_k, width_k, buckets_k[-1]
++            )
++            runner_k = DFlashAuxGraphRunner(
++                append,
++                capture_bs=buckets_k,
++                block_size=width_k,
++                hidden_width=width,
++                hidden_dtype=hidden_dtype,
++                with_corrector=self.corrector is not None,
++                device=self.device,
++                batched_small_copy=self._batched_small_copy,
++                shared_hidden=shared_hidden_k,
++            )
++            try:
++                runner_k.capture(
++                    stream=getattr(runner, "_capture_stream", None),
++                    pool=runner._pool,
++                )
++                self._aux_graph_runners_by_width[width_k] = runner_k
++                logger.info(
++                    "DFLASH aux CUDA graphs captured: bs %s, block %d "
++                    "(adaptive verify, shared_hidden=%s)",
++                    runner_k.capture_bs,
++                    runner_k.block_size,
++                    shared_hidden_k is not None,
++                )
++            except Exception as exc:
++                logger.warning(
++                    "DFLASH aux CUDA graph capture failed for adaptive verify "
++                    "width=%d (falling back to eager for width=%d): %s",
++                    width_k,
++                    width_k,
++                    exc,
++                )
++
++    def _get_aux_graph_runner(
++        self, verify_width: int
++    ) -> Optional[DFlashAuxGraphRunner]:
++        runner = self._aux_graph_runners_by_width.get(int(verify_width))
++        if runner is not None:
++            return runner
++        if int(verify_width) == int(self.block_size):
++            return self._aux_graph_runner
++        return None
+ 
+     @in_draft_model_scope
+     def _append_target_hidden_decode(
+@@ -3181,7 +3450,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+         swa_cache_loc: Optional[torch.Tensor] = None,
+         corrector_locs: Optional[torch.Tensor] = None,
+     ) -> None:
+-        runner = self._aux_graph_runner
++        verify_width = (
++            int(cache_loc_2d.shape[1])
++            if cache_loc_2d.ndim == 2
++            else int(self.block_size)
++        )
++        runner = self._get_aux_graph_runner(verify_width)
+         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
+         if runner is None or swa_cache_loc is not None:
+             self._append_target_hidden_to_draft_kv_by_loc(
+@@ -3542,18 +3816,31 @@ class DFlashWorkerV2(BaseSpecWorker):
+         target_predict: Optional[torch.Tensor] = None,
+         cutoff_verify_lens: Optional[torch.Tensor] = None,
+         sparse_support: Optional[SparseSupport] = None,
++        verify_width: Optional[int] = None,
+     ) -> BlockAccept:
+         """With cutoff_verify_lens, request i accepts at most
+         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
+         it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
++        effective_width = (
++            int(self.block_size) if verify_width is None else int(verify_width)
++        )
++        is_truncated = effective_width < int(self.block_size)
++        candidates_verify = (
++            candidates[:, :effective_width].contiguous() if is_truncated else candidates
++        )
+         accept_tokens = None
+         new_seq_lens = None
+         cap_trim_lens = None
+         if sparse_support is not None:
+             assert cutoff_verify_lens is None
+             selector_candidate_ids, selector_q_rows = self._selector_sample
++            if is_truncated:
++                selector_candidate_ids = selector_candidate_ids[
++                    :, : effective_width - 1
++                ].contiguous()
++                selector_q_rows = selector_q_rows[:, : effective_width - 1].contiguous()
+             num_correct_drafts, bonus_tokens = self._sparse_verify.accept(
+-                candidates=candidates,
++                candidates=candidates_verify,
+                 support=sparse_support,
+                 candidate_ids=selector_candidate_ids,
+                 q_rows=selector_q_rows,
+@@ -3568,9 +3855,14 @@ class DFlashWorkerV2(BaseSpecWorker):
+         # Otherwise a resolved argmax (vocab-sharded verify) means the accept is greedy.
+         elif target_predict is None and self._selector_sample is not None:
+             selector_candidate_ids, selector_q_rows = self._selector_sample
++            if is_truncated:
++                selector_candidate_ids = selector_candidate_ids[
++                    :, : effective_width - 1
++                ].contiguous()
++                selector_q_rows = selector_q_rows[:, : effective_width - 1].contiguous()
+             num_correct_drafts, bonus_tokens, cap_trim_lens = (
+                 self._selector_sampling_accept(
+-                    candidates=candidates,
++                    candidates=candidates_verify,
+                     next_token_logits=next_token_logits,
+                     candidate_ids=selector_candidate_ids,
+                     q_rows=selector_q_rows,
+@@ -3591,7 +3883,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             assert cutoff_verify_lens is None
+             num_correct_drafts, bonus_tokens = (
+                 compute_dflash_sampling_correct_drafts_and_bonus(
+-                    candidates=candidates,
++                    candidates=candidates_verify,
+                     next_token_logits=next_token_logits,
+                     sampling_info=sampling_info,
+                     max_top_k=draft_input.max_top_k,
+@@ -3603,16 +3895,23 @@ class DFlashWorkerV2(BaseSpecWorker):
+         else:
+             if target_predict is None:
+                 target_predict = torch.argmax(next_token_logits, dim=-1)
+-            target_predict = target_predict.view(bs, int(self.block_size))
++            target_predict = target_predict.view(bs, effective_width)
+             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+             if cutoff_verify_lens is not None:
+                 num_correct_drafts, bonus_tokens, cap_trim_lens = AcceptGreedy.execute(
+-                    candidates=candidates,
++                    candidates=candidates_verify,
+                     target_logits=None,
+                     target_predict=target_predict,
+-                    verify_num_draft_tokens=int(self.block_size),
++                    verify_num_draft_tokens=effective_width,
+                     cutoff_verify_lens=cutoff_verify_lens,
+                 )
++            elif is_truncated:
++                num_correct_drafts, bonus_tokens = (
++                    compute_dflash_correct_drafts_and_bonus(
++                        candidates=candidates_verify,
++                        target_predict=target_predict,
++                    )
++                )
+             elif self._use_triton_accept_bonus:
+                 try:
+                     (
+@@ -3867,6 +4166,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+             self._note_non_decode_step()
++            if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
++                self.draft_model.update_hot_vocab_from_reqs(batch.reqs, is_extend=True)
+             self._wait_for_fused_hicache_load(batch)
+             # Target prefill: capture DFlash aux hidden states for prompt tokens.
+             batch_output = self.target_worker.forward_batch_generation(
+@@ -3908,67 +4209,127 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     "but got None."
+                 )
+ 
+-            # Materialize prompt tokens into the draft KV cache immediately. This is required
+-            # for radix cache safety (the scheduler may update radix after prefill returns).
+-            device = next_token_ids.device
+-            # Enqueue metadata copies without waiting for the target prefill's
+-            # outstanding GPU work; the same stream orders their consumers.
+-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
+-            draft_seq_lens = async_h2d(
+-                batch.prefix_lens, dtype=torch.int32, device=device
+-            )
+-
+             if batch.out_cache_loc is None:
+                 raise RuntimeError(
+                     "DFLASH prefill expected out_cache_loc, but got None."
+                 )
+-            positions, _ = compute_position(
+-                self.model_runner.prefill_attention_backend_str,
+-                draft_seq_lens,
+-                ctx_lens,
+-                int(sum(batch.extend_lens)),
++            target_hidden, extra_hidden = self._split_target_hidden(
++                logits_output.hidden_states
+             )
++
++            # Materialize prompt tokens into the draft KV cache immediately. This is required
++            # for radix cache safety (the scheduler may update radix after prefill returns).
++            device = next_token_ids.device
++            total_extend_tokens = int(sum(batch.extend_lens))
+             if self.draft_kv_ring is not None:
+                 self.draft_kv_ring.record_floors(
+                     batch.reqs,
+                     batch.prefix_lens,
+                     self.model_runner.req_to_token_pool.req_generation,
+                 )
+-                draft_cache_loc = self.draft_kv_ring.extend_locs(
+-                    req_pool_indices=batch.req_pool_indices,
++
++            eff_prefix_lens = batch.prefix_lens
++            eff_extend_lens = batch.extend_lens
++            eff_total_tokens = total_extend_tokens
++            skip_ring_append = False
++            if (
++                self.draft_kv_ring is not None
++                and self.corrector is None
++                and self.lilicorr is None
++                and target_hidden is not None
++                and target_hidden.ndim == 2
++                and int(target_hidden.shape[0]) >= total_extend_tokens
++                and len(batch.prefix_lens) == len(batch.extend_lens)
++            ):
++                remaining_after_chunk = None
++                if (
++                    not batch.forward_mode.is_mixed()
++                    and not batch.decoding_reqs
++                    and batch.reqs
++                    and len(batch.reqs) == len(batch.extend_lens)
++                ):
++                    remaining_after_chunk = []
++                    for req, pre, ext in zip(
++                        batch.reqs, batch.prefix_lens, batch.extend_lens
++                    ):
++                        full_ids = getattr(req, "full_untruncated_fill_ids", None)
++                        remaining_after_chunk.append(
++                            max(0, len(full_ids) - (int(pre) + int(ext)))
++                            if full_ids is not None
++                            else 0
++                        )
++                (
++                    kept_prefix_lens,
++                    kept_extend_lens,
++                    token_spans,
++                    kept_tokens,
++                    _,
++                ) = plan_ring_extend_tail_slice(
++                    prefix_lens=batch.prefix_lens,
++                    extend_lens=batch.extend_lens,
++                    span=int(self.draft_kv_ring.span),
++                    remaining_after_chunk=remaining_after_chunk,
++                )
++                if kept_tokens == 0:
++                    skip_ring_append = True
++                elif kept_tokens < total_extend_tokens:
++                    if len(token_spans) == 1:
++                        s, e = token_spans[0]
++                        target_hidden = target_hidden[s:e]
++                    else:
++                        target_hidden = torch.cat(
++                            [target_hidden[s:e] for s, e in token_spans], dim=0
++                        )
++                    eff_prefix_lens = kept_prefix_lens
++                    eff_extend_lens = kept_extend_lens
++                    eff_total_tokens = kept_tokens
++
++            if not skip_ring_append:
++                # Enqueue metadata copies without waiting for the target prefill's
++                # outstanding GPU work; the same stream orders their consumers.
++                ctx_lens = async_h2d(eff_extend_lens, dtype=torch.int32, device=device)
++                draft_seq_lens = async_h2d(
++                    eff_prefix_lens, dtype=torch.int32, device=device
++                )
++                positions, _ = compute_position(
++                    self.model_runner.prefill_attention_backend_str,
++                    draft_seq_lens,
++                    ctx_lens,
++                    eff_total_tokens,
++                )
++                if self.draft_kv_ring is not None:
++                    draft_cache_loc = self.draft_kv_ring.extend_locs(
++                        req_pool_indices=batch.req_pool_indices,
++                        positions=positions,
++                        extend_lens=ctx_lens,
++                        seq_ends=draft_seq_lens + ctx_lens,
++                    )
++                else:
++                    # The draft KV goes to the slots the target prefill just wrote.
++                    draft_cache_loc = self._draft_write_ids(iteration_ids)
++                self._append_target_hidden_to_draft_kv_by_loc(
++                    target_hidden=target_hidden,
++                    cache_loc=draft_cache_loc,
++                    swa_cache_loc=(
++                        None
++                        if self.draft_kv_ring is not None
++                        else self._draft_write_ids(
++                            iteration_ids, IdSpaceKind.SLIDING_WINDOW
++                        )
++                    ),
+                     positions=positions,
+                     extend_lens=ctx_lens,
+-                    seq_ends=draft_seq_lens + ctx_lens,
++                    corrector_locs=(
++                        self.corrector_context.extend_locs(
++                            batch,
++                            positions,
++                            ctx_lens,
++                            self.model_runner.req_to_token_pool.req_generation,
++                        )
++                        if self.corrector is not None
++                        else None
++                    ),
+                 )
+-            else:
+-                # The draft KV goes to the slots the target prefill just wrote.
+-                draft_cache_loc = self._draft_write_ids(iteration_ids)
+-            target_hidden, extra_hidden = self._split_target_hidden(
+-                logits_output.hidden_states
+-            )
+-            self._append_target_hidden_to_draft_kv_by_loc(
+-                target_hidden=target_hidden,
+-                cache_loc=draft_cache_loc,
+-                swa_cache_loc=(
+-                    None
+-                    if self.draft_kv_ring is not None
+-                    else self._draft_write_ids(
+-                        iteration_ids, IdSpaceKind.SLIDING_WINDOW
+-                    )
+-                ),
+-                positions=positions,
+-                extend_lens=ctx_lens,
+-                corrector_locs=(
+-                    self.corrector_context.extend_locs(
+-                        batch,
+-                        positions,
+-                        ctx_lens,
+-                        self.model_runner.req_to_token_pool.req_generation,
+-                    )
+-                    if self.corrector is not None
+-                    else None
+-                ),
+-            )
+ 
+             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+             logits_output.hidden_states = None
+@@ -3987,6 +4348,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+             return batch_output
+ 
+         # Decode / target-verify stage.
++        if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
++            self.draft_model.update_hot_vocab_from_reqs(batch.reqs, is_extend=False)
+         if batch.spec_info is None:
+             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
+ 
+@@ -4526,29 +4889,56 @@ class DFlashWorkerV2(BaseSpecWorker):
+             draft_tokens[:, 0].copy_(block_ids[:, 0])
+             draft_tokens[:, 1:].copy_(draft_next)
+ 
++        verify_width = self._select_adaptive_verify_width(batch=batch, bs=bs)
++        (
++            verify_draft_tokens,
++            verify_positions,
++            verify_cache_loc_2d,
++            verify_cache_loc,
++            verify_iteration_ids,
++            verify_ring_block_locs,
++        ) = self._slice_verify_window_for_width(
++            verify_width=verify_width,
++            batch=batch,
++            draft_input=draft_input,
++            prefix_lens=prefix_lens,
++            draft_tokens=draft_tokens,
++            positions_2d=positions_2d,
++            positions=positions,
++            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
++            verify_out_cache_loc=verify_out_cache_loc,
++            iteration_ids=iteration_ids,
++            ring_block_locs=ring_block_locs,
++        )
++
+         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+-            batch, VerifyRows.block(draft_tokens, positions=positions_2d)
++            batch,
++            VerifyRows.block(
++                verify_draft_tokens, positions=verify_positions.view(bs, verify_width)
++            ),
+         )
+         # Must stay ahead of the target verify launch below.
+         host_tree = (
+-            HostVerifyTree.from_block(draft_tokens) if verify.needs_host_tree else None
++            HostVerifyTree.from_block(verify_draft_tokens)
++            if verify.needs_host_tree
++            else None
+         )
+ 
+         # --- 2) Target verify.
+         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
+         custom_mask = None
+ 
+-        verify_input_ids = draft_tokens.reshape(-1)
++        verify_input_ids = verify_draft_tokens.reshape(-1)
+         verify_input = DFlashVerifyInput(
+             draft_token=verify_input_ids,
+-            positions=positions,
+-            draft_token_num=int(self.block_size),
++            positions=verify_positions,
++            draft_token_num=verify_width,
+             custom_mask=custom_mask,
+             capture_hidden_mode=CaptureHiddenMode.FULL,
+-            iteration_ids=iteration_ids,
++            iteration_ids=verify_iteration_ids,
+         )
+ 
+-        batch.out_cache_loc = verify_out_cache_loc
++        batch.out_cache_loc = verify_cache_loc
+         if batch.hisparse_coordinator is not None:
+             batch.hisparse_coordinator.prepare_spec_verify(batch)
+ 
+@@ -4561,157 +4951,181 @@ class DFlashWorkerV2(BaseSpecWorker):
+         run_compact = self._verify_planner is not None and (
+             self._verify_planner.should_run_compact(layout=layout)
+         )
+-        if run_compact:
+-            target_out = self._run_compact_verify(
+-                batch=batch,
+-                layout=layout,
+-                draft_tokens=draft_tokens,
+-                verify_window=VerifyWindow(
+-                    positions_2d=positions_2d,
+-                    verify_cache_loc=verify_out_cache_loc,
+-                    verify_cache_loc_2d=verify_out_cache_loc_2d,
+-                    iteration_ids=iteration_ids,
+-                ),
+-            )
+-            routed_experts_output = indexer_topk_output = None
+-            kv_weight_version_record = None
+-        else:
+-            seq_lens_cpu_backup = batch.seq_lens_cpu
+-            seq_lens_sum_backup = batch.seq_lens_sum
+-            if seq_lens_cpu_backup is not None:
+-                # Verify host bound = committed prefix + one verify block (matches draft).
+-                verify_host_seq_lens = seq_lens_cpu_backup + block_size
+-                batch.seq_lens_cpu = verify_host_seq_lens
+-                batch.seq_lens_sum = int(verify_host_seq_lens.sum())
+-            elif draft_input.nxt_kv_lens_cpu is not None:
+-                batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
+-                batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+-
+-            verify_forward_batch, _ = verify_input.prepare_for_verify(
+-                batch,
+-                self.target_worker,
+-                defer_metadata_init=get_parallel().attn_dp_enabled,
+-            )
+-            batch.seq_lens_cpu = seq_lens_cpu_backup
+-            batch.seq_lens_sum = seq_lens_sum_backup
+-
+-            # Mixed-round guard: an extend rank's raw counts disagree with the
+-            # verify batch's spec-scaled counts on the DP-gather layout; run
+-            # eager (idle ranks are rejected by the same bucket check).
+-            if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
+-                verify_forward_batch.can_run_decode_cuda_graph = False
+-
+-            if not (_is_npu or get_parallel().attn_dp_enabled):
+-                verify_forward_batch.mark_forward_metadata_ready()
+-            target_out = self.target_worker.forward_batch_generation(
+-                batch=None,
+-                forward_batch=verify_forward_batch,
+-                is_verify=True,
+-            )
+-            routed_experts_output = target_out.routed_experts_output
+-            indexer_topk_output = target_out.indexer_topk_output
+-            kv_weight_version_record = target_out.kv_weight_version_record
+-        logits_output = target_out.logits_output
+-        can_run_cuda_graph = target_out.can_run_cuda_graph
+-        target_lp = self._target_logits_processor
+-        # Deferred vocab shard: the accept reads its argmax only, or its top-k
+-        # support (sparse verify), or the gather finishes.
+-        argmax_on_shard = False
+-        sparse_on_shard = False
+-        logits_layout = logits_output.next_token_logits_layout
+-        if (
+-            target_lp is not None
+-            and logits_layout is not None
+-            and logits_layout.kind == "vocab"
++        with self._use_adaptive_verify_target_state(
++            verify_width=verify_width, active=not run_compact
+         ):
+-            argmax_on_shard = self._can_skip_verify_logits(verify)
+-            # A staged selector sample implies a sampled (not all-greedy) batch.
+-            sparse_on_shard = (
+-                not argmax_on_shard
+-                and self._sparse_verify is not None
+-                and layout is None
+-                and self._selector_sample is not None
+-                and self._sparse_verify.eligible(
+-                    verify=verify,
+-                    max_top_k=draft_input.max_top_k,
+-                    shard_width=logits_output.next_token_logits.shape[1],
++            if run_compact:
++                target_out = self._run_compact_verify(
++                    batch=batch,
++                    layout=layout,
++                    draft_tokens=draft_tokens,
++                    verify_window=VerifyWindow(
++                        positions_2d=positions_2d,
++                        verify_cache_loc=verify_out_cache_loc,
++                        verify_cache_loc_2d=verify_out_cache_loc_2d,
++                        iteration_ids=iteration_ids,
++                    ),
+                 )
+-            )
+-            if not (argmax_on_shard or sparse_on_shard):
+-                target_lp.materialize_deferred_logits(logits_output)
+-
+-        logits, info = verify.adjust(
+-            logits_output,
+-            host_tree=host_tree,
+-            barrier=self.target_worker.sampling_barrier,
+-        )
+-        target_predict = None
+-        sparse_support = None
+-        if argmax_on_shard:
+-            target_predict = target_lp.deferred_argmax(logits)
+-        elif sparse_on_shard:
+-            # Eligible batches edit no logits, so `logits` is the model's shard.
+-            sparse_support = self._sparse_verify.support(
+-                tp_group=get_parallel().tp_group,
+-                logits_shard=logits,
+-                max_top_k=draft_input.max_top_k,
+-            )
+-            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
+-                target_predict = target_lp.deferred_argmax(logits).view(
+-                    bs, int(self.block_size)
++                routed_experts_output = indexer_topk_output = None
++                kv_weight_version_record = None
++            else:
++                seq_lens_cpu_backup = batch.seq_lens_cpu
++                seq_lens_sum_backup = batch.seq_lens_sum
++                if seq_lens_cpu_backup is not None:
++                    # Verify host bound = committed prefix + active verify width.
++                    verify_host_seq_lens = seq_lens_cpu_backup + verify_width
++                    batch.seq_lens_cpu = verify_host_seq_lens
++                    batch.seq_lens_sum = int(verify_host_seq_lens.sum())
++                elif draft_input.nxt_kv_lens_cpu is not None:
++                    batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
++                    batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
++
++                verify_forward_batch, _ = verify_input.prepare_for_verify(
++                    batch,
++                    self.target_worker,
++                    defer_metadata_init=get_parallel().attn_dp_enabled,
+                 )
+-        accept = self._accept_block(
+-            candidates=draft_tokens,
+-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
+-            sampling_info=info,
+-            draft_input=draft_input,
+-            prefix_lens=prefix_lens,
+-            bs=bs,
+-            target_predict=target_predict,
+-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
+-            sparse_support=sparse_support,
+-        )
+-        accept = self._clamp_eviction_verify_accept(
+-            batch=batch, accept=accept, prefix_lens=prefix_lens
+-        )
+-        accept = verify.commit(accept, logits_output=logits_output)
+-        if argmax_on_shard or sparse_on_shard:
+-            # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
+-            # `DFlashSparseVerify.eligible`).
+-            logits_output.replace_next_token_logits(None)
+-        if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
+-            self._observe_acceptance(
+-                accept=accept, layout=layout if run_compact else None
+-            )
+-        if batch.hisparse_coordinator is not None:
+-            batch.hisparse_coordinator.commit_spec_accept_tokens(
+-                batch=batch,
+-                accept_indices=dflash_chain_accept_indices(
+-                    num_accept_tokens=accept.accept_lens, block_size=block_size
++                batch.seq_lens_cpu = seq_lens_cpu_backup
++                batch.seq_lens_sum = seq_lens_sum_backup
++
++                # Mixed-round guard: an extend rank's raw counts disagree with the
++                # verify batch's spec-scaled counts on the DP-gather layout; run
++                # eager (idle ranks are rejected by the same bucket check).
++                if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
++                    verify_forward_batch.can_run_decode_cuda_graph = False
++
++                if not (_is_npu or get_parallel().attn_dp_enabled):
++                    verify_forward_batch.mark_forward_metadata_ready()
++                target_out = self.target_worker.forward_batch_generation(
++                    batch=None,
++                    forward_batch=verify_forward_batch,
++                    is_verify=True,
++                )
++                routed_experts_output = target_out.routed_experts_output
++                indexer_topk_output = target_out.indexer_topk_output
++                kv_weight_version_record = target_out.kv_weight_version_record
++            logits_output = target_out.logits_output
++            can_run_cuda_graph = target_out.can_run_cuda_graph
++            target_lp = self._target_logits_processor
++            # Deferred vocab shard: the accept reads its argmax only, or its top-k
++            # support (sparse verify), or the gather finishes.
++            argmax_on_shard = False
++            sparse_on_shard = False
++            logits_layout = logits_output.next_token_logits_layout
++            if (
++                target_lp is not None
++                and logits_layout is not None
++                and logits_layout.kind == "vocab"
++            ):
++                argmax_on_shard = self._can_skip_verify_logits(verify)
++                # A staged selector sample implies a sampled (not all-greedy) batch.
++                sparse_on_shard = (
++                    not argmax_on_shard
++                    and self._sparse_verify is not None
++                    and layout is None
++                    and self._selector_sample is not None
++                    and self._sparse_verify.eligible(
++                        verify=verify,
++                        max_top_k=draft_input.max_top_k,
++                        shard_width=logits_output.next_token_logits.shape[1],
++                    )
++                )
++                if not (argmax_on_shard or sparse_on_shard):
++                    target_lp.materialize_deferred_logits(logits_output)
++
++            logits, info = verify.adjust(
++                logits_output,
++                host_tree=host_tree,
++                barrier=self.target_worker.sampling_barrier,
++            )
++            target_predict = None
++            sparse_support = None
++            if argmax_on_shard:
++                target_predict = target_lp.deferred_argmax(logits)
++            elif sparse_on_shard:
++                # Eligible batches edit no logits, so `logits` is the model's shard.
++                sparse_support = self._sparse_verify.support(
++                    tp_group=get_parallel().tp_group,
++                    logits_shard=logits,
++                    max_top_k=draft_input.max_top_k,
++                )
++                if (
++                    SIMULATE_ACC_LEN > 0
++                    and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
++                ):
++                    target_predict = target_lp.deferred_argmax(logits).view(
++                        bs, verify_width
++                    )
++            accept = self._accept_block(
++                candidates=draft_tokens,
++                next_token_logits=(
++                    None if argmax_on_shard or sparse_on_shard else logits
+                 ),
+-            )
++                sampling_info=info,
++                draft_input=draft_input,
++                prefix_lens=prefix_lens,
++                bs=bs,
++                target_predict=target_predict,
++                cutoff_verify_lens=None if layout is None else layout.verify_lens,
++                sparse_support=sparse_support,
++                verify_width=verify_width,
++            )
++            accept = self._clamp_eviction_verify_accept(
++                batch=batch, accept=accept, prefix_lens=prefix_lens
++            )
++            accept = verify.commit(accept, logits_output=logits_output)
++            if argmax_on_shard or sparse_on_shard:
++                # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
++                # `DFlashSparseVerify.eligible`).
++                logits_output.replace_next_token_logits(None)
++            if (
++                self._acceptance_estimator is not None
++                and self._draft_feature is not None
++                and SIMULATE_ACC_LEN <= 0
++            ):
++                self._observe_acceptance(
++                    accept=accept,
++                    layout=layout if run_compact else None,
++                    verify_width=verify_width,
++                )
++            elif (
++                self._adaptive_verify_controller is not None
++                and self._draft_confidence is None
++                and SIMULATE_ACC_LEN <= 0
++            ):
++                self._adaptive_verify_controller.observe_accept_lens(
++                    accept.num_correct_drafts,
++                    verify_width=verify_width,
++                )
++            if batch.hisparse_coordinator is not None:
++                batch.hisparse_coordinator.commit_spec_accept_tokens(
++                    batch=batch,
++                    accept_indices=dflash_chain_accept_indices(
++                        num_accept_tokens=accept.accept_lens, block_size=verify_width
++                    ),
++                )
+ 
+-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+-            info,
+-            next_token_logits=logits,
+-            draft_input=draft_input,
+-            draft_token_num=int(self.block_size),
+-            bs=bs,
+-        )
+-        if sampling_mask_capture is not None:
+-            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
+-                accept_tokens=accept.tokens,
+-                accept_lens=accept.accept_lens,
++            sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
++                info,
++                next_token_logits=logits,
++                draft_input=draft_input,
++                draft_token_num=verify_width,
++                bs=bs,
+             )
++            if sampling_mask_capture is not None:
++                logits_output.sampling_mask_output = sampling_mask_capture.build_output(
++                    accept_tokens=accept.tokens,
++                    accept_lens=accept.accept_lens,
++                )
+ 
+-        if self._need_mamba_verify_commit:
+-            assert seq_lens_pre_verify is not None
+-            self._update_target_mamba_state_after_verify(
+-                batch=batch,
+-                seq_lens_pre_verify=seq_lens_pre_verify,
+-                seq_lens_post_verify=accept.new_seq_lens,
+-                commit_lens=accept.accept_lens,
+-            )
++            if self._need_mamba_verify_commit:
++                assert seq_lens_pre_verify is not None
++                self._update_target_mamba_state_after_verify(
++                    batch=batch,
++                    seq_lens_pre_verify=seq_lens_pre_verify,
++                    seq_lens_post_verify=accept.new_seq_lens,
++                    commit_lens=accept.accept_lens,
++                )
+ 
+         if on_publish is not None:
+             if confidence is not None:
+@@ -4738,25 +5152,25 @@ class DFlashWorkerV2(BaseSpecWorker):
+             raise RuntimeError(
+                 "DFLASH verify requires target hidden states, but got None."
+             )
+-        hidden = hidden.view(bs, int(self.block_size), -1)
++        hidden = hidden.view(bs, verify_width, -1)
+ 
+         # Consume in this step: every decode graph size shares one aux output,
+         # which the next target forward overwrites (resolve_aux_hidden_states_width).
+         cache_loc = (
+-            ring_block_locs
+-            if ring_block_locs is not None
+-            else self._draft_write_ids(iteration_ids)
++            verify_ring_block_locs
++            if verify_ring_block_locs is not None
++            else self._draft_write_ids(verify_iteration_ids)
+         )
+         self._append_target_hidden_decode(
+             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+             cache_loc=cache_loc,
+-            cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+-            positions=positions,
++            cache_loc_2d=cache_loc.view(verify_cache_loc_2d.shape),
++            positions=verify_positions,
+             commit_lens=accept.accept_lens,
+             corrector_locs=(
+                 self.corrector_context.verify_locs(
+                     batch.req_pool_indices,
+-                    positions.view(bs, block_size),
++                    verify_positions.view(bs, verify_width),
+                     accept.accept_lens,
+                 )
+                 if self.corrector is not None
+@@ -4764,8 +5178,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+             ),
+             swa_cache_loc=(
+                 None
+-                if ring_block_locs is not None
+-                else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
++                if verify_ring_block_locs is not None
++                else self._draft_write_ids(
++                    verify_iteration_ids, IdSpaceKind.SLIDING_WINDOW
++                )
+             ),
+         )
+ 
+@@ -4833,15 +5249,133 @@ class DFlashWorkerV2(BaseSpecWorker):
+         if self._verify_planner is not None:
+             self._verify_planner.note_non_decode_step()
+ 
++    def _select_adaptive_verify_width(self, *, batch: ScheduleBatch, bs: int) -> int:
++        full_width = int(self.block_size)
++        sampling_info = getattr(batch, "sampling_info", None)
++        if (
++            self._adaptive_verify_controller is None
++            or batch.return_logprob
++            or batch.has_grammar
++            or batch.hisparse_coordinator is not None
++            # Sampling-mask capture and watermark commit both assume accept.tokens
++            # / BlockAccept.accept_rows() match the full block_size column stride.
++            or (
++                sampling_info is not None
++                and (
++                    getattr(sampling_info, "sampling_mask_batch_indices", None)
++                    is not None
++                    or getattr(sampling_info, "watermark", None) is not None
++                    or bool(
++                        getattr(
++                            getattr(sampling_info, "facts", None), "watermark", False
++                        )
++                    )
++                )
++            )
++            or self.corrector is not None
++            or SIMULATE_ACC_LEN > 0
++            or len(self._adaptive_verify_target_states) <= 1
++        ):
++            return full_width
++        plan = self._adaptive_verify_controller.choose_width(
++            batch_size=bs,
++            confidence=self._draft_confidence,
++            available_widths=tuple(sorted(self._adaptive_verify_target_states.keys())),
++        )
++        return int(plan.width)
++
++    def _slice_verify_window_for_width(
++        self,
++        *,
++        verify_width: int,
++        batch: ScheduleBatch,
++        draft_input: DFlashDraftInputV2,
++        prefix_lens: torch.Tensor,
++        draft_tokens: torch.Tensor,
++        positions_2d: torch.Tensor,
++        positions: torch.Tensor,
++        verify_out_cache_loc_2d: torch.Tensor,
++        verify_out_cache_loc: torch.Tensor,
++        iteration_ids: IterationIds,
++        ring_block_locs: Optional[torch.Tensor],
++    ):
++        block_size = int(self.block_size)
++        if verify_width >= block_size:
++            return (
++                draft_tokens,
++                positions,
++                verify_out_cache_loc_2d,
++                verify_out_cache_loc,
++                iteration_ids,
++                ring_block_locs,
++            )
++        bs = draft_tokens.shape[0]
++        verify_draft_tokens = draft_tokens[:, :verify_width].contiguous()
++        verify_positions = positions_2d[:, :verify_width].contiguous().reshape(-1)
++        verify_cache_loc_2d = verify_out_cache_loc_2d[:, :verify_width].contiguous()
++        verify_cache_loc = verify_cache_loc_2d.reshape(-1)
++        verify_iteration_ids = self.target_worker.model_runner.runner_ids.plan(
++            req_pool_indices=batch.req_pool_indices,
++            seq_lens=prefix_lens,
++            seq_lens_cpu=(
++                batch.seq_lens_cpu
++                if batch.seq_lens_cpu is not None
++                else draft_input.nxt_kv_lens_cpu
++            ),
++            write_virtual=verify_cache_loc,
++            read_extent=verify_width,
++        )
++        verify_ring_block_locs = (
++            ring_block_locs.view(bs, block_size)[:, :verify_width]
++            .contiguous()
++            .reshape(-1)
++            if ring_block_locs is not None
++            else None
++        )
++        return (
++            verify_draft_tokens,
++            verify_positions,
++            verify_cache_loc_2d,
++            verify_cache_loc,
++            verify_iteration_ids,
++            verify_ring_block_locs,
++        )
++
++    @contextlib.contextmanager
++    def _use_adaptive_verify_target_state(self, *, verify_width: int, active: bool):
++        if (
++            not active
++            or verify_width >= int(self.block_size)
++            or verify_width not in self._adaptive_verify_target_states
++        ):
++            yield
++            return
++        target_mr = self._target_worker.model_runner
++        orig_state = (target_mr.attn_backend, target_mr.decode_cuda_graph_runner)
++        attn_k, runner_k = self._adaptive_verify_target_states[verify_width]
++        target_mr.attn_backend = attn_k
++        target_mr.decode_cuda_graph_runner = runner_k
++        try:
++            yield
++        finally:
++            target_mr.attn_backend, target_mr.decode_cuda_graph_runner = orig_state
++
+     def _observe_acceptance(
+-        self, *, accept: BlockAccept, layout: Optional[RaggedVerifyLayout]
++        self,
++        *,
++        accept: BlockAccept,
++        layout: Optional[RaggedVerifyLayout],
++        verify_width: Optional[int] = None,
+     ) -> None:
+         gamma = int(self.block_size) - 1
++        effective_gamma = (
++            gamma if verify_width is None else max(0, min(gamma, int(verify_width) - 1))
++        )
+         num_correct_drafts = accept.num_correct_drafts
+         num_graded_drafts = (
+-            torch.full_like(num_correct_drafts, gamma)
++            torch.full_like(num_correct_drafts, effective_gamma)
+             if layout is None
+-            else torch.clamp(layout.verify_lens - 1, max=gamma)
++            else torch.clamp(layout.verify_lens - 1, max=effective_gamma)
+         )
+         self._acceptance_estimator.observe(
+             features=self._draft_feature,

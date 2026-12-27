@@ -161,6 +161,20 @@ at::Tensor sparse_mqa_indexer_ragged_sm120(
     bool clean_logits,
     bool pdl);
 
+bool mxfp8_w8a16_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t max_n,
+    int64_t max_splits);
+at::Tensor mxfp8_w8a16_gemv(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& weight_scale_inv,
+    const c10::optional<at::Tensor>& out,
+    const c10::optional<at::Tensor>& bias,
+    bool pdl,
+    int64_t variant);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -278,4 +292,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out") = c10::nullopt,
           py::arg("clean_logits") = false,
           py::arg("pdl") = true);
+    m.def("mxfp8_w8a16_prealloc", &mxfp8_w8a16_prealloc,
+          "Preallocate persistent split-K workspace for SM120/SM121 AOT PDL MXFP8 W8A16 GEMV",
+          py::arg("like"), py::arg("max_m") = 32, py::arg("max_n") = 16384,
+          py::arg("max_splits") = 4);
+    m.def("mxfp8_w8a16_gemv", &mxfp8_w8a16_gemv,
+          "SM120/SM121 AOT CUDA PDL MXFP8 W8A16 GEMV (M=1..32, any K%128==0, canonical UE8M0 scales)",
+          py::arg("x"), py::arg("weight"), py::arg("weight_scale_inv"),
+          py::arg("out") = c10::nullopt,
+          py::arg("bias") = c10::nullopt,
+          py::arg("pdl") = true,
+          py::arg("variant") = 0);
 }

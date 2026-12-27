@@ -113,7 +113,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.41.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.42.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -160,21 +160,21 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ### C. `Agent-Venus-125BA6B-NVFP4`（原生 256K / 实测无损 512K YaRN，调优块量化 FP8 MTP 或跨模型 `DFlash2`）
 
-| 指标 | 实测成绩（`v0.36.1`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.42.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与并发解码 (`T=0` / `T=0.7`)** | **SM120 调优 FP8 MTP (`0123`, `3.13` 接受)**：**C1 `273–296 tok/s`（`ITL95 8.38 ms`）**、**C2 `406–433`**、C4 `538`、**C8 `778`**、**C16 `987–1,008` (`T=0`) / `1,022.6 tok/s` (`T=0.7`)** · **跨模型 `DFlash2`**：**C1 `281.7`（`ITL95 8.16 ms`）**、**C8 `796`**、**C16 `1,001–1,012 tok/s`** | 自动识别 `modelopt_mixed` + Cold-L2 调优 SM120 FP8 MTP (`0123`, `1.04×–1.16×`) + `0072` NVFP4 草稿头 + SM120 QSA Prefill MQA (`1.71×`) |
-| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `580.5 tok/s`**（`8.45×` 缓存，`157 ms` TTFT）· **C8 T3 `888.0 tok/s`**（`8.41×–9.35×` 缓存，`156–173 ms` TTFT；`DFlash2` `870.1` @ `9.51×`） | 4 桶 `[512..4096]` Prefill CUDA Graph + `qwen3_coder` 工具解析 + `qwen3` 思考解析 |
-| **超长上下文检索 (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,353–17,937 tok/s`（`7.15–7.39 s`）** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s`（`2.04 ms` TPOT）** · **474K (`477K`) `15,848 tok/s`（`30.12 s`，全部 HIT，领先 Qwen3.8 `+16%`！）** | 原生 SM120 FP8 TC QSA Prefill MQA（`0122`，`1.71×`）+ 零溢出 QSA FP4 Prefill（`0118`）+ `ZenMoE-SM120` |
-| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.48M` KV（`v0.40.0` mixed-chunk 余 `2,005 → 1,557 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `0017` 跨块压缩 + `0` 警告零报错 |
+| **单路与并发解码 (`T=0` / `T=0.7`)** | **SM120 调优 FP8 MTP (`triton_3_9_0`)**：**C1 `245–296`（解码 `265`，`ITL95 8.38–9.73 ms`）**、**C2 `394–433`**、**C4 `546.5–570.8`**、**C8 `781.6`**、**C16 `1,099.3 tok/s` (`T=0` 新纪录!) / `1,055.4 tok/s` (`T=0.7` 新纪录!)** · **跨模型 `DFlash2`**：**C1 `281.7`**、**C8 `796`**、**C16 `1,001–1,012 tok/s`** | 自动识别 `modelopt_mixed` + Triton 3.9 调优块量化 FP8 MTP + QSA MTP KV 复用 + `tiny_gemm_bf16` 路由 + 混合分块调度优化 |
+| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `563.8–580.5 tok/s`**（**`11.67×` 缓存**，**`123.3 ms` TTFT**）· **C8 T3 `870.3–888.0 tok/s`**（**`9.50×` 缓存**，**`150.1 ms` TTFT**） | 4 桶 `[512..4096]` Prefill CUDA Graph + `qwen3_coder` 工具解析 + `qwen3` 思考解析 |
+| **超长上下文检索 (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,092–17,937 tok/s`（`7.15–7.49 s`）** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s`（`2.04 ms` TPOT）** · **474K (`477K`) `15,848 tok/s`（`30.12 s`，全部 HIT，领先 Qwen3.8 `+16%`！）** | 原生 SM120 FP8 TC QSA Prefill MQA + 零溢出原地 NVFP4 QSA Prefill（`fused_gate=True`）+ `ZenMoE-SM120` |
+| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.48M` KV（mixed-chunk 余 `2,025 → 1,499 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + 跨块压缩 + `0` Triton 3.9 回退警告 |
 
-### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + `H=4` Indexer + 精确 WY-GDP）
+### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + MXFP8 W8A16 GEMV + `H=4` Indexer）
 
-| 指标 | 实测成绩（`v0.41.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.42.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,811 → 2,111 MiB` 显存（`327K` 压测后）** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出，较 Triton FP8 快 `1.09×–1.71×`）+ 4 桶 `[512..4096]` Prefill Graph + NVFP4 草稿头 |
-| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `254–279 tok/s`（`TPOT 3.59–3.94 ms`、`ITL95 9.10 ms`）** · **C4 `611–718`** · **C8 `869–1,102`** · **C16 `1,158–1,648 tok/s`** | Marlin W4A16 MXFP4 `ReLU²` MoE + `mxfp8_gemm` 策略锁定（`C1` 冷 TTFT `803 → 116 ms`，快 `6.9×`）+ 无损 FP8 草稿 KV |
-| **冷启采样与超长预填充 (`32K`–`327K`)** | **首次 `T=0.7` 冷 TTFT `58.1 ms`（快 `128×`）** · **纯 GPU 预填充 `32K 14,360` / `102K 13,810` / `327K 12,243 tok/s`（`26.77 s`，`+25.2%`！）** · **非重复大海捞针 2/2 HIT（`13.3K` / `13.2K tok/s`，`2.90 ms` TPOT）** | 原生 SM120 `H=4` 零填充 FP8 TC Sparse-MQA Indexer（较 DeepGEMM 32H 快 `3.33×–4.80×`，`0.000e+00` 逐比特一致）+ 精确 SM120 分块 WY-GDP（`cos 0.999989`，误差降 `113×`） |
-| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 98.18%` Top-1（`377/384`，`Mean Sym-KL 0.003374`，PASS — 优于阈值 `15×`）** · **5/5 PASS**（双色 VL `0.52s` + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容（`0005`） |
+| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,831 → 2,673 MiB` 显存（压测后）** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出，较 Triton FP8 快 `1.09×–1.71×`）+ 4 桶 `[512..4096]` Prefill Graph + NVFP4 草稿头 |
+| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `259–279 tok/s`（解码 `274.6`、`TPOT 3.64 ms`、`ITL95 9.03 ms`）** · **C2 `412–420`** · **C4 `638–718`** · **C8 `905–1,102`** · **C16 `1,216–1,648 tok/s`** | 原生 SM120 AOT PDL MXFP8 W8A16 GEMV（`M=1 1.18×` / `M=2 1.11×`，0 溢出，精度提升 `16×`）+ Marlin MXFP4 `ReLU²` MoE + `tiny_gemm_bf16` 路由 + `G=1` FP8 Indexer（`2.7 µs`） |
+| **冷启采样与超长预填充 (`32K`–`327K`)** | **首次 `T=0.7` 冷 TTFT `58.1 ms`（快 `128×`）** · **纯 GPU 预填充 `32K 14,360` / `102K 13,810` / `327K 12,243 tok/s`（`26.77 s`，`+25.2%`）** · **非重复 `103K` 大海捞针 HIT（`13,344 tok/s`，`2.70–2.87 ms` TPOT）** | 升级 SM120 `H=4` `BQ=64` 零填充 FP8 TC Sparse-MQA Indexer（`327K` 8 层 `35.0 ms`、`312 TFLOP/s`，较 `v0.41` 再快 `24%`）+ 精确 SM120 分块 WY-GDP（`cos 0.999989`，误差降 `113×`） |
+| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 98.96%` Top-1（`380/384`，`Mean Sym-KL 0.001627`，PASS — 优于阈值 `30×`）** · **5/5 PASS**（双色 VL `0.455s` + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容 |
 
 ---
 

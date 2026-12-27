@@ -4,6 +4,42 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.42.0] - 2026-12-27
+
+### Highlights
+- **SM120/SM121 AOT PDL MXFP8 W8A16 GEMV (`qf_mxfp8_gemv.cu`, `mxfp8_gemv.py`, `0022`) — `1.18×` Faster Decode Linears & `16×` Tighter Precision on `NemoChonk-Nano-95B`**: Added a zero-SMEM, zero-barrier, zero-spill (`0 B` stack / `0 B` local) SM120/SM121 AOT PDL MXFP8 W8A16 GEMV kernel directly consuming resident row-major `e4m3` weights and canonical OCP UE8M0 block-32 scales (`16×` lower relative error than W8A8: `rel_l2 = 0.00165, cos = 0.9999987` vs FlashInfer `b12x` `rel_l2 = 0.0266`; 3/3 bit-exact CUDA Graph replay). Cold-L2 calibrated across all 196 dense MXFP8 linears of `NemoChonk-Nano-95B` (`M=1`: **`3.568 ms` vs `4.227 ms` (`1.18×`, up to `1.50×`, `3.23×` vs CUTLASS)**; `M=2`: **`4.050 ms` vs `4.485 ms` (`1.11×`, up to `1.56×`)**; `M=3..4` shape-gated to winning skinny/long-`K` linears `1.10×–1.40×`, clean handoff to `b12x` for wider shapes), passing **`quasar eval-kl` at `98.96%` Top-1 (`380/384`, `Mean Sym-KL 0.001627` — `30×` tighter than gate, `100%` on Python/JSON/Chinese)**.
+- **Full DFlash2 SM120 Engine Port & Mixed-Chunk Scheduler Restoration (`0021`, `cli.py`) — `+64% to +73%` `C8/C16` Throughput & `3.8×` Lower TTFT on `Qwen4-35B-A3B`**:
+  - Ported Adaptive DFlash2 Verify Widths (`4,6,8`, TVD=0 lossless, saving `45.7%` verify tokens at `avg_K = 5.28`), SM120 online rowwise-FP8 for `DFlashDraftModel` layers + `fc` + `qkv_proj` slice, Dynamic `CLOCK-2` `99,328`-row FR-Spec GPU Ring (zero GPU→CPU sync), 5-layer DFlash2 Aux-State HC boundary fusion + zero-copy `AuxHiddenStatePacker`, and SM120-unlocked `_aux_overlap` / `_use_commit_metadata` / `_batched_small_copy` (`QUASAR_DFLASH_SM120_RUNTIME=1`).
+  - Eliminated low-batch prefill deferral under `--enable-mixed-chunk` (`--prefill-decode-interval-min-bs 4`) and DFlash slot-delay throttling (`--min-free-slots-delay 1`), surging live **`Qwen4-35B-A3B` (8.0M NVFP4 + DFlash2)** unique-prompt **`C8` `+72.6%` (`829.7 → 1,432.4 tok/s`, TTFT p95 `3.81×` faster)** and **`C16` `+64.3%` (`1,227.7 → 2,016.9 tok/s`, ITL p95 `3.74×` lower `50.86 → 13.60 ms`)**, while standard sweeps hit **`C1 514.0` (`Decode 560.4`) / `C4 1,157.6` / `C8 1,791.4` / `C16 2,634.9 tok/s`** (peak live decode `2,890 tok/s`, `128K` needle **`32,552.6 tok/s` / `3.935 s`**, `19.3 GiB` free VRAM).
+- **Upgraded Sparse-MQA Indexer (`+24%` Prefill & New `G=1` Decode Kernel), QSA MTP Reuse & Triton 3.9 MTP Configs (`sparse_mqa_indexer_sm120.cu`, `0023`) — New All-Time `1,099.3 tok/s` Record on `Agent-Venus-125B`**:
+  - Upgraded `sparse_mqa_indexer_sm120.cu` (`0` spills across all entry points): wide `BQ=64` 4-stage pipeline + `ldmatrix_x4` register double-buffering + `st.global.cs.f32` L2-preserving stores cut 8-layer `327K` ragged prefill **`-24%` (`43.4 → 35.0 ms` at `312.1 TFLOP/s`)**, and a new zero-SMEM, zero-barrier, 100%-occupancy `G=1` FP8 TC decode kernel reaches **`2.7 µs` (`B=1`) – `19.3 µs` (`B=16`, `3,587 GB/s`)** (`G=4` verify up to `4,296 GB/s`).
+  - Restored QSA MTP `forward_kv_only` + single-pass `query_select_index`, unlocked SM120 `tiny_gemm_bf16` MMA routers (`1.18×–1.29×` Cold-L2 on both Qwen4 and `NemoChonk-Nano`), and added Triton `3.9.0` tuned `E=512, N=640, fp8_w8a8` MTP MoE configs + `TRITON_DEFAULT_FP_FUSION=1` (zero fallback warnings).
+  - Pushed live **`Agent-Venus-125B` (`512K YaRN`, `--enable-mixed-chunk`)** to new all-time records: **`C16 T=0.0 1,099.3 tok/s`** (`+9.0%` over `v0.36.1`), **`C16 T=0.7 1,055.4 tok/s`** (`+11.8%` over `v0.41.0`), **`C4` unique-prompt `546.5 tok/s` (`+19.5%`)**, **`128K` needle `17,092.4 tok/s` (`7.487 s` HIT)**, and **`16K` Coding Agent `C4 T3 123.3 ms` (`11.67×` cache) / `C8 T3 870.3 tok/s` (`9.50×`)**.
+
+### Live `v0.41.0 → v0.42.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors, `0` Warnings)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.41.0` | **`v0.42.0`** | Delta |
+|---|---:|---:|---:|
+| **`Qwen4-35B-A3B` 8M DFlash2** `C8` / `C16` Agg (`unique`) | `829.7` / `1,227.7 tok/s` | **`1,432.4` / `2,016.9 tok/s`** | **`+72.6%` / `+64.3%`** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `C8` TTFT p95 / `C16` ITL95 (`unique`) | `1,183 ms` / `50.86 ms` | **`310.8 ms` / `13.60 ms`** | **`3.81×` TTFT · `3.74×` ITL95** |
+| **`Qwen4-35B-A3B` 8M DFlash2** Standard `C1` / `C8` / `C16` / `128K` | — | **`514.0` / `1,791.4` / `2,634.9 tok/s` · `32,553`** | **Adaptive `avg_K=5.28` (`-45.7%` verify)** |
+| **`Agent-Venus-125B` 512K** `C16` `T=0.0` / `T=0.7` Agg (Std) | `944.3` (`T=0.7`) | **`1,099.3` / `1,055.4 tok/s`** | **All-time record (`+11.8%` `T=0.7`)** |
+| **`Agent-Venus-125B` 512K** `C4` (`unique`) / `128K` Needle | `457.3` / `16,457 tok/s` | **`546.5` / `17,092.4 tok/s` (`7.49 s`)** | **`+19.5%` `C4` · `+635 tok/s` `128K`** |
+| **`Agent-Venus-125B` 512K** `16K` Agent `C4 T3` / `C8 T3` | — | **`123.3 ms` (`11.67×`) / `870.3 tok/s` (`9.50×`)** | **`0` Triton 3.9 warnings · `1,499 MiB` free** |
+| **`NemoChonk-Nano-95B` 6.5M** `C1` Decode / `C4` / `C8` / `C16` (`unique`) | `254` / `611` / `869` / `1,158` | **`274.6` / `637.6` / `905.1` / `1,216.0 tok/s`** | **`+4.1%–+8.1%` across all batches** |
+| **`NemoChonk-Nano-95B` 6.5M** `eval-kl` (`v0.42` vs `b12x`+DeepGEMM) | — | **`98.96%` Top-1 (`380/384`) · `Sym-KL 0.001627`** | **`PASS` (`30×` tighter than gate) · `2,673 MiB` free** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.42.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.41.0] - 2026-12-27
 
 ### Highlights
