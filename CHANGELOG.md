@@ -4,6 +4,46 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.36.0] - 2026-12-27
+
+### Highlights
+- **First-Class `Agent-Venus-125BA6B-NVFP4` & `Agent-Venus-35BA3B-NVFP4` Support (`ModelOpt MIXED_PRECISION` + Native Block-FP8 MTP & Cross-Speculative `DFlash2`)**: Full day-one support for `wzy2786/Agent-Venus-125BA6B-NVFP4` (`agent-venus-125b` native `256K` / `agent-venus-125b-512k` opt-in YaRN / `agent-venus-125b-dflash`) and `IteraCompute/Agent-Venus-35BA3B-NVFP4` (`agent-venus-35b` / `agent-venus-35b-8m`, `compressed-tensors` W4A16) across `quasar doctor`, `quasar run`, `quasar serve`, `quasar switch`, and `serve-pro6000.sh`. Automatically detects ModelOpt `MIXED_PRECISION` checkpoints as `modelopt_mixed`, preserves native block-FP8 MTP experts (`3.134` accept length / `71.1%` accept rate vs `2.05 / 34.9%` with online NVFP4 requantization), activates `0072` NVFP4 Marlin draft `lm_head` + `0096` QSA MTP KV reuse + 4-bucket `[512, 1024, 2048, 4096]` prefill CUDA graphs + `qwen3_coder`/`qwen3` parsers, and delivers **`272.9 tok/s` `C1`**, **`992.6 tok/s` `C16 (T=0.7)`**, **`888.0 tok/s` `16K` Coding Agent `C8 T3` (`8.41×` cache)**, **`128K` / `240K` native HIT at `16.7K–16.9K tok/s`**, **`eval-kl 97.66%` Top-1 (`Mean Sym-KL 0.0141`, PASS)**, and **`2,213 MiB` free VRAM** even after `240K` stress on a single `RTX PRO 6000 Blackwell (96 GB)`. Also verified lossless cross-speculative `DFlash2` (`1.70M` KV, `2,719–2,945 MiB` free VRAM, `281.7 tok/s` `C1`, `1,001–1,012 tok/s` `C16`, `17.7K–17.9K tok/s` `128K/240K` prefill, `eval-kl 97.66%` PASS).
+- **Native SM120 FP8 Tensor-Core QSA Prefill MQA Indexer (`1.71×` Geomean, up to `6.50×`, 0 Spills)**: Replaced TileLang's QSA prefill MQA indexer with a native SM120 FP8 Tensor-Core CUDA kernel (`39/39` specializations with `0` register spills / `0` `CALL`s, `35/35` exact parity `0.00e+00`, `3/3` bit-exact CUDA Graph replay), achieving **`17/17` wins** (**`1.40×`** relative / **`4.31×`** non-relative, up to **`6.50×`**).
+- **SM120 Tensor-Core HyperConnection Boundary (`M=17..128`, `1.09×–1.56×`) & Prefill FP8 Fusion V2 (`1.10×–1.45×`)**: Extended AOT CUDA TC `hc_boundary_fp8_sm120` across `M=17..128` (`316/316` zero-spill / zero-`CALL` kernels, `168/168` parity + 5× bit-exact CUDA Graph replay) with empirically validated zero-regression gating (`Aux=Y 24/24 1.125×–1.556×`, `Aux=N M<=32 1.091×–1.333×`, `Qwen3.8 M<=96` up to `1.100×` at `C8 M=64`); upgraded `prefill_fp8_fusion` (`evict_first`/`evict_last` cache hints, SM120 warp scheduling, early PDL) for **`1.10×–1.45×`** across all `T=4096` prefill kernels.
+- **Speculative Draft Sampler V2 (`1.21×–2.50×`), Fused PDL NVFP4 Draft Head (`1.30×–1.61×`), Wide-GEMM Tuning & `-128 MiB` QSA VRAM Recovery**: Upgraded `fused_draft_sample` with SM120 PDL, adaptive Split-V, greedy fast path, and all-`-inf` NaN protection (**`20/20` wins `1.21×–2.50×`**, `B=1..2 V=99328` `20.48 → 8.18 µs`); fused two-stage candidate top-k with PDL in `nvfp4_draft_head` (**`24/24` wins `1.30×–1.61×`**, `8/8` bit-exact, plus 3D `lilicorr` fix); added 7 Cold-L2 verified `wide_gemm` shapes + single-wave Split-K early PDL (`<=188 CTAs`, zero regressions); and right-sized `qsa_fp4_sparse_decode` workspace preallocation, saving **`~128 MiB` GPU VRAM** with hot-path caching.
+- **25 Upstream SGLang Speculative, Mamba, FA4 & Serving Improvements**: Integrated 25 upstream SGLang PRs spanning mixed-prefill ReplaySSM fold (`#60136`), Mamba duplicate host slot reclaim (`#57437`), SM12x FA4 TMA fence & verify graph (`#52794`, `#56371`), and 21 additional correctness, scheduler, cache, and serving fixes (`25/25` unit tests PASS).
+
+### Verified `Agent-Venus-125BA6B-NVFP4` Performance (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Deployment Mode (`agent-venus-125b`, True SSE, `0` errors) | Accept Len / Rate | `C1` Decode (`T=0`) | `C4 / C8 / C16` Agg (`T=0`, unique) | `C16` (`T=0.7`) | `16K` Agent `C8 T3` | `128K / 240K` Native HIT | Post-240K Free VRAM / KV |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Default Native FP8 MTP (`modelopt_mixed`, `steps=3`)** | **`3.134 / 71.1%`** | **`272.9 tok/s`** | `536 / 747 / 947` | **`992.6 tok/s`** | **`888.0 tok/s` (`8.41×`)** | `16.7K / 16.9K tok/s` | **`2,213 MiB` / `1.36M`** |
+| **Cross-Spec `DFlash2` (`block=8, widths=4,6,8`)** | `2.724 / 24.6%` | **`281.2 tok/s`** | **`546 / 796 / 1,001`** | `971.8 tok/s` | `842.9 tok/s` (`7.91×`) | **`17.9K` / — tok/s** | **`2,719 MiB` / `1.70M`** |
+| **Cross-Spec `DFlash2` Low-Lat (`block=4, widths=2,3,4`)** | `2.150 / 38.3%` | **`281.7 tok/s` (`ITL95 8.16 ms`)** | `526 / 764 / 1,012` | `973.8 tok/s` | **`870.1 tok/s` (`9.51×`)** | `17.4K / 17.7K tok/s` | **`2,945 MiB` / `1.70M`** |
+
+> All arms passed **5/5 Functional/Tool-Call(`qwen3_coder`)/VL/Anthropic/Responses gates** and **`eval-kl` (`97.66%` Top-1, `Mean Sym-KL 0.0141–0.0152`, PASS)**.
+
+### New Model Support & Runtime
+- **Agent-Venus Family Profiles**: Added `agent-venus-125b` (native `262144` context, no forced YaRN), `agent-venus-125b-512k` (opt-in YaRN ×2), `agent-venus-125b-dflash`, `agent-venus-35b`, and `agent-venus-35b-8m` across `quasar/runtime/{hardware.py,cli.py,switch.py}` and `scripts/serve-pro6000.sh`.
+- **ModelOpt `MIXED_PRECISION` Auto-Detection**: Detects `quant_algo="MIXED_PRECISION"` from both `config.json` and `hf_quant_config.json` as `modelopt_mixed`, preserves native block-FP8 MTP experts (`--speculative-draft-model-quantization modelopt_mixed`), auto-disables SM120 FlashInfer autotune, and allows clean CLI overrides of `--speculative-num-steps` / `--speculative-num-draft-tokens`.
+
+### Kernel & Runtime Improvements
+- **Native SM120 FP8 TC QSA Prefill MQA Indexer (`0122`)**: Zero-spill CUDA FP8 Tensor-Core MQA prefill kernel (`39/39` kernels `0` spills / `0` `CALL`s, `17/17` wins, `1.71×` geomean, up to `6.50×`).
+- **AOT CUDA TC HyperConnection (`M=17..128`)**: Extended `hc_boundary_fp8_sm120.cu` + `hc_mix_wide.py` to cover `M=17..128` (`316/316` zero-spill kernels, `1.09×–1.56×` gated winners).
+- **Prefill FP8 Fusion V2, Draft Sampler V2, NVFP4 Draft Head PDL & Wide-GEMM**: `1.10×–1.45×` across all `T=4096` prefill kernels, `1.21×–2.50×` draft sampling (`20/20` wins) with `-inf` NaN guard, `1.30×–1.61×` fused two-stage NVFP4 draft top-k (`24/24` wins) with 3D `lilicorr` fix, 7 Cold-L2 `wide_gemm` additions (`1.03×–1.33×`), and **`~128 MiB` VRAM savings** in `qsa_fp4_sparse_decode` (+ `QUASAR_QSA_DECODE_CUDA` killswitch).
+- **Upstream SGLang Integration (`0121`, 25 PRs)**: Mixed-prefill ReplaySSM fold (`#60136`), Mamba duplicate host slot reclaim (`#57437`), SM12x FA4 TMA fence & verify graph (`#52794`, `#56371`), plus 21 stability, parser, and scheduler fixes.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.36.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.35.0] - 2026-12-23
 
 ### Highlights

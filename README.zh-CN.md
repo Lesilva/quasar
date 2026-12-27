@@ -36,7 +36,7 @@
 
 ## 为什么选择 Quasar？
 
-**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，基于上游 SGLang + FlashInfer，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**Qwen3.8 Flash-Next 524K**、**Qwen4-35B-A3B Native 1M** 及后续新尺寸 Qwen4）在 **Blackwell SM12x 显卡**上的多 Agent 并发吞吐与长上下文显存效率打造；同时也通过 `--profile generic` 自动识别量化格式，开箱兼容 **Llama / DeepSeek / Gemma / Qwen3（BF16 / FP8 / NVFP4）** 等通用模型。
+**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，基于上游 SGLang + FlashInfer，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**Agent-Venus-125BA6B & 35BA3B**、**Qwen3.8 Flash-Next 524K**、**Qwen4-35B-A3B Native 1M** 及后续新尺寸 Qwen4）在 **Blackwell SM12x 显卡**上的多 Agent 并发吞吐与长上下文显存效率打造；同时也通过 `--profile generic` 自动识别量化格式，开箱兼容 **Llama / DeepSeek / Gemma / Qwen3（BF16 / FP8 / NVFP4）** 等通用模型。
 
 内置 `quasar doctor` 硬件自动探测与显存自适应规划，开箱支持：
 - **RTX PRO 6000 Blackwell (96 GB)** & **Google Colab G4 (AI Pro / AI Ultra)**
@@ -66,6 +66,7 @@ quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.18 GB DFlash2 Ring（多并�
 # 或：
 quasar run qwen4-35b-dmtp       # DMTP (原生 MTP T1 + 双锚点 DFlash2, 556-584 tok/s 单路)
 quasar run qwen4-35b-8m         # 单卡 96GB 解锁 8,000,000 NVFP4 KV 池！
+quasar run agent-venus-125b     # Agent-Venus-125BA6B-NVFP4 (原生 256K + 原生 FP8 MTP 71% 接受率, 1.36M KV)
 quasar run qwen38               # Qwen3.8-524K (qwen38-flash-next, 单卡 1.71M KV)
 ```
 
@@ -89,6 +90,7 @@ QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
 # Open WebUI: http://localhost:8080  |  Quasar API: http://localhost:30000/v1
 
 # 一条命令热切换生产容器模型（自动等 /health 就绪并输出接入命令）
+quasar switch agent-venus-125b --model-dir /models/agent-venus-125ba6b-nvfp4
 quasar switch qwen4-35b-dflash --model-dir /models/qwen4-35b-a3b-nvfp4 --draft-dir /models/qwen4-35b-a3b-dflash2
 quasar switch qwen38           --model-dir /models/qwen38-nvfp4
 ```
@@ -109,7 +111,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.35.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.36.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -153,6 +155,15 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **长上下文大海捞针 (128K / 184K / 386K / 474K)** | **128K `18,320.0 tok/s`（`6.988 s` 首次 `<7 s`！`2.47 ms` TPOT）** · **184K `17,607–17,789 tok/s`（`10.38–10.48 s`）** · **386K `17,041.8 tok/s`（`22.816 s` 首次破 17K！`2.14–2.58 ms` TPOT）** · **474K 命中 (`13,647 tok/s`)** | 零溢出 SM120 QSA FP4 Prefill（`1.29×`）+ 零 MOV `ZenMoE-SM120`（`-1.77 ms/48L`）+ 原生 SM120 QSA MQA（`1.87×`） |
 | **精度门禁、多模态 & Anthropic** | **`eval-kl` `94.79%–97.14%` Top-1（PASS）** · **5/5 PASS**（双色 VL `0.165 s` + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
 | **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（**启动余 `2,385 MiB` / `386K` 后余 `2,213 MiB` — 再多 `+40 MiB` 余量！** `C16`，`mamba=64`，4 桶 Graph，`0` 报错） | 多桶 `record_stream` 显存回收 + FP8 E4M3 Draft Ring（`0.36 GB`）+ Zero-`normed` HC v2/v3b |
+
+### C. `Agent-Venus-125BA6B-NVFP4`（原生 256K `ModelOpt MIXED_PRECISION`，零外部草稿 FP8 MTP 或跨模型 `DFlash2`）
+
+| 指标 | 实测成绩（`v0.36.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+|---|---:|---|
+| **单路与并发解码 (`T=0` / `T=0.7`)** | **原生 FP8 MTP（接受长度 `3.13` / `71.1%`）**：**C1 `272.9 tok/s`**、C4 `536`、C8 `747`、**C16 `947` (`T=0`) / `992.6 tok/s` (`T=0.7`)** · **跨模型 `DFlash2`**：**C1 `281.7 tok/s`（`ITL95 8.16 ms`）**、**C8 `796`**、**C16 `1,001–1,012 tok/s`** | 自动识别 `modelopt_mixed` + 保留原生块量化 FP8 MTP + `0072` NVFP4 草稿头 + SM120 FP8 TC QSA Prefill MQA（`1.71×`）+ CUDA TC HC `M=17..128` |
+| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `579.7 tok/s`**（`6.47×` 缓存，`189 ms` TTFT）· **C8 T3 `888.0 tok/s`**（`8.41×` 缓存，`173 ms` TTFT；`DFlash2` `870.1` @ `9.51×`） | 4 桶 `[512..4096]` Prefill CUDA Graph + `qwen3_coder` 工具解析 + `qwen3` 思考解析 |
+| **原生超长上下文检索 (`128K` / `240K`)** | **128K `16,685–17,937 tok/s`（`7.15–7.67 s`）** · **240K `16,940–17,743 tok/s`（`13.58–14.24 s`，全部 HIT）** — 无需 YaRN！ | 原生 SM120 FP8 TC QSA Prefill MQA（`0122`，`1.71×`）+ 零溢出 QSA FP4 Prefill（`0118`）+ `ZenMoE-SM120` |
+| **精度门禁、多模态 & 显存余量** | **`eval-kl 97.66%` Top-1（`Mean Sym-KL 0.0141`，PASS）** · **5/5 PASS**（视觉/工具/Anthropic/Responses）· **`1.36M` KV（240K 压测后仍余 `2,213 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `C16` 与 `240K` 零报错 |
 
 ---
 
