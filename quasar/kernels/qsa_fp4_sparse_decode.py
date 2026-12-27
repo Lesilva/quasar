@@ -213,15 +213,36 @@ def _qsa_fp4_merge_kernel(
 
 _PTX_PREALLOC_CAP: tuple[int, int, int, int] | None = None
 _PTX_LOGGED = False
+_SM12X_CACHE: dict[int, bool] = {}
+_QFUSE_EXT = None
+_QFUSE_EXT_LOADED = False
 
 
 def _ptx_verify_enabled() -> bool:
-    return os.environ.get("QUASAR_QSA_PTX_VERIFY", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    for var in ("QUASAR_QSA_DECODE_CUDA", "QUASAR_QSA_PTX_VERIFY"):
+        if os.environ.get(var, "1").strip().lower() in ("0", "false", "no", "off"):
+            return False
+    return True
+
+
+def _get_sm120_verify_ext(device: torch.device):
+    global _QFUSE_EXT, _QFUSE_EXT_LOADED
+    dev_idx = device.index if device.index is not None else 0
+    is_sm12x = _SM12X_CACHE.get(dev_idx)
+    if is_sm12x is None:
+        from quasar.runtime.moe import _is_sm12x
+
+        is_sm12x = bool(_is_sm12x(device))
+        _SM12X_CACHE[dev_idx] = is_sm12x
+    if not is_sm12x:
+        return None
+    if not _QFUSE_EXT_LOADED:
+        from quasar.runtime.moe import _load_ext
+
+        ext = _load_ext()
+        _QFUSE_EXT = ext if (ext is not None and hasattr(ext, "qsa_sm120_fp4_verify")) else None
+        _QFUSE_EXT_LOADED = True
+    return _QFUSE_EXT
 
 
 def _try_sm120_ptx_verify(
@@ -252,12 +273,8 @@ def _try_sm120_ptx_verify(
         return None
     if output_gate is not None and (not output_gate.is_cuda or output_gate.dtype != torch.bfloat16):
         return None
-    from quasar.runtime.moe import _is_sm12x, _load_ext
-
-    if not _is_sm12x(q.device):
-        return None
-    ext = _load_ext()
-    if ext is None or not hasattr(ext, "qsa_sm120_fp4_verify"):
+    ext = _get_sm120_verify_ext(q.device)
+    if ext is None:
         return None
     dev_idx = q.device.index if q.device.index is not None else 0
     need_prealloc = (
@@ -268,21 +285,38 @@ def _try_sm120_ptx_verify(
     )
     if need_prealloc:
         if not torch.cuda.is_current_stream_capturing():
-            req_rows = max(rows, 256, _PTX_PREALLOC_CAP[1] if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx) else 0)
-            req_hq = max(heads_q, 24, _PTX_PREALLOC_CAP[2] if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx) else 0)
-            ext.qsa_sm120_fp4_verify_prealloc(q, req_rows, req_hq, 32)
-            _PTX_PREALLOC_CAP = (dev_idx, req_rows, req_hq, 32)
+            req_rows = max(
+                rows,
+                256,
+                _PTX_PREALLOC_CAP[1]
+                if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx)
+                else 0,
+            )
+            req_hq = max(
+                heads_q,
+                32,
+                _PTX_PREALLOC_CAP[2]
+                if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx)
+                else 0,
+            )
+            # 256 * 32 * 8 = 65,536 partials (~64 MiB): covers rows=1..8 @ 64 splits,
+            # rows=16..32 @ 32 splits, rows=48..64 @ 16 splits, rows=96..256 @ 8 splits
+            # while saving ~128 MiB VRAM vs 256*24*32.
+            ext.qsa_sm120_fp4_verify_prealloc(q, req_rows, req_hq, 8)
+            _PTX_PREALLOC_CAP = (dev_idx, req_rows, req_hq, 8)
         else:
             return None
     if not _PTX_LOGGED:
         _PTX_LOGGED = True
-        import logging
-
         logging.getLogger(__name__).info(
-            "Quasar: SM120 PTX NVFP4 Tensor-Core QSA verify attention active (G=%d, fused_gate=%s)",
+            "Quasar: SM120 PTX NVFP4 Tensor-Core QSA verify/decode attention active (G=%d, fused_gate=%s)",
             group,
             output_gate is not None,
         )
+    if q.stride(2) != 1:
+        q = q.contiguous()
+    if output_gate is not None and output_gate.stride(-1) != 1:
+        output_gate = output_gate.contiguous()
     # FlashInfer autotune / eager dummy batches can pass int64 req_pool_indices;
     # cast lazily so steady-state int32 CUDA graph paths incur zero kernel overhead.
     if req_to_token.dtype != torch.int32:
@@ -293,12 +327,20 @@ def _try_sm120_ptx_verify(
         topk_indices = topk_indices.to(torch.int32)
     if seq_lens.dtype != torch.int32:
         seq_lens = seq_lens.to(torch.int32)
+    if k_codes.dtype != torch.uint8:
+        k_codes = k_codes.view(torch.uint8)
+    if v_codes.dtype != torch.uint8:
+        v_codes = v_codes.view(torch.uint8)
+    if k_scales.dtype != torch.uint8:
+        k_scales = k_scales.view(torch.uint8)
+    if v_scales.dtype != torch.uint8:
+        v_scales = v_scales.view(torch.uint8)
     return ext.qsa_sm120_fp4_verify(
         q,
-        k_codes.view(torch.uint8),
-        v_codes.view(torch.uint8),
-        k_scales.view(torch.uint8),
-        v_scales.view(torch.uint8),
+        k_codes,
+        v_codes,
+        k_scales,
+        v_scales,
         k_global_scale,
         v_global_scale,
         req_to_token,

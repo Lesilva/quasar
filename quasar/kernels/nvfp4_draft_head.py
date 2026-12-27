@@ -25,11 +25,57 @@ from typing import Callable, Optional, Tuple
 import torch
 from torch import nn
 
+try:
+    import triton
+    import triton.language as tl
+    from quasar.kernels._pdl import _HAS_GDC, pdl_trigger, pdl_wait
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_GDC = False
+    _HAS_TRITON = False
+
 logger = logging.getLogger(__name__)
 
 _NVFP4_MAX = float(torch.finfo(torch.float8_e4m3fn).max) * 6.0
 _VALID_EXPLICIT_DTYPES = frozenset({"nvfp4", "fp8", "bf16"})
 _DEQUANT_CHUNK_BUDGET_BYTES = 64 * 1024 * 1024
+_FUSED_TWO_STAGE_MAX_K = 256
+_SM_GE90_CACHE: dict[int, bool] = {}
+
+
+def fused_two_stage_enabled() -> bool:
+    """1-flag killswitch for 1-kernel Triton PDL dynamic-tail merge in two_stage_candidate_topk."""
+    return os.environ.get("QUASAR_NVFP4_FUSED_TWO_STAGE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _device_sm_ge90(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM_GE90_CACHE.get(idx)
+    if cached is None:
+        major, _minor = torch.cuda.get_device_capability(idx)
+        cached = major >= 9
+        _SM_GE90_CACHE[idx] = cached
+    return cached
+
+
+def fused_two_stage_pdl_enabled(device: torch.device) -> bool:
+    """Resolve Triton PDL for fused two-stage merge (default 1 on SM90+ when GDC is available)."""
+    if not _HAS_GDC or device.type != "cuda":
+        return False
+    raw = os.environ.get("QUASAR_NVFP4_FUSED_TWO_STAGE_PDL", "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    return _device_sm_ge90(device)
 
 
 def resolve_draft_lm_head_dtype(
@@ -306,6 +352,10 @@ def _fast_topk(
         try:
             from sglang.kernels.ops.sampling.topk import radix_topk
 
+            if logits.ndim != 2:
+                lead = logits.shape[:-1]
+                v2d, i2d = radix_topk(logits.reshape(-1, logits.shape[-1]), k)
+                return v2d.reshape(*lead, k), i2d.reshape(*lead, k)
             return radix_topk(logits, k)
         except ImportError:
             pass
@@ -320,12 +370,172 @@ def _fast_topk_lse(
         try:
             from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 
+            if logits.ndim != 2:
+                lead = logits.shape[:-1]
+                v2d, i2d, lse1d = lilicorr_topk_lse(
+                    logits.reshape(-1, logits.shape[-1]), k
+                )
+                return v2d.reshape(*lead, k), i2d.reshape(*lead, k), lse1d.reshape(*lead)
             return lilicorr_topk_lse(logits, k)
         except ImportError:
             pass
     vals, idx = _fast_topk(logits, k)
     lse = torch.logsumexp(logits.float(), dim=-1)
     return vals, idx, lse
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _pack_desc_key_i64(val_f32, idx_i64):
+        """Pack (float32 val DESC, uint32 idx ASC) into a sortable signed int64 key.
+
+        Canonicalizes -0.0 -> +0.0 so -0.0 and +0.0 tie-break strictly by ascending idx.
+        Every float32 value (including -inf, negative floats < -2.0, subnormals, +inf)
+        with idx in [0, 2^32 - 1] maps strictly above MIN_I64 = -(1 << 63), which serves
+        as the out-of-bounds padding sentinel.
+        """
+        v = tl.where(val_f32 == 0.0, 0.0, val_f32).to(tl.float32)
+        bits = v.to(tl.int32, bitcast=True)
+        sign_mask = tl.full((), 0x7FFFFFFF, tl.int32)
+        ordered = tl.where(bits < 0, bits ^ sign_mask, bits)
+        mask32 = tl.full((), 0xFFFFFFFF, tl.int64)
+        hi = ordered.to(tl.int64) << 32
+        lo = (mask32 - idx_i64) & mask32
+        return hi | lo
+
+    @triton.jit
+    def _unpack_desc_key_i64(key_i64):
+        """Exact inverse of `_pack_desc_key_i64` -> (float32 val, int64 idx)."""
+        ordered = (key_i64 >> 32).to(tl.int32)
+        sign_mask = tl.full((), 0x7FFFFFFF, tl.int32)
+        bits = tl.where(ordered < 0, ordered ^ sign_mask, ordered)
+        val_f32 = bits.to(tl.float32, bitcast=True)
+        mask32 = tl.full((), 0xFFFFFFFF, tl.int64)
+        lo = key_i64 & mask32
+        idx_i64 = mask32 - lo
+        return val_f32, idx_i64
+
+    @triton.jit
+    def _fused_dyn_tail_merge_topk_kernel(
+        base_vals_ptr,
+        base_idx_ptr,
+        dyn_logits_ptr,
+        lse_base_ptr,
+        hot_ids_ptr,
+        out_ids_ptr,
+        out_vals_ptr,
+        out_lse_ptr,
+        n_base,
+        n_dyn,
+        base_k,
+        merge_k,
+        stride_bv,
+        stride_bi,
+        stride_dl,
+        stride_hot,
+        stride_oi,
+        stride_ov,
+        BLOCK_K: tl.constexpr,
+        HAS_HOT_IDS: tl.constexpr,
+        WITH_PARTITION: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
+    ):
+        """1-kernel Triton PDL dynamic-tail top-k + merge + hot_token_ids lookup + optional LSE.
+
+        Replaces 10-15 eager PyTorch launches (`base_idx.long`, `torch.topk(logits_dyn)`,
+        `+ n_base`, `float` casts, 2x `torch.cat`, `torch.topk(merged)`, `torch.gather`,
+        `hot_token_ids[best_local]`, `logsumexp`, `logaddexp`) with a single register-resident
+        kernel featuring exact `(-val, +idx)` tie-breaking and threshold fast-rejection.
+        """
+        m = tl.program_id(0)
+        m64 = m.to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K)
+        # Smallest signed int64 = -(1 << 63) = -9223372036854775808 (strictly below -inf key).
+        min_i64 = tl.full((), -9223372036854775807, tl.int64) - 1
+
+        # Wait on Stage 1 (_fast_topk / _fast_topk_lse) and dyn_logits producer via PDL.
+        pdl_wait(USE_PDL)
+
+        b_mask = offs_k < base_k
+        b_val = tl.load(
+            base_vals_ptr + m64 * stride_bv + offs_k,
+            mask=b_mask,
+            other=-float("inf"),
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        b_idx = tl.load(
+            base_idx_ptr + m64 * stride_bi + offs_k,
+            mask=b_mask,
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.int64)
+        base_keys = tl.where(b_mask, _pack_desc_key_i64(b_val, b_idx), min_i64)
+        top_keys = tl.sort(base_keys, descending=True)
+        min_top_key = tl.min(top_keys, axis=0)
+
+        dyn_m = -float("inf")
+        dyn_sum = 0.0
+
+        for d0 in range(0, n_dyn, BLOCK_K):
+            d_cols = d0 + offs_k
+            d_mask = d_cols < n_dyn
+            d_val = tl.load(
+                dyn_logits_ptr + m64 * stride_dl + d_cols,
+                mask=d_mask,
+                other=-float("inf"),
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+
+            if WITH_PARTITION:
+                blk_m = tl.max(d_val, axis=0)
+                new_m = tl.maximum(dyn_m, blk_m)
+                diff_prev = tl.where(dyn_m > -float("inf"), dyn_m - new_m, -float("inf"))
+                d_valid = d_mask & (d_val > -float("inf"))
+                diff_cur = tl.where(d_valid, d_val - new_m, -float("inf"))
+                dyn_sum = dyn_sum * tl.exp(diff_prev) + tl.sum(
+                    tl.where(d_valid, tl.exp(diff_cur), 0.0), axis=0
+                )
+                dyn_m = new_m
+
+            d_idx = d_cols.to(tl.int64) + n_base
+            d_keys = tl.where(d_mask, _pack_desc_key_i64(d_val, d_idx), min_i64)
+            if tl.max(d_keys, axis=0) > min_top_key:
+                merged = tl.reshape(tl.join(top_keys, d_keys), (2 * BLOCK_K,))
+                sorted_2k = tl.sort(merged, descending=True)
+                top_keys, _ = tl.split(tl.trans(tl.reshape(sorted_2k, (2, BLOCK_K))))
+                min_top_key = tl.min(top_keys, axis=0)
+
+        out_vals, out_local_idx = _unpack_desc_key_i64(top_keys)
+        out_mask = offs_k < merge_k
+        if HAS_HOT_IDS:
+            safe_idx = tl.where(out_mask, out_local_idx, 0)
+            out_ids = tl.load(hot_ids_ptr + safe_idx * stride_hot, mask=out_mask, other=0)
+        else:
+            out_ids = out_local_idx
+
+        if WITH_PARTITION:
+            lse_dyn = tl.where(dyn_sum > 0.0, dyn_m + tl.log(dyn_sum), -float("inf"))
+            lse_b = tl.load(lse_base_ptr + m64, eviction_policy="evict_first").to(tl.float32)
+            lse_hi = tl.maximum(lse_b, lse_dyn)
+            lse_lo = tl.minimum(lse_b, lse_dyn)
+            lse_finite = (lse_hi > -float("inf")) & (lse_hi < float("inf"))
+            lse_diff = tl.where(lse_finite, lse_lo - lse_hi, -float("inf"))
+            lse_out = tl.where(
+                lse_hi == float("inf"),
+                float("inf"),
+                tl.where(
+                    lse_hi > -float("inf"),
+                    lse_hi + tl.log(1.0 + tl.exp(lse_diff)),
+                    -float("inf"),
+                ),
+            )
+
+        pdl_trigger(USE_PDL)
+        tl.store(out_ids_ptr + m64 * stride_oi + offs_k, out_ids, mask=out_mask)
+        tl.store(out_vals_ptr + m64 * stride_ov + offs_k, out_vals, mask=out_mask)
+        if WITH_PARTITION:
+            tl.store(out_lse_ptr + m64, lse_out)
 
 
 def two_stage_candidate_topk(
@@ -340,12 +550,11 @@ def two_stage_candidate_topk(
 
     Avoids allocating an ``[M, N_base + N_dyn]`` concatenated logits tensor:
       1. Base stage: ``_fast_topk(logits_base, top_k)`` over the large static base.
-      2. Dynamic tail stage: ``torch.topk(logits_dyn, min(top_k, N_dyn))`` over
-         the small dynamic tail, offsetting local indices by ``N_base``.
-      3. Merge ``2 * top_k`` candidates per row and map local indices through
-         ``hot_token_ids`` to global vocabulary token IDs.
-      4. When ``with_partition=True``, computes the exact combined float32
-         log-sum-exp via ``torch.logaddexp(lse_base, lse_dyn)``.
+      2. Dynamic tail + merge + ``hot_token_ids`` lookup (+ optional exact LSE):
+         On CUDA when ``QUASAR_NVFP4_FUSED_TWO_STAGE=1`` (default) and ``top_k <= 256``,
+         runs in a single Triton PDL kernel (``_fused_dyn_tail_merge_topk_kernel``)
+         with exact deterministic ``(-val, +idx)`` bit-packed int64 sorting; otherwise
+         falls back to the legacy PyTorch multi-kernel sequence.
 
     Returns ``(global_ids, best_vals, lse)`` where ``lse`` is ``None`` unless
     ``with_partition=True``. 100% CUDA-graph-safe (zero host syncs).
@@ -359,23 +568,96 @@ def two_stage_candidate_topk(
         base_vals, base_idx, lse_base = _fast_topk_lse(logits_base, base_k)
     else:
         base_vals, base_idx = _fast_topk(logits_base, base_k)
-    base_idx = base_idx.long()
 
     has_dyn = logits_dyn is not None and int(logits_dyn.shape[-1]) > 0
     if not has_dyn:
+        base_idx_long = base_idx.long()
         global_ids = (
-            hot_token_ids[base_idx] if hot_token_ids is not None else base_idx
+            hot_token_ids[base_idx_long] if hot_token_ids is not None else base_idx_long
         )
         return global_ids, base_vals, lse_base
 
     assert logits_dyn is not None
-    dyn_k = min(k, int(logits_dyn.shape[-1]))
+    n_dyn = int(logits_dyn.shape[-1])
+    merge_k = min(k, base_k + n_dyn)
+
+    if (
+        _HAS_TRITON
+        and fused_two_stage_enabled()
+        and logits_base.is_cuda
+        and logits_dyn.is_cuda
+        and base_k <= _FUSED_TWO_STAGE_MAX_K
+        and merge_k <= _FUSED_TWO_STAGE_MAX_K
+        and merge_k > 0
+    ):
+        lead_shape = logits_base.shape[:-1]
+        bv_2d = base_vals.reshape(-1, base_k)
+        bi_2d = base_idx.reshape(-1, base_k)
+        dl_2d = logits_dyn.reshape(-1, n_dyn)
+        if bv_2d.stride(-1) != 1:
+            bv_2d = bv_2d.contiguous()
+        if bi_2d.stride(-1) != 1:
+            bi_2d = bi_2d.contiguous()
+        if dl_2d.stride(-1) != 1:
+            dl_2d = dl_2d.contiguous()
+        m_rows = int(bv_2d.shape[0])
+        device = logits_base.device
+
+        out_ids_dtype = hot_token_ids.dtype if hot_token_ids is not None else torch.int64
+        out_ids_2d = torch.empty((m_rows, merge_k), dtype=out_ids_dtype, device=device)
+        out_vals_2d = torch.empty((m_rows, merge_k), dtype=torch.float32, device=device)
+        if with_partition:
+            assert lse_base is not None
+            lse_base_1d = lse_base.reshape(-1).contiguous()
+            out_lse_1d = torch.empty((m_rows,), dtype=torch.float32, device=device)
+        else:
+            lse_base_1d = out_vals_2d
+            out_lse_1d = out_vals_2d
+
+        has_hot = hot_token_ids is not None
+        hot_ptr = hot_token_ids if has_hot else out_ids_2d
+        stride_hot = int(hot_token_ids.stride(0)) if has_hot else 0
+        block_k = max(32, triton.next_power_of_2(max(base_k, merge_k)))
+        use_pdl = fused_two_stage_pdl_enabled(device)
+
+        _fused_dyn_tail_merge_topk_kernel[(m_rows,)](
+            bv_2d,
+            bi_2d,
+            dl_2d,
+            lse_base_1d,
+            hot_ptr,
+            out_ids_2d,
+            out_vals_2d,
+            out_lse_1d,
+            n_base,
+            n_dyn,
+            base_k,
+            merge_k,
+            bv_2d.stride(0),
+            bi_2d.stride(0),
+            dl_2d.stride(0),
+            stride_hot,
+            out_ids_2d.stride(0),
+            out_vals_2d.stride(0),
+            BLOCK_K=block_k,
+            HAS_HOT_IDS=has_hot,
+            WITH_PARTITION=with_partition,
+            USE_PDL=use_pdl,
+            launch_pdl=use_pdl,
+            num_warps=4,
+        )
+        global_ids = out_ids_2d.reshape(*lead_shape, merge_k)
+        best_vals = out_vals_2d.reshape(*lead_shape, merge_k)
+        lse_out = out_lse_1d.reshape(*lead_shape) if with_partition else None
+        return global_ids, best_vals, lse_out
+
+    base_idx = base_idx.long()
+    dyn_k = min(k, n_dyn)
     dyn_vals, dyn_idx = torch.topk(logits_dyn, k=dyn_k, dim=-1, sorted=True)
     dyn_idx = dyn_idx.long() + n_base
 
     merged_vals = torch.cat([base_vals.float(), dyn_vals.float()], dim=-1)
     merged_idx = torch.cat([base_idx, dyn_idx], dim=-1)
-    merge_k = min(k, int(merged_vals.shape[-1]))
     best_vals, sel = torch.topk(merged_vals, k=merge_k, dim=-1, sorted=True)
     best_local = torch.gather(merged_idx, -1, sel)
     global_ids = (
@@ -393,6 +675,8 @@ def two_stage_candidate_topk(
 
 __all__ = [
     "NVFP4MarlinDraftHead",
+    "fused_two_stage_enabled",
+    "fused_two_stage_pdl_enabled",
     "resolve_draft_lm_head_dtype",
     "two_stage_candidate_topk",
 ]

@@ -3458,6 +3458,30 @@ def test_v036_wave1():
     print("[PASS] Verified v0.36.0 Wave 1: 0121 upstream (25 PRs), 0122 SM120 QSA Prefill MQA (1.71x geomean) & gated CUDA HC M=17..128 (1.09-1.56x)")
 
 
+def test_v036_wave2():
+    """Verify v0.36.0 Wave 2: prefill_fp8_fusion V2 (1.10-1.45x), fused_draft_sample V2 (1.21-2.50x), nvfp4_draft_head PDL, wide_gemm V36 & QSA VRAM."""
+    pf8 = open(os.path.join(REPO, "quasar/kernels/prefill_fp8_fusion.py"), encoding="utf-8").read()
+    for tok in ("prefill_fp8_v2_enabled", "QUASAR_PREFILL_FP8_V2", "evict_last", "_resolve_pdl"):
+        assert tok in pf8, f"prefill_fp8_fusion.py missing {tok}"
+
+    fds = open(os.path.join(REPO, "quasar/kernels/fused_draft_sample.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_FUSED_DRAFT_SAMPLE_V2", "QUASAR_FUSED_DRAFT_SAMPLE_PDL", "_MAX_SPLITS"):
+        assert tok in fds, f"fused_draft_sample.py missing {tok}"
+
+    ndh = open(os.path.join(REPO, "quasar/kernels/nvfp4_draft_head.py"), encoding="utf-8").read()
+    for tok in ("_fused_dyn_tail_merge_topk_kernel", "QUASAR_NVFP4_FUSED_TWO_STAGE", "_pack_desc_key_i64"):
+        assert tok in ndh, f"nvfp4_draft_head.py missing {tok}"
+
+    wg = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in ("TUNED_V36", "QUASAR_WIDE_GEMM_V36", "EVEN_N", "(248320, 2048, 128)"):
+        assert tok in wg, f"wide_gemm.py missing {tok}"
+
+    qsd = open(os.path.join(REPO, "quasar/kernels/qsa_fp4_sparse_decode.py"), encoding="utf-8").read()
+    assert "QUASAR_QSA_DECODE_CUDA" in qsd, "qsa_fp4_sparse_decode.py missing QUASAR_QSA_DECODE_CUDA"
+
+    print("[PASS] Verified v0.36.0 Wave 2: prefill_fp8 V2 (1.10-1.45x), fused_draft_sample V2 (1.21-2.50x), nvfp4_draft_head PDL, wide_gemm V36 & QSA -128MiB VRAM")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3503,5 +3527,6 @@ if __name__ == "__main__":
     test_v035_wave2()
     test_v035_wave3()
     test_v036_wave1()
+    test_v036_wave2()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

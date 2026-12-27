@@ -26,7 +26,7 @@ import os
 import torch
 import triton
 import triton.language as tl
-from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
+from quasar.kernels._pdl import _HAS_GDC, PDL, pdl_trigger, pdl_wait
 
 MIN_M = 17
 MAX_M = 128
@@ -54,6 +54,27 @@ def fp16_mma_enabled() -> bool:
 
 def evict_w_enabled() -> bool:
     return _flag("QUASAR_WIDE_EVICT_W")
+
+
+def v36_enabled() -> bool:
+    """1-flag killswitch for Quasar v0.36.0 SM120 wide_gemm upgrades (FP16-MMA expansion,
+    EVEN_N unmasked epilogue, early PDL trigger, 2-tile exact FP8TC quant)."""
+    return os.environ.get("QUASAR_WIDE_GEMM_V36", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def wide_pdl_enabled() -> bool:
+    """Resolve Triton PDL for wide_gemm; QUASAR_WIDE_GEMM_PDL overrides global PDL when set."""
+    if not _HAS_GDC:
+        return False
+    raw = os.environ.get("QUASAR_WIDE_GEMM_PDL", "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    return bool(PDL)
 
 
 def fp8tc_1pass_max_k() -> int:
@@ -136,17 +157,18 @@ def _launch_fp8tc(x, w, s, out=None, *, max_1pass_k=None, wide_bk=2048, wide_war
     xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
     xs = torch.empty((M, 1), dtype=torch.float32, device=x.device)
     lim = fp8tc_1pass_max_k() if max_1pass_k is None else max_1pass_k
+    use_pdl = wide_pdl_enabled()
     if K <= lim:
         bk = max(128, triton.next_power_of_2(K))
         warps = 16 if bk >= 16384 else (8 if bk >= 4096 else 4)
         _per_token_fp8_quant_1pass_kernel[(M,)](
             x, xq, xs, M, K, x.stride(0),
-            BLOCK_K=bk, USE_PDL=PDL, launch_pdl=PDL, num_warps=warps,
+            BLOCK_K=bk, USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=warps,
         )
     else:
         _per_token_fp8_quant_wide_kernel[(M,)](
             x, xq, xs, M, K, x.stride(0),
-            BLOCK_K=wide_bk, USE_PDL=PDL, launch_pdl=PDL, num_warps=wide_warps,
+            BLOCK_K=wide_bk, USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=wide_warps,
         )
     if out is not None:
         return torch._scaled_mm(
@@ -179,16 +201,22 @@ def _w8a16_mtile_kernel(
     EVICT_W: tl.constexpr = False,
     EVEN_M: tl.constexpr = False,
     SPLIT_K: tl.constexpr = 1,
+    EVEN_N: tl.constexpr = False,
+    EARLY_PDL: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
-    m_mask = offs_m < M
-    n_mask = offs_n < N
-    rows = tl.minimum(offs_n, N - 1)
-    w_rows = w_ptr + rows.to(tl.int64)[:, None] * stride_wn
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_N:
+        n_mask = offs_n < N
+        rows = tl.minimum(offs_n, N - 1)
+        w_rows = w_ptr + rows.to(tl.int64)[:, None] * stride_wn
+    else:
+        w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
     x_rows = x_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
     if SPLIT_K == 1:
         k_start = 0
@@ -244,18 +272,37 @@ def _w8a16_mtile_kernel(
         else:
             acc = tl.dot(x, tl.trans(w.to(tl.bfloat16)), acc, out_dtype=tl.float32)
     if SPLIT_K == 1:
-        scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
+        if EVEN_N:
+            scale = tl.load(s_ptr + offs_n)
+        else:
+            scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
         out = (acc * scale[None, :]).to(tl.bfloat16)
-        tl.store(y_ptr + offs_m.to(tl.int64)[:, None] * stride_ym + offs_n[None, :], out,
-                 mask=m_mask[:, None] & n_mask[None, :])
+        if EARLY_PDL:
+            pdl_trigger(USE_PDL)
+        y_dst = y_ptr + offs_m.to(tl.int64)[:, None] * stride_ym + offs_n[None, :]
+        if EVEN_M and EVEN_N:
+            tl.store(y_dst, out)
+        elif EVEN_M:
+            tl.store(y_dst, out, mask=n_mask[None, :])
+        elif EVEN_N:
+            tl.store(y_dst, out, mask=m_mask[:, None])
+        else:
+            tl.store(y_dst, out, mask=m_mask[:, None] & n_mask[None, :])
     else:
+        if EARLY_PDL:
+            pdl_trigger(USE_PDL)
         pk64 = tl.program_id(2).to(tl.int64)
         ws_dst = ws_ptr + pk64 * stride_pk + offs_m.to(tl.int64)[:, None] * N + offs_n[None, :]
-        if EVEN_M:
+        if EVEN_M and EVEN_N:
+            tl.store(ws_dst, acc)
+        elif EVEN_M:
             tl.store(ws_dst, acc, mask=n_mask[None, :])
+        elif EVEN_N:
+            tl.store(ws_dst, acc, mask=m_mask[:, None])
         else:
             tl.store(ws_dst, acc, mask=m_mask[:, None] & n_mask[None, :])
-    pdl_trigger(USE_PDL)
+    if not EARLY_PDL:
+        pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -267,6 +314,7 @@ def _splitk_reduce_kernel(
     EVEN_M: tl.constexpr,
     EVEN_N: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    EARLY_PDL: tl.constexpr = False,
 ):
     """Zero-atomic L2-resident Split-K FP32 partial reduction + scale + BF16 store."""
     pid_m = tl.program_id(0)
@@ -297,6 +345,8 @@ def _splitk_reduce_kernel(
         else:
             acc += tl.load(p_ptr, mask=m_mask[:, None] & n_mask[None, :], other=0.0, eviction_policy="evict_first")
     out = (acc * scale[None, :]).to(tl.bfloat16)
+    if EARLY_PDL:
+        pdl_trigger(USE_PDL)
     y_dst = y_ptr + m64[:, None] * stride_ym + offs_n[None, :]
     if EVEN_M and EVEN_N:
         tl.store(y_dst, out)
@@ -306,7 +356,8 @@ def _splitk_reduce_kernel(
         tl.store(y_dst, out, mask=m_mask[:, None])
     else:
         tl.store(y_dst, out, mask=m_mask[:, None] & n_mask[None, :])
-    pdl_trigger(USE_PDL)
+    if not EARLY_PDL:
+        pdl_trigger(USE_PDL)
 
 
 def _tile_splitk_fits(M: int, N: int, split_k: int) -> bool:
@@ -320,30 +371,42 @@ def _launch_tile(x, w, s, y, cfg, *, fp16_mma=None, evict_w=None, split_k=None):
     req_split_k = int(split_k) if split_k is not None else (int(cfg[8]) if len(cfg) >= 9 else 1)
     M, K = x.shape
     N = w.shape[0]
+    use_pdl = wide_pdl_enabled()
+    use_v36 = v36_enabled()
     eff_split_k = min(max(1, req_split_k), max(1, triton.cdiv(K, bk)))
     if eff_split_k > 1 and not _tile_splitk_fits(M, N, eff_split_k):
         eff_split_k = 1
     if eff_split_k == 1:
         grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
+        # Empirical SM120 Cold-L2 A/B: keep EARLY_PDL=False on SPLIT_K==1 and multi-wave
+        # grids so dependent CTAs never steal SM occupancy from active GEMM waves.
         _w8a16_mtile_kernel[grid](
             x, w, s, y, y, M, N, K, x.stride(0), w.stride(0), y.stride(0), 0,
             BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
-            USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
-            SPLIT_K=1,
-            launch_pdl=PDL, num_warps=warps, num_stages=stages,
+            USE_PDL=use_pdl, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
+            SPLIT_K=1, EVEN_N=False, EARLY_PDL=False,
+            launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
         )
     else:
         from quasar.kernels import w8a16_gemv as g
 
         ws, _ = _scratch(x.device, g._SLOT)
         stride_pk = M * N
-        grid = (triton.cdiv(M, bm), triton.cdiv(N, bn), eff_split_k)
+        gm = triton.cdiv(M, bm)
+        gn = triton.cdiv(N, bn)
+        grid = (gm, gn, eff_split_k)
+        # Single-wave Split-K (<= 188 SM120 SMs, e.g. Q38 (2560,6144,M=96) = 180 CTAs -> 1.104x):
+        # all GEMM CTAs are already resident, so early PDL overlaps reduce launch + scale preload
+        # with zero SM-slot contention; multi-wave (>188 CTAs, e.g. (2048,4096,M=128) = 512 CTAs)
+        # keeps EARLY_PDL=False to avoid wave-2 occupancy regression.
+        single_wave_early_pdl = bool(use_v36 and (gm * gn * eff_split_k <= 188))
+        even_n = bool(single_wave_early_pdl and (N % bn == 0))
         _w8a16_mtile_kernel[grid](
             x, w, s, y, ws, M, N, K, x.stride(0), w.stride(0), y.stride(0), stride_pk,
             BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
-            USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
-            SPLIT_K=eff_split_k,
-            launch_pdl=PDL, num_warps=warps, num_stages=stages,
+            USE_PDL=use_pdl, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
+            SPLIT_K=eff_split_k, EVEN_N=even_n, EARLY_PDL=single_wave_early_pdl,
+            launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
         )
         red_bm = 16 if M >= 64 else 8
         red_bn = 64
@@ -352,7 +415,8 @@ def _launch_tile(x, w, s, y, cfg, *, fp16_mma=None, evict_w=None, split_k=None):
             ws, s, y, M, N, stride_pk, y.stride(0),
             SPLIT_K=eff_split_k, BLOCK_M=red_bm, BLOCK_N=red_bn,
             EVEN_M=M % red_bm == 0, EVEN_N=N % red_bn == 0,
-            USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=2,
+            USE_PDL=use_pdl, EARLY_PDL=False,
+            launch_pdl=use_pdl, num_warps=4, num_stages=2,
         )
 
 
@@ -391,7 +455,6 @@ def _splitk_fits(N, cfg, M=None):
 
 
 def _launch_splitk(x, w, s, y, cfg, *, fp16_mma=None):
-    from quasar.kernels._pdl import PDL
     from quasar.kernels import w8a16_gemv as g
 
     bn, bk, splits, warps, stages = cfg[1:6]
@@ -399,6 +462,7 @@ def _launch_splitk(x, w, s, y, cfg, *, fp16_mma=None):
     N = w.shape[0]
     m_pad = int(cfg[6]) if len(cfg) >= 7 else max(16, triton.next_power_of_2(M))
     use_fp16_mma = fp16_mma if fp16_mma is not None else (bool(cfg[7]) if len(cfg) >= 8 else fp16_mma_enabled())
+    use_pdl = wide_pdl_enabled()
     assert M <= m_pad and _splitk_fits(N, cfg, M)
     ws, cnt = _scratch(x.device, g._SLOT)
     g._w8a16_gemv_kernel[(triton.cdiv(N, bn), splits)](
@@ -406,8 +470,8 @@ def _launch_splitk(x, w, s, y, cfg, *, fp16_mma=None):
         x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1), y.stride(0),
         x.stride(0), 0.0,
         SPLIT_N=0, PER_CHANNEL=True, BLOCK_N=bn, BLOCK_K=bk, M_PAD=m_pad, SPLITS=splits,
-        EVEN_K=K % bk == 0, W_KN=False, USE_DOT=True, USE_PDL=PDL, SEG_NB0=0, NORM_G=0,
-        NORM_SIGMOID=False, FP16_MMA=use_fp16_mma, launch_pdl=PDL, num_warps=warps, num_stages=stages,
+        EVEN_K=K % bk == 0, W_KN=False, USE_DOT=True, USE_PDL=use_pdl, SEG_NB0=0, NORM_G=0,
+        NORM_SIGMOID=False, FP16_MMA=use_fp16_mma, launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
     )
 
 
@@ -831,19 +895,46 @@ TUNED = {
 }
 
 
-@functools.lru_cache(maxsize=256)
-def plan(M: int, N: int, K: int):
+# Quasar v0.36.0 SM120 FP16-MMA + evict_first winners (208 MiB Cold-L2 Graph-PDL A/B pruned:
+# keeps ONLY empirically proven >= 1.02x winners; all neutral & <1.00x entries pruned).
+# Gated by QUASAR_WIDE_GEMM_V36=1 (default on) so QUASAR_WIDE_GEMM_V36=0 gives a clean 1-flag
+# killswitch back to v0.35.0. Together with single-wave Split-K early PDL on (2560, 6144, 96)
+# (1.104x x 48L), gives 10 proven >= 1.02x winners with zero regressions.
+TUNED_V36 = {
+    # Qwen4-35B-A3B (H=2048): 2-pass Cold-L2 verified winners (zero regressions)
+    (248320, 2048, 128): ("tile", 64, 128, 128, 8, 2, True, True),   # 1.157x-1.162x (-76 us/step target lm_head!)
+    (2048, 512, 96): ("tile", 16, 64, 256, 4, 3, False, True),       # 1.297x-1.328x (40L shared_down!)
+    # Day-0 H=3072
+    (12288, 3072, 48): ("tile", 16, 64, 128, 4, 3, False, True),     # 1.067x (PLE key_proj)
+    (3072, 1024, 64): ("tile", 16, 64, 128, 4, 3, False, True),      # 1.200x-1.201x (sh_down I=1024)
+    # Day-0 H=4096
+    (24576, 4096, 48): ("tile", 16, 64, 128, 4, 3, False, True),     # 1.026x-1.048x (GDN in_proj_qkvz)
+    (20480, 4096, 32): ("tile", 16, 64, 128, 4, 3, True, True),      # 1.001x-1.031x (GDN in_proj_qkvz)
+    (8192, 4096, 64): ("tile", 16, 64, 128, 4, 3, False, True),      # 1.013x-1.128x (draft qkv / 2*H)
+}
+
+
+@functools.lru_cache(maxsize=512)
+def _plan_cached(M: int, N: int, K: int, use_v36: bool, use_fp8tc: bool):
     mb = m_bucket(M)
-    cfg = TUNED.get((N, K, mb))
+
+    def _lookup(bucket: int):
+        if use_v36:
+            c = TUNED_V36.get((N, K, bucket))
+            if c is not None:
+                return c
+        return TUNED.get((N, K, bucket))
+
+    cfg = _lookup(mb)
     if cfg is None:
         if mb == 48:
-            cfg = TUNED.get((N, K, 64))
+            cfg = _lookup(64)
         elif mb == 96:
-            cfg = TUNED.get((N, K, 128)) or TUNED.get((N, K, 64))
+            cfg = _lookup(128) or _lookup(64)
         elif mb == 128:
-            cfg = TUNED.get((N, K, 96)) or TUNED.get((N, K, 64))
+            cfg = _lookup(96) or _lookup(64)
     if cfg is not None:
-        if cfg[0] == "fp8tc" and (not fp8tc_enabled() or (M % 16 != 0) or (N % 16 != 0) or (K % 16 != 0)):
+        if cfg[0] == "fp8tc" and (not use_fp8tc or (M % 16 != 0) or (N % 16 != 0) or (K % 16 != 0)):
             return ("tile", 32 if M > 64 else 16, 128, 128, 8, 3)
         # For M > 64 (e.g. DFlash2 block_size=8 at C12/C16: M=96..128), splitk's
         # static scratch only sizes up to M_PAD=64, so fall back to scratch-free tile.
@@ -852,6 +943,10 @@ def plan(M: int, N: int, K: int):
         return cfg
     # untuned shape: the scratch-free tile family with a generic tile
     return ("tile", 32 if M > 64 else 16, 64, 128, 4, 3)
+
+
+def plan(M: int, N: int, K: int):
+    return _plan_cached(M, N, K, v36_enabled(), fp8tc_enabled())
 
 
 def supported(x, w, scale) -> bool:
@@ -933,9 +1028,10 @@ def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str,
     def_evict_w = evict_w_enabled()
     def_fp16_mma = fp16_mma_enabled()
     lim_1pass = fp8tc_1pass_max_k()
+    use_v36 = v36_enabled()
 
     for N, K in nk_pairs:
-        even_n = (N % 64 == 0)
+        even_n_red = (N % 64 == 0)
         for m in range(MIN_M, MAX_M + 1):
             cfg = plan(m, N, K)
             fam = cfg[0]
@@ -948,12 +1044,16 @@ def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str,
                 if eff_sk > 1 and not _tile_splitk_fits(m, N, eff_sk):
                     eff_sk = 1
                 even_k = (K % bk == 0)
+                gm = (m + bm - 1) // bm
+                gn = (N + bn - 1) // bn
+                early_pdl = bool(use_v36 and eff_sk > 1 and (gm * gn * eff_sk <= 188))
+                even_n = bool(early_pdl and (N % bn == 0))
                 tile_specs.add(
-                    (bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, m % bm == 0, m % 16 == 0)
+                    (bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, m % bm == 0, m % 16 == 0, even_n, early_pdl)
                 )
                 if eff_sk > 1:
                     red_bm = 16 if m >= 64 else 8
-                    reduce_specs.add((eff_sk, red_bm, m % red_bm == 0, even_n, m % 16 == 0))
+                    reduce_specs.add((eff_sk, red_bm, m % red_bm == 0, even_n_red, m % 16 == 0))
             elif fam == "splitk":
                 bn, bk, splits, warps, stages = cfg[1:6]
                 m_pad = int(cfg[6]) if len(cfg) >= 7 else max(16, 1 << (m - 1).bit_length())
@@ -972,8 +1072,8 @@ def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str,
     if tile_specs or splitk_specs or fp8tc_specs:
         for bm in (16, 32):
             for even_m, m_div16 in ((True, True), (False, False)):
-                tile_specs.add((bm, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, even_m, m_div16))
-        tile_specs.add((32, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, False, True))
+                tile_specs.add((bm, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, even_m, m_div16, False, False))
+        tile_specs.add((32, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, False, True, False, False))
 
     return {
         "tile": tile_specs,
@@ -1024,6 +1124,8 @@ def prewarm_model_shapes(
 
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     shape_key = frozenset((int(n), int(k)) for n, k in shapes) if shapes is not None else None
+    use_v36 = v36_enabled()
+    use_pdl = wide_pdl_enabled()
     dedup_key = (
         dev_idx,
         hs,
@@ -1032,7 +1134,8 @@ def prewarm_model_shapes(
         fp16_mma_enabled(),
         evict_w_enabled(),
         fp8tc_1pass_max_k(),
-        bool(PDL),
+        use_pdl,
+        use_v36,
     )
     if not force and dedup_key in _PREWARMED_SHAPES:
         return empty
@@ -1051,7 +1154,7 @@ def prewarm_model_shapes(
     # Size one tiny reusable pool (<1 MiB) covering all dummy M/N/K shapes.
     max_n = 128
     max_k = 256
-    for bm, bn, bk, _w, _st, _ew, _f16, eff_sk, even_k, _em, _md16 in tile_specs:
+    for bm, bn, bk, _w, _st, _ew, _f16, eff_sk, even_k, _em, _md16, _en, _ep in tile_specs:
         max_n = max(max_n, bn)
         kd = bk * eff_sk + (0 if even_k else (64 if bk >= 128 else 16))
         max_k = max(max_k, kd)
@@ -1069,7 +1172,7 @@ def prewarm_model_shapes(
         y_pool = torch.empty((max_m, max_n), dtype=torch.bfloat16, device=dev)
         s_pool = torch.ones((max_n,), dtype=torch.float32, device=dev)
 
-        for bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, even_m, m_div16 in tile_specs:
+        for bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, even_m, m_div16, even_n, early_pdl in tile_specs:
             if even_m:
                 m_d = bm
             elif m_div16:
@@ -1087,9 +1190,9 @@ def prewarm_model_shapes(
                 _w8a16_mtile_kernel[grid](
                     x, w, s, y, y, m_d, n_d, k_d, x.stride(0), w.stride(0), y.stride(0), 0,
                     BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=even_k,
-                    USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=even_m,
-                    SPLIT_K=1,
-                    launch_pdl=PDL, num_warps=warps, num_stages=stages,
+                    USE_PDL=use_pdl, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=even_m,
+                    SPLIT_K=1, EVEN_N=even_n, EARLY_PDL=early_pdl,
+                    launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
                 )
             else:
                 stride_pk = m_d * n_d
@@ -1097,9 +1200,9 @@ def prewarm_model_shapes(
                 _w8a16_mtile_kernel[grid](
                     x, w, s, y, ws, m_d, n_d, k_d, x.stride(0), w.stride(0), y.stride(0), stride_pk,
                     BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=even_k,
-                    USE_PDL=PDL, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=even_m,
-                    SPLIT_K=eff_sk,
-                    launch_pdl=PDL, num_warps=warps, num_stages=stages,
+                    USE_PDL=use_pdl, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=even_m,
+                    SPLIT_K=eff_sk, EVEN_N=even_n, EARLY_PDL=early_pdl,
+                    launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
                 )
 
         for eff_sk, red_bm, even_m, even_n, m_div16 in reduce_specs:
@@ -1116,7 +1219,8 @@ def prewarm_model_shapes(
                 ws, s, y, m_d, n_d, stride_pk, y.stride(0),
                 SPLIT_K=eff_sk, BLOCK_M=red_bm, BLOCK_N=64,
                 EVEN_M=even_m, EVEN_N=even_n,
-                USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=2,
+                USE_PDL=use_pdl, EARLY_PDL=False,
+                launch_pdl=use_pdl, num_warps=4, num_stages=2,
             )
 
         if splitk_specs:
@@ -1135,8 +1239,8 @@ def prewarm_model_shapes(
                     x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1), y.stride(0),
                     x.stride(0), 0.0,
                     SPLIT_N=0, PER_CHANNEL=True, BLOCK_N=bn, BLOCK_K=bk, M_PAD=m_pad, SPLITS=splits,
-                    EVEN_K=even_k, W_KN=False, USE_DOT=True, USE_PDL=PDL, SEG_NB0=0, NORM_G=0,
-                    NORM_SIGMOID=False, FP16_MMA=use_fp16_mma, launch_pdl=PDL, num_warps=warps, num_stages=stages,
+                    EVEN_K=even_k, W_KN=False, USE_DOT=True, USE_PDL=use_pdl, SEG_NB0=0, NORM_G=0,
+                    NORM_SIGMOID=False, FP16_MMA=use_fp16_mma, launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
                 )
 
         del x_pool, w_pool, y_pool, s_pool
@@ -1150,12 +1254,12 @@ def prewarm_model_shapes(
             if is_1pass:
                 _per_token_fp8_quant_1pass_kernel[(m_d,)](
                     x_q, xq, xs, m_d, k_d, x_q.stride(0),
-                    BLOCK_K=bk, USE_PDL=PDL, launch_pdl=PDL, num_warps=w_fp8,
+                    BLOCK_K=bk, USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=w_fp8,
                 )
             else:
                 _per_token_fp8_quant_wide_kernel[(m_d,)](
                     x_q, xq, xs, m_d, k_d, x_q.stride(0),
-                    BLOCK_K=bk, USE_PDL=PDL, launch_pdl=PDL, num_warps=w_fp8,
+                    BLOCK_K=bk, USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=w_fp8,
                 )
             del x_q, xq, xs
 

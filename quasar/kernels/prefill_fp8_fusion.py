@@ -48,11 +48,32 @@ import torch
 import triton
 import triton.language as tl
 
-from quasar.kernels._pdl import PDL, pdl_trigger, pdl_wait
+from quasar.kernels._pdl import _HAS_GDC, PDL, pdl_trigger, pdl_wait
 
 _FP8_E4M3_MAX: float = 448.0
 _DEFAULT_SCALE_EPS: float = 1e-12
 _ONE_PASS_MAX_K: int = 8192
+
+
+def prefill_fp8_v2_enabled() -> bool:
+    """1-flag killswitch for Quasar v0.36.0 SM120 prefill FP8 V2 polish (default ON)."""
+    return os.environ.get("QUASAR_PREFILL_FP8_V2", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _resolve_pdl(use_pdl: Optional[bool] = None) -> bool:
+    if not _HAS_GDC:
+        return False
+    if use_pdl is not None:
+        return bool(use_pdl)
+    raw = os.environ.get("SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", ""))
+    if raw:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(PDL)
 
 
 def _is_pow2(n: int) -> bool:
@@ -64,8 +85,8 @@ def _highest_pow2_lt(n: int) -> int:
     return 1 << (n.bit_length() - 1)
 
 
-def _pdl_launch_kwargs() -> dict:
-    return {"launch_pdl": True} if PDL else {}
+def _pdl_launch_kwargs(use_pdl: bool) -> dict:
+    return {"launch_pdl": True} if use_pdl else {}
 
 
 # =============================================================================
@@ -86,6 +107,7 @@ def _per_token_fp8_quant_1pass_1tile_kernel(
     BLOCK_K: tl.constexpr,
     HAS_MASK: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    EVICT_OUT: tl.constexpr = False,
 ):
     m = tl.program_id(0)
     if m >= M:
@@ -105,10 +127,16 @@ def _per_token_fp8_quant_1pass_1tile_kernel(
     q = tl.clamp(v * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     pdl_trigger(USE_PDL)
     tl.store(s_ptr + m, scale)
-    if HAS_MASK:
-        tl.store(q_ptr + row_q + offs, q, mask=mask)
+    if EVICT_OUT:
+        if HAS_MASK:
+            tl.store(q_ptr + row_q + offs, q, mask=mask, eviction_policy="evict_last")
+        else:
+            tl.store(q_ptr + row_q + offs, q, eviction_policy="evict_last")
     else:
-        tl.store(q_ptr + row_q + offs, q)
+        if HAS_MASK:
+            tl.store(q_ptr + row_q + offs, q, mask=mask)
+        else:
+            tl.store(q_ptr + row_q + offs, q)
 
 
 @triton.jit
@@ -125,6 +153,7 @@ def _per_token_fp8_quant_1pass_2tile_kernel(
     T1: tl.constexpr,
     HAS_MASK1: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    EVICT_OUT: tl.constexpr = False,
 ):
     """Exact 2-tile register-resident 1-pass quant for non-pow2 K <= 8192.
 
@@ -158,11 +187,18 @@ def _per_token_fp8_quant_1pass_2tile_kernel(
     q1 = tl.clamp(v1 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     pdl_trigger(USE_PDL)
     tl.store(s_ptr + m, scale)
-    tl.store(q_ptr + row_q + offs0, q0)
-    if HAS_MASK1:
-        tl.store(q_ptr + row_q + offs1, q1, mask=mask1)
+    if EVICT_OUT:
+        tl.store(q_ptr + row_q + offs0, q0, eviction_policy="evict_last")
+        if HAS_MASK1:
+            tl.store(q_ptr + row_q + offs1, q1, mask=mask1, eviction_policy="evict_last")
+        else:
+            tl.store(q_ptr + row_q + offs1, q1, eviction_policy="evict_last")
     else:
-        tl.store(q_ptr + row_q + offs1, q1)
+        tl.store(q_ptr + row_q + offs0, q0)
+        if HAS_MASK1:
+            tl.store(q_ptr + row_q + offs1, q1, mask=mask1)
+        else:
+            tl.store(q_ptr + row_q + offs1, q1)
 
 
 @triton.jit
@@ -209,6 +245,7 @@ def per_token_fp8_quant_1pass(
     out_q: Optional[torch.Tensor] = None,
     out_s: Optional[torch.Tensor] = None,
     scale_eps: float = _DEFAULT_SCALE_EPS,
+    use_pdl: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass register-resident dynamic per-token FP8 E4M3 quantization.
 
@@ -247,11 +284,20 @@ def per_token_fp8_quant_1pass(
     if M == 0 or K == 0:
         return q, s
 
-    pdl_kw = _pdl_launch_kwargs()
+    eff_pdl = _resolve_pdl(use_pdl)
+    pdl_kw = _pdl_launch_kwargs(eff_pdl)
+    v2 = prefill_fp8_v2_enabled()
     if K <= _ONE_PASS_MAX_K:
         if K <= 128 or _is_pow2(K):
             bk = max(16, triton.next_power_of_2(K))
-            warps = 2 if bk <= 1024 else (4 if bk <= 3072 else 8)
+            if v2:
+                warps = (
+                    (4 if M <= 1024 else 2)
+                    if bk <= 1024
+                    else (8 if (bk >= 4096 or (bk >= 2048 and M <= 1024)) else 4)
+                )
+            else:
+                warps = 2 if bk <= 1024 else (4 if bk <= 3072 else 8)
             _per_token_fp8_quant_1pass_1tile_kernel[(M,)](
                 x,
                 q,
@@ -263,7 +309,8 @@ def per_token_fp8_quant_1pass(
                 float(scale_eps),
                 BLOCK_K=bk,
                 HAS_MASK=(bk != K),
-                USE_PDL=PDL,
+                USE_PDL=eff_pdl,
+                EVICT_OUT=v2,
                 num_warps=warps,
                 **pdl_kw,
             )
@@ -271,7 +318,14 @@ def per_token_fp8_quant_1pass(
             t0 = _highest_pow2_lt(K)
             rem = K - t0
             t1 = triton.next_power_of_2(rem)
-            warps = 2 if K <= 1024 else (4 if K <= 3072 else 8)
+            if v2:
+                warps = (
+                    (4 if M <= 1024 else 2)
+                    if K <= 1024
+                    else (8 if (K > 3072 or (K >= 2560 and M <= 1024)) else 4)
+                )
+            else:
+                warps = 2 if K <= 1024 else (4 if K <= 3072 else 8)
             _per_token_fp8_quant_1pass_2tile_kernel[(M,)](
                 x,
                 q,
@@ -284,7 +338,8 @@ def per_token_fp8_quant_1pass(
                 T0=t0,
                 T1=t1,
                 HAS_MASK1=(t1 != rem),
-                USE_PDL=PDL,
+                USE_PDL=eff_pdl,
+                EVICT_OUT=v2,
                 num_warps=warps,
                 **pdl_kw,
             )
@@ -299,7 +354,7 @@ def per_token_fp8_quant_1pass(
             q.stride(0),
             float(scale_eps),
             BLOCK_K=2048,
-            USE_PDL=PDL,
+            USE_PDL=eff_pdl,
             num_warps=8,
             **pdl_kw,
         )
@@ -324,34 +379,60 @@ def _fused_silu_mul_fp8_1tile_kernel(
     BLOCK_I: tl.constexpr,
     HAS_MASK: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    V2: tl.constexpr = False,
 ):
     """Fused silu(x[:, :I]) * x[:, I:] -> per-token FP8 E4M3 (1-tile, 1-pass)."""
     m = tl.program_id(0)
     if m >= M:
         return
-    pdl_wait(USE_PDL)
-    row_x = m.to(tl.int64) * stride_xm
-    row_q = m.to(tl.int64) * stride_qm
-    offs = tl.arange(0, BLOCK_I)
-    if HAS_MASK:
-        mask = offs < I
-        gate = tl.load(x_ptr + row_x + offs, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(x_ptr + row_x + I + offs, mask=mask, other=0.0).to(tl.float32)
-        y = tl.where(mask, (gate * tl.sigmoid(gate)) * up, 0.0)
+    if V2:
+        row_x = m.to(tl.int64) * stride_xm
+        row_q = m.to(tl.int64) * stride_qm
+        offs = tl.arange(0, BLOCK_I)
+        pdl_wait(USE_PDL)
+        if HAS_MASK:
+            mask = offs < I
+            gate = tl.load(x_ptr + row_x + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            up = tl.load(x_ptr + row_x + I + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            y = tl.where(mask, (gate * tl.sigmoid(gate)) * up, 0.0)
+        else:
+            gate = tl.load(x_ptr + row_x + offs, eviction_policy="evict_first").to(tl.float32)
+            up = tl.load(x_ptr + row_x + I + offs, eviction_policy="evict_first").to(tl.float32)
+            y = (gate * tl.sigmoid(gate)) * up
+        amax = tl.max(tl.abs(y), axis=0)
+        scale = tl.maximum(amax / 448.0, scale_eps)
+        inv_s = 1.0 / scale
+        q = tl.clamp(y * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+        pdl_trigger(USE_PDL)
+        tl.store(s_ptr + m, scale)
+        if HAS_MASK:
+            tl.store(q_ptr + row_q + offs, q, mask=mask, eviction_policy="evict_last")
+        else:
+            tl.store(q_ptr + row_q + offs, q, eviction_policy="evict_last")
     else:
-        gate = tl.load(x_ptr + row_x + offs).to(tl.float32)
-        up = tl.load(x_ptr + row_x + I + offs).to(tl.float32)
-        y = (gate * tl.sigmoid(gate)) * up
-    amax = tl.max(tl.abs(y), axis=0)
-    scale = tl.maximum(amax / 448.0, scale_eps)
-    inv_s = 1.0 / scale
-    tl.store(s_ptr + m, scale)
-    q = tl.clamp(y * inv_s, -448.0, 448.0).to(tl.float8e4nv)
-    if HAS_MASK:
-        tl.store(q_ptr + row_q + offs, q, mask=mask)
-    else:
-        tl.store(q_ptr + row_q + offs, q)
-    pdl_trigger(USE_PDL)
+        pdl_wait(USE_PDL)
+        row_x = m.to(tl.int64) * stride_xm
+        row_q = m.to(tl.int64) * stride_qm
+        offs = tl.arange(0, BLOCK_I)
+        if HAS_MASK:
+            mask = offs < I
+            gate = tl.load(x_ptr + row_x + offs, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(x_ptr + row_x + I + offs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.where(mask, (gate * tl.sigmoid(gate)) * up, 0.0)
+        else:
+            gate = tl.load(x_ptr + row_x + offs).to(tl.float32)
+            up = tl.load(x_ptr + row_x + I + offs).to(tl.float32)
+            y = (gate * tl.sigmoid(gate)) * up
+        amax = tl.max(tl.abs(y), axis=0)
+        scale = tl.maximum(amax / 448.0, scale_eps)
+        inv_s = 1.0 / scale
+        tl.store(s_ptr + m, scale)
+        q = tl.clamp(y * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+        if HAS_MASK:
+            tl.store(q_ptr + row_q + offs, q, mask=mask)
+        else:
+            tl.store(q_ptr + row_q + offs, q)
+        pdl_trigger(USE_PDL)
 
 
 @triton.jit
@@ -368,6 +449,7 @@ def _fused_silu_mul_fp8_2tile_kernel(
     T1: tl.constexpr,
     HAS_MASK1: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    EVICT_OUT: tl.constexpr = False,
 ):
     """Fused silu(x[:, :I]) * x[:, I:] -> per-token FP8 E4M3 (exact 2-tile, 1-pass).
 
@@ -407,11 +489,18 @@ def _fused_silu_mul_fp8_2tile_kernel(
     q1 = tl.clamp(y1 * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     pdl_trigger(USE_PDL)
     tl.store(s_ptr + m, scale)
-    tl.store(q_ptr + row_q + offs0, q0)
-    if HAS_MASK1:
-        tl.store(q_ptr + row_q + offs1, q1, mask=mask1)
+    if EVICT_OUT:
+        tl.store(q_ptr + row_q + offs0, q0, eviction_policy="evict_last")
+        if HAS_MASK1:
+            tl.store(q_ptr + row_q + offs1, q1, mask=mask1, eviction_policy="evict_last")
+        else:
+            tl.store(q_ptr + row_q + offs1, q1, eviction_policy="evict_last")
     else:
-        tl.store(q_ptr + row_q + offs1, q1)
+        tl.store(q_ptr + row_q + offs0, q0)
+        if HAS_MASK1:
+            tl.store(q_ptr + row_q + offs1, q1, mask=mask1)
+        else:
+            tl.store(q_ptr + row_q + offs1, q1)
 
 
 @triton.jit
@@ -462,6 +551,7 @@ def fused_silu_mul_per_token_fp8_quant(
     out_q: Optional[torch.Tensor] = None,
     out_s: Optional[torch.Tensor] = None,
     scale_eps: float = _DEFAULT_SCALE_EPS,
+    use_pdl: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``SiluAndMul`` + 1-pass dynamic per-token FP8 E4M3 quantization.
 
@@ -504,11 +594,16 @@ def fused_silu_mul_per_token_fp8_quant(
     if M == 0 or I == 0:
         return q, s
 
-    pdl_kw = _pdl_launch_kwargs()
+    eff_pdl = _resolve_pdl(use_pdl)
+    pdl_kw = _pdl_launch_kwargs(eff_pdl)
+    v2 = prefill_fp8_v2_enabled()
     if I <= _ONE_PASS_MAX_K:
         if I <= 128 or _is_pow2(I):
             bi = max(16, triton.next_power_of_2(I))
-            warps = 2 if bi <= 1024 else (4 if bi <= 2048 else 8)
+            if v2:
+                warps = (4 if M <= 1024 else 2) if bi <= 1024 else (4 if bi <= 2048 else 8)
+            else:
+                warps = 2 if bi <= 1024 else (4 if bi <= 2048 else 8)
             _fused_silu_mul_fp8_1tile_kernel[(M,)](
                 x,
                 q,
@@ -520,7 +615,8 @@ def fused_silu_mul_per_token_fp8_quant(
                 float(scale_eps),
                 BLOCK_I=bi,
                 HAS_MASK=(bi != I),
-                USE_PDL=PDL,
+                USE_PDL=eff_pdl,
+                V2=v2,
                 num_warps=warps,
                 **pdl_kw,
             )
@@ -528,7 +624,10 @@ def fused_silu_mul_per_token_fp8_quant(
             t0 = _highest_pow2_lt(I)
             rem = I - t0
             t1 = triton.next_power_of_2(rem)
-            warps = 2 if I <= 1024 else (4 if I <= 2048 else 8)
+            if v2:
+                warps = (4 if M <= 1024 else 2) if I <= 1024 else (4 if I <= 2048 else 8)
+            else:
+                warps = 2 if I <= 1024 else (4 if I <= 2048 else 8)
             _fused_silu_mul_fp8_2tile_kernel[(M,)](
                 x,
                 q,
@@ -541,7 +640,8 @@ def fused_silu_mul_per_token_fp8_quant(
                 T0=t0,
                 T1=t1,
                 HAS_MASK1=(t1 != rem),
-                USE_PDL=PDL,
+                USE_PDL=eff_pdl,
+                EVICT_OUT=v2,
                 num_warps=warps,
                 **pdl_kw,
             )
@@ -556,7 +656,7 @@ def fused_silu_mul_per_token_fp8_quant(
             q.stride(0),
             float(scale_eps),
             BLOCK_I=2048,
-            USE_PDL=PDL,
+            USE_PDL=eff_pdl,
             num_warps=8,
             **pdl_kw,
         )
@@ -593,6 +693,7 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
     IS_SIGMOID: tl.constexpr,
     WEIGHT_SHARED: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    V2: tl.constexpr = False,
 ):
     """1-tile register-resident group-wise RMSNormGated -> per-token FP8 quant.
 
@@ -627,15 +728,31 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
     # Pre-wait PDL: load static RMSNorm weight before waiting for upstream GDN output.
     if WEIGHT_SHARED:
         if HAS_D_MASK:
-            w = tl.load(w_ptr + d_offs, mask=d_offs < D, other=0.0).to(tl.float32)[None, :]
+            w = tl.load(
+                w_ptr + d_offs,
+                mask=d_offs < D,
+                other=0.0,
+                eviction_policy="evict_last" if V2 else "",
+            ).to(tl.float32)[None, :]
         else:
-            w = tl.load(w_ptr + d_offs).to(tl.float32)[None, :]
+            w = tl.load(
+                w_ptr + d_offs,
+                eviction_policy="evict_last" if V2 else "",
+            ).to(tl.float32)[None, :]
     else:
         w_ptrs = w_ptr + g_offs[:, None] * D + d_offs[None, :]
         if HAS_G_MASK or HAS_D_MASK:
-            w = tl.load(w_ptrs, mask=mask, other=0.0).to(tl.float32)
+            w = tl.load(
+                w_ptrs,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_last" if V2 else "",
+            ).to(tl.float32)
         else:
-            w = tl.load(w_ptrs).to(tl.float32)
+            w = tl.load(
+                w_ptrs,
+                eviction_policy="evict_last" if V2 else "",
+            ).to(tl.float32)
 
     pdl_wait(USE_PDL)
 
@@ -670,10 +787,16 @@ def _fused_rms_norm_gated_fp8_1tile_kernel(
     q = tl.clamp(y * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     pdl_trigger(USE_PDL)
     tl.store(s_ptr + m, scale)
-    if HAS_G_MASK or HAS_D_MASK:
-        tl.store(q_ptrs, q, mask=mask)
+    if V2:
+        if HAS_G_MASK or HAS_D_MASK:
+            tl.store(q_ptrs, q, mask=mask, eviction_policy="evict_last")
+        else:
+            tl.store(q_ptrs, q, eviction_policy="evict_last")
     else:
-        tl.store(q_ptrs, q)
+        if HAS_G_MASK or HAS_D_MASK:
+            tl.store(q_ptrs, q, mask=mask)
+        else:
+            tl.store(q_ptrs, q)
 
 
 @triton.jit
@@ -702,6 +825,7 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
     IS_SIGMOID: tl.constexpr,
     WEIGHT_SHARED: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    V2: tl.constexpr = False,
 ):
     """2-tile register-resident group-wise RMSNormGated -> per-token FP8 quant.
 
@@ -724,9 +848,17 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
     # Pre-wait PDL: load static shared RMSNorm weight before waiting for upstream GDN output.
     if WEIGHT_SHARED:
         if HAS_D_MASK:
-            w_shared = tl.load(w_ptr + d_offs, mask=d_offs < D, other=0.0).to(tl.float32)[None, :]
+            w_shared = tl.load(
+                w_ptr + d_offs,
+                mask=d_offs < D,
+                other=0.0,
+                eviction_policy="evict_last" if V2 else "",
+            ).to(tl.float32)[None, :]
         else:
-            w_shared = tl.load(w_ptr + d_offs).to(tl.float32)[None, :]
+            w_shared = tl.load(
+                w_ptr + d_offs,
+                eviction_policy="evict_last" if V2 else "",
+            ).to(tl.float32)[None, :]
 
     g0_offs = tl.arange(0, G0)
     x0_ptrs = x_ptr + base_x + g0_offs[:, None] * stride_xg + d_offs[None, :]
@@ -827,15 +959,26 @@ def _fused_rms_norm_gated_fp8_2tile_kernel(
     pdl_trigger(USE_PDL)
     tl.store(s_ptr + m, scale)
 
-    if HAS_D_MASK:
-        tl.store(q0_ptrs, q0, mask=d_mask)
-    else:
-        tl.store(q0_ptrs, q0)
+    if V2:
+        if HAS_D_MASK:
+            tl.store(q0_ptrs, q0, mask=d_mask, eviction_policy="evict_last")
+        else:
+            tl.store(q0_ptrs, q0, eviction_policy="evict_last")
 
-    if HAS_G1_MASK or HAS_D_MASK:
-        tl.store(q1_ptrs, q1, mask=mask1)
+        if HAS_G1_MASK or HAS_D_MASK:
+            tl.store(q1_ptrs, q1, mask=mask1, eviction_policy="evict_last")
+        else:
+            tl.store(q1_ptrs, q1, eviction_policy="evict_last")
     else:
-        tl.store(q1_ptrs, q1)
+        if HAS_D_MASK:
+            tl.store(q0_ptrs, q0, mask=d_mask)
+        else:
+            tl.store(q0_ptrs, q0)
+
+        if HAS_G1_MASK or HAS_D_MASK:
+            tl.store(q1_ptrs, q1, mask=mask1)
+        else:
+            tl.store(q1_ptrs, q1)
 
 
 @triton.jit
@@ -1023,6 +1166,7 @@ def fused_rms_norm_gated_per_token_fp8_quant(
     out_q: Optional[torch.Tensor] = None,
     out_s: Optional[torch.Tensor] = None,
     scale_eps: float = _DEFAULT_SCALE_EPS,
+    use_pdl: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused group-wise ``RMSNormGated`` + 1-pass per-token FP8 quantization.
 
@@ -1083,12 +1227,23 @@ def fused_rms_norm_gated_per_token_fp8_quant(
 
     block_d = max(16, triton.next_power_of_2(D))
     has_d_mask = block_d != D
-    pdl_kw = _pdl_launch_kwargs()
+    eff_pdl = _resolve_pdl(use_pdl)
+    pdl_kw = _pdl_launch_kwargs(eff_pdl)
+    v2 = prefill_fp8_v2_enabled()
 
     # Check if single-pass register-resident fits within 8192 padded elements/token
     if _is_pow2(G) and (G * block_d) <= _ONE_PASS_MAX_K:
         padded = G * block_d
-        warps = 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
+        if v2:
+            warps = (
+                (4 if M <= 1024 else 2)
+                if padded <= 1024
+                else (8 if (padded > 2048 or (padded == 2048 and M <= 1024)) else 4)
+            )
+            if padded > 6144:
+                warps = 16
+        else:
+            warps = 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
         _fused_rms_norm_gated_fp8_1tile_kernel[(M,)](
             x,
             z,
@@ -1112,7 +1267,8 @@ def fused_rms_norm_gated_per_token_fp8_quant(
             NORM_BEFORE_GATE=bool(norm_before_gate),
             IS_SIGMOID=is_sigmoid,
             WEIGHT_SHARED=weight_shared,
-            USE_PDL=PDL,
+            USE_PDL=eff_pdl,
+            V2=v2,
             num_warps=warps,
             **pdl_kw,
         )
@@ -1122,7 +1278,16 @@ def fused_rms_norm_gated_per_token_fp8_quant(
         g1 = triton.next_power_of_2(rem_g)
         padded = (g0 + g1) * block_d
         if padded <= _ONE_PASS_MAX_K:
-            warps = 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
+            if v2:
+                warps = (
+                    (4 if M <= 1024 else 2)
+                    if padded <= 1024
+                    else (8 if (padded > 2048 or (padded == 2048 and M <= 1024)) else 4)
+                )
+                if padded > 6144:
+                    warps = 16
+            else:
+                warps = 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
             _fused_rms_norm_gated_fp8_2tile_kernel[(M,)](
                 x,
                 z,
@@ -1147,7 +1312,8 @@ def fused_rms_norm_gated_per_token_fp8_quant(
                 NORM_BEFORE_GATE=bool(norm_before_gate),
                 IS_SIGMOID=is_sigmoid,
                 WEIGHT_SHARED=weight_shared,
-                USE_PDL=PDL,
+                USE_PDL=eff_pdl,
+                V2=v2,
                 num_warps=warps,
                 **pdl_kw,
             )
@@ -1175,7 +1341,7 @@ def fused_rms_norm_gated_per_token_fp8_quant(
                 NORM_BEFORE_GATE=bool(norm_before_gate),
                 IS_SIGMOID=is_sigmoid,
                 WEIGHT_SHARED=weight_shared,
-                USE_PDL=PDL,
+                USE_PDL=eff_pdl,
                 num_warps=8,
                 **pdl_kw,
             )
@@ -1203,7 +1369,7 @@ def fused_rms_norm_gated_per_token_fp8_quant(
             NORM_BEFORE_GATE=bool(norm_before_gate),
             IS_SIGMOID=is_sigmoid,
             WEIGHT_SHARED=weight_shared,
-            USE_PDL=PDL,
+            USE_PDL=eff_pdl,
             num_warps=8,
             **pdl_kw,
         )
@@ -1309,7 +1475,8 @@ def prewarm(
         weight_dtype,
         dtype,
         extra_ks,
-        bool(PDL),
+        bool(_resolve_pdl()),
+        bool(prefill_fp8_v2_enabled()),
     )
     if not force and key in _PREWARMED:
         return []
@@ -1410,6 +1577,7 @@ __all__ = [
     "per_token_fp8_quant_1pass",
     "fused_silu_mul_per_token_fp8_quant",
     "fused_rms_norm_gated_per_token_fp8_quant",
+    "prefill_fp8_v2_enabled",
     "prewarm",
     "prewarm_enabled",
 ]
