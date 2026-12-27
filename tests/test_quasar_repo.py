@@ -3482,6 +3482,149 @@ def test_v036_wave2():
     print("[PASS] Verified v0.36.0 Wave 2: prefill_fp8 V2 (1.10-1.45x), fused_draft_sample V2 (1.21-2.50x), nvfp4_draft_head PDL, wide_gemm V36 & QSA -128MiB VRAM")
 
 
+def test_agent_venus_profiles_and_mixed_precision():
+    """Verify first-class Agent-Venus-125BA6B & Agent-Venus-35BA3B profiles, modelopt_mixed detection & CLI wiring."""
+    import json as _json
+    import tempfile
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.cli import detect_quantization
+        from quasar.runtime.hardware import detect_hardware, detect_model_family, recommend_profile_plan
+        from quasar.runtime.switch import SWITCH_PRESETS, build_switch_docker_cmd
+
+        venus_125b_cfg = {
+            "model_type": "qwen4_exp",
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "config_groups": {
+                    "group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}},
+                    "group_1": {"weights": {"num_bits": 8, "type": "float", "group_size": 128}},
+                },
+            },
+            "text_config": {
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2560,
+                "num_hidden_layers": 48,
+                "num_experts": 512,
+                "moe_intermediate_size": 640,
+                "max_position_embeddings": 262144,
+                "mtp_num_hidden_layers": 1,
+                "vocab_size": 248320,
+            },
+        }
+        venus_35b_cfg = {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+            },
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_experts": 256,
+                "moe_intermediate_size": 512,
+                "max_position_embeddings": 1048576,
+                "mtp_num_hidden_layers": 1,
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            v125_dir = os.path.join(td, "agent-venus-125ba6b-nvfp4")
+            v35_dir = os.path.join(td, "agent-venus-35ba3b-nvfp4")
+            os.makedirs(v125_dir)
+            os.makedirs(v35_dir)
+            with open(os.path.join(v125_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump(venus_125b_cfg, fh)
+            with open(os.path.join(v35_dir, "config.json"), "w", encoding="utf-8") as fh:
+                _json.dump(venus_35b_cfg, fh)
+
+            assert detect_model_family(v125_dir) == "agent-venus-125b", detect_model_family(v125_dir)
+            assert detect_model_family(v35_dir) == "agent-venus-35b", detect_model_family(v35_dir)
+            assert detect_quantization(v125_dir, "agent-venus-125b") == "modelopt_mixed"
+            assert detect_quantization(v35_dir, "agent-venus-35b") == "compressed-tensors"
+
+            # Native 256K dry-run MUST NOT inject YaRN, MUST use modelopt_mixed + online NVFP4 MTP draft + 4-bucket graph
+            out_256k = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "serve",
+                    "--profile", "auto", "--gpu-tier", "96g",
+                    "--model-path", v125_dir, "--dry-run",
+                ],
+                env=env,
+                text=True,
+            )
+            assert "Resolved profile: agent-venus-125b" in out_256k, out_256k
+            assert "--quantization modelopt_mixed" in out_256k, out_256k
+            assert "--speculative-draft-model-quantization modelopt_mixed" in out_256k, out_256k
+            assert "--max-total-tokens 1400000" in out_256k, out_256k
+            assert "--mem-fraction-static 0.925" in out_256k, out_256k
+            assert "--context-length 262144" in out_256k, out_256k
+            assert "--json-model-override-args" not in out_256k, out_256k
+            assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_256k, out_256k
+            assert "--tool-call-parser qwen3_coder" in out_256k, out_256k
+            assert "--reasoning-parser qwen3" in out_256k, out_256k
+
+            # Opt-in 512K MUST inject YaRN
+            out_512k = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "serve",
+                    "--profile", "agent-venus-125b-512k", "--gpu-tier", "96g",
+                    "--model-path", v125_dir, "--dry-run",
+                ],
+                env=env,
+                text=True,
+            )
+            assert "--context-length 524288" in out_512k, out_512k
+            assert "--json-model-override-args" in out_512k, out_512k
+
+            # Agent-Venus-35B compressed-tensors dry-run
+            out_35b = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "serve",
+                    "--profile", "auto", "--gpu-tier", "96g",
+                    "--model-path", v35_dir, "--dry-run",
+                ],
+                env=env,
+                text=True,
+            )
+            assert "Resolved profile: agent-venus-35b" in out_35b, out_35b
+            assert "--quantization compressed-tensors" in out_35b, out_35b
+            assert "--context-length 1048576" in out_35b, out_35b
+
+        # Hardware matrix fit checks across 96g / 84g / 72g / TP2
+        p96 = recommend_profile_plan("agent-venus-125b", detect_hardware(gpu_tier="96g"))
+        p84 = recommend_profile_plan("agent-venus-125b", detect_hardware(gpu_tier="84g"))
+        p72 = recommend_profile_plan("agent-venus-125b", detect_hardware(gpu_tier="72g"))
+        p72_tp2 = recommend_profile_plan("agent-venus-125b", detect_hardware(gpu_tier="72g", tp_size=2))
+        assert p96.fits and p96.context_length == 262144 and p96.max_mamba_cache_size == 64
+        assert p84.fits and p84.max_mamba_cache_size == 32
+        assert (not p72.fits) and p72_tp2.fits
+
+        # Switch presets + multi-bucket prefill graph
+        for preset in ("agent-venus-125b", "agent-venus-125b-512k", "agent-venus-125b-dflash", "agent-venus-35b", "agent-venus-35b-8m"):
+            assert preset in SWITCH_PRESETS, f"missing switch preset {preset}"
+        sw_cmd, sw_served = build_switch_docker_cmd(
+            preset="agent-venus-125b",
+            model_dir="/tmp/venus125",
+            image="quasar:0.36.0-sm120",
+            container="quasar-venus",
+            port=30000,
+            cache_dir="/tmp/cache",
+        )
+        assert sw_served == "agent-venus-125b" and "512,1024,2048,4096" in sw_cmd, (sw_cmd, sw_served)
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    print("[PASS] Verified Agent-Venus-125B & 35B profiles, modelopt_mixed native FP8 MTP, 4-bucket graph & switch presets")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3528,5 +3671,6 @@ if __name__ == "__main__":
     test_v035_wave3()
     test_v036_wave1()
     test_v036_wave2()
+    test_agent_venus_profiles_and_mixed_precision()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

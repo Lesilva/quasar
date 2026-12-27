@@ -32,6 +32,15 @@ _PROFILE_ALIASES = {
     "qwen4-generic": "qwen4-generic",
     "qwen38": "qwen38-512k",
     "qwen38-512k": "qwen38-512k",
+    "agent-venus": "agent-venus-125b",
+    "agent-venus-125b": "agent-venus-125b",
+    "agent-venus-125b-256k": "agent-venus-125b",
+    "agent-venus-125b-512k": "agent-venus-125b-512k",
+    "venus-125b": "agent-venus-125b",
+    "agent-venus-35b": "agent-venus-35b",
+    "agent-venus-35b-1m": "agent-venus-35b",
+    "agent-venus-35b-8m": "agent-venus-35b-8m",
+    "venus-35b": "agent-venus-35b",
     "qwen4-flash-next": "qwen4-flash-next",
     "qwen4": "qwen4-35b-1m",
     "qwen4-35b": "qwen4-35b-1m",
@@ -107,6 +116,38 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
         "repo": "nvidia/Qwen3.8-Flash-Next-NVFP4",
         "profile": "qwen38-512k",
         "served_name": "qwen38-flash-next",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "agent-venus-125b": {
+        "repo": "wzy2786/Agent-Venus-125BA6B-NVFP4",
+        "profile": "agent-venus-125b",
+        "served_name": "agent-venus-125b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "agent-venus-125b-512k": {
+        "repo": "wzy2786/Agent-Venus-125BA6B-NVFP4",
+        "profile": "agent-venus-125b-512k",
+        "served_name": "agent-venus-125b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "agent-venus-35b": {
+        "repo": "IteraCompute/Agent-Venus-35BA3B-NVFP4",
+        "profile": "agent-venus-35b",
+        "served_name": "agent-venus-35b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "agent-venus-35b-8m": {
+        "repo": "IteraCompute/Agent-Venus-35BA3B-NVFP4",
+        "profile": "agent-venus-35b-8m",
+        "served_name": "agent-venus-35b",
         "spec_algo": "nextn",
         "draft_repo": None,
         "dflash_block_size": None,
@@ -200,15 +241,20 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
             algo = str(qcfg.get("quant_algo") or "").upper()
             qcfg_blob = json.dumps(qcfg).upper()
             if qm == "modelopt":
+                if algo == "MIXED_PRECISION":
+                    return "modelopt_mixed"
                 if "FP4" in algo or "NVFP4" in qcfg_blob or '"NUM_BITS": 4' in qcfg_blob:
                     return "modelopt_fp4"
                 hf_q = os.path.join(model_path, "hf_quant_config.json")
                 if os.path.isfile(hf_q):
                     with open(hf_q, encoding="utf-8") as fh:
-                        if "FP4" in fh.read().upper():
-                            return "modelopt_fp4"
+                        hq_text = fh.read().upper()
+                    if "MIXED_PRECISION" in hq_text:
+                        return "modelopt_mixed"
+                    if "FP4" in hq_text:
+                        return "modelopt_fp4"
                 return "modelopt_fp8"
-            if qm in ("modelopt_fp4", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
+            if qm in ("modelopt_fp4", "modelopt_fp8", "modelopt_mixed", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
                 return qm
         # Checkpoint exists with no quantization_config -> check hf_quant_config.json before assuming BF16.
         hf_q = os.path.join(model_path, "hf_quant_config.json")
@@ -216,6 +262,8 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
             with open(hf_q, encoding="utf-8") as fh:
                 hq = json.load(fh)
             q_algo = str((hq.get("quantization") or {}).get("quant_algo") or "").upper()
+            if q_algo == "MIXED_PRECISION":
+                return "modelopt_mixed"
             if "FP4" in q_algo:
                 return "modelopt_fp4"
             if "FP8" in q_algo:
@@ -223,8 +271,17 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
         return None
     except (OSError, ValueError):
         # Missing config.json (e.g. offline --dry-run): preserve NVFP4 default only for named Qwen NVFP4 profiles.
-        if profile in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m"):
+        if profile in ("agent-venus-125b", "agent-venus-125b-512k"):
+            return "modelopt_mixed"
+        if profile in (
+            "qwen38-512k",
+            "qwen4-35b-1m",
+            "qwen4-35b-8m",
+            "qwen4-35b-12m",
+        ):
             return "modelopt_fp4"
+        if profile in ("agent-venus-35b", "agent-venus-35b-8m"):
+            return "compressed-tensors"
         return None
 
 
@@ -428,7 +485,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if kv_cache_dtype is None:
         kv_cache_dtype = getattr(plan, "kv_cache_dtype", "auto" if is_generic else "nvfp4")
     trust_remote_code = args.trust_remote_code or (
-        profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m", "qwen4-generic", "qwen4-flash-next")
+        profile
+        in (
+            "qwen4-35b-1m",
+            "qwen4-35b-8m",
+            "qwen4-35b-12m",
+            "agent-venus-35b",
+            "agent-venus-35b-8m",
+            "qwen4-generic",
+            "qwen4-flash-next",
+        )
     )
     spec_algo = args.spec_algo
     if spec_algo is None:
@@ -449,7 +515,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         compat_jinja = os.path.join(args.model_path, "tokenizer-compat", "chat_template.jinja")
         if not os.path.isfile(root_jinja) and os.path.isfile(compat_jinja):
             extra.extend(["--chat-template", compat_jinja])
-    if profile == "qwen38-512k" and context_length > 262144 and "--json-model-override-args" not in extra:
+    if (
+        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k")
+        and context_length > 262144
+        and "--json-model-override-args" not in extra
+    ):
         extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
     use_dflash_ring = False
@@ -502,17 +572,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if draft_kv_dtype == "inherit"
             else ["--speculative-draft-kv-cache-dtype", draft_kv_dtype]
         )
+        draft_quant_flags: list[str] = []
+        if "--speculative-draft-model-quantization" not in extra:
+            if resolved_quant == "modelopt_mixed":
+                # ModelOpt MIXED_PRECISION exports (e.g. Agent-Venus-125BA6B-NVFP4) ship block-FP8 MTP experts:
+                # passing `unquant` crashes, while online `modelopt_fp4` cuts acceptance from 2.94 -> 2.05 (-30%).
+                # Preserve native `modelopt_mixed` FP8 MTP experts (64.8% accept rate, 283 tok/s C1 / 1012 tok/s C16).
+                draft_quant_flags = ["--speculative-draft-model-quantization", "modelopt_mixed"]
+            else:
+                draft_quant_flags = ["--speculative-draft-model-quantization", "unquant"]
         spec_flags = [
             "--speculative-algorithm",
             "NEXTN",
-            "--speculative-num-steps",
-            "3",
-            "--speculative-eagle-topk",
-            "1",
-            "--speculative-num-draft-tokens",
-            "4",
-            "--speculative-draft-model-quantization",
-            "unquant",
+            *([] if "--speculative-num-steps" in extra else ["--speculative-num-steps", "3"]),
+            *([] if "--speculative-eagle-topk" in extra else ["--speculative-eagle-topk", "1"]),
+            *([] if "--speculative-num-draft-tokens" in extra else ["--speculative-num-draft-tokens", "4"]),
+            *draft_quant_flags,
             *draft_kv_flags,
             "--speculative-use-rejection-sampling",
         ]
@@ -559,27 +634,44 @@ def cmd_serve(args: argparse.Namespace) -> int:
     runtime_env = _build_native_runtime_env(hw)
     auto_disable_fi_autotune = (
         hw.is_sm120
-        and profile in ("qwen38-512k", "qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m")
-        and resolved_quant == "modelopt_fp4"
+        and profile
+        in (
+            "qwen38-512k",
+            "agent-venus-125b",
+            "agent-venus-125b-512k",
+            "agent-venus-35b",
+            "agent-venus-35b-8m",
+            "qwen4-35b-1m",
+            "qwen4-35b-8m",
+            "qwen4-35b-12m",
+        )
+        and resolved_quant in ("modelopt_fp4", "modelopt_mixed")
         and runtime_env.get("QUASAR_MOE", "0") != "0"
         and _has_aot_qfuse_ext()
         and runtime_env.get("QUASAR_ENABLE_FLASHINFER_AUTOTUNE", "0") != "1"
         and "--disable-flashinfer-autotune" not in extra
     )
     auto_drop_cache = (
-        profile == "qwen38-512k" and "--weight-loader-drop-cache-after-load" not in extra
+        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k")
+        and "--weight-loader-drop-cache-after-load" not in extra
     )
     resolved_chunked_prefill = (
         int(args.chunked_prefill_size)
         if getattr(args, "chunked_prefill_size", None) is not None
-        else (4096 if profile in ("qwen38-512k", "qwen4-flash-next") else 2048)
+        else (
+            4096
+            if profile in ("qwen38-512k", "qwen4-flash-next", "agent-venus-125b", "agent-venus-125b-512k")
+            else 2048
+        )
     )
     explicit_prefill_graph = getattr(args, "prefill_cuda_graph_bs", None)
-    resolved_prefill_graph_bs = (
-        [resolved_chunked_prefill]
-        if explicit_prefill_graph is None
-        else _parse_prefill_cuda_graph_bs(explicit_prefill_graph)
-    )
+    if explicit_prefill_graph is None:
+        if profile in ("agent-venus-125b", "agent-venus-125b-512k") and resolved_chunked_prefill == 4096:
+            resolved_prefill_graph_bs = [512, 1024, 2048, 4096]
+        else:
+            resolved_prefill_graph_bs = [resolved_chunked_prefill]
+    else:
+        resolved_prefill_graph_bs = _parse_prefill_cuda_graph_bs(explicit_prefill_graph)
     extra_overrides_prefill_graph = any(
         tok in ("--cuda-graph-bs-prefill", "--disable-prefill-cuda-graph")
         or tok.startswith(("--cuda-graph-bs-prefill=", "--cuda-graph-backend-prefill="))

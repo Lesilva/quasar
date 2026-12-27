@@ -122,6 +122,30 @@ SGLANG_SM12X_MODEL_MATRIX: dict[str, dict[str, Any]] = {
         "mla": False,
         "hybrid_qwen": True,
     },
+    "agent-venus-125b": {
+        "display_name": "Agent-Venus-125BA6B (Qwen4Exp 256K Native + MTP)",
+        "sglang_classes": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"),
+        "model_types": ("qwen4_exp", "qwen4_exp_text"),
+        "kv_cache_dtype": "nvfp4",
+        "qsa_indexer_dtype": "fp8_e4m3",
+        "tool_call_parser": "qwen3_coder",
+        "reasoning_parser": "qwen3",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": True,
+    },
+    "agent-venus-35b": {
+        "display_name": "Agent-Venus-35BA3B (Qwen4Moe 1M Native + MTP)",
+        "sglang_classes": ("Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration"),
+        "model_types": ("qwen4_moe", "qwen4_moe_text", "qwen4"),
+        "kv_cache_dtype": "nvfp4",
+        "qsa_indexer_dtype": "fp8_e4m3",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen3",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": True,
+    },
     "qwen4-35b-1m": {
         "display_name": "Qwen4-35B-A3B (1M-12M NVFP4 KV)",
         "sglang_classes": ("Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration"),
@@ -207,6 +231,10 @@ SGLANG_SM12X_MODEL_MATRIX: dict[str, dict[str, Any]] = {
 
 DAY0_PROFILE_CHOICES = (
     "qwen38-512k",
+    "agent-venus-125b",
+    "agent-venus-125b-512k",
+    "agent-venus-35b",
+    "agent-venus-35b-8m",
     "qwen4-35b-1m",
     "qwen4-35b-8m",
     "qwen4-35b-12m",
@@ -503,6 +531,8 @@ def _detect_config_quantization(raw: dict[str, Any], model_dir: Optional[str] = 
         algo = str(qcfg.get("quant_algo") or "").upper()
         qcfg_blob = json.dumps(qcfg).upper()
         if qm == "modelopt":
+            if algo == "MIXED_PRECISION":
+                return "modelopt_mixed"
             if "FP4" in algo or "NVFP4" in qcfg_blob or '"NUM_BITS": 4' in qcfg_blob:
                 return "modelopt_fp4"
             if model_dir:
@@ -510,12 +540,15 @@ def _detect_config_quantization(raw: dict[str, Any], model_dir: Optional[str] = 
                 if os.path.isfile(hf_q):
                     try:
                         with open(hf_q, encoding="utf-8") as fh:
-                            if "FP4" in fh.read().upper():
-                                return "modelopt_fp4"
+                            hq_text = fh.read().upper()
+                        if "MIXED_PRECISION" in hq_text:
+                            return "modelopt_mixed"
+                        if "FP4" in hq_text:
+                            return "modelopt_fp4"
                     except OSError:
                         pass
             return "modelopt_fp8"
-        if qm in ("modelopt_fp4", "modelopt_fp8", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
+        if qm in ("modelopt_fp4", "modelopt_fp8", "modelopt_mixed", "fp8", "compressed-tensors", "awq", "gptq", "w8a8_int8"):
             return qm
     if model_dir:
         hf_q = os.path.join(model_dir, "hf_quant_config.json")
@@ -524,6 +557,8 @@ def _detect_config_quantization(raw: dict[str, Any], model_dir: Optional[str] = 
                 with open(hf_q, encoding="utf-8") as fh:
                     hq = json.load(fh)
                 q_algo = str((hq.get("quantization") or {}).get("quant_algo") or "").upper()
+                if q_algo == "MIXED_PRECISION":
+                    return "modelopt_mixed"
                 if "FP4" in q_algo:
                     return "modelopt_fp4"
                 if "FP8" in q_algo:
@@ -625,8 +660,13 @@ def detect_model_family(model_path: str) -> str:
     ):
         return "qwen4-flash-next"
 
-    # 2. Qwen4Exp family: Qwen3.8 Flash-Next (H=2560, <=256K base) vs Day-0 Qwen4 Flash-Next
+    # 2. Qwen4Exp family: Agent-Venus-125BA6B vs Qwen3.8 Flash-Next (H=2560, <=256K base) vs Day-0 Qwen4 Flash-Next
     if model_types & {"qwen4_exp", "qwen4_exp_text"} or any(a.startswith("qwen4exp") for a in archs):
+        is_agent_venus = any(
+            tok in name_hint for tok in ("agent-venus", "agent_venus", "venus-125b", "venus_125b")
+        )
+        if is_agent_venus:
+            return "agent-venus-125b"
         is_explicit_qwen4_flash = any(
             tok in name_hint for tok in ("qwen4-flash", "qwen4_flash", "qwen4-next", "qwen4_next")
         )
@@ -639,7 +679,7 @@ def detect_model_family(model_path: str) -> str:
             return "qwen4-flash-next"
         return "qwen38-512k"
 
-    # 3. Qwen4 MoE family: Qwen4-35B-A3B (H=2048, L=40, E=256, I=512 — including PLE checkpoints!)
+    # 3. Qwen4 MoE family: Agent-Venus-35BA3B / Qwen4-35B-A3B (H=2048, L=40, E=256, I=512 — including PLE checkpoints!)
     #    vs larger PLE Qwen4 Flash-Next vs qwen4-generic.
     if (
         model_types & {"qwen4_moe", "qwen4_moe_text", "qwen4"}
@@ -651,7 +691,10 @@ def detect_model_family(model_path: str) -> str:
             and (num_exp in (None, 256))
             and (moe_i in (None, 512))
         ):
-            return "qwen4-35b-1m"
+            is_agent_venus = any(
+                tok in name_hint for tok in ("agent-venus", "agent_venus", "venus-35b", "venus_35b")
+            )
+            return "agent-venus-35b" if is_agent_venus else "qwen4-35b-1m"
         if ple_dim or ple_layers:
             return "qwen4-flash-next"
         return "qwen4-generic"
@@ -797,14 +840,15 @@ def recommend_profile_plan(
 
         # Estimate active GPU weight footprint (post-PLE offload) for fit & KV sizing.
         quant_l = str(quant).lower()
-        quant_factor = 0.58 if "fp4" in quant_l else (1.05 if "fp8" in quant_l else 2.05)
+        is_fp4_like = "fp4" in quant_l or quant_l == "modelopt_mixed"
+        quant_factor = 0.58 if is_fp4_like else (1.05 if "fp8" in quant_l else 2.05)
         num_exp = cfg_meta.get("num_experts")
         moe_i = cfg_meta.get("moe_intermediate_size")
         if num_exp is not None and moe_i is not None and int(num_exp) > 0 and int(moe_i) > 0:
             # Direct parameter-derived estimate (post-PLE offload) when config.json supplies E & I:
             # NVFP4 MoE = 0.5625 B/param (4-bit + 1B/16 scale); dense attn/GDN/shared/head stay FP8/BF16.
-            moe_bpp = 0.5625 if "fp4" in quant_l else quant_factor
-            dense_bpp = 1.05 if ("fp4" in quant_l or "fp8" in quant_l) else 2.05
+            moe_bpp = 0.5625 if is_fp4_like else quant_factor
+            dense_bpp = 1.05 if (is_fp4_like or "fp8" in quant_l) else 2.05
             vocab = int(cfg_meta.get("vocab_size") or 248320)
             moe_bytes = num_layers * int(num_exp) * 3 * hs * int(moe_i) * moe_bpp
             dense_bytes = (num_layers * 12 * hs * hs + vocab * hs) * dense_bpp
@@ -1097,9 +1141,9 @@ def recommend_profile_plan(
             preserve_multimodal=True,
         )
 
-    if profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m"):
+    if profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m", "agent-venus-35b", "agent-venus-35b-8m"):
         is_12m = profile == "qwen4-35b-12m"
-        is_8m = profile == "qwen4-35b-8m"
+        is_8m = profile in ("qwen4-35b-8m", "agent-venus-35b-8m")
         q4_meta = {
             "kv_cache_dtype": "nvfp4",
             "qsa_indexer_dtype": "fp8_e4m3",
@@ -1258,12 +1302,15 @@ def recommend_profile_plan(
             **q4_meta,
         )
 
-    # qwen38-512k (85B-A10B: ~69.51 GB target + ~1.35 GB MTP w/ PLE & embed offload)
+    # qwen38-512k / agent-venus-125b / agent-venus-125b-512k
+    # (Qwen4Exp H=2560, 48L, E=512, top_k=10, 51B FP8 PLE: ~69.5 GiB target + ~1.35 GiB MTP w/ PLE & embed offload)
+    is_agent_venus_125b = profile in ("agent-venus-125b", "agent-venus-125b-512k")
+    q38_ctx = 262144 if profile == "agent-venus-125b" else 524288
     q38_meta = {
         "ple_offload_backend": _select_ple_offload_backend(hw)[0],
         "kv_cache_dtype": "nvfp4",
         "qsa_indexer_dtype": "fp8_e4m3",
-        "chunked_prefill_size": 2048,
+        "chunked_prefill_size": 4096 if is_agent_venus_125b else 2048,
         "spec_algo_default": "nextn",
         "tool_call_parser": "qwen3_coder",
         "reasoning_parser": "qwen3",
@@ -1273,15 +1320,15 @@ def recommend_profile_plan(
     if eff_vram >= 140.0:
         # 2x PRO 6000D (168G), 2x PRO 5000 72G (144G), 2x PRO 6000 (192G), B200 (180G).
         return ProfilePlan(
-            profile="qwen38-512k",
-            context_length=524288,
+            profile=profile,
+            context_length=q38_ctx,
             max_total_tokens=4000000,
             mem_fraction_static=0.93,
             max_mamba_cache_size=64,
             max_running_requests=16,
             ple_offload=True,
             ple_offload_token_embedding=False,
-            dflash_block_size=4,
+            dflash_block_size=8 if is_agent_venus_125b else 4,
             tp_size=tp,
             fits=True,
             estimated_kv_note="4M+ NVFP4 KV (multi-GPU / high-VRAM headroom)",
@@ -1289,12 +1336,12 @@ def recommend_profile_plan(
             **q38_meta,
         )
     if eff_vram >= 90.0:
-        # 1x RTX PRO 6000 96G (verified 1,714,240 KV), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
+        # 1x RTX PRO 6000 96G (verified 1.40M KV w/ native FP8 MTP or 1.70M w/ DFlash2), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
         return ProfilePlan(
-            profile="qwen38-512k",
-            context_length=524288,
-            max_total_tokens=2000000,
-            mem_fraction_static=0.88 if hw.is_uma else 0.962,
+            profile=profile,
+            context_length=q38_ctx,
+            max_total_tokens=1400000 if is_agent_venus_125b else 2000000,
+            mem_fraction_static=0.88 if hw.is_uma else (0.925 if is_agent_venus_125b else 0.962),
             max_mamba_cache_size=64,
             max_running_requests=16,
             ple_offload=True,
@@ -1303,22 +1350,26 @@ def recommend_profile_plan(
             tp_size=tp,
             fits=True,
             estimated_kv_note=(
-                "1.70M–2.15M NVFP4 KV (verified on 1x 96 GB: full C16 DFlash2 Ring or NEXTN)"
-                if not hw.is_uma
-                else "1.5M+ NVFP4 KV (128 GB UMA)"
+                "1.40M NVFP4 KV on 1x 96 GB (256K native + native block-FP8 MTP + 0072 NVFP4 head + 4-bucket chunk=4096; >=1.5 GiB headroom)"
+                if (is_agent_venus_125b and not hw.is_uma)
+                else (
+                    "1.70M–2.15M NVFP4 KV (verified on 1x 96 GB: full C16 DFlash2 Ring or NEXTN)"
+                    if not hw.is_uma
+                    else "1.5M+ NVFP4 KV (128 GB UMA)"
+                )
             ),
             warnings=tuple(warnings),
             **q38_meta,
         )
     if eff_vram >= 78.0:
         # 1x RTX PRO 6000D 84 GB (or H100 80 GB): trim Mamba slots 64->32 (+1.81 GiB!)
-        # 69.51 target + 1.35 MTP + 1.81 mamba(32) + 0.30 replay + 1.37 graphs = ~74.3 GiB
-        # -> ~6.5-7.5 GiB left for NVFP4 KV (~750K-1.0M tokens) with >= 1.8 GiB headroom!
+        # 69.51 target + 2.74 native FP8 MTP (post-share) + 1.81 mamba(32) + 0.30 replay + 1.37 graphs = ~75.7 GiB
+        # -> ~5.5-7.0 GiB left for NVFP4 KV (~750K-850K tokens) with >= 1.5 GiB headroom!
         return ProfilePlan(
-            profile="qwen38-512k",
-            context_length=524288,
-            max_total_tokens=1100000,
-            mem_fraction_static=0.955,
+            profile=profile,
+            context_length=q38_ctx,
+            max_total_tokens=850000 if is_agent_venus_125b else 1100000,
+            mem_fraction_static=0.945 if is_agent_venus_125b else 0.955,
             max_mamba_cache_size=32,
             max_running_requests=12,
             ple_offload=True,
@@ -1326,19 +1377,21 @@ def recommend_profile_plan(
             dflash_block_size=4,
             tp_size=tp,
             fits=True,
-            estimated_kv_note="~750K–1.0M NVFP4 KV on 1x 84 GB PRO 6000D (mamba=32, max_req=12)",
+            estimated_kv_note="~750K–850K NVFP4 KV on 1x 84 GB PRO 6000D (mamba=32, max_req=12)",
             warnings=tuple(warnings),
             **q38_meta,
         )
 
     needed_tp = 2 if hw.per_gpu_vram_gib >= 44.0 else 4
+    model_label = "Agent-Venus-125BA6B" if is_agent_venus_125b else "Qwen3.8-524K"
+    alt_profile = "agent-venus-35b" if is_agent_venus_125b else "qwen4-35b-1m"
     warnings.append(
-        f"Qwen3.8-524K (~70 GB base weights after PLE offload) does not fit in {eff_vram:.1f} GiB "
-        f"(tp={tp}). Use --tp {needed_tp} on {hw.per_gpu_vram_gib:.0f} GB GPUs, or run --profile qwen4-35b-1m."
+        f"{model_label} (~70 GB base weights after PLE offload) does not fit in {eff_vram:.1f} GiB "
+        f"(tp={tp}). Use --tp {needed_tp} on {hw.per_gpu_vram_gib:.0f} GB GPUs, or run --profile {alt_profile}."
     )
     return ProfilePlan(
-        profile="qwen38-512k",
-        context_length=524288,
+        profile=profile,
+        context_length=q38_ctx,
         max_total_tokens=1000000,
         mem_fraction_static=0.94,
         max_mamba_cache_size=32,
@@ -1468,6 +1521,8 @@ def format_doctor_share_markdown(gpu_tier: str = "auto", tp_size: Optional[int] 
     lines.extend(["", "#### Profile Fit Summary"])
     for prof in (
         "qwen38-512k",
+        "agent-venus-125b",
+        "agent-venus-35b",
         "qwen4-35b-1m",
         "qwen4-35b-8m",
         "qwen4-flash-next",
@@ -1534,6 +1589,8 @@ def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None, share: boo
     print("\nRecommended Profiles on This Hardware:")
     for prof in (
         "qwen38-512k",
+        "agent-venus-125b",
+        "agent-venus-35b",
         "qwen4-35b-1m",
         "qwen4-35b-8m",
         "qwen4-flash-next",

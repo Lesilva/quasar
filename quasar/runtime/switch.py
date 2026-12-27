@@ -41,6 +41,51 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "max_running_requests": 16,
         "chunked_prefill_size": 4096,
     },
+    "agent-venus-125b": {
+        "profile": "agent-venus-125b",
+        "served_name": "agent-venus-125b",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+        "chunked_prefill_size": 4096,
+        "prefill_cuda_graph_bs": "512,1024,2048,4096",
+    },
+    "agent-venus-125b-512k": {
+        "profile": "agent-venus-125b-512k",
+        "served_name": "agent-venus-125b",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+        "chunked_prefill_size": 4096,
+        "prefill_cuda_graph_bs": "512,1024,2048,4096",
+    },
+    "agent-venus-125b-dflash": {
+        "profile": "agent-venus-125b",
+        "served_name": "agent-venus-125b",
+        "spec_algo": "dflash",
+        "dflash_block_size": 8,
+        "adaptive_verify_widths": "4,6,8",
+        "mem_fraction_static": 0.940,
+        "max_total_tokens": 1700000,
+        "max_mamba_cache_size": 64,
+        "max_running_requests": 16,
+        "chunked_prefill_size": 4096,
+        "prefill_cuda_graph_bs": "512,1024,2048,4096",
+    },
+    "agent-venus-35b": {
+        "profile": "agent-venus-35b",
+        "served_name": "agent-venus-35b",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+    },
+    "agent-venus-35b-8m": {
+        "profile": "agent-venus-35b-8m",
+        "served_name": "agent-venus-35b",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+    },
     "qwen4-35b": {
         "profile": "qwen4-35b-1m",
         "served_name": "qwen4-35b-a3b",
@@ -211,7 +256,8 @@ def build_switch_docker_cmd(
         docker_cmd += ["--max-running-requests", str(cfg["max_running_requests"])]
     if cfg.get("chunked_prefill_size"):
         cps = str(cfg["chunked_prefill_size"])
-        docker_cmd += ["--chunked-prefill-size", cps, "--prefill-cuda-graph-bs", cps]
+        pgb = str(cfg.get("prefill_cuda_graph_bs") or cps)
+        docker_cmd += ["--chunked-prefill-size", cps, "--prefill-cuda-graph-bs", pgb]
     if api_key:
         docker_cmd += ["--api-key", api_key]
     if eff_widths:

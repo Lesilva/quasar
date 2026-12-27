@@ -20,7 +20,7 @@ PORT="${PORT:-30000}"
 NAME="${NAME:-}"
 MEM_FRACTION="${MEM_FRACTION:-}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-}"
-PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-2048}"
+PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-}"
 QSA_INDEXER_DTYPE="${QSA_INDEXER_DTYPE:-fp8_e4m3}"
 PLE_RESIDENT="${PLE_RESIDENT:-}"
 TOKEN_EMBED_OFFLOAD="${TOKEN_EMBED_OFFLOAD:-}"
@@ -106,6 +106,28 @@ case "${PROFILE}" in
     NAME="${NAME:-quasar-qwen38}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen38-flash-next}"
     ;;
+  agent-venus|agent-venus-125b|agent-venus-125b-256k)
+    RESOLVED_PROFILE="agent-venus-125b"
+    NAME="${NAME:-quasar-agent-venus-125b}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-agent-venus-125b}"
+    PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-512,1024,2048,4096}"
+    ;;
+  agent-venus-125b-512k)
+    RESOLVED_PROFILE="agent-venus-125b-512k"
+    NAME="${NAME:-quasar-agent-venus-125b}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-agent-venus-125b}"
+    PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-512,1024,2048,4096}"
+    ;;
+  agent-venus-35b|agent-venus-35b-1m)
+    RESOLVED_PROFILE="agent-venus-35b"
+    NAME="${NAME:-quasar-agent-venus-35b}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-agent-venus-35b}"
+    ;;
+  agent-venus-35b-8m)
+    RESOLVED_PROFILE="agent-venus-35b-8m"
+    NAME="${NAME:-quasar-agent-venus-35b}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-agent-venus-35b}"
+    ;;
   qwen4|qwen4-35b|qwen4-35b-1m)
     RESOLVED_PROFILE="qwen4-35b-1m"
     NAME="${NAME:-quasar-qwen4-35b}"
@@ -122,10 +144,11 @@ case "${PROFILE}" in
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-quasar-model}"
     ;;
   *)
-    echo "Unsupported --model/--profile: ${PROFILE} (expected auto | qwen38 | qwen4-35b | qwen4-35b-8m)" >&2
+    echo "Unsupported --model/--profile: ${PROFILE} (expected auto | qwen38 | agent-venus-125b | agent-venus-35b | qwen4-35b | qwen4-35b-8m)" >&2
     exit 2
     ;;
 esac
+PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-2048}"
 
 if [[ -z "${GPUS}" ]]; then
   if [[ "${TP_SIZE}" -gt 1 ]]; then
