@@ -100,6 +100,62 @@ index 8e5040c1..c9086fa4 100644
              else:
                  lhs = hidden_states.to(lm_head.weight.dtype)
                  if out is not None and out.dtype == lm_head.weight.dtype:
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index b5862390..5807bcb6 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -2495,7 +2495,10 @@ class DFlash2DraftModel(DFlashDraftModel):
+         head = self.lm_head
+         assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
+         vocab_size = unsharded_head_vocab_size(head)
+-        if vocab_size is None or not is_dense_head_weight(head.weight):
++        _is_fp8_head = getattr(head.weight, "dtype", None) == torch.float8_e4m3fn
++        if vocab_size is None or (
++            not is_dense_head_weight(head.weight) and not _is_fp8_head
++        ):
+             raise ValueError(
+                 "--speculative-token-map with DFLASH needs a dense, unsharded lm_head."
+             )
+@@ -2511,6 +2514,12 @@ class DFlash2DraftModel(DFlashDraftModel):
+         # online weight updates.
+         with derived_weights_region(memory_saver_adapter):
+             self.hot_head_weight = weight[ids].contiguous()
++            if weight.dtype == torch.float8_e4m3fn:
++                from quasar.kernels.sm120_online_fp8 import _SCALE_ATTR, rowwise_scale_of
++
++                _s = rowwise_scale_of(weight)
++                if _s is not None:
++                    setattr(self.hot_head_weight, _SCALE_ATTR, _s[ids].contiguous())
+ 
+     @torch.no_grad()
+     def refresh_hot_vocab(self) -> None:
+@@ -2521,6 +2530,13 @@ class DFlash2DraftModel(DFlashDraftModel):
+         if self.hot_head_weight is None:
+             return
+         self.hot_head_weight.copy_(self.lm_head.weight[self.hot_token_ids])
++        if self.hot_head_weight.dtype == torch.float8_e4m3fn:
++            from quasar.kernels.sm120_online_fp8 import rowwise_scale_of
++
++            _dst_s = rowwise_scale_of(self.hot_head_weight)
++            _src_s = rowwise_scale_of(self.lm_head.weight)
++            if _dst_s is not None and _src_s is not None:
++                _dst_s.copy_(_src_s[self.hot_token_ids])
+ 
+     def compute_candidates(
+         self, hidden: torch.Tensor
+@@ -2530,6 +2546,12 @@ class DFlash2DraftModel(DFlashDraftModel):
+         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+         if self.hot_head_weight is not None:
+             w = self.hot_head_weight
++            if w.dtype == torch.float8_e4m3fn:
++                from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++                logits = rowwise_fp8_lm_head_logits(hidden, w)
++                vals, ids = radix_topk(logits, self.candidate_selector.top_k)
++                return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
+             h = hidden.to(w.dtype)
+             backend = get_bf16_gemm_backend()
+             if (
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
 index 21ad9c4a..339e4c8a 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
@@ -272,3 +328,82 @@ index 21ad9c4a..339e4c8a 100644
          if (
              isinstance(self.pooler, JointSchemaPooler)
              and not is_partial_weight_update()
+diff --git a/python/sglang/srt/speculative/dflash_candidate_topk.py b/python/sglang/srt/speculative/dflash_candidate_topk.py
+index 33e38b5f..6e391f08 100644
+--- a/python/sglang/srt/speculative/dflash_candidate_topk.py
++++ b/python/sglang/srt/speculative/dflash_candidate_topk.py
+@@ -40,6 +40,13 @@ def _project_candidate_logits(
+     """Project draft hiddens through the target head, restricted to the org vocab."""
+     if not use_quant_head:
+         weight = lm_head.weight
++        if weight.dtype == torch.float8_e4m3fn:
++            from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++            logits = rowwise_fp8_lm_head_logits(hidden, weight)
++            if logits.shape[-1] > num_org:
++                logits[:, num_org:] = float("-inf")
++            return logits
+         h = hidden.to(weight.dtype)
+         if _is_gfx1250 and h.dim() == 2:
+             # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
+@@ -190,7 +197,8 @@ def candidate_topk(
+     weight = getattr(lm_head, "weight", None)
+     quant_method = getattr(lm_head, "quant_method", None)
+     use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
+-    if not use_quant_head and not is_dense_head_weight(weight):
++    is_quasar_fp8_head = weight is not None and weight.dtype == torch.float8_e4m3fn
++    if not use_quant_head and not is_quasar_fp8_head and not is_dense_head_weight(weight):
+         raise RuntimeError(
+             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
+             "or a supported lm_head.quant_method."
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index e3e48c05..8a0861bb 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1751,10 +1751,13 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         # A gate-admitted quantized head is capture-safe: the target's own
+         # logits path already runs the same kernel under CUDA graphs.
+-        head_supported = is_dense_head_weight(
+-            getattr(lm_head, "weight", None)
+-        ) or should_apply_lm_head_quant_method(
+-            lm_head, getattr(lm_head, "quant_method", None)
++        _lm_head_w = getattr(lm_head, "weight", None)
++        head_supported = (
++            is_dense_head_weight(_lm_head_w)
++            or (_lm_head_w is not None and _lm_head_w.dtype == torch.float8_e4m3fn)
++            or should_apply_lm_head_quant_method(
++                lm_head, getattr(lm_head, "quant_method", None)
++            )
+         )
+ 
+         if self.selector is not None:
+@@ -2607,7 +2610,27 @@ class DFlashWorkerV2(BaseSpecWorker):
+         if hidden_states.numel() == 0:
+             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
+ 
+-        if not is_dense_head_weight(getattr(lm_head, "weight", None)):
++        _w_head = getattr(lm_head, "weight", None)
++        if _w_head is not None and _w_head.dtype == torch.float8_e4m3fn:
++            from quasar.kernels.sm120_online_fp8 import rowwise_fp8_lm_head_logits
++
++            num_tokens = int(hidden_states.shape[0])
++            out_tokens = torch.empty(
++                (num_tokens,), dtype=torch.long, device=hidden_states.device
++            )
++            num_org = (
++                int(lm_head.shard_indices.num_org_elements)
++                if hasattr(lm_head, "shard_indices")
++                else int(_w_head.shape[0])
++            )
++            for start in range(0, num_tokens, int(chunk_size)):
++                end = min(num_tokens, start + int(chunk_size))
++                logits = rowwise_fp8_lm_head_logits(hidden_states[start:end], _w_head)
++                if logits.shape[-1] > num_org:
++                    logits[:, num_org:] = float("-inf")
++                out_tokens[start:end] = torch.argmax(logits, dim=-1).to(torch.long)
++            return out_tokens
++        if not is_dense_head_weight(_w_head):
+             return self._greedy_sample_from_quantized_head(
+                 hidden_states=hidden_states, lm_head=lm_head, chunk_size=chunk_size
+             )

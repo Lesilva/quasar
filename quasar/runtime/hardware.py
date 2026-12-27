@@ -237,7 +237,7 @@ SGLANG_SM12X_MODEL_MATRIX: dict[str, dict[str, Any]] = {
             "mistral_large_5",
             "mistral_large_5_text",
         ),
-        "kv_cache_dtype": "fp8_e4m3",
+        "kv_cache_dtype": "fp4_e4m3_block16",
         "qsa_indexer_dtype": None,
         "tool_call_parser": "auto",
         "reasoning_parser": "auto",
@@ -1006,21 +1006,22 @@ def recommend_profile_plan(
         if eff_vram >= 140.0:
             max_tot, mem_frac, mamba, max_req, fits = 0, 0.92, 64, 16, True
             note = (
-                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): auto-sized multi-GPU FP8 KV "
-                "+ 64 GDP slots + Marlin SM12x MoE + NEXTN"
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): auto-sized multi-GPU NVFP4 288B Sparse-MQA KV "
+                "+ 64 GDP slots + Marlin SM12x MoE + SM120 WY-GDP + NEXTN"
             )
         elif eff_vram >= 90.0:
             max_tot = 0
-            mem_frac = 0.88 if hw.is_uma else 0.945
+            mem_frac = 0.88 if hw.is_uma else 0.935
             mamba, max_req, fits = 80, 16, True
             note = (
-                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.5M FP8 Sparse-MQA KV "
-                "on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) + Marlin SM12x MoE + NEXTN (FP8 draft KV)"
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~6.45M NVFP4 288B Sparse-MQA KV "
+                "(Sym-KL=0.0034 vs FP8, SM120 PTX TC) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
+                "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (FP8 draft KV)"
             )
         elif eff_vram >= 78.0:
             max_tot, mem_frac, mamba, max_req, fits = 0, 0.93, 32, 8, True
             note = (
-                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~1.5M–2.5M FP8 Sparse-MQA KV "
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~2.5M–3.8M NVFP4 288B Sparse-MQA KV "
                 "on 84 GB PRO 6000D + 32 GDP slots + Marlin SM12x MoE + NEXTN"
             )
         else:
@@ -1045,7 +1046,7 @@ def recommend_profile_plan(
             fits=fits,
             estimated_kv_note=note,
             warnings=tuple(warnings),
-            kv_cache_dtype="fp8_e4m3",
+            kv_cache_dtype="fp4_e4m3_block16",
             qsa_indexer_dtype=None,
             chunked_prefill_size=4096,
             spec_algo_default="nextn",
@@ -1469,7 +1470,7 @@ def recommend_profile_plan(
             profile=profile,
             context_length=q38_ctx,
             max_total_tokens=1480000 if is_agent_venus_125b else 2000000,
-            mem_fraction_static=0.88 if hw.is_uma else (0.955 if is_agent_venus_125b else 0.962),
+            mem_fraction_static=0.88 if hw.is_uma else (0.968 if is_agent_venus_125b else 0.962),
             max_mamba_cache_size=64,
             max_running_requests=16,
             ple_offload=True,

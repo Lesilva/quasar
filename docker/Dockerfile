@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Quasar v0.19.4 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
-# Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
+# Quasar v0.40.0 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
+# Built directly from upstream sgl-project/sglang (bc47ea1a) + FlashInfer 0.7.8 + PyTorch 2.15 (CUDA 13.2).
 
 ARG CUDA_VERSION=13.2.1
 ARG PYTHON_VERSION=3.12
@@ -78,7 +78,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-deps \
       --extra-index-url https://flashinfer.ai/whl/cu130 \
       "flashinfer-python==${FLASHINFER_VERSION}" \
-      "flashinfer-jit-cache==${FLASHINFER_VERSION}"
+      "flashinfer-jit-cache==${FLASHINFER_VERSION}" && \
+    uv pip install "opencv-python-headless"
 
 # 3. AOT-compile Quasar SM12x native CUDA kernels (qf_moe + qf_moe_tc + ZenMoE + QSA/HC/GDN/PDL fatbin: sm_120a + sm_121a)
 #    before copying runtime/patches so Python/patch iterations hit Docker layer cache in seconds.
@@ -98,8 +99,7 @@ RUN for p in /opt/quasar/patches/sglang/*.patch; do \
       git -C /opt/quasar/sglang apply --check "$p"; \
       git -C /opt/quasar/sglang apply "$p"; \
     done && \
-    uv pip install --no-deps -e /opt/quasar && \
-    uv pip install "opencv-python-headless"
+    uv pip install --no-deps -e /opt/quasar
 
 # Default Quasar SM12x production feature flags (SM120-only kernels default to auto/capability-gated
 # so SM121/DGX Spark, SM100/B200, and SM90/H100 never crash on startup; all individually overridable).
@@ -124,6 +124,8 @@ ENV QUASAR_MOE=1 \
     QUASAR_QSA_INPLACE_FP4_DECODE=1 \
     QUASAR_QSA_PTX_VERIFY=1 \
     QUASAR_SM120_SPARSE_PREFILL=auto \
+    QUASAR_SPARSE_MQA_NVFP4=1 \
+    QUASAR_GDP_CHUNK_SM120=1 \
     QUASAR_TINY_ROUTER=1 \
     SGLANG_QSA_NVFP4_KV=1 \
     SGLANG_FP8_W8A16_GEMV=1 \
@@ -139,10 +141,6 @@ ENV QUASAR_MOE=1 \
     SGLANG_OPT_GDN_VERIFY_CONV_CUDA=auto \
     SGLANG_OPT_SPEC_VERIFY_FUSION=1 \
     SGLANG_OPT_DFLASH_AUX_GRAPH=1 \
-    SGLANG_OPT_DFLASH_AUX_OVERLAP=1 \
-    SGLANG_OPT_DFLASH_COMMIT_METADATA=1 \
-    SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH=1 \
-    SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
     SGLANG_OPT_FREEZE_ENV_READS=1 \
     SGLANG_HICACHE_JIT_PREWARM=1 \
     SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS=256 \

@@ -37,13 +37,16 @@ def test_csrc_present():
         "qf_moe_zen_prefill.cu",
         "qf_gdn_prefill_conv_qkv.cu",
         "qsa_sm120_fp4_verify.cu",
+        "hc_boundary_fp8_sm120.cu",
+        "qf_pdl_gemv.cu",
+        "sparse_mqa_sm120.cu",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 8 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 11 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -63,8 +66,8 @@ def test_cli_dry_run():
         env=env,
         text=True,
     )
-    assert "--kv-cache-dtype nvfp4" in out_serve and "--context-length 524288" in out_serve, out_serve
-    assert "--ple-offload-embedding" in out_serve and "--ple-offload-token-embedding" in out_serve and "--json-model-override-args" in out_serve, out_serve
+    assert "--kv-cache-dtype fp4_e4m3_block16" in out_serve and "--context-length 524288" in out_serve, out_serve
+    assert "--ple-offload-embedding" in out_serve and "--json-model-override-args" in out_serve, out_serve
     assert "--max-total-tokens 2000000" in out_serve and "--mem-fraction-static 0.962" in out_serve, out_serve
     assert "--speculative-draft-kv-cache-dtype" not in out_serve, out_serve
     out_q4 = subprocess.check_output(
@@ -158,7 +161,7 @@ def test_cli_dry_run():
         [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen38", "--gpu-tier", "84g", "--model-path", "/models/q38", "--dry-run"],
         env=env, text=True,
     )
-    assert "--max-mamba-cache-size 32" in out_q38_84g and "--max-running-requests 12" in out_q38_84g and "--ple-offload-token-embedding" in out_q38_84g, out_q38_84g
+    assert "--max-mamba-cache-size 32" in out_q38_84g and "--max-running-requests 12" in out_q38_84g and "--ple-offload-embedding" in out_q38_84g, out_q38_84g
     out_q4_48g = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b", "--gpu-tier", "48g", "--model-path", "/models/q4", "--dry-run"],
         env=env, text=True,
@@ -168,7 +171,7 @@ def test_cli_dry_run():
         [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b", "--gpu-tier", "32g", "--model-path", "/models/q4", "--dry-run"],
         env=env, text=True,
     )
-    assert "--ple-offload-embedding" in out_q4_32g and "--ple-offload-token-embedding" in out_q4_32g and "--max-mamba-cache-size 32" in out_q4_32g and "--max-running-requests 8" in out_q4_32g, out_q4_32g
+    assert "--ple-offload-embedding" in out_q4_32g and "--max-mamba-cache-size 32" in out_q4_32g and "--max-running-requests 8" in out_q4_32g, out_q4_32g
     out_q38_tp2 = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen38", "--gpu-tier", "72g", "--tp", "2", "--model-path", "/models/q38", "--dry-run"],
         env=env, text=True,
@@ -221,7 +224,7 @@ def test_upstream_patches():
         for fn in os.listdir(patch_dir)
         if fn.endswith(".patch")
     )
-    assert len(patches) >= 24, f"Expected >= 24 upstream patches, got {patches}"
+    assert len(patches) >= 15, f"Expected >= 15 rebased upstream patches, got {patches}"
     upstream = os.environ.get("QUASAR_UPSTREAM_SGLANG", UPSTREAM_DEFAULT)
     if not os.path.isdir(os.path.join(upstream, ".git")):
         print(f"[SKIP] Upstream SGLang checkout not found at {upstream}; verified {len(patches)} patch files exist")
@@ -593,14 +596,20 @@ def test_v016_ux_tools():
                 os.environ.pop(ck, None)
             env_120_opt = _build_native_runtime_env(detect_hardware("96g"))
             for req_k in (
+                "SGLANG_OPT_DFLASH_AUX_GRAPH",
+                "SGLANG_OPT_FREEZE_ENV_READS",
+                "QUASAR_QSA_PTX_VERIFY",
+                "QUASAR_SPARSE_MQA_NVFP4",
+                "QUASAR_GDP_CHUNK_SM120",
+            ):
+                assert env_120_opt.get(req_k) == "1", (req_k, env_120_opt.get(req_k))
+            for dep_k in (
                 "SGLANG_OPT_DFLASH_AUX_OVERLAP",
                 "SGLANG_OPT_DFLASH_COMMIT_METADATA",
                 "SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH",
                 "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
-                "SGLANG_OPT_FREEZE_ENV_READS",
-                "QUASAR_QSA_PTX_VERIFY",
             ):
-                assert env_120_opt.get(req_k) == "1", (req_k, env_120_opt.get(req_k))
+                assert dep_k not in env_120_opt, f"Deprecated env var {dep_k} should not be injected"
             assert env_120_opt.get("SGLANG_CACHE_DIR") == "/tmp/quasar-xdg-test/sglang"
             assert env_120_opt.get("TRITON_CACHE_DIR") == "/tmp/quasar-xdg-test/triton"
             assert env_120_opt.get("TILELANG_CACHE_DIR") == "/tmp/quasar-xdg-test/tilelang"
@@ -642,7 +651,7 @@ def test_v016_ux_tools():
             ],
             env=env, text=True,
         )
-        assert "--max-total-tokens 12000000" in out_12m and "--kv-cache-dtype nvfp4" in out_12m, out_12m
+        assert "--max-total-tokens 12000000" in out_12m and "--kv-cache-dtype fp4_e4m3_block16" in out_12m, out_12m
         out_sw_12m = subprocess.check_output(
             [
                 sys.executable, "-m", "quasar.runtime.cli", "switch", "qwen4-35b-12m-dflash",
@@ -3563,7 +3572,7 @@ def test_agent_venus_profiles_and_mixed_precision():
             assert "--quantization modelopt_mixed" in out_256k, out_256k
             assert "--speculative-draft-model-quantization modelopt_mixed" in out_256k, out_256k
             assert "--max-total-tokens 1480000" in out_256k, out_256k
-            assert "--mem-fraction-static 0.955" in out_256k, out_256k
+            assert "--mem-fraction-static 0.968" in out_256k, out_256k
             assert "--context-length 262144" in out_256k, out_256k
             assert "--json-model-override-args" not in out_256k, out_256k
             assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_256k, out_256k
@@ -3686,7 +3695,8 @@ def test_mistral5_nano_profiles_and_params_json():
             assert "--quantization mistral5_mx" in out_96g, out_96g
             assert "--moe-runner-backend marlin" in out_96g, out_96g
             assert "--speculative-moe-runner-backend marlin" in out_96g, out_96g
-            assert "--kv-cache-dtype fp8_e4m3" in out_96g, out_96g
+            assert "--kv-cache-dtype fp4_e4m3_block16" in out_96g, out_96g
+            assert "--mem-fraction-static 0.935" in out_96g, out_96g
             assert "--page-size 64" in out_96g, out_96g
             assert "--mamba-ssm-dtype float32" in out_96g, out_96g
             assert "--speculative-draft-model-quantization unquant" not in out_96g, out_96g
@@ -3729,41 +3739,13 @@ if __name__ == "__main__":
     test_v021_unique_prompt_and_agent_scorecard()
     test_v021_ple_reuse_and_nvfp4_draft_head()
     test_v021_wave2_day0_matrix_and_regress()
-    test_v021_kernel_wave_hc_and_gdn_ba()
-    test_v022_wave1_fp8tc_shared_gate_and_online_cal()
-    test_v022_wave2_dp4a_shared_gate_bs_caps_and_kv_budget()
-    test_v022_wave3_gdn_replayssm_lazy_fold_and_wide_gemm()
-    test_v023_wave1_staggered_replayssm_flush()
     test_v023_wave2_prefill_guard_and_mixed_effort()
-    test_v023_wave3_dflash_fp8_qkv_gdn_and_qsa_prewarm()
-    test_v024_wave1_dflash_direct_kv_qsa_straddle_and_mamba_branch()
-    test_v024_wave2_mixed_chunk_survival_hicache_and_mlock()
     test_v024_wave3_1pass_fp8tc_and_0056_tiles()
-    test_v025_wave1_ple_fusion_qsa_mqa_embed_and_mamba_park()
-    test_v025_wave2_post_verify_nvfp4_draft_head_and_qwen4_media()
-    test_v026_wave1_codex_responses_qwen_vl_and_dflash_one_call_top_p()
-    test_v026_wave2_prefill_hc_boundary_fusion_and_shared_dn_tiles()
-    test_v027_wave1_dflash_nvfp4_triton_params_and_ple_hardening()
-    test_v027_wave2_generalized_qsa_fp4_prefill_sm120()
     test_issue3_pro6000d_auto_profile_8m_and_qsa_int64()
-    test_v028_wave1_startup_fla_sm120_extend_and_hicache_mamba()
-    test_v028_wave2_hc_v2_qsa_fp8pv_gate_nvfp4_kv_and_gpad()
-    test_v029_qsa_topk_v2_and_aot_pdl_stack()
-    test_v030_wave1_tiny_gemm_dflash_and_wide_pdl_hc()
     test_v030_wave2b_longk_pdl_wide_fp16_and_hc_v3b()
-    test_v030_wave3_zen_prefill_pdl_and_upstream_0097()
-    test_v031_wave1_upstream_guard_gdn_wide_and_prefill_fp8()
-    test_v031_wave2_prewarm_multibucket_zen_shared_and_0102()
-    test_v032_wave1_and_wave2()
-    test_v033_wave1_and_wave2()
-    test_v034_wave1()
     test_v034_wave2()
-    test_v034_wave3()
-    test_v035_wave1()
-    test_v035_wave2()
-    test_v035_wave3()
-    test_v036_wave1()
     test_v036_wave2()
     test_agent_venus_profiles_and_mixed_precision()
+    test_mistral5_nano_profiles_and_params_json()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

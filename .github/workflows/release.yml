@@ -82,14 +82,14 @@ jobs:
           docker pull "${IMAGE}"
           CID="$(docker create "${IMAGE}")"
           mkdir -p dist
-          docker cp "${CID}:/opt/quasar/quasar/build/qfuse_ext.so" "dist/qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so"
+          docker cp "${CID}:/opt/quasar/quasar/build/qfuse_ext.so" "dist/qfuse_ext-${TAG}-sm12x-cp312-torch2150-cu132-linux_x86_64.so"
           docker rm -f "${CID}"
           # Also provide sm120a-named copy for backward compatibility with earlier install-native.sh revisions.
-          cp "dist/qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so" \
-             "dist/qfuse_ext-${TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so"
+          cp "dist/qfuse_ext-${TAG}-sm12x-cp312-torch2150-cu132-linux_x86_64.so" \
+             "dist/qfuse_ext-${TAG}-sm120a-cp312-torch2150-cu132-linux_x86_64.so"
           (cd dist && \
-            sha256sum "qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so" > "qfuse_ext-${TAG}-sm12x-cp312-torch2141-cu130-linux_x86_64.so.sha256" && \
-            sha256sum "qfuse_ext-${TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so" > "qfuse_ext-${TAG}-sm120a-cp312-torch2141-cu130-linux_x86_64.so.sha256")
+            sha256sum "qfuse_ext-${TAG}-sm12x-cp312-torch2150-cu132-linux_x86_64.so" > "qfuse_ext-${TAG}-sm12x-cp312-torch2150-cu132-linux_x86_64.so.sha256" && \
+            sha256sum "qfuse_ext-${TAG}-sm120a-cp312-torch2150-cu132-linux_x86_64.so" > "qfuse_ext-${TAG}-sm120a-cp312-torch2150-cu132-linux_x86_64.so.sha256")
           ls -lh dist/
           cat dist/*.sha256
 

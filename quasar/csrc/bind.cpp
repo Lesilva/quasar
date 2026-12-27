@@ -124,6 +124,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_gdn_prefill_conv_qkv(
     bool pdl,
     int64_t variant);
 
+bool sparse_mqa_sm120_nvfp4_prealloc(
+    const at::Tensor& like, int64_t max_rows, int64_t max_heads_q, int64_t max_splits);
+at::Tensor sparse_mqa_sm120_nvfp4_fwd(
+    const at::Tensor& q,
+    const at::Tensor& kv_rows,
+    const at::Tensor& indices,
+    const c10::optional<at::Tensor>& topk_length,
+    double scale,
+    const c10::optional<at::Tensor>& out_opt,
+    int64_t num_splits_override,
+    bool pdl);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -210,4 +222,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("silu") = true,
           py::arg("pdl") = true,
           py::arg("variant") = 0);
+    m.def("sparse_mqa_sm120_nvfp4_prealloc", &sparse_mqa_sm120_nvfp4_prealloc,
+          "Preallocate persistent workspace for SM120 PTX NVFP4 Sparse-MQA attention",
+          py::arg("like"), py::arg("max_rows") = 256, py::arg("max_heads_q") = 16,
+          py::arg("max_splits") = 64);
+    m.def("sparse_mqa_sm120_nvfp4_fwd", &sparse_mqa_sm120_nvfp4_fwd,
+          "SM120 PTX NVFP4 Tensor-Core Sparse-MQA attention over 288B/tok [K|V] rows",
+          py::arg("q"), py::arg("kv_rows"), py::arg("indices"),
+          py::arg("topk_length") = c10::nullopt,
+          py::arg("scale") = 0.0625,
+          py::arg("out") = c10::nullopt,
+          py::arg("num_splits") = 0,
+          py::arg("pdl") = true);
 }

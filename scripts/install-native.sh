@@ -7,10 +7,10 @@ QUASAR_HOME="${QUASAR_HOME:-/opt/quasar}"
 QUASAR_REPO_URL="${QUASAR_REPO_URL:-https://github.com/Lesilva/quasar.git}"
 QUASAR_REF="${QUASAR_REF:-main}"
 QUASAR_RELEASE_TAG="${QUASAR_RELEASE_TAG:-auto}"
-SGLANG_REF="${SGLANG_REF:-3f85a4d36a7c8ba06847b25a3ed042e4479e9699}"
+SGLANG_REF="${SGLANG_REF:-bc47ea1aa125e400342095b3cf0e6f550b9614f2}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
-TORCH_VERSION="${TORCH_VERSION:-2.14.1}"
-FLASHINFER_VERSION="${FLASHINFER_VERSION:-0.7.6.post1}"
+TORCH_VERSION="${TORCH_VERSION:-2.15.0}"
+FLASHINFER_VERSION="${FLASHINFER_VERSION:-0.7.8}"
 TILELANG_VERSION="${TILELANG_VERSION:-0.1.12}"
 QUASAR_BUILD_FROM_SOURCE="${QUASAR_BUILD_FROM_SOURCE:-0}"
 CACHE_DIR="${CACHE_DIR:-/tmp/quasar-cache}"
@@ -103,13 +103,12 @@ for p in "${QUASAR_REPO}"/patches/sglang/*.patch; do
   git -C "${SGLANG_DIR}" apply "$p"
 done
 
-# 6. Install PyTorch cu130 + FlashInfer 0.7.6.post1 + prebuilt SM120 jit-cache + TileLang + SGLang + Quasar.
-log "Installing PyTorch ${TORCH_VERSION}+cu130, FlashInfer ${FLASHINFER_VERSION}, TileLang ${TILELANG_VERSION}..."
+# 6. Install PyTorch 2.15 (PyPI cu132) + FlashInfer 0.7.8 + prebuilt SM120 jit-cache + TileLang + SGLang + Quasar.
+log "Installing PyTorch ${TORCH_VERSION} (cu132), FlashInfer ${FLASHINFER_VERSION}, TileLang ${TILELANG_VERSION}..."
 uv pip install \
-  --index-url https://download.pytorch.org/whl/cu130 \
-  --extra-index-url https://pypi.org/simple \
   "torch==${TORCH_VERSION}" \
-  "huggingface_hub[hf_transfer]"
+  "huggingface_hub[hf_transfer]" \
+  "opencv-python-headless"
 
 uv pip install \
   --extra-index-url https://flashinfer.ai/whl/cu130 \
@@ -118,9 +117,7 @@ uv pip install \
   "tilelang==${TILELANG_VERSION}"
 
 log "Installing patched SGLang + Quasar editable packages..."
-SGLANG_BUILD_RUST_EXTS=none uv pip install \
-  --index-url https://download.pytorch.org/whl/cu130 \
-  --extra-index-url https://pypi.org/simple \
+SGLANG_BUILD_RUST_EXTS=none uv pip install --no-sources \
   -e "${SGLANG_DIR}/python"
 
 # Re-pin FlashInfer + jit-cache + cubin so SGLang's pyproject pin cannot downgrade FlashInfer.
@@ -145,10 +142,10 @@ if [[ "${QUASAR_RELEASE_TAG}" == "auto" ]]; then
   QUASAR_RELEASE_TAG="v$(python3 -c 'import quasar; print(quasar.__version__)')"
 fi
 PREBUILT_SO_CANDIDATES=(
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm12x-cp312-torch2150-cu132-linux_${HOST_ARCH}.so"
+  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm120a-cp312-torch2150-cu132-linux_${HOST_ARCH}.so"
   "qfuse_ext-${QUASAR_RELEASE_TAG}-sm12x-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
   "qfuse_ext-${QUASAR_RELEASE_TAG}-cp312-cu130-sm120a-sm121a-linux_${HOST_ARCH}.so"
-  "qfuse_ext-${QUASAR_RELEASE_TAG}-sm120a-cp312-torch2141-cu130-linux_${HOST_ARCH}.so"
-  "qfuse_ext-${QUASAR_RELEASE_TAG}-cp312-cu130-sm120a-linux_${HOST_ARCH}.so"
 )
 PREBUILT_BASE_URL="https://github.com/Lesilva/quasar/releases/download/${QUASAR_RELEASE_TAG}"
 

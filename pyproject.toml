@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quasar-llm"
-version = "0.40.0.dev1"
+version = "0.40.0"
 description = "Quasar: Independent Blackwell SM12x LLM inference stack (RTX PRO 6000/6000D/5000, RTX 5090 & multi-GPU) with NVFP4 KV, FP4 Tensor-Core MoE, DFlash2, QSA 524K-1M, and Host-RAM HiCache built directly on upstream SGLang."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -18,8 +18,8 @@ dependencies = []
 
 [project.optional-dependencies]
 runtime = [
-    "torch>=2.14.0",
-    "flashinfer-python>=0.7.6",
+    "torch>=2.15.0",
+    "flashinfer-python>=0.7.8",
     "tilelang>=0.1.12",
     "huggingface_hub>=0.26.0",
 ]

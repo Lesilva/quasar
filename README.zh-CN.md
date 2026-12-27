@@ -10,11 +10,11 @@
 
 <p align="center">
   <strong>专为 NVIDIA Blackwell SM12x 打造的独立开源大模型推理发行版（单卡 & 多卡）</strong><br/>
-  NVFP4 KV 池 (1.71M–8M) · 原生 SM120 FP4 Tensor Core MoE · DFlash2 & NEXTN · QSA 524K–1M · 内存 L2 NVFP4 HiCache
+  NVFP4 KV 池 (1.48M–8M) · 原生 SM120 FP4 Tensor Core MoE · NemoChonk-Nano 6.5M KV · DFlash2 & NEXTN · QSA 524K–1M · 内存 HiCache
 </p>
 
 <p align="center">
-  直接构建于上游 <a href="https://github.com/sgl-project/sglang">SGLang</a> + <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer 0.7.6+</a> 之上，无第三方下游分支绑定。
+  直接构建于上游 <a href="https://github.com/sgl-project/sglang">SGLang</a> + <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer 0.7.8+</a> + PyTorch 2.15.0 (CUDA 13.2) 之上，无第三方下游分支绑定。
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 
 ## 为什么选择 Quasar？
 
-**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，基于上游 SGLang + FlashInfer，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**Agent-Venus-125BA6B & 35BA3B**、**Qwen3.8 Flash-Next 524K**、**Qwen4-35B-A3B Native 1M** 及后续新尺寸 Qwen4）在 **Blackwell SM12x 显卡**上的多 Agent 并发吞吐与长上下文显存效率打造；同时也通过 `--profile generic` 自动识别量化格式，开箱兼容 **Llama / DeepSeek / Gemma / Qwen3（BF16 / FP8 / NVFP4）** 等通用模型。
+**Quasar**（*Qwen Sparse Attention Runtime*）是一个 Apache-2.0 独立开源推理栈，基于上游 SGLang + FlashInfer，专门针对新一代混合稀疏注意力 + 线性注意力 MoE 模型（**NemoChonk-Nano-95B-A7B / Mistral 5 Nano**、**Agent-Venus-125BA6B & 35BA3B**、**Qwen3.8 Flash-Next 524K**、**Qwen4-35B-A3B Native 1M** 及后续新尺寸 Qwen4）在 **Blackwell SM12x 显卡**上的多 Agent 并发吞吐与长上下文显存效率打造；同时也通过 `--profile generic` 自动识别量化格式，开箱兼容 **Llama / DeepSeek / Gemma / Qwen3（BF16 / FP8 / NVFP4）** 等通用模型。
 
 内置 `quasar doctor` 硬件自动探测与显存自适应规划，开箱支持：
 - **RTX PRO 6000 Blackwell (96 GB)** & **Google Colab G4 (AI Pro / AI Ultra)**
@@ -62,11 +62,12 @@ curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install
 quasar doctor
 
 # 3. Ollama 式一条命令自动下载权重、匹配显存参数并启动服务
-quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.18 GB DFlash2 Ring（多并发最高 2,310+ tok/s）
+quasar run nemochonk-nano       # NemoChonk-Nano-95B-A7B (6.50M NVFP4 Sparse-MQA KV, C16 1,648 tok/s!)
+quasar run agent-venus-125b     # Agent-Venus-125BA6B-NVFP4 (原生 256K / 512K YaRN + 原生 FP8 MTP, 1.48M KV)
+quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.08 GB DFlash2 Ring（多并发最高 2,649 tok/s）
 # 或：
 quasar run qwen4-35b-dmtp       # DMTP (原生 MTP T1 + 双锚点 DFlash2, 556-584 tok/s 单路)
 quasar run qwen4-35b-8m         # 单卡 96GB 解锁 8,000,000 NVFP4 KV 池！
-quasar run agent-venus-125b     # Agent-Venus-125BA6B-NVFP4 (原生 256K + 原生 FP8 MTP 71% 接受率, 1.36M KV)
 quasar run qwen38               # Qwen3.8-524K (qwen38-flash-next, 单卡 1.71M KV)
 ```
 
@@ -90,6 +91,7 @@ QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
 # Open WebUI: http://localhost:8080  |  Quasar API: http://localhost:30000/v1
 
 # 一条命令热切换生产容器模型（自动等 /health 就绪并输出接入命令）
+quasar switch mistral5-nano    --model-dir /models/nemochonk-nano-95b-a7b-preview
 quasar switch agent-venus-125b --model-dir /models/agent-venus-125ba6b-nvfp4
 quasar switch qwen4-35b-dflash --model-dir /models/qwen4-35b-a3b-nvfp4 --draft-dir /models/qwen4-35b-a3b-dflash2
 quasar switch qwen38           --model-dir /models/qwen38-nvfp4
@@ -111,7 +113,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.36.1`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.40.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -163,7 +165,16 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **单路与并发解码 (`T=0` / `T=0.7`)** | **SM120 调优 FP8 MTP (`0123`, `3.13` 接受)**：**C1 `273–296 tok/s`（`ITL95 8.38 ms`）**、**C2 `406–433`**、C4 `538`、**C8 `778`**、**C16 `987–1,008` (`T=0`) / `1,022.6 tok/s` (`T=0.7`)** · **跨模型 `DFlash2`**：**C1 `281.7`（`ITL95 8.16 ms`）**、**C8 `796`**、**C16 `1,001–1,012 tok/s`** | 自动识别 `modelopt_mixed` + Cold-L2 调优 SM120 FP8 MTP (`0123`, `1.04×–1.16×`) + `0072` NVFP4 草稿头 + SM120 QSA Prefill MQA (`1.71×`) |
 | **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `580.5 tok/s`**（`8.45×` 缓存，`157 ms` TTFT）· **C8 T3 `888.0 tok/s`**（`8.41×–9.35×` 缓存，`156–173 ms` TTFT；`DFlash2` `870.1` @ `9.51×`） | 4 桶 `[512..4096]` Prefill CUDA Graph + `qwen3_coder` 工具解析 + `qwen3` 思考解析 |
 | **超长上下文检索 (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,353–17,937 tok/s`（`7.15–7.39 s`）** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s`（`2.04 ms` TPOT）** · **474K (`477K`) `15,848 tok/s`（`30.12 s`，全部 HIT，领先 Qwen3.8 `+16%`！）** | 原生 SM120 FP8 TC QSA Prefill MQA（`0122`，`1.71×`）+ 零溢出 QSA FP4 Prefill（`0118`）+ `ZenMoE-SM120` |
-| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.45M–1.48M` KV（余 `1,605–2,035 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `0` 默认配置警告 + `512K` 全程零报错 |
+| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.48M` KV（`v0.40.0` mixed-chunk 余 `2,005 → 1,557 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `0017` 跨块压缩 + `0` 警告零报错 |
+
+### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + 精确 WY-GDP）
+
+| 指标 | 实测成绩（`v0.40.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+|---|---:|---|
+| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,335 → 1,973 MiB` 显存** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出，较 Triton FP8 快 `1.09×–1.71×`）+ NVFP4 草稿头（`1.61 → 0.45 GB`） |
+| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `270–279 tok/s`（`TPOT 3.59 ms`、`ITL95 9.15 ms`）** · **C4 `718`** · **C8 `1,102`** · **C16 `1,648 tok/s`（`ITL95 21.9 ms`）** | Marlin W4A16 MXFP4 `ReLU²` MoE（解码较 CUTLASS W4A8 快 `1.24×–2.2×`）+ 无损 FP8 草稿 KV（`2.78` 接受 / `59.2%`） |
+| **冷启采样与超长预填充 (`32K`–`327K`)** | **首次 `T=0.7` 冷 TTFT `58.1 ms`（较 `7,445 ms` 快 `128×`）** · **纯 GPU 预填充 `32K 14,072` / `102K 12,932` / `327K 9,780 tok/s`** · **`141K`/`242K` 非重复大海捞针 2/2 HIT（`11.3K`/`10.1K tok/s`）** | 精确 SM120 分块 WY-GDP（修复上游 `gdp_prefill_fla` 1-ULP `safe_exp` 缺陷，`cos 0.999989`，误差降 `113×`，快 `1.06×–2.40×`）+ `0014` 采样预热 |
+| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 98.18%` Top-1（`377/384`，`Mean Sym-KL 0.003374`，PASS — 优于阈值 `15×`）** · **5/5 PASS**（双色 VL `0.52s` + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容（`0005`） |
 
 ---
 

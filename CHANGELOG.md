@@ -4,6 +4,47 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.40.0] - 2026-12-27
+
+### Highlights
+- **Major Upstream Platform Rebase (`SGLang bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`) & `123 → 17` Slim Patch Stack**: Rebased the entire Quasar stack onto upstream `sgl-project/sglang@bc47ea1aa125e400342095b3cf0e6f550b9614f2`, `CUDA 13.2.1`, `PyTorch 2.15.0`, and `FlashInfer 0.7.8` — retiring over 100 upstreamed backports into a crisp, CI-verified **17-patch** stack while preserving every Quasar Blackwell SM12x differentiator (10 AOT `sm_120a+sm_121a` CUDA kernels in `qfuse_ext.so`, online rowwise-FP8 + `wide_gemm`, AOT CUDA PDL HyperConnection, PTX NVFP4 QSA verify, QSA straddled mixed-chunk compression, and zero-deprecation-warning startup).
+- **Day-0 `NemoChonk-Nano-95B-A7B-Preview` (`Mistral Large 5 Nano`) with `6.50M` NVFP4 Sparse-MQA KV Pool & Exact SM120 WY-GDP**: First-class support for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`--profile auto` / `mistral5-nano`, `quasar run nemochonk-nano`, `quasar switch mistral5-nano`) combining:
+  - **SM120 AOT PTX Tensor-Core NVFP4 (`288 B/tok`) Sparse-MQA (`sparse_mqa_sm120.cu`)**: Zero-spill (`0 B` stack frame / `0 B` spills across all 9 entry points on `sm_120a`), `cos = 0.9999998` vs FP32 reference, **`1.09×–1.71×`** Cold-L2 speedup over Triton FP8 (`528 B/tok`) across `S_q = 4..4096`, unlocking **`6,497,984` (`6.50M`) GPU KV tokens** at default `mem=0.935` (up to `6.75M` at `0.945` — **`+47.8%`** over FP8 `4.57M`!) with **`2,335 → 1,973 MiB` free VRAM** and lossless **`quasar eval-kl` PASS (`98.18%` Top-1 agreement `377/384`, `Mean Sym-KL 0.003374` — `15×` tighter than the `0.05` gate; `100%` Top-1 on Python, SQL, and C++/CUDA)**.
+  - **Exact SM120 Chunked Tensor-Core WY-GDP Prefill (`gdp_chunk_sm120.py`)**: Fixes a genuine upstream floating-point bug in `gdp_prefill_fla` where Triton's parallel `tl.cumsum` introduces 1-ULP non-monotonic steps across zero-decay Householder slots (`g = 0.0`), causing FLA's `safe_exp(x <= 0)` to zero valid terms (`cos = 0.99056`, `max_err = 0.05554`). Quasar's fused monotonic per-chunk `g_cumsum` + single-pass Q/K L2-norm restores **`cos = 0.9999892` (`max_err = 0.00049`, `113×` lower error!)** while beating upstream `gdp_prefill_fla` across all lengths (**`T=64 2.40×`**, **`T=512 1.18×`**, **`T=1024 1.10×`**, **`T=4096 1.06×`** Cold-L2).
+  - **128× Faster Cold `T > 0` Sampling & Full `C16` Throughput**: Startup sampling prewarm (`0014`) slashes `NemoChonk-Nano`'s first-ever `T=0.7` cold TTFT from **`7,445 ms → 58.1 ms` (`128×`)**; paired with Marlin W4A16 MXFP4 `ReLU²` MoE (`0002`) and NVFP4 draft `lm_head` (`1.61 → 0.45 GB`, `0003`), delivers **`270–279 tok/s` `C1` decode (`3.59–3.70 ms` TPOT)**, **`718 tok/s` `C4`**, **`1,102 tok/s` `C8`**, **`1,648 tok/s` `C16` (`T=0.0`)**, **`14,072 / 12,932 / 9,780 tok/s`** pure GPU prefill at `32K / 102K / 327K`, and **2/2 diverse needle HITs** at `141K` (`11,264 tok/s e2e`) and `242K` (`10,148 tok/s e2e`).
+- **Full Multi-Model Parity on `Agent-Venus-125B` (`512K YaRN`) & `Qwen4-35B-A3B` (`8.0M` NVFP4 + Adaptive DFlash2)**:
+  - Restored QSA straddled extend compression (`0017`) so `--enable-mixed-chunk` runs error-free on QSA models, and extended resident rowwise-FP8 `lm_head` dispatch (`0015`) into DFlash2 candidate top-k, hot-vocab, and CUDA-graph-folded draft selectors.
+  - Verified clean 3-model release gates on `1× RTX PRO 6000 Blackwell (96 GB · 350 W)` with `0` errors and `0` deprecation warnings: **`NemoChonk-Nano-95B`** (`6.50M` NVFP4 KV, `2,335 → 1,973 MiB` free), **`Agent-Venus-125B` 512K YaRN** (`1.48M` NVFP4 KV, `2,005 → 1,557 MiB` free), and **`Qwen4-35B-A3B`** (`8.00M` NVFP4 KV + `0.08 GB` FP8 DFlash2 Ring, `19,741 → 19,733 MiB` free, `5/5` PASS on all three).
+
+### Verified `NemoChonk-Nano-95B-A7B-Preview` Performance (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Metric (`mistral5-nano`, `fp4_e4m3_block16` `288B/tok`, `0` errors) | FP8 Baseline (`528 B/tok`) | **Quasar `v0.40.0` NVFP4 (`288 B/tok`)** | Delta / Gate |
+|---|---:|---:|---|
+| **GPU KV Pool (`mamba=80`, `C16`)** | `4.57M` tokens | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`)** | **`+42% to +48%` KV capacity** |
+| **Quality Gate (`quasar eval-kl` NVFP4 vs FP8)** | Reference | **`98.18%` Top-1 (`377/384`) · `Sym-KL 0.0034`** | **`PASS` (`15×` better than `0.05` gate)** |
+| **Functional / Tool / VL / Anthropic Gates** | `5/5 PASS` | **`5/5 PASS`** (`vl 0.52s`, `anthropic 200`) | **100% PASS** |
+| **First-Ever `T=0.7` Cold TTFT** | `7,445 ms` (unwarmed) | **`58.1 ms`** (`0014` prewarm) | **`128×` faster cold `T>0`** |
+| **Streaming Decode (`T=0.0`, `C1` / `C4` / `C8` / `C16`)** | `272.8` / `712.7` / `1,141` / `1,676` | **`270–279` (`3.59 ms`) / `718` / `1,102` / `1,648 tok/s`** | **Parity + `21.9 ms` `C16 ITL95`** |
+| **Pure GPU Prefill (`32K` / `102K` / `327K`)** | — | **`14,072` / `12,932` / `9,780 tok/s`** | **Exact SM120 WY-GDP (`cos 0.999989`)** |
+| **Diverse Long-Context Needles (`141K` / `242K`)** | — | **`11,264` / `10,148 tok/s` e2e (2/2 HIT)** | **Startup `2,335 MiB` / Post `1,973 MiB` free** |
+
+### New Kernels, Architecture & Runtime Changes
+- **SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA (`quasar/csrc/sparse_mqa_sm120.cu`, `quasar/kernels/sparse_mqa_nvfp4.py`, `0016`)**: `288 B/tok` packed NVFP4 KV cache (`128 B` K + `128 B` V + `16 B` E4M3 K-scales + `16 B` E4M3 V-scales) with zero register spills across all 9 kernels, hardware PTX `cvt.rn.f16x2.e2m1x2` / `e4m3x2` + `mma.sync.m16n8k16`, automatic split-K dispatch (`cos = 0.9999998`), and lossless FP8 draft KV (`spec_accept_length = 2.775` / `59.2%`).
+- **Exact SM120 Chunked WY-GDP Prefill (`quasar/kernels/gdp_chunk_sm120.py`, `0016`)**: Fused monotonic per-64-step-chunk FP32 `g_cumsum` + single-pass Q/K L2-norm & `N`-expansion fixing upstream `gdp_prefill_fla`'s `safe_exp` 1-ULP corruption (`113×` lower max error) with `1.06×–2.40×` Cold-L2 speedup (`T = 64..4096`) and `T <= 64` single-launch Triton fast path.
+- **Rebased 17-Patch SGLang Stack (`patches/sglang/0001`–`0017`)**: Integrates 6 targeted upstream Mistral 5 / SM12x PRs (`#59418`, `#61983`, `#61265`, `#55454`, `#61704`, `#49098`) alongside 11 clean Quasar SM12x runtime/kernel patches (block-FP8 MTP MoE configs, Mistral 5 SM12x defaults, `qf_moe`/`ZenMoE`, SM120 QSA MQA indexer, PTX NVFP4 QSA verify, mid-reasoning EOS guard, 1-pass CUDA GDN prefill, sampling prewarm & fast draft boot, online rowwise-FP8 + HC wide + DFlash2 FP8 `lm_head`, Mistral 5 NVFP4 KV & WY-GDP, and QSA straddled extend compression for `--enable-mixed-chunk`).
+- **Docker, Native Installer & Prebuilt `.so` Toolchain**: Upgraded base image to `nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04`, `PyTorch 2.15.0`, `FlashInfer 0.7.8`, `opencv-python-headless`, and `torch2150-cu132` prebuilt `sm_120a+sm_121a` `.so` release assets; removed 4 deprecated `SGLANG_OPT_DFLASH_*` env vars from `Dockerfile` and `cli.py` for zero startup warnings.
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.40.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.36.1] - 2026-12-27
 
 ### Highlights

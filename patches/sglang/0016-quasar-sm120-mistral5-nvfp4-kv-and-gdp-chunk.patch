@@ -1,0 +1,225 @@
+diff --git a/python/sglang/srt/arg_groups/kv_cache_hook.py b/python/sglang/srt/arg_groups/kv_cache_hook.py
+index fa21a43b..9a6de442 100644
+--- a/python/sglang/srt/arg_groups/kv_cache_hook.py
++++ b/python/sglang/srt/arg_groups/kv_cache_hook.py
+@@ -259,9 +259,11 @@ def handle_kv4_compatibility(server_args: Any) -> None:
+         cfg.kv_cache_dtype,
+         cfg.speculative_draft_kv_cache_dtype,
+     ):
++        from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+         from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+ 
+-        if not is_qwen_qsa(model_config_of(server_args).hf_config):
++        _hf_cfg = model_config_of(server_args).hf_config
++        if not (is_qwen_qsa(_hf_cfg) or uses_sparse_mqa(_hf_cfg)):
+             raise ValueError(
+                 "--kv-cache-dtype=fp4_e4m3_block16 is only read by the compressed "
+                 "QSA backend (Qwen4-Exp)."
+diff --git a/python/sglang/srt/layers/attention/linear/gdp_backend.py b/python/sglang/srt/layers/attention/linear/gdp_backend.py
+index d20c879b..1131f4f3 100644
+--- a/python/sglang/srt/layers/attention/linear/gdp_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdp_backend.py
+@@ -646,6 +646,25 @@ class GDPAttnBackend(MambaAttnBackendBase):
+         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
+     ) -> torch.Tensor:
+         if self.prefill_backend == "triton":
++            try:
++                from quasar.kernels.gdp_chunk_sm120 import (
++                    gdp_chunk_sm120_enabled,
++                    gdp_prefill_chunked_sm120,
++                )
++
++                if gdp_chunk_sm120_enabled():
++                    return gdp_prefill_chunked_sm120(
++                        query=query,
++                        key=key,
++                        value=value,
++                        alpha=alpha,
++                        beta=beta,
++                        ssm_states=ssm_states,
++                        cache_indices=cache_indices,
++                        cu_seqlens=cu_seqlens,
++                    )
++            except ImportError:
++                pass
+             return gdp_prefill_fla(
+                 query=query,
+                 key=key,
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index 728c2f96..57ad8499 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -168,13 +168,24 @@ class SparseMqaAttnBackend(AttentionBackend):
+             or get_memory().enable_hierarchical_cache
+             or _paged_topk_exceeds_limit(self.score_width)
+         )
+-        self.kernels = "triton" if self.deterministic else _select_kernels()
+-        self._triton = _attention_kernel(kernels="triton", fp8=pool.is_fp8)
+-        if self.deterministic:
+-            # Keep the reduction tree independent of batch size and forward mode.
+-            self._attend = functools.partial(self._triton, num_splits=1)
++        if getattr(pool, "is_nvfp4", False):
++            from quasar.kernels.sparse_mqa_nvfp4 import sparse_mqa_sm120_nvfp4_fwd
++
++            self.kernels = "quasar_sm120_nvfp4"
++            self._triton = sparse_mqa_sm120_nvfp4_fwd
++            self._attend = (
++                functools.partial(sparse_mqa_sm120_nvfp4_fwd, num_splits=1)
++                if self.deterministic
++                else sparse_mqa_sm120_nvfp4_fwd
++            )
+         else:
+-            self._attend = _attention_kernel(kernels=self.kernels, fp8=pool.is_fp8)
++            self.kernels = "triton" if self.deterministic else _select_kernels()
++            self._triton = _attention_kernel(kernels="triton", fp8=pool.is_fp8)
++            if self.deterministic:
++                # Keep the reduction tree independent of batch size and forward mode.
++                self._attend = functools.partial(self._triton, num_splits=1)
++            else:
++                self._attend = _attention_kernel(kernels=self.kernels, fp8=pool.is_fp8)
+ 
+         self._decode: SparseMqaDecodeMetadata | None = None
+         self._dense: tuple[torch.Tensor, torch.Tensor] | None = None
+@@ -236,7 +247,17 @@ class SparseMqaAttnBackend(AttentionBackend):
+             )
+ 
+     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+-        pass
++        if getattr(self.token_to_kv_pool, "is_nvfp4", False):
++            from quasar.runtime.moe import _load_ext
++
++            ext = _load_ext()
++            if ext is not None and hasattr(ext, "sparse_mqa_sm120_nvfp4_prealloc"):
++                ext.sparse_mqa_sm120_nvfp4_prealloc(
++                    self.req_to_token,
++                    max(int(max_bs) * 4, int(max_num_tokens), 256),
++                    16,
++                    64,
++                )
+ 
+     def get_cuda_graph_seq_len_fill_value(self):
+         return 1
+@@ -396,7 +417,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+         )
+         attend = self._triton if tiny and not self.deterministic else self._attend
+         attend(
+-            q if tiny or self.kernels == "triton" else q.contiguous(),
++            q if tiny or self.kernels in ("triton", "quasar_sm120_nvfp4") else q.contiguous(),
+             self.token_to_kv_pool.get_kv_rows(layer.layer_id),
+             slots.unsqueeze(1),
+             layer.scaling,
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index cadad83b..f76b85ef 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3495,9 +3495,16 @@ class KVCacheConfigurator:
+     ) -> KVCache:
+         from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+ 
+-        if quant_method is not None or self.modelslim_cache_layout is not None:
++        _quasar_mqa_nvfp4 = self.kv_cache_dtype_str in (
++            "fp4_e4m3_block16",
++            "nvfp4",
++        )
++        if (
++            (quant_method is not None and not _quasar_mqa_nvfp4)
++            or self.modelslim_cache_layout is not None
++        ):
+             raise ValueError(
+-                "Sparse MQA attention stores bf16 or fp8_e4m3 rows only; "
++                "Sparse MQA attention stores bf16, fp8_e4m3, or fp4_e4m3_block16/nvfp4 rows only; "
+                 f"--kv-cache-dtype {self.kv_cache_dtype_str} is not supported."
+             )
+         return SparseMqaTokenToKVPool(
+diff --git a/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py b/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py
+index 67bbcad9..997188f1 100644
+--- a/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py
++++ b/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py
+@@ -32,6 +32,8 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
+ 
+ SPARSE_MQA_HEAD_DIM = 256
+ FP8_ROW_BYTES = 2 * SPARSE_MQA_HEAD_DIM + 4 * (2 * SPARSE_MQA_HEAD_DIM // 128)
++# Quasar SM120 NVFP4 row: [K_e2m1(128) | K_e4m3(16) | V_e2m1(128) | V_e4m3(16)] = 288B
++NVFP4_ROW_BYTES = 288
+ # DeepGEMM's paged MQA logits read the index keys in pages of 64.
+ INDEX_PAGE = 64
+ INDEX_HEAD_DIM = 128
+@@ -43,14 +45,20 @@ def is_fp8_kv(dtype: torch.dtype) -> bool:
+     return dtype == torch.float8_e4m3fn
+ 
+ 
++def is_nvfp4_kv(dtype: torch.dtype) -> bool:
++    fp4_dt = getattr(torch, "float4_e2m1fn_x2", None)
++    return dtype == torch.uint8 or (fp4_dt is not None and dtype == fp4_dt)
++
++
+ class SparseMqaTokenToKVPool(HybridLinearKVPool):
+     @staticmethod
+     def bytes_per_token(*, dtype: torch.dtype, num_layers: int) -> int:
+-        row_bytes = (
+-            FP8_ROW_BYTES
+-            if is_fp8_kv(dtype)
+-            else 2 * SPARSE_MQA_HEAD_DIM * dtype.itemsize
+-        )
++        if is_nvfp4_kv(dtype):
++            row_bytes = NVFP4_ROW_BYTES
++        elif is_fp8_kv(dtype):
++            row_bytes = FP8_ROW_BYTES
++        else:
++            row_bytes = 2 * SPARSE_MQA_HEAD_DIM * dtype.itemsize
+         return (row_bytes + _FP8_INDEX_KEY_BYTES) * num_layers
+ 
+     def __init__(
+@@ -77,14 +85,21 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
+                 f"Sparse MQA needs a KV page size that is {INDEX_PAGE} "
+                 f"(DeepGEMM's index-key pages), got {page_size}."
+             )
+-        if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
++        self.is_nvfp4 = is_nvfp4_kv(dtype)
++        self.is_fp8 = is_fp8_kv(dtype)
++        if not (dtype == torch.bfloat16 or self.is_fp8 or self.is_nvfp4):
+             raise ValueError(
+-                f"Sparse MQA needs a bf16 or fp8_e4m3 KV cache, got {dtype}."
++                f"Sparse MQA needs a bf16, fp8_e4m3, or nvfp4 KV cache, got {dtype}."
+             )
+-        self.is_fp8 = is_fp8_kv(dtype)
++        storage_dtype = torch.float8_e4m3fn if self.is_nvfp4 else dtype
++        kv_dim = (
++            NVFP4_ROW_BYTES
++            if self.is_nvfp4
++            else (FP8_ROW_BYTES if self.is_fp8 else 2 * SPARSE_MQA_HEAD_DIM)
++        )
+         super().__init__(
+             size=size,
+-            dtype=dtype,
++            dtype=storage_dtype,
+             page_size=page_size,
+             head_num=1,
+             head_dim=SPARSE_MQA_HEAD_DIM,
+@@ -98,7 +113,7 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
+             kv_lora_rank=2 * SPARSE_MQA_HEAD_DIM,
+             qk_rope_head_dim=0,
+             index_head_dim=INDEX_HEAD_DIM,
+-            kv_cache_dim=FP8_ROW_BYTES if self.is_fp8 else 2 * SPARSE_MQA_HEAD_DIM,
++            kv_cache_dim=kv_dim,
+             kv_scale_ue8m0=True,
+             post_capture_active=post_capture_active,
+         )
+@@ -108,11 +123,16 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
+         rows = self.full_kv_pool.get_key_buffer(
+             self._transfer_full_attention_id(layer_id)
+         )
+-        return rows.view(torch.uint8) if self.is_fp8 else rows
++        return rows.view(torch.uint8) if (self.is_fp8 or self.is_nvfp4) else rows
+ 
+     def set_kv_rows(
+         self, layer_id: int, loc: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+     ) -> None:
++        if self.is_nvfp4:
++            from quasar.kernels.sparse_mqa_nvfp4 import store_sparse_mqa_kv_nvfp4
++
++            store_sparse_mqa_kv_nvfp4(self.get_kv_rows(layer_id), loc, k, v)
++            return
+         if self.is_fp8:
+             store_sparse_mqa_kv(self.get_kv_rows(layer_id), loc, k, v)
+             return

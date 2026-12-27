@@ -10,11 +10,11 @@
 
 <p align="center">
   <strong>Independent Blackwell SM12x LLM Inference Stack (Single- & Multi-GPU)</strong><br/>
-  NVFP4 KV Cache (1.71M–8M) · Native FP4 Tensor-Core MoE · DFlash2 & NEXTN · QSA 524K–1M · Host-RAM NVFP4 HiCache
+  NVFP4 KV Cache (1.48M–8M) · Native FP4 Tensor-Core MoE · NemoChonk-Nano 6.5M KV · DFlash2 & NEXTN · QSA 524K–1M · Host-RAM HiCache
 </p>
 
 <p align="center">
-  Built directly on upstream <a href="https://github.com/sgl-project/sglang">SGLang</a> + <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer 0.7.6+</a> — zero third-party downstream fork lock-in.
+  Built directly on upstream <a href="https://github.com/sgl-project/sglang">SGLang</a> + <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer 0.7.8+</a> + PyTorch 2.15.0 (CUDA 13.2) — zero third-party downstream fork lock-in.
 </p>
 
 <p align="center">
@@ -36,9 +36,9 @@
 
 ## Why Quasar?
 
-**Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Agent-Venus-125BA6B & 35BA3B** `agent-venus-125b`, **Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
+**Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**NemoChonk-Nano-95B-A7B / Mistral 5 Nano** `mistral5-nano`, **Agent-Venus-125BA6B & 35BA3B** `agent-venus-125b`, **Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.36.1`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.40.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
@@ -90,7 +90,16 @@ Measured on the exact same RTX PRO 6000 (350 W) across each engine's latest `202
 | **Single-Stream & Concurrency (`T=0` / `T=0.7`)** | **Tuned Native FP8 MTP (`0123`, `3.13` accept)**: **C1 `273–296 tok/s` (`ITL95 8.38 ms`)**, **C2 `406–433`**, C4 `538`, **C8 `778`**, **C16 `987–1,008` (`T=0`) / `1,022.6 tok/s` (`T=0.7`)** · **Cross-Spec `DFlash2`**: **C1 `281.7` (`ITL95 8.16 ms`)**, **C8 `796`**, **C16 `1,001–1,012 tok/s`** | Auto `modelopt_mixed` + Cold-L2 tuned SM120 Block-FP8 MTP (`0123`, `1.04×–1.16×`) + `0072` NVFP4 draft `lm_head` + SM120 QSA Prefill MQA (`1.71×`) |
 | **16K Multi-Turn Coding Agent (`C4 / C8`)** | **C4 T3 `580.5 tok/s`** (`8.45×` cache, `157 ms` TTFT) · **C8 T3 `888.0 tok/s`** (`8.41×–9.35×` cache, `156–173 ms` TTFT; `DFlash2` `870.1` @ `9.51×`) | 4-bucket `[512..4096]` prefill CUDA graph + `qwen3_coder` tool parser + `qwen3` reasoning parser |
 | **Long-Context Needles (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,353–17,937 tok/s` (`7.15–7.39 s`)** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s` (`2.04 ms` TPOT)** · **474K (`477K`) `15,848 tok/s` (`30.12 s`, HIT, `+16%` vs Qwen3.8!)** | Native SM120 FP8 TC QSA Prefill MQA (`0122`, `1.71×`) + Zero-Spill QSA FP4 Prefill (`0118`) + `ZenMoE-SM120` |
-| **Quality, VL, Tools & VRAM Headroom** | **`eval-kl 98.44%` Top-1 (`Mean Sym-KL 0.0139`, 512K YaRN vs 256K PASS)** · **5/5 PASS** · **`1.45M–1.48M` KV (`1,605–2,035 MiB` free)** or **`DFlash2` `1.70M` KV (`2,719–2,945 MiB` free)** | `-128 MiB` right-sized QSA workspace + `0` default MoE warnings + `512K` stability |
+| **Quality, VL, Tools & VRAM Headroom** | **`eval-kl 98.44%` Top-1 (`Mean Sym-KL 0.0139`, 512K YaRN vs 256K PASS)** · **5/5 PASS** · **`1.48M` KV (`2,005 → 1,557 MiB` free on `v0.40.0` w/ mixed-chunk)** or **`DFlash2` `1.70M` KV (`2,719–2,945 MiB` free)** | `-128 MiB` right-sized QSA workspace + `0017` QSA mixed-chunk + `0` warnings |
+
+#### D. `NemoChonk-Nano-95B-A7B-Preview` (`--profile auto | mistral5-nano`, Native 1M Context, SM120 NVFP4 `288B` Sparse-MQA + Exact WY-GDP)
+
+| Metric | Result (`v0.40.0`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
+|---|---:|---|
+| **GPU NVFP4 KV Pool (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV tokens** (**`+42%–+48%`** vs `4.57M` FP8!) · **`2,335 → 1,973 MiB` free VRAM** | SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA (`288 B/tok`, `0` spills, `1.09×–1.71×` vs Triton FP8) + NVFP4 draft `lm_head` (`1.61 → 0.45 GB`) |
+| **Streaming Decode (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `270–279 tok/s` (`3.59 ms` TPOT, `9.15 ms` ITL95)** · **C4 `718`** · **C8 `1,102`** · **C16 `1,648 tok/s` (`21.9 ms` ITL95)** | Marlin W4A16 MXFP4 `ReLU²` MoE (`1.24×–2.2×` faster than CUTLASS W4A8 at decode) + lossless FP8 draft KV (`2.78` accept / `59.2%`) |
+| **Cold `T > 0` Sampling & Prefill (`32K`–`327K`)** | **First `T=0.7` cold TTFT `58.1 ms` (`128×` vs `7,445 ms`)** · **Pure GPU prefill `32K 14,072` / `102K 12,932` / `327K 9,780 tok/s`** · **`141K`/`242K` diverse needles HIT (`11.3K`/`10.1K tok/s` e2e)** | Exact SM120 Chunked WY-GDP (`cos 0.999989`, `113×` lower error than upstream `gdp_prefill_fla`, `1.06×–2.40×` faster) + `0014` sampling prewarm |
+| **Quality, VL, Tools & Anthropic Gates** | **`eval-kl 98.18%` Top-1 (`377/384`, `Mean Sym-KL 0.003374`, `PASS` — `15×` better than gate)** · **5/5 PASS** (`vl 0.52s`, `anthropic 200`) | Auto-detected `mistral` tool/reasoning parsers + Pixtral VL (`0005`) |
 
 ## Architecture & Repository Layout
 
@@ -98,18 +107,18 @@ See [CHANGELOG.md](CHANGELOG.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 
 
 ```text
 quasar/
-├── quasar/csrc/          # AOT SM12x CUDA: qf_moe.cu, qf_moe_tc.cu, qf_moe_zen_prefill.cu, qf_gdn_prefill_conv_qkv.cu, qf_pdl_gemv.cu, hc_boundary_fp8_sm120.cu, qsa_sm120_fp4_verify.cu, mc_topk.cuh
-├── quasar/kernels/       # Triton/Python: qsa_fp4_sparse_decode, hc_mix2_triton, hc_mix_prefill, nvfp4_kv, prefill_fp8_fusion, sm120_online_fp8, wide_gemm, w8a16_gemv
+├── quasar/csrc/          # 10 AOT SM12x CUDA kernels: qf_moe, qf_moe_tc, qf_moe_zen_prefill, qf_gdn_prefill_conv_qkv, qf_pdl_gemv, hc_boundary_fp8_sm120, qsa_sm120_fp4_verify, sparse_mqa_sm120, mc_topk
+├── quasar/kernels/       # Triton/Python: sparse_mqa_nvfp4, gdp_chunk_sm120, qsa_fp4_sparse_decode, hc_mix2_triton, hc_mix_prefill, nvfp4_kv, prefill_fp8_fusion, sm120_online_fp8, wide_gemm, w8a16_gemv
 ├── quasar/runtime/       # SGLang hooks, hardware.py, frspec_ring.py, memlock.py, bench.py, eval_kl.py, regress.py, `quasar` CLI
-├── patches/sglang/       # Sequential CI-verified patches on upstream sgl-project/sglang@3f85a4d3
-├── docker/Dockerfile     # Standalone CUDA 13.0.3 + PyTorch 2.14.1 + FlashInfer 0.7.6.post1 + SGLang + Quasar (sm_120a+sm_121a fatbin)
+├── patches/sglang/       # 17 sequential CI-verified patches on upstream sgl-project/sglang@bc47ea1a
+├── docker/Dockerfile     # Standalone CUDA 13.2.1 + PyTorch 2.15.0 + FlashInfer 0.7.8 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
 ├── .github/workflows/    # ci.yml (static + sequential patch verification) & release.yml (GHCR + prebuilt SM12x .so + CHANGELOG release notes)
 ├── notebooks/            # Quasar_Colab_G4.ipynb — 1-click Google Colab G4 (RTX PRO 6000 96 GB) deployment
 ├── scripts/              # install-native.sh, build-image.sh, serve.sh, serve-pro6000.sh, build-frspec-map.py, verify-quasar.py
 ├── docs/                 # ARCHITECTURE.md, HARDWARE.md, COLAB.md, CLOUD_DEPLOY.md, BENCHMARKS.md, ROADMAP.md, RELEASING.md, PORTING_MATRIX.md
 ├── CHANGELOG.md          # User-facing release notes for every tagged version
-└── tests/                # Static, Colab notebook AST, cross-arch SM121/SM100/SM90, generic/BF16/FP8 profiles, SSE bench & sequential patch CI tests
+└── tests/                # Static, Colab notebook AST, cross-arch SM121/SM100/SM90, generic/BF16/FP8/Mistral5 profiles, SSE bench & sequential patch CI tests
 ```
 
 ## Quick Start
@@ -123,8 +132,9 @@ Have **Google AI Pro** or **Google AI Ultra** Colab compute units? Click the bad
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
 quasar doctor
-quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.18 GB DFlash2 Ring (1,028 tok/s C1 on PRO 6000!)
-quasar run agent-venus-125b     # Agent-Venus-125BA6B-NVFP4 (256K native, 71% FP8 MTP, 1.36M KV, 2.2 GiB free!)
+quasar run nemochonk-nano       # NemoChonk-Nano-95B-A7B (6.50M NVFP4 Sparse-MQA KV, 1,648 tok/s C16, 2.0 GiB free!)
+quasar run agent-venus-125b     # Agent-Venus-125BA6B-NVFP4 (256K native / 512K YaRN, 1.48M KV, 71% FP8 MTP!)
+quasar run qwen4-35b-8m-dflash  # 8.0M NVFP4 KV + 0.08 GB DFlash2 Ring (1,028 tok/s C1 on PRO 6000!)
 # Or with 1-flag L3 NVMe prefix persistence (0.898 s 146K cold restore across restarts):
 quasar run qwen4-35b-dflash --hicache-nvme /mnt/nvme/quasar-hicache
 
@@ -142,7 +152,9 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 # Quickest full UI stack — pulls prebuilt GHCR image (zero local build!) + Open WebUI :8080
 QUASAR_MODEL_DIR=/path/to/qwen4-35b-a3b-nvfp4 docker compose up -d
 
-# Or hot-switch your active Docker container between Qwen3.8, Adaptive DFlash2, DMTP, and 8M KV in 1 command:
+# Or hot-switch your active Docker container between NemoChonk-Nano, Agent-Venus, Qwen3.8, and Qwen4-35B in 1 command:
+quasar switch mistral5-nano    --model-dir /models/nemochonk-nano-95b-a7b-preview
+quasar switch agent-venus-125b --model-dir /models/agent-venus-125ba6b-nvfp4
 quasar switch qwen4-35b-dflash --model-dir /models/qwen4-35b-a3b-nvfp4 --draft-dir /models/qwen4-35b-a3b-dflash2
 quasar switch qwen38           --model-dir /models/qwen38-nvfp4
 ```
@@ -180,7 +192,9 @@ python3 tests/test_quasar_repo.py
 
 See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/Lesilva/quasar/releases) for full release notes and prebuilt SM12x binaries.
 
-- **`v0.33.0` (Latest)**: Full PLE+HC boundary fusion (`1.35×–1.36×` Prefill, `1.05×–1.30×` Verify/Decode), zero-overhead generalized `ZenMoE-SM120` for dynamic `(E, TopK)` / `TP=2` / Day-0 `H=3072` (1-cycle magic-multiplier scatter, 0 spills), AOT CUDA PDL `RMSNormGated+FP8 GEMV` (`1.14×–1.29×`), `ReplaySSM HV>=48` `192-CTA` C1 (`1.14×–1.17×`), direct-write DFlash2 selector + Draft PDL, Strided-Q zero-copy QSA prefill (`1.035×–1.103×`), opt-in `QUASAR_DFLASH_DRAFT_NVFP4`, and 18 upstream SGLang security/logprob/graph/DSML backports (`Qwen4-35B` `C16 T=0.0` **`2,649.2 tok/s` / `12.94 ms` ITL95**, `C16 T=0.7` **`2,485.3`**, `C8 T2` **`1,634.1 tok/s`**; `Qwen3.8` `C16 T=0.0` **`1,312.5 tok/s`**, `C2 477.6`, `C8 956.3`, `128K 18,226` / `184K 17,576` / `386K 16,708 tok/s` / `2.24 ms` TPOT, `eval-kl 96.88%`).
+- **`v0.40.0` (Latest)**: Major platform rebase onto upstream `sglang@bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8` (slimming `123 → 17` sequential patches); Day-0 **`NemoChonk-Nano-95B-A7B-Preview`** with zero-spill SM120 AOT PTX Tensor-Core NVFP4 `288B` Sparse-MQA (**`6.50M` GPU KV pool**, `eval-kl 98.18%` / `Sym-KL 0.0034`, `1.09×–1.71×` vs Triton FP8), exact SM120 Chunked WY-GDP fixing upstream's 1-ULP `safe_exp` bug (`cos 0.999989`, `113×` lower error, `1.06×–2.40×` faster), `128×` lower cold `T=0.7` TTFT (`7,445 → 58.1 ms`), and full 3-model gate parity across `NemoChonk-Nano`, `Agent-Venus-125B` (`512K YaRN`, `1.48M` KV), and `Qwen4-35B-A3B` (`8.0M` KV + CUDA-graph-folded DFlash2 FP8 `lm_head`).
+- **`v0.34.0 – v0.36.1`**: First-class `Agent-Venus-125BA6B` (`256K` native & lossless `512K` YaRN `eval-kl 98.44%`, Cold-L2 tuned block-FP8 MTP MoE, `474K 15.8K tok/s`), native SM120 FP8 TC QSA prefill & 3-stage `cp.async` decode MQA indexers (`1.71×–1.87×`), zero-spill QSA NVFP4 prefill & `M=1..128` TC HyperConnection, zero-MOV `ZenMoE-SM120`, and sub-7 s `128K` / sub-12 s `386K` records.
+- **`v0.33.0`**: Full PLE+HC boundary fusion (`1.35×–1.36×` Prefill, `1.05×–1.30×` Verify/Decode), zero-overhead generalized `ZenMoE-SM120` for dynamic `(E, TopK)` / `TP=2` / Day-0 `H=3072` (1-cycle magic-multiplier scatter, 0 spills), AOT CUDA PDL `RMSNormGated+FP8 GEMV` (`1.14×–1.29×`), `ReplaySSM HV>=48` `192-CTA` C1 (`1.14×–1.17×`), direct-write DFlash2 selector + Draft PDL, Strided-Q zero-copy QSA prefill (`1.035×–1.103×`), opt-in `QUASAR_DFLASH_DRAFT_NVFP4`, and 18 upstream SGLang security/logprob/graph/DSML backports (`Qwen4-35B` `C16 T=0.0` **`2,649.2 tok/s` / `12.94 ms` ITL95**, `C16 T=0.7` **`2,485.3`**, `C8 T2` **`1,634.1 tok/s`**; `Qwen3.8` `C16 T=0.0` **`1,312.5 tok/s`**, `C2 477.6`, `C8 956.3`, `128K 18,226` / `184K 17,576` / `386K 16,708 tok/s` / `2.24 ms` TPOT, `eval-kl 96.88%`).
 - **`v0.32.0`**: 1-pass SM120 AOT CUDA GDN `Conv1d+SiLU+QKV+L2Norm` (`1.59×` on `Qwen3.8`, `1.38×` on `Qwen4-35B`, `1.67×` Day-0 on `H=3072`), token-tiled PLE varlen conv + fused outer residual-add (`1.27×` / `-7.68 GB/4K`), multi-bucket VRAM recovery (`+1,044/+1,142 MiB` on `Qwen3.8`), deferred `ZenMoE-SM120` shared-expert overlap (`-1.22 ms/40L` on `Qwen4-35B`), FP16-MMA `hc_mix_wide` (`1.06×–1.32×`), 31 Cold-L2 PLE/indexer `wide_gemm` winners, high-batch QSA verify Split-K (`1.16×–1.41×`), and simultaneous `tools` + `response_format`.
 - **`v0.31.0`**: Multi-bucket prefill CUDA graphs (`512..4096`) + 2× padding guard + zero-spike startup prewarm, fused shared-gate `ZenMoE-SM120` prologue, 1-pass GDN QKV split+L2Norm, Prefill FP8 fusion suite, 105 Cold-L2 `wide_gemm` Split-K winners, and adaptive CUDA `gdn_verify_conv` (`Qwen3.8` `128K` `18,000 tok/s`, `C16 1,296.0`, `C4/C8` `9.9×/9.1×` agent cache; `Qwen4-35B` `128K` `31,831 tok/s` / `1.55 ms` TPOT).
 - **`v0.30.0`**: 4-kernel PDL + Swapped-Grid `ZenMoE-SM120`, full-48L long-`K` PDL GEMV (`K<=12800`), FP16-MMA `wide_gemm`, Prefill HC v3b, unified QSA MTP KV-only fast path (`DMTP`+`NEXTN`), SM120 `tiny_gemm` MMA (`M<=64`), Triton DFlash2 Top-K/Top-P (`3×–12.3×`), and tool-call EBNF LRU cache.
