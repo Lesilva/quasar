@@ -1,0 +1,246 @@
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+index 51a58023eba1..52f2b119a69d 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+@@ -729,7 +729,13 @@ def fused_marlin_moe(
+     elif activation == "silu" and not is_gated:
+         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
+     elif activation == "relu2" and not is_gated:
+-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
++        x = intermediate_cache1.view(-1, N)
++        if clamp_limit is None:
++            intermediate_cache2 = torch.square(F.relu(x))
++        else:
++            from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2
++
++            intermediate_cache2 = fused_clamped_relu2(x, clamp_limit)
+     else:
+         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
+ 
+diff --git a/python/sglang/srt/layers/moe/moe_runner/marlin.py b/python/sglang/srt/layers/moe/moe_runner/marlin.py
+index 7254dcaee078..395cd3a2610c 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/marlin.py
++++ b/python/sglang/srt/layers/moe/moe_runner/marlin.py
+@@ -173,6 +173,7 @@ def fused_experts_none_to_marlin(
+         clamp_limit=(
+             runner_config.gemm1_clamp_limit
+             if runner_config.gemm1_alpha is not None
++            or (runner_config.activation == "relu2" and not runner_config.is_gated)
+             else runner_config.swiglu_limit
+         ),
+         gemm1_alpha=runner_config.gemm1_alpha,
+diff --git a/python/sglang/srt/layers/quantization/mistral5_mx.py b/python/sglang/srt/layers/quantization/mistral5_mx.py
+index c8effe86caff..e927f8089d3d 100644
+--- a/python/sglang/srt/layers/quantization/mistral5_mx.py
++++ b/python/sglang/srt/layers/quantization/mistral5_mx.py
+@@ -13,8 +13,8 @@
+ """Mistral 5 checkpoint quantization: MXFP4 routed experts and MXFP8 trunk.
+ 
+ Routed experts are packed MXFP4 (UE8M0 block-32 scales) served by CuTe-DSL MoE
+-in W4A8 mode; trunk modules in ``mxfp8_modules`` quantize BF16 + block-32 pow2
+-scales to MXFP8 at load, and remaining linears stay BF16.
++in W4A8 mode or Marlin W4A16 on SM12x. Trunk modules in ``mxfp8_modules``
++quantize BF16 + block-32 pow2 scales to MXFP8 at load. Other linears stay BF16.
+ """
+ 
+ from __future__ import annotations
+@@ -33,6 +33,7 @@
+ from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+ from sglang.srt.layers.utils.common import set_weight_attrs
++from sglang.srt.runtime_context import get_platform
+ 
+ _MX_BLOCK = 32
+ _UE8M0_ONE = 127
+@@ -76,6 +77,10 @@ def is_mxfp8_module(self, prefix: str) -> bool:
+             f"{parent}.{name}" in self.mxfp8_modules for name in _FUSED_QKV
+         )
+ 
++    @staticmethod
++    def use_marlin() -> bool:
++        return get_moe_runner_backend().is_marlin() and get_platform().is_sm120
++
+     def get_quant_method(
+         self, layer: Module, prefix: str
+     ) -> Optional[QuantizeMethodBase]:
+@@ -87,18 +92,20 @@ def get_quant_method(
+                 return Fp8LinearMethod(self.mxfp8_config)
+             return UnquantizedLinearMethod()
+         if isinstance(layer, FusedMoE):
+-            if not get_moe_runner_backend().is_flashinfer_cutedsl():
++            if not (
++                get_moe_runner_backend().is_flashinfer_cutedsl() or self.use_marlin()
++            ):
+                 raise NotImplementedError(
+-                    "Mistral 5 MXFP4 experts require flashinfer_cutedsl."
++                    "Mistral 5 MXFP4 experts require flashinfer_cutedsl or marlin on SM12x."
+                 )
+-            return Mxfp4W4A8CuteDslMoEMethod(prefix)
++            return Mistral5Mxfp4MoEMethod(prefix)
+         return None
+ 
+     def get_scaled_act_names(self) -> List[str]:
+         return []
+ 
+ 
+-class Mxfp4W4A8CuteDslMoEMethod(Mxfp4MoEMethod):
++class Mistral5Mxfp4MoEMethod(Mxfp4MoEMethod):
+     """Allocate only the bias-free tensors present in Mistral 5 checkpoints."""
+ 
+     def create_weights(
+@@ -116,6 +123,10 @@ def create_weights(
+                 f"intermediate ({intermediate_size_per_partition}) sizes that are "
+                 f"multiples of {_MX_BLOCK}."
+             )
++        # Marlin pads the intermediate width during repacking. The latent
++        # input keeps its checkpoint width, without synthetic expert biases.
++        self.hidden_size = hidden_size
++        self.hidden_pad = 0
+         extra_weight_attrs.pop("with_bias", None)
+         shapes = {
+             "w13": (num_experts, intermediate_size_per_partition, hidden_size),
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 3a5e16ab465a..a3fa4e2124e1 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -75,6 +75,7 @@
+     get_moe_runner_backend,
+ )
+ from sglang.srt.layers.quantization import QuantizationConfig
++from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
+ from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
+ from sglang.srt.layers.radix_attention import RadixAttention
+ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+@@ -539,14 +540,16 @@ def route_mistral5(
+     return weights * routed_scale, ids
+ 
+ 
+-def _check_clamped_relu2_backend() -> None:
++def _check_clamped_relu2_backend(quant_config: Optional[QuantizationConfig]) -> None:
+     backend = get_moe_runner_backend()
+     if backend.is_flashinfer_cutedsl() or backend.is_triton():
+         return
++    if isinstance(quant_config, Mistral5MxConfig) and quant_config.use_marlin():
++        return
+     raise ValueError(
+-        "Nemotron Shortcut experts use a soft-clamped squared ReLU; launch with "
+-        "--moe-runner-backend flashinfer_cutedsl (triton for BF16 experts) "
+-        "and --speculative-moe-runner-backend triton."
++        "Nemotron Shortcut experts use a soft-clamped squared ReLU. Set "
++        "--moe-runner-backend to flashinfer_cutedsl for quantized experts, triton for BF16 "
++        "or marlin for Mistral 5 MXFP4 experts on SM12x."
+     )
+ 
+ 
+@@ -573,7 +576,7 @@ def __init__(
+         self.gate.e_score_correction_bias = nn.Parameter(
+             torch.empty(config.n_routed_experts, dtype=torch.float32)
+         )
+-        _check_clamped_relu2_backend()
++        _check_clamped_relu2_backend(quant_config)
+         self.experts = get_moe_impl_class(quant_config)(
+             num_experts=config.n_routed_experts,
+             top_k=config.num_experts_per_tok,
+diff --git a/test/registered/kernels/ops/moe/test_marlin_moe.py b/test/registered/kernels/ops/moe/test_marlin_moe.py
+index 0e55ddb71fe4..961931099017 100644
+--- a/test/registered/kernels/ops/moe/test_marlin_moe.py
++++ b/test/registered/kernels/ops/moe/test_marlin_moe.py
+@@ -394,6 +394,54 @@ def test_fused_marlin_moe(self):
+                     marlin_output, torch_output, atol=5e-2, rtol=0
+                 )
+ 
++    def test_marlin_runner_soft_clamped_relu2(self):
++        """Non-gated ReLU2 must honor the runner clamp and preserve the unclamped path."""
++        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
++        from sglang.srt.layers.moe.moe_runner.marlin import (
++            MarlinMoeQuantInfo,
++            fused_experts_none_to_marlin,
++        )
++        from sglang.srt.layers.moe.token_dispatcher.standard import (
++            StandardDispatchOutput,
++        )
++        from sglang.srt.layers.moe.topk import StandardTopKOutput
++
++        x = torch.linspace(-8, 8, 512, device="cuda", dtype=torch.bfloat16).view(2, 256)
++        # A negative unit diagonal gives uint4b8 an exact BF16 scale of 1/8,
++        # avoiding the extra rounding from a positive diagonal's 1/7 scale.
++        projection = -torch.eye(256, device=x.device, dtype=x.dtype)
++        ref, packed, scales, *_ = marlin_quantize(
++            projection, scalar_types.uint4b8, -1, False
++        )
++        info = MarlinMoeQuantInfo(
++            w13_qweight=packed[None],
++            w2_qweight=packed[None],
++            w13_scales=scales[None],
++            w2_scales=scales[None],
++            w13_g_idx_sort_indices=None,
++            w2_g_idx_sort_indices=None,
++            weight_bits=4,
++        )
++        route = StandardTopKOutput(
++            topk_weights=torch.ones(2, 1, device=x.device),
++            topk_ids=torch.zeros(2, 1, dtype=torch.int32, device=x.device),
++            router_logits=x.new_zeros(2, 1),
++        )
++        dispatch = StandardDispatchOutput(x, None, route)
++        for limit in (None, 2.0):
++            with self.subTest(limit=limit):
++                config = MoeRunnerConfig(
++                    activation="relu2", is_gated=False, gemm1_clamp_limit=limit
++                )
++                y = x @ ref
++                if limit is not None:
++                    y = (limit * torch.tanh(y.float() / limit)).to(x.dtype)
++                expected = torch.relu(y).square() @ ref
++                actual = fused_experts_none_to_marlin(dispatch, info, config)
++                torch.testing.assert_close(
++                    actual.hidden_states, expected, atol=1e-3, rtol=0.02
++                )
++
+     def test_fused_marlin_moe_gpt_oss_activation(self):
+         """With gemm1_alpha and clamp_limit, the first GEMM's [gate | up] halves go
+         through gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up
+diff --git a/test/registered/unit/models/test_nemotron_shortcut_model.py b/test/registered/unit/models/test_nemotron_shortcut_model.py
+index b829bfc2d22c..8fd0eb000f24 100644
+--- a/test/registered/unit/models/test_nemotron_shortcut_model.py
++++ b/test/registered/unit/models/test_nemotron_shortcut_model.py
+@@ -45,7 +45,7 @@
+ )
+ from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
+ from sglang.srt.layers.quantization.mistral5_mx import (  # noqa: E402
+-    Mxfp4W4A8CuteDslMoEMethod,
++    Mistral5Mxfp4MoEMethod,
+ )
+ from sglang.srt.models.mistral_large_5 import gdp_fused_weights  # noqa: E402
+ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
+@@ -618,7 +618,7 @@ def test_gdp_slots_transpose_to_householder_major(self):
+         )
+ 
+     def test_mistral5_routing_scale_and_w4a8_topk_fusion(self):
+-        """Router bias selects in logit or score space while weights sum to 3.16 and W4A8 fuses TopK scale."""
++        """Router bias selects in logit or score space while weights sum to 3.16."""
+         logits = torch.tensor([[4.0, 0.0, 3.5]])
+         for space, expected in (("logit", [0, 2]), ("score", [0, 1])):
+             weights, ids = route_mistral5(
+@@ -634,10 +634,17 @@ def test_mistral5_routing_scale_and_w4a8_topk_fusion(self):
+             scores = logits.gather(1, ids.long()).sigmoid()
+             torch.testing.assert_close(weights, scores / scores.sum() * 3.16)
+             self.assertAlmostEqual(weights.sum().item(), 3.16, places=5)
+-        backend = MoeRunnerBackend.FLASHINFER_CUTEDSL
+-        with published_topology(), get_flags().moe.override(runner_backend=backend):
+-            method = Mxfp4W4A8CuteDslMoEMethod("experts")
+-        self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
++
++    def test_mxfp4_runners_scale_before_the_expert_sum(self):
++        """Both MXFP4 runners sum routes without a second output scale."""
++        for backend in (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeRunnerBackend.MARLIN):
++            with (
++                self.subTest(backend=backend),
++                published_topology(),
++                get_flags().moe.override(runner_backend=backend),
++            ):
++                method = Mistral5Mxfp4MoEMethod("experts")
++                self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
+ 
+ 
+ if __name__ == "__main__":

@@ -2,11 +2,11 @@
 # Quasar v0.19.4 — Standalone SM12x Blackwell LLM Inference Image (PRO 6000/6000D/5000, RTX 5090, GB10/SM121, Multi-GPU TP)
 # Built directly from upstream sgl-project/sglang + FlashInfer 0.7.6+ (zero Pennyroyal dependency).
 
-ARG CUDA_VERSION=13.0.3
+ARG CUDA_VERSION=13.2.1
 ARG PYTHON_VERSION=3.12
-ARG SGLANG_REF=3f85a4d36a7c8ba06847b25a3ed042e4479e9699
-ARG FLASHINFER_VERSION=0.7.6.post1
-ARG TORCH_VERSION=2.14.1
+ARG SGLANG_REF=bc47ea1aa125e400342095b3cf0e6f550b9614f2
+ARG FLASHINFER_VERSION=0.7.8
+ARG TORCH_VERSION=2.15.0
 ARG TILELANG_VERSION=0.1.12
 ARG QUASAR_CUDA_ARCHS="12.0a;12.1a"
 
@@ -57,12 +57,10 @@ RUN git init /opt/quasar/sglang && \
     git -C /opt/quasar/sglang fetch --depth 1 origin ${SGLANG_REF} && \
     git -C /opt/quasar/sglang checkout --detach FETCH_HEAD
 
-# 2. Install PyTorch cu130, FlashInfer 0.7.6+ + prebuilt SM120 flashinfer-jit-cache
-#    (eliminates runtime CUTLASS fused_moe_120 compilation), and TileLang.
+# 2. Install PyTorch 2.15 (PyPI cu132, compatible with CUDA 13.2+ drivers), FlashInfer 0.7.8
+#    + prebuilt SM120 flashinfer-jit-cache, and TileLang.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \
-      --index-url https://download.pytorch.org/whl/cu130 \
-      --extra-index-url https://pypi.org/simple \
       "torch==${TORCH_VERSION}" && \
     uv pip install \
       --extra-index-url https://flashinfer.ai/whl/cu130 \
@@ -71,20 +69,23 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       "tilelang==${TILELANG_VERSION}"
 
 # 2b. Install upstream SGLang Python package (optional Rust radix ext disabled by default),
-#     then re-pin FlashInfer + jit-cache so SGLang's pyproject pin cannot downgrade FlashInfer.
+#     keeping PyPI cu132 torch & re-pinning FlashInfer + jit-cache so SGLang cannot downgrade them.
 ARG SGLANG_BUILD_RUST_EXTS=none
 RUN --mount=type=cache,target=/root/.cache/uv \
     SGLANG_BUILD_RUST_EXTS=${SGLANG_BUILD_RUST_EXTS} \
-    uv pip install \
-      --index-url https://download.pytorch.org/whl/cu130 \
-      --extra-index-url https://pypi.org/simple \
+    uv pip install --no-sources \
       -e "/opt/quasar/sglang/python" && \
     uv pip install --no-deps \
       --extra-index-url https://flashinfer.ai/whl/cu130 \
       "flashinfer-python==${FLASHINFER_VERSION}" \
       "flashinfer-jit-cache==${FLASHINFER_VERSION}"
 
-# 3. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
+# 3. AOT-compile Quasar SM12x native CUDA kernels (qf_moe + qf_moe_tc + ZenMoE + QSA/HC/GDN/PDL fatbin: sm_120a + sm_121a)
+#    before copying runtime/patches so Python/patch iterations hit Docker layer cache in seconds.
+COPY quasar/csrc/ /opt/quasar/quasar/csrc/
+RUN QUASAR_CUDA_ARCHS="${QUASAR_CUDA_ARCHS}" MAX_JOBS=4 python /opt/quasar/quasar/csrc/build.py
+
+# 4. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
 COPY pyproject.toml LICENSE NOTICE README.md /opt/quasar/
 COPY quasar/ /opt/quasar/quasar/
 COPY patches/ /opt/quasar/patches/
@@ -97,10 +98,8 @@ RUN for p in /opt/quasar/patches/sglang/*.patch; do \
       git -C /opt/quasar/sglang apply --check "$p"; \
       git -C /opt/quasar/sglang apply "$p"; \
     done && \
-    uv pip install --no-deps -e /opt/quasar
-
-# 4. AOT-compile Quasar SM12x native CUDA kernels (qf_moe + qf_moe_tc fatbin: sm_120a + sm_121a).
-RUN QUASAR_CUDA_ARCHS="${QUASAR_CUDA_ARCHS}" MAX_JOBS=4 quasar build-kernels
+    uv pip install --no-deps -e /opt/quasar && \
+    uv pip install "opencv-python-headless"
 
 # Default Quasar SM12x production feature flags (SM120-only kernels default to auto/capability-gated
 # so SM121/DGX Spark, SM100/B200, and SM90/H100 never crash on startup; all individually overridable).

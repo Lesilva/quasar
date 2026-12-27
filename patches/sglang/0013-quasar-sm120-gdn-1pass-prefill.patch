@@ -1,0 +1,171 @@
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 37719634..05cb8dee 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -10,6 +10,7 @@ from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+ )
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+     CAUSAL_CONV1D_FWD_BLOCK_M,
++    PAD_SLOT_ID,
+ )
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+@@ -43,6 +44,19 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
+     create_flydsl_gdn_kernel,
+ )
+ from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
++try:
++    from quasar.runtime.gdn_prefill import (
++        available as _quasar_gdn_prefill_available,
++        enabled as _quasar_gdn_prefill_enabled,
++        min_tokens as _quasar_gdn_prefill_min_tokens,
++        try_gdn_prefill_conv_qkv as _try_quasar_gdn_prefill_conv_qkv,
++    )
++except ImportError:
++    _quasar_gdn_prefill_available = None
++    _quasar_gdn_prefill_enabled = None
++    _quasar_gdn_prefill_min_tokens = None
++    _try_quasar_gdn_prefill_conv_qkv = None
++
+ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
+     LinearAttnKernelBase,
+ )
+@@ -1527,6 +1541,64 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             )
+         return metadata.prefill_state_staging
+ 
++    def _try_quasar_1pass_prefill_conv_qkv(
++        self,
++        *,
++        layer: RadixLinearAttention,
++        mixed_qkv: torch.Tensor,
++        conv_states: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        cache_indices: torch.Tensor,
++        has_initial_state: Optional[torch.Tensor] = None,
++        extend_prefix_lens: Optional[torch.Tensor] = None,
++    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
++        """Run Quasar SM120 1-pass conv1d+SiLU+QKV split+Q/K L2Norm when eligible."""
++        if (
++            _try_quasar_gdn_prefill_conv_qkv is None
++            or not is_cuda()
++            or not _quasar_gdn_prefill_enabled()
++        ):
++            return None
++        if not getattr(
++            self.kernel_dispatcher.extend_kernel,
++            "supports_pre_normalized_qkv",
++            False,
++        ):
++            return None
++        if (
++            layer.num_q_heads != layer.num_k_heads
++            or layer.head_q_dim != layer.head_k_dim
++            or layer.head_k_dim != layer.head_v_dim
++            or layer.q_dim != layer.num_k_heads * layer.head_k_dim
++            or layer.k_dim != layer.num_k_heads * layer.head_k_dim
++            or layer.v_dim != layer.num_v_heads * layer.head_v_dim
++        ):
++            return None
++        d_total = layer.q_dim + layer.k_dim + layer.v_dim
++        if mixed_qkv.ndim != 2 or mixed_qkv.shape[0] < _quasar_gdn_prefill_min_tokens(
++            d_total
++        ):
++            return None
++        if not _quasar_gdn_prefill_available(mixed_qkv.device):
++            return None
++        if has_initial_state is None and extend_prefix_lens is not None:
++            has_initial_state = extend_prefix_lens > 0
++        return _try_quasar_gdn_prefill_conv_qkv(
++            mixed_qkv,
++            layer.conv_weights,
++            query_start_loc,
++            layer.num_k_heads,
++            layer.num_v_heads,
++            layer.head_k_dim,
++            bias=layer.bias,
++            conv_states=conv_states,
++            cache_indices=cache_indices,
++            has_initial_state=has_initial_state,
++            activation=layer.activation,
++            eps=1e-6,
++            pad_slot_id=PAD_SLOT_ID,
++        )
++
+     def _convolve_prefill(
+         self,
+         layer: RadixLinearAttention,
+@@ -1621,19 +1693,32 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 track_dst=meta.track_dst,
+                 num_tokens=meta.num_logical_tokens,
+             )
+-        mixed_qkv = causal_conv1d_fn_triton(
+-            mixed_qkv.transpose(0, 1),
+-            layer.conv_weights,
+-            layer.bias,
++        fused_qkv = self._try_quasar_1pass_prefill_conv_qkv(
++            layer=layer,
++            mixed_qkv=mixed_qkv,
+             conv_states=conv_states,
+             query_start_loc=meta.cu_seqlens,
+-            seq_lens_cpu=None,
+             cache_indices=meta.cache_indices,
+             has_initial_state=meta.has_initial_state,
+-            activation=layer.activation,
+-            block_table=meta.conv_block_table,
+-        ).transpose(0, 1)
+-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
++        )
++        if fused_qkv is not None:
++            query, key, value = (t.unsqueeze(0) for t in fused_qkv)
++            qk_pre_normalized = True
++        else:
++            mixed_qkv = causal_conv1d_fn_triton(
++                mixed_qkv.transpose(0, 1),
++                layer.conv_weights,
++                layer.bias,
++                conv_states=conv_states,
++                query_start_loc=meta.cu_seqlens,
++                seq_lens_cpu=None,
++                cache_indices=meta.cache_indices,
++                has_initial_state=meta.has_initial_state,
++                activation=layer.activation,
++                block_table=meta.conv_block_table,
++            ).transpose(0, 1)
++            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
++            qk_pre_normalized = False
+         g, beta = self._prefill_gates(layer, a, b)
+         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
+         # row's FP32 chunk-boundary state, not the per-chunk states h.
+@@ -1660,6 +1745,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             track_state=h_track,
+             needs_track_state=meta.track and h_track is None,
+             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
++            use_qk_l2norm_in_kernel=not qk_pre_normalized,
+         )
+         if h_track is not None:
+             kda_track_ssm_state(
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 92ccac06..692c3655 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -12,7 +12,7 @@ from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+     gather_pool_states,
+     scatter_pool_states,
+ )
+-from sglang.srt.utils import is_cpu, is_npu, is_xpu
++from sglang.srt.utils import is_cpu, is_hip, is_npu, is_xpu
+ from sglang.srt.utils.custom_op import register_custom_op
+ 
+ if not is_cpu():
+@@ -95,6 +95,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
+     supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
+     # The chunk kernel steps slots by the pool's stride(0) in int64.
+     extend_honors_slot_pitch: bool = True
++    # Accept pre-normalized contiguous Q/K/V directly via use_qk_l2norm_in_kernel=False.
++    supports_pre_normalized_qkv: bool = (
++        not is_cpu() and not is_npu() and not is_xpu() and not is_hip()
++    )
+ 
+     def __init__(self, *, round_beta_to_input_dtype: bool = False):
+         self._recurrent_kwargs = (

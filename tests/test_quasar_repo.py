@@ -3625,6 +3625,99 @@ def test_agent_venus_profiles_and_mixed_precision():
     print("[PASS] Verified Agent-Venus-125B & 35B profiles, modelopt_mixed native FP8 MTP, 4-bucket graph & switch presets")
 
 
+def test_mistral5_nano_profiles_and_params_json():
+    """Verify Mistral 5 Nano (NemoChonk-Nano-95B-A7B) params.json detection, SM12x Marlin defaults, and switch presets."""
+    import json as _json
+    import tempfile
+
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.cli import _RUN_CATALOG, detect_quantization
+        from quasar.runtime.hardware import (
+            SGLANG_SM12X_MODEL_MATRIX,
+            detect_hardware,
+            detect_model_family,
+            inspect_model_config,
+            recommend_profile_plan,
+        )
+        from quasar.runtime.switch import SWITCH_PRESETS, build_switch_docker_cmd
+
+        assert "mistral5-nano" in SGLANG_SM12X_MODEL_MATRIX
+        assert "mistral5-nano" in _RUN_CATALOG and "nemochonk-nano" in _RUN_CATALOG
+
+        params_json = {
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "nope": "nope",
+            "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "fp8_indexer": True, "fp8_kv_cache": True},
+            "moe": {"num_experts": 512, "intermediate_size": 4096, "latent_size": 768},
+            "vision_encoder": {"hidden_size": 1024},
+        }
+        env = dict(os.environ)
+        env["PYTHONPATH"] = REPO
+        with tempfile.TemporaryDirectory() as td:
+            m5_dir = os.path.join(td, "nemochonk-nano-95b-a7b-preview")
+            os.makedirs(m5_dir)
+            with open(os.path.join(m5_dir, "params.json"), "w", encoding="utf-8") as fh:
+                _json.dump(params_json, fh)
+
+            meta = inspect_model_config(m5_dir)
+            assert meta["is_mistral_params"] is True and meta["has_vision"] is True
+            assert meta["quantization"] == "mistral5_mx"
+            assert detect_model_family(m5_dir) == "mistral5-nano"
+            assert detect_quantization(m5_dir, "mistral5-nano") == "mistral5_mx"
+
+            out_96g = subprocess.check_output(
+                [
+                    sys.executable, "-m", "quasar.runtime.cli", "serve",
+                    "--profile", "auto", "--gpu-tier", "96g",
+                    "--model-path", m5_dir, "--dry-run",
+                ],
+                env=env,
+                text=True,
+            )
+            assert "Resolved profile: mistral5-nano" in out_96g, out_96g
+            assert "--quantization mistral5_mx" in out_96g, out_96g
+            assert "--moe-runner-backend marlin" in out_96g, out_96g
+            assert "--speculative-moe-runner-backend marlin" in out_96g, out_96g
+            assert "--kv-cache-dtype fp8_e4m3" in out_96g, out_96g
+            assert "--page-size 64" in out_96g, out_96g
+            assert "--mamba-ssm-dtype float32" in out_96g, out_96g
+            assert "--speculative-draft-model-quantization unquant" not in out_96g, out_96g
+            assert "--qsa-indexer-dtype" not in out_96g, out_96g
+            assert "--ple-offload-embedding" not in out_96g, out_96g
+
+        p96 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="96g"))
+        p84 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="84g"))
+        p72 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="72g"))
+        p48_tp2 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="48g", tp_size=2))
+        assert p96.fits and p96.context_length == 1048576 and p96.max_mamba_cache_size == 48
+        assert p84.fits and p84.max_mamba_cache_size == 32
+        assert (not p72.fits) and p48_tp2.fits
+
+        for preset in ("mistral5-nano", "nemochonk-nano"):
+            assert preset in SWITCH_PRESETS
+        sw_cmd, sw_served = build_switch_docker_cmd(
+            preset="mistral5-nano",
+            model_dir="/tmp/nemochonk",
+            image="quasar:0.40.0-m5-sm120",
+            container="quasar-m5",
+            port=30000,
+            cache_dir="/tmp/cache",
+        )
+        assert sw_served == "nemochonk-nano" and "mistral5-nano" in sw_cmd, (sw_cmd, sw_served)
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+    print("[PASS] Verified Mistral 5 Nano (NemoChonk) params.json auto-detection, SM12x Marlin defaults & switch presets")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()

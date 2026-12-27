@@ -166,6 +166,22 @@ SWITCH_PRESETS: dict[str, dict[str, Any]] = {
         "adaptive_verify_widths": None,
         "mem_fraction_static": None,
     },
+    "mistral5-nano": {
+        "profile": "mistral5-nano",
+        "served_name": "nemochonk-nano",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+        "chunked_prefill_size": 4096,
+    },
+    "nemochonk-nano": {
+        "profile": "mistral5-nano",
+        "served_name": "nemochonk-nano",
+        "spec_algo": "nextn",
+        "adaptive_verify_widths": None,
+        "mem_fraction_static": None,
+        "chunked_prefill_size": 4096,
+    },
 }
 
 

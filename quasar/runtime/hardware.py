@@ -227,6 +227,24 @@ SGLANG_SM12X_MODEL_MATRIX: dict[str, dict[str, Any]] = {
         "mla": True,
         "hybrid_qwen": False,
     },
+    "mistral5-nano": {
+        "display_name": "Mistral 5 Nano / NemoChonk-Nano-95B-A7B (GDP + Sparse MQA + MXFP4 MoE)",
+        "sglang_classes": (
+            "MistralLarge5ForConditionalGeneration",
+            "MistralLarge5MTP",
+        ),
+        "model_types": (
+            "mistral_large_5",
+            "mistral_large_5_text",
+        ),
+        "kv_cache_dtype": "fp8_e4m3",
+        "qsa_indexer_dtype": None,
+        "tool_call_parser": "auto",
+        "reasoning_parser": "auto",
+        "multimodal": True,
+        "mla": False,
+        "hybrid_qwen": False,
+    },
 }
 
 DAY0_PROFILE_CHOICES = (
@@ -240,6 +258,7 @@ DAY0_PROFILE_CHOICES = (
     "qwen4-35b-12m",
     "qwen4-flash-next",
     "qwen4-generic",
+    "mistral5-nano",
     "gemma4-26b",
     "glm5-flash",
     "deepseek-flash",
@@ -568,19 +587,66 @@ def _detect_config_quantization(raw: dict[str, Any], model_dir: Optional[str] = 
     return None
 
 
+def _is_mistral5_params_dict(raw: dict[str, Any]) -> bool:
+    """Return True if a Mistral-native `params.json` dict describes Mistral 5 (NemoChonk)."""
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("nope") == "nope" and isinstance(raw.get("dsa"), dict) and isinstance(raw.get("moe"), dict):
+        return True
+    if "hybrid_layer_pattern" in raw and isinstance(raw.get("dsa"), dict):
+        return True
+    return False
+
+
 def inspect_model_config(model_path: Optional[str]) -> dict[str, Any]:
-    """Read key architecture/sizing metadata from a model directory or config.json path."""
+    """Read key architecture/sizing metadata from a model directory (`config.json` or Mistral `params.json`)."""
     if not model_path:
         return {}
     cfg_path = os.path.join(model_path, "config.json") if os.path.isdir(model_path) else model_path
     model_dir = model_path if os.path.isdir(model_path) else os.path.dirname(cfg_path)
+    raw = None
+    is_params_json = False
     try:
         with open(cfg_path, encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, ValueError):
-        return {}
+        params_path = os.path.join(model_dir, "params.json")
+        if os.path.isfile(params_path):
+            try:
+                with open(params_path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                is_params_json = True
+            except (OSError, ValueError):
+                return {}
+        else:
+            return {}
     if not isinstance(raw, dict):
         return {}
+
+    if is_params_json and _is_mistral5_params_dict(raw):
+        moe_cfg = raw.get("moe") if isinstance(raw.get("moe"), dict) else {}
+        quant_cfg = raw.get("quantization")
+        quant_name = "mistral5_mx" if (quant_cfg is not None or raw.get("dim") == 3072) else None
+        return {
+            "raw": raw,
+            "text_config": raw,
+            "architectures": ["MistralLarge5ForConditionalGeneration"],
+            "model_types": ["mistral_large_5", "mistral_large_5_text"],
+            "hidden_size": raw.get("dim"),
+            "num_hidden_layers": raw.get("n_layers"),
+            "ple_embed_dim": None,
+            "ple_layer_ids": None,
+            "num_experts": moe_cfg.get("num_experts"),
+            "moe_intermediate_size": moe_cfg.get("intermediate_size") or moe_cfg.get("latent_size"),
+            "intermediate_size": raw.get("hidden_dim"),
+            "vocab_size": raw.get("vocab_size"),
+            "max_position_embeddings": raw.get("max_position_embeddings") or 1048576,
+            "quantization": quant_name,
+            "has_vision": bool(raw.get("vision_encoder")),
+            "is_mla": False,
+            "is_mistral_params": True,
+            "name_hint": os.path.basename(os.path.normpath(model_dir)) or "",
+        }
     text_cfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
     archs = [str(a) for a in (raw.get("architectures") or ())]
     model_types = [
@@ -699,7 +765,14 @@ def detect_model_family(model_path: str) -> str:
             return "qwen4-flash-next"
         return "qwen4-generic"
 
-    # 4. Gemma-4 MoE / Multimodal (sglang@3f85a4d3: Gemma4ForCausalLM / ConditionalGeneration / Unified)
+    # 4. Mistral 5 (NemoChonk-Nano-95B-A7B: params.json / MistralLarge5ForConditionalGeneration)
+    if (
+        model_types & {"mistral_large_5", "mistral_large_5_text"}
+        or any(a.startswith("mistrallarge5") for a in archs)
+    ):
+        return "mistral5-nano"
+
+    # 5. Gemma-4 MoE / Multimodal (Gemma4ForCausalLM / ConditionalGeneration / Unified)
     if any(mt.startswith("gemma4") for mt in model_types) or any(a.startswith("gemma4") for a in archs):
         return "gemma4-26b"
 
@@ -924,6 +997,61 @@ def recommend_profile_plan(
             tool_call_parser="qwen4",
             reasoning_parser="qwen3",
             is_hybrid_qwen=True,
+            preserve_multimodal=True,
+        )
+
+    if profile == "mistral5-nano":
+        max_pos = int(cfg_meta.get("max_position_embeddings") or 1048576)
+        ctx = max_pos if max_pos > 0 else 1048576
+        if eff_vram >= 140.0:
+            max_tot, mem_frac, mamba, max_req, fits = 0, 0.92, 64, 16, True
+            note = (
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): auto-sized multi-GPU FP8 KV "
+                "+ 64 GDP slots + Marlin SM12x MoE + NEXTN"
+            )
+        elif eff_vram >= 90.0:
+            max_tot = 0
+            mem_frac = 0.88 if hw.is_uma else 0.94
+            mamba, max_req, fits = 48, 9, True
+            note = (
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.77M FP8 Sparse-MQA KV "
+                "on 96 GB PRO 6000 / 128 GB UMA + 48 GDP slots + Marlin SM12x MoE + NEXTN (FP8 draft KV)"
+            )
+        elif eff_vram >= 78.0:
+            max_tot, mem_frac, mamba, max_req, fits = 0, 0.93, 32, 8, True
+            note = (
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~1.5M–2.5M FP8 Sparse-MQA KV "
+                "on 84 GB PRO 6000D + 32 GDP slots + Marlin SM12x MoE + NEXTN"
+            )
+        else:
+            max_tot, mem_frac, mamba, max_req, fits = 0, 0.90, 16, 4, False
+            needed_tp = 2 if hw.per_gpu_vram_gib * 2.0 >= 84.0 else 4
+            warnings.append(
+                f"Mistral 5 Nano native MXFP4/MXFP8 weights (~63.3 GB) require >= 84 GiB effective VRAM "
+                f"(have {eff_vram:.1f} GiB at tp={tp}); use --tp {needed_tp}."
+            )
+            note = f"Insufficient VRAM (~63.3 GB weights; needs >= 84 GB single GPU or --tp {needed_tp})"
+        return ProfilePlan(
+            profile="mistral5-nano",
+            context_length=ctx,
+            max_total_tokens=max_tot,
+            mem_fraction_static=mem_frac,
+            max_mamba_cache_size=mamba,
+            max_running_requests=max_req,
+            ple_offload=False,
+            ple_offload_token_embedding=False,
+            dflash_block_size=0,
+            tp_size=tp,
+            fits=fits,
+            estimated_kv_note=note,
+            warnings=tuple(warnings),
+            kv_cache_dtype="fp8_e4m3",
+            qsa_indexer_dtype=None,
+            chunked_prefill_size=4096,
+            spec_algo_default="nextn",
+            tool_call_parser="auto",
+            reasoning_parser="auto",
+            is_hybrid_qwen=False,
             preserve_multimodal=True,
         )
 

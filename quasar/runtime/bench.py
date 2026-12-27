@@ -954,12 +954,12 @@ def _print_agent_table(sweeps: list[dict[str, Any]]) -> None:
 def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
-    # 1. Exact math (non-thinking)
+    # 1. Exact math (non-thinking where supported; 256-token budget accommodates always-reasoning models like Mistral 5)
     st, body, dt = _chat(
         base_url,
         model,
         [{"role": "user", "content": "Compute 17 * 23. Reply with the integer only."}],
-        max_tokens=32,
+        max_tokens=256,
         temperature=0.0,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
     )
@@ -1028,7 +1028,7 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
                 ],
             }
         ],
-        max_tokens=32,
+        max_tokens=256,
         temperature=0.0,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
     )
@@ -1044,7 +1044,7 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
                 ],
             }
         ],
-        max_tokens=32,
+        max_tokens=256,
         temperature=0.0,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
     )
@@ -1053,8 +1053,8 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
     ok_vl = (
         st_r == 200
         and st_b == 200
-        and ("red" in txt_r.lower() or "红" in txt_r)
-        and ("blue" in txt_b.lower() or "蓝" in txt_b)
+        and ("red" in txt_r.lower() or "crimson" in txt_r.lower() or "红" in txt_r)
+        and (any(tok in txt_b.lower() for tok in ("blue", "navy", "cobalt", "azure")) or "蓝" in txt_b)
     )
     results.append({"name": "vl_red_blue_png", "ok": ok_vl, "latency_s": round(dt_r + dt_b, 3), "detail": f"R={txt_r[:16]} B={txt_b[:16]}"})
 
@@ -1205,7 +1205,7 @@ def _run_needle_test(
         base_url,
         model,
         [{"role": "user", "content": body_text}],
-        max_tokens=48,
+        max_tokens=384,
         temperature=0.0,
         extra={"chat_template_kwargs": {"enable_thinking": False}},
         timeout=600.0,

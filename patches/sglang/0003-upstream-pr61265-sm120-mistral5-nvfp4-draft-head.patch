@@ -1,0 +1,247 @@
+diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
+index 705e441d3b3d..684984bc7212 100644
+--- a/docs/docs/advanced_features/speculative_decoding.mdx
++++ b/docs/docs/advanced_features/speculative_decoding.mdx
+@@ -478,6 +478,8 @@ python3 -m sglang.launch_server \
+     --log-level warning
+ ```
+ 
++On SM120 and SM121, Mistral 5 Nano can use a private NVFP4 copy of the full BF16 `lm_head` for MTP at TP=1 with `--max-running-requests` up to 128. The target keeps its BF16 head. Set `SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4=1` to disable the copy.
++
+ For DSA-based MTP, draft workers default to the `sgl-kernel` top-k backend. Use `--speculative-dsa-topk-backend` to override the draft independently of `--dsa-topk-backend` for the target model.
+ 
+ **Send a request:**
+diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+index 3b7e0d559be1..14184a91ee1e 100644
+--- a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
++++ b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+@@ -1,4 +1,4 @@
+-"""A draft-private NVFP4 copy of the lm_head for MTP drafts on SM120.
++"""Draft-private NVFP4 lm_head for MTP.
+ 
+ The draft reads the full lm_head once per draft step. The target keeps its own
+ BF16 head for verification, so only the acceptance length can change.
+@@ -54,18 +54,36 @@ def derived_weights_region(
+     )
+ 
+ 
+-def nvfp4_draft_lm_head_applies(head: nn.Module) -> bool:
+-    """A BF16 ParallelLMHead of a Qwen draft on SM 12.0 (not 12.1), unless disabled."""
+-    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
++def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
++    from sglang.srt.layers.quantization.unquant import (
++        get_bf16_gemm_backend,
++        sm120_qwen_request_rows,
++    )
+     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
++    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
++
++    is_qwen = sm120_qwen_request_rows() > 0
++    if not is_qwen and draft_arch not in ("Mistral5ForCausalLMMTP", "MistralLarge5MTP"):
++        return False
++    if envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get() or not isinstance(
++        head, ParallelLMHead
++    ):
++        return False
++    weight = getattr(head, "weight", None)
++    if weight is None or weight.dtype != torch.bfloat16 or not weight.is_cuda:
++        return False
++
++    capability = torch.cuda.get_device_capability(weight.device)
++    if is_qwen:
++        return capability == (12, 0)
+ 
+     return (
+-        not envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
+-        and sm120_qwen_request_rows() > 0
+-        and isinstance(head, ParallelLMHead)
+-        and head.weight.dtype == torch.bfloat16
+-        and head.weight.is_cuda
+-        and torch.cuda.get_device_capability(head.weight.device) == (12, 0)
++        capability in ((12, 0), (12, 1))
++        and weight.shape == (262144, 3072)
++        and get_parallel().tp_size == 1
++        and 0 < (get_schedule().max_running_requests or 0) <= 128
++        and get_bf16_gemm_backend().is_auto()
++        and not get_exec().deterministic.enable_deterministic_inference
+     )
+ 
+ 
+@@ -77,7 +95,8 @@ def quantize_nvfp4(
+     rows, cols = weight.shape
+     if cols % _BLOCK:
+         raise ValueError(f"NVFP4 needs K % {_BLOCK} == 0, got K={cols}.")
+-    amax = weight.abs().amax().float()
++    chunks = weight.split(chunk_rows)
++    amax = torch.stack([chunk.abs().amax() for chunk in chunks]).amax().float()
+     global_scale = torch.where(
+         amax > 0, amax / (_E4M3_MAX * _FP4_MAX), torch.ones_like(amax)
+     )
+@@ -86,8 +105,9 @@ def quantize_nvfp4(
+     block_scales = torch.empty(
+         rows, cols // _BLOCK, dtype=torch.float8_e4m3fn, device=weight.device
+     )
+-    for start in range(0, rows, chunk_rows):
+-        w = weight[start : start + chunk_rows].float().view(-1, cols // _BLOCK, _BLOCK)
++    for i, chunk in enumerate(chunks):
++        start = i * chunk_rows
++        w = chunk.float().view(-1, cols // _BLOCK, _BLOCK)
+         scale = (w.abs().amax(-1) / _FP4_MAX / global_scale).to(torch.float8_e4m3fn)
+         block_scales[start : start + chunk_rows] = scale
+         step = (scale.float() * global_scale).unsqueeze(-1)
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index a93a950527f9..94880334002b 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -459,14 +459,14 @@ def maybe_share_target_lm_head():
+             self._maybe_quantize_draft_lm_head()
+ 
+     def _maybe_quantize_draft_lm_head(self):
+-        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
+         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+             make_nvfp4_draft_lm_head,
+             nvfp4_draft_lm_head_applies,
+         )
+ 
+         draft_model = self.draft_runner.model
+-        if not nvfp4_draft_lm_head_applies(draft_model.lm_head):
++        draft_arch = self.draft_runner.model_config.hf_config.architectures[0]
++        if not nvfp4_draft_lm_head_applies(draft_model.lm_head, draft_arch=draft_arch):
+             return
+         draft_model.lm_head = make_nvfp4_draft_lm_head(
+             draft_model.lm_head,
+diff --git a/test/registered/unit/spec/test_draft_lm_head_nvfp4.py b/test/registered/unit/spec/test_draft_lm_head_nvfp4.py
+index e388835ccd86..58f77a9c75e2 100644
+--- a/test/registered/unit/spec/test_draft_lm_head_nvfp4.py
++++ b/test/registered/unit/spec/test_draft_lm_head_nvfp4.py
+@@ -11,7 +11,9 @@
+ from torch import nn
+ 
+ from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
++from sglang.srt.environ import envs
+ from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
++from sglang.srt.layers.quantization.unquant import Bf16GemmBackend
+ from sglang.srt.model_executor.model_runner_components.weight_updater import (
+     _model_load_weights_direct,
+ )
+@@ -71,6 +73,17 @@ def test_round_trip_error_and_layout(self):
+         nonzero = block_scales.float() > 0
+         self.assertTrue(bool((top[nonzero] == 7).float().mean() > 0.95))
+ 
++    def test_chunked_quantization_avoids_full_weight_temporary(self):
++        weight = _head(rows=2049, cols=512).weight.data
++        weight[-1, -1] = -1
++        expected = quantize_nvfp4(weight)
++        torch.cuda.reset_peak_memory_stats()
++        baseline = torch.cuda.memory_allocated()
++        actual = quantize_nvfp4(weight, chunk_rows=32)
++        self.assertLess(torch.cuda.max_memory_allocated() - baseline, weight.nbytes)
++        for got, want in zip(actual, expected):
++            self.assertTrue(torch.equal(got.float(), want.float()))
++
+     def test_rejects_k_not_multiple_of_block(self):
+         with self.assertRaises(ValueError):
+             quantize_nvfp4(torch.zeros(8, 40, device="cuda", dtype=torch.bfloat16))
+@@ -78,13 +91,18 @@ def test_rejects_k_not_multiple_of_block(self):
+ 
+ class TestNvfp4DraftLmHead(CustomTestCase):
+     def test_marlin_matches_dequantized_reference(self):
+-        source = _head()
++        for cols in (2048, 3072):
++            with self.subTest(cols=cols):
++                self._check_marlin(cols)
++
++    def _check_marlin(self, cols):
++        source = _head(cols=cols)
+         head = make_nvfp4_draft_lm_head(source)
+         packed, block_scales, global_scale = quantize_nvfp4(source.weight.data)
+         deq = _dequantize(packed, block_scales, global_scale)
+         self.assertTrue(should_apply_lm_head_quant_method(head, head.quant_method))
+         for rows in (1, 4, 8):
+-            x = torch.randn(rows, 2048, device="cuda").to(torch.bfloat16)
++            x = torch.randn(rows, cols, device="cuda").to(torch.bfloat16)
+             out = head.quant_method.apply(head, x).float()
+             ref = x.float() @ deq.T
+             self.assertEqual(out.shape, (rows, 4096))
+@@ -211,8 +229,7 @@ def region(self, tag, enable_cpu_backup=False):
+             make_nvfp4_draft_lm_head(_head(), memory_saver_adapter=Adapter())
+         self.assertEqual(regions, [(GPU_MEMORY_TYPE_WEIGHTS, True)])
+ 
+-    def test_only_sm_12_0_gets_the_packed_copy(self):
+-        """SM 12.1 (DGX Spark) keeps the draft on the shared BF16 head."""
++    def test_qwen_requires_sm120(self):
+         head = _head()
+         with (
+             mock.patch(
+@@ -227,7 +244,70 @@ def test_only_sm_12_0_gets_the_packed_copy(self):
+                 with mock.patch(
+                     "torch.cuda.get_device_capability", return_value=capability
+                 ):
+-                    self.assertIs(nvfp4_draft_lm_head_applies(head), expected)
++                    self.assertIs(
++                        nvfp4_draft_lm_head_applies(
++                            head, draft_arch="Qwen4ExpForCausalLMMTP"
++                        ),
++                        expected,
++                    )
++
++    def test_mistral_nano_full_vocab(self):
++        def applies(arch="Mistral5ForCausalLMMTP"):
++            return nvfp4_draft_lm_head_applies(head, draft_arch=arch)
++
++        head = _head(rows=8, cols=3072)
++        weight = head.weight[:1].expand(262144, -1)
++        head.weight = nn.Parameter(weight, requires_grad=False)
++        with (
++            mock.patch(
++                "sglang.srt.layers.vocab_parallel_embedding.ParallelLMHead", nn.Module
++            ),
++            mock.patch(
++                "sglang.srt.layers.quantization.unquant.sm120_qwen_request_rows",
++                return_value=0,
++            ),
++            mock.patch(
++                "sglang.srt.layers.quantization.unquant.get_bf16_gemm_backend",
++                return_value=Bf16GemmBackend.AUTO,
++            ) as backend,
++            mock.patch("sglang.srt.runtime_context.get_exec") as execution,
++            mock.patch("sglang.srt.runtime_context.get_parallel") as parallel,
++            mock.patch("sglang.srt.runtime_context.get_schedule") as schedule,
++            mock.patch("torch.cuda.get_device_capability", return_value=(12, 0)) as sm,
++            envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.override(False),
++        ):
++            deterministic = execution.return_value.deterministic
++            deterministic.enable_deterministic_inference = False
++            parallel.return_value.tp_size = 1
++            schedule.return_value.max_running_requests = 129
++            self.assertFalse(applies("MistralLarge5MTP"))
++            schedule.return_value.max_running_requests = 128
++            self.assertTrue(applies())
++            self.assertTrue(applies("MistralLarge5MTP"))
++            sm.reset_mock()
++            self.assertFalse(applies("OtherMTP"))
++            sm.assert_not_called()
++            with envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.override(True):
++                self.assertFalse(applies())
++            sm.return_value = (12, 1)
++            self.assertTrue(applies())
++            self.assertTrue(applies("MistralLarge5MTP"))
++            sm.return_value = (12, 2)
++            self.assertFalse(applies())
++            sm.return_value = (12, 0)
++            parallel.return_value.tp_size = 2
++            self.assertFalse(applies())
++            parallel.return_value.tp_size = 1
++            deterministic.enable_deterministic_inference = True
++            self.assertFalse(applies())
++            deterministic.enable_deterministic_inference = False
++            backend.return_value = Bf16GemmBackend.TORCH
++            self.assertFalse(applies())
++            backend.return_value = Bf16GemmBackend.AUTO
++            head.weight = nn.Parameter(weight[:32768], requires_grad=False)
++            self.assertFalse(applies())
++            del head.weight
++            self.assertFalse(applies())
+ 
+ 
+ if __name__ == "__main__":

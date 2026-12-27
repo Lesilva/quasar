@@ -1,0 +1,56 @@
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index e32dc517..ada64b20 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -1798,7 +1798,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         ):
+             return None
+         k, v, k_scales, v_scales = kv.view.get_raw_kv_buffer(kv.view_layer_id)
+-        return k, v, (k_scales.view(torch.uint8), v_scales.view(torch.uint8))
++        return k.view(torch.uint8), v.view(torch.uint8), (k_scales.view(torch.uint8), v_scales.view(torch.uint8))
+ 
+     def _can_defer_block_expansion(self, forward_mode):
+         return (
+@@ -2772,6 +2772,42 @@ class QwenSparseAttnBackend(AttentionBackend):
+             return output.reshape(q.shape[0], -1)
+ 
+         topk_indices = topk_indices.to(torch.int32).contiguous()
++        if (
++            _sm120_fp4_sparse_decode()
++            and kv_scales is not None
++            and q.dtype == torch.bfloat16
++            and k_buffer.dim() == 3
++            and q.shape[0] <= 128
++        ):
++            try:
++                from quasar.kernels.qsa_fp4_sparse_decode import (
++                    qsa_fp4_sparse_decode as _quasar_qsa_fp4_decode,
++                )
++
++                unit_gs = getattr(self, "_quasar_unit_gs", None)
++                if unit_gs is None or unit_gs.device != q.device:
++                    unit_gs = torch.ones((1,), dtype=torch.float32, device=q.device)
++                    self._quasar_unit_gs = unit_gs
++                row_requests = metadata.row_req_pool_indices
++                if row_requests is None:
++                    row_requests = forward_batch.req_pool_indices
++                output = _quasar_qsa_fp4_decode(
++                    q,
++                    k_buffer,
++                    v_buffer,
++                    kv_scales[0],
++                    kv_scales[1],
++                    unit_gs,
++                    unit_gs,
++                    self.req_to_token_pool.req_to_token,
++                    row_requests,
++                    topk_indices,
++                    metadata.sequence_lengths,
++                    layer.scaling,
++                )
++                return output.reshape(q.shape[0], -1)
++            except ImportError:
++                pass
+         if (
+             _sm120_fp4_sparse_decode()
+             # One request's rows (a decode token or its verify tokens); larger

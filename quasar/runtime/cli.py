@@ -49,6 +49,10 @@ _PROFILE_ALIASES = {
     "qwen4-35b-8m": "qwen4-35b-8m",
     "qwen4-12m": "qwen4-35b-12m",
     "qwen4-35b-12m": "qwen4-35b-12m",
+    "mistral5": "mistral5-nano",
+    "mistral5-nano": "mistral5-nano",
+    "nemochonk": "mistral5-nano",
+    "nemochonk-nano": "mistral5-nano",
     "gemma4": "gemma4-26b",
     "gemma4-26b": "gemma4-26b",
     "glm5": "glm5-flash",
@@ -148,6 +152,22 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
         "repo": "IteraCompute/Agent-Venus-35BA3B-NVFP4",
         "profile": "agent-venus-35b-8m",
         "served_name": "agent-venus-35b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "mistral5-nano": {
+        "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "profile": "mistral5-nano",
+        "served_name": "nemochonk-nano",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "nemochonk-nano": {
+        "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "profile": "mistral5-nano",
+        "served_name": "nemochonk-nano",
         "spec_algo": "nextn",
         "draft_repo": None,
         "dflash_block_size": None,
@@ -282,6 +302,17 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
             return "modelopt_fp4"
         if profile in ("agent-venus-35b", "agent-venus-35b-8m"):
             return "compressed-tensors"
+        if profile == "mistral5-nano":
+            return "mistral5_mx"
+        params_path = os.path.join(model_path, "params.json")
+        if os.path.isfile(params_path):
+            try:
+                with open(params_path, encoding="utf-8") as fh:
+                    p = json.load(fh)
+                if isinstance(p, dict) and p.get("nope") == "nope" and isinstance(p.get("dsa"), dict):
+                    return "mistral5_mx"
+            except (OSError, ValueError):
+                pass
         return None
 
 
@@ -474,6 +505,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     hicache_size = args.hicache_size
     if hicache_nvme and not (hicache_size and hicache_size > 0):
         hicache_size = 20
+    is_mistral5 = profile == "mistral5-nano"
     is_generic = not getattr(plan, "is_hybrid_qwen", profile != "generic")
     quant_arg = getattr(args, "quantization", "auto") or "auto"
     resolved_quant = (
@@ -483,7 +515,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
     kv_cache_dtype = args.kv_cache_dtype
     if kv_cache_dtype is None:
-        kv_cache_dtype = getattr(plan, "kv_cache_dtype", "auto" if is_generic else "nvfp4")
+        kv_cache_dtype = getattr(plan, "kv_cache_dtype", "auto" if is_generic else "fp4_e4m3_block16")
+    # Upstream SGLang main uses `fp4_e4m3_block16` for native QSA FP4 KV (pure E4M3 block-16 scales).
+    if kv_cache_dtype == "nvfp4" and not is_generic and not (hicache_size and hicache_size > 0):
+        kv_cache_dtype = "fp4_e4m3_block16"
     trust_remote_code = args.trust_remote_code or (
         profile
         in (
@@ -566,14 +601,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
     else:
         draft_kv_dtype = args.draft_kv_cache_dtype
         if draft_kv_dtype is None:
-            draft_kv_dtype = "inherit" if (kv_cache_dtype == "nvfp4" or (hicache_size and hicache_size > 0)) else "fp8_e4m3"
+            if is_mistral5:
+                # Live-verified on RTX PRO 6000: fp8_e4m3 draft KV frees +1.70 GB (+471K KV -> 4.77M pool)
+                # with zero acceptance loss (1.871 vs 1.888).
+                draft_kv_dtype = "fp8_e4m3"
+            elif kv_cache_dtype in ("nvfp4", "fp4_e4m3_block16") or (hicache_size and hicache_size > 0):
+                draft_kv_dtype = "inherit"
+            else:
+                draft_kv_dtype = "fp8_e4m3"
         draft_kv_flags = (
             []
             if draft_kv_dtype == "inherit"
             else ["--speculative-draft-kv-cache-dtype", draft_kv_dtype]
         )
         draft_quant_flags: list[str] = []
-        if "--speculative-draft-model-quantization" not in extra:
+        if "--speculative-draft-model-quantization" not in extra and not is_mistral5:
             if resolved_quant == "modelopt_mixed":
                 # ModelOpt MIXED_PRECISION exports (e.g. Agent-Venus-125BA6B-NVFP4) ship block-FP8 MTP experts:
                 # passing `unquant` crashes, while online `modelopt_fp4` cuts acceptance from 2.94 -> 2.05 (-30%).
@@ -589,7 +631,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             *([] if "--speculative-num-draft-tokens" in extra else ["--speculative-num-draft-tokens", "4"]),
             *draft_quant_flags,
             *draft_kv_flags,
-            "--speculative-use-rejection-sampling",
+            *(
+                ["--speculative-moe-runner-backend", "marlin"]
+                if is_mistral5 and hw.is_sm12x and "--speculative-moe-runner-backend" not in extra
+                else []
+            ),
+            *([] if is_mistral5 else ["--speculative-use-rejection-sampling"]),
         ]
 
     hicache_flags: list[str] = []
@@ -660,7 +707,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if getattr(args, "chunked_prefill_size", None) is not None
         else (
             4096
-            if profile in ("qwen38-512k", "qwen4-flash-next", "agent-venus-125b", "agent-venus-125b-512k")
+            if profile
+            in (
+                "qwen38-512k",
+                "qwen4-flash-next",
+                "agent-venus-125b",
+                "agent-venus-125b-512k",
+                "mistral5-nano",
+            )
             else 2048
         )
     )
@@ -700,11 +754,42 @@ def cmd_serve(args: argparse.Namespace) -> int:
         str(mem_fraction_static),
         *(["--context-length", str(context_length)] if context_length and context_length > 0 else []),
         "--page-size",
-        "64" if not is_generic else "16",
+        "64" if (not is_generic or is_mistral5) else "16",
         "--max-running-requests",
         str(max_running_requests),
         "--chunked-prefill-size",
         str(resolved_chunked_prefill),
+        *(
+            [
+                *(
+                    ["--moe-runner-backend", "marlin"]
+                    if hw.is_sm12x and "--moe-runner-backend" not in extra
+                    else []
+                ),
+                *(
+                    ["--max-mamba-cache-size", str(max_mamba_cache_size)]
+                    if max_mamba_cache_size and max_mamba_cache_size > 0 and "--max-mamba-cache-size" not in extra
+                    else []
+                ),
+                *(
+                    ["--mamba-ssm-dtype", "float32"]
+                    if "--mamba-ssm-dtype" not in extra
+                    else []
+                ),
+                *(
+                    ["--mamba-radix-cache-strategy", "extra_buffer"]
+                    if "--mamba-radix-cache-strategy" not in extra
+                    else []
+                ),
+                *(
+                    ["--mamba-track-interval", "256"]
+                    if "--mamba-track-interval" not in extra
+                    else []
+                ),
+            ]
+            if is_mistral5
+            else []
+        ),
         *(
             ["--enable-mixed-chunk"]
             if getattr(args, "enable_mixed_chunk", False) and "--enable-mixed-chunk" not in extra
@@ -773,7 +858,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     )
                     else []
                 ),
-                *(["--ple-offload-token-embedding"] if ple_offload_token_embedding else []),
                 *(["--weight-loader-drop-cache-after-load"] if auto_drop_cache else []),
                 *(["--disable-flashinfer-autotune"] if auto_disable_fi_autotune else []),
             ]

@@ -1,0 +1,51 @@
+diff --git a/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py b/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py
+index ed7cb075..da48876a 100644
+--- a/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py
++++ b/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py
+@@ -33,12 +33,22 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
+         if quantization is not None:
+             defaults["quantization"] = quantization
+     moe_runner_backend = cfg.moe_runner_backend
++    def _is_sm12x_gpu() -> bool:
++        try:
++            import torch
++            return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
++        except Exception:
++            return False
++
+     if moe_runner_backend == "auto":
+-        # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
+-        # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
+-        moe_runner_backend = (
+-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
+-        )
++        # The experts' soft-clamped squared ReLU runs on CuTe-DSL (SM100 quantized),
++        # Marlin (SM12x mistral5_mx), or Triton (BF16).
++        if quantization == "mistral5_mx" and _is_sm12x_gpu():
++            moe_runner_backend = "marlin"
++        elif quantization in _CUTEDSL_QUANTIZATIONS:
++            moe_runner_backend = "flashinfer_cutedsl"
++        else:
++            moe_runner_backend = "triton"
+         defaults["moe_runner_backend"] = moe_runner_backend
+     if is_mistral_large_5:
+         defaults.update(_mistral_large_5_defaults(cfg, text_config))
+@@ -96,9 +106,15 @@ def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> di
+     ):
+         defaults["speculative_draft_kv_cache_dtype"] = "bfloat16"
+     if cfg.speculative_moe_runner_backend is None:
+-        defaults["speculative_moe_runner_backend"] = (
+-            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
+-        )
++        if is_mistral_large_5:
++            try:
++                import torch
++                sm12x = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
++            except Exception:
++                sm12x = False
++            defaults["speculative_moe_runner_backend"] = "marlin" if sm12x else "flashinfer_cutedsl"
++        else:
++            defaults["speculative_moe_runner_backend"] = "triton"
+     if (
+         cfg.speculative_num_steps is None
+         and cfg.speculative_eagle_topk is None
