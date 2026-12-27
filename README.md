@@ -38,7 +38,7 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**Agent-Venus-125BA6B & 35BA3B** `agent-venus-125b`, **Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.36.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.36.1`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
@@ -83,14 +83,14 @@ Measured on the exact same RTX PRO 6000 (350 W) across each engine's latest `202
 | **Quality, VL & Anthropic Gates** | **`eval-kl` `94.79%–97.14%` Top-1 (`PASS`)** · **5/5 PASS** (`vl_red_blue_png 0.165 s` + Anthropic thinking) | Verified KL-gated across every release with `0` runtime errors |
 | **KV Pool & Stability (524K YaRN, 1× 96 GB)** | **1,700,000 NVFP4 tokens** (**`2,385 MiB` startup / `2,213 MiB` post-`386K` free VRAM — `+40 MiB` more headroom!** `C16`, `mamba=64`, 4-bucket graph, `0` errors) | Multi-bucket `record_stream` VRAM recovery + FP8 E4M3 Draft Ring (`0.36 GB`) + Zero-`normed` HC v2/v3b |
 
-#### C. `Agent-Venus-125BA6B-NVFP4` (`--profile agent-venus-125b`, Native 256K `ModelOpt MIXED_PRECISION`, Zero-External-Draft FP8 MTP or Cross-Spec `DFlash2`)
+#### C. `Agent-Venus-125BA6B-NVFP4` (`--profile agent-venus-125b | agent-venus-125b-512k`, Native 256K / Verified 512K YaRN, Tuned Block-FP8 MTP or Cross-Spec `DFlash2`)
 
-| Metric | Result (`v0.36.0`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
+| Metric | Result (`v0.36.1`, 1× RTX PRO 6000 · 350 W) | Engine Highlights |
 |---|---:|---|
-| **Single-Stream & Concurrency (`T=0` / `T=0.7`)** | **Native FP8 MTP (`3.13` accept, `71.1%`)**: **C1 `272.9 tok/s`**, C4 `536`, C8 `747`, **C16 `947` (`T=0`) / `992.6 tok/s` (`T=0.7`)** · **Cross-Spec `DFlash2`**: **C1 `281.7 tok/s` (`ITL95 8.16 ms`)**, **C8 `796`**, **C16 `1,001–1,012 tok/s`** | Auto `modelopt_mixed` detection + native block-FP8 MTP + `0072` NVFP4 draft `lm_head` + SM120 QSA Prefill MQA (`1.71×`) + CUDA TC HC `M=17..128` |
-| **16K Multi-Turn Coding Agent (`C4 / C8`)** | **C4 T3 `579.7 tok/s`** (`6.47×` cache, `189 ms` TTFT) · **C8 T3 `888.0 tok/s`** (`8.41×` cache, `173 ms` TTFT; `DFlash2` `870.1` @ `9.51×`) | 4-bucket `[512..4096]` prefill CUDA graph + `qwen3_coder` tool parser + `qwen3` reasoning parser |
-| **Long-Context Native Needles (`128K` / `240K`)** | **128K `16,685–17,937 tok/s` (`7.15–7.67 s`)** · **240K `16,940–17,743 tok/s` (`13.58–14.24 s`, HIT)** — zero YaRN needed! | Native SM120 FP8 TC QSA Prefill MQA (`0122`, `1.71×`) + Zero-Spill QSA FP4 Prefill (`0118`) + `ZenMoE-SM120` |
-| **Quality, VL, Tools & VRAM Headroom** | **`eval-kl 97.66%` Top-1 (`Mean Sym-KL 0.0141`, PASS)** · **5/5 PASS** (VL, `qwen3_coder` tools, Anthropic, Responses) · **`1.36M` KV (`2,213 MiB` free post-`240K`)** or **`1.70M` KV (`2,719–2,945 MiB` free w/ `DFlash2`)** | `-128 MiB` right-sized QSA workspace + zero-error `C16` + `240K` stability |
+| **Single-Stream & Concurrency (`T=0` / `T=0.7`)** | **Tuned Native FP8 MTP (`0123`, `3.13` accept)**: **C1 `273–296 tok/s` (`ITL95 8.38 ms`)**, **C2 `406–433`**, C4 `538`, **C8 `778`**, **C16 `987–1,008` (`T=0`) / `1,022.6 tok/s` (`T=0.7`)** · **Cross-Spec `DFlash2`**: **C1 `281.7` (`ITL95 8.16 ms`)**, **C8 `796`**, **C16 `1,001–1,012 tok/s`** | Auto `modelopt_mixed` + Cold-L2 tuned SM120 Block-FP8 MTP (`0123`, `1.04×–1.16×`) + `0072` NVFP4 draft `lm_head` + SM120 QSA Prefill MQA (`1.71×`) |
+| **16K Multi-Turn Coding Agent (`C4 / C8`)** | **C4 T3 `580.5 tok/s`** (`8.45×` cache, `157 ms` TTFT) · **C8 T3 `888.0 tok/s`** (`8.41×–9.35×` cache, `156–173 ms` TTFT; `DFlash2` `870.1` @ `9.51×`) | 4-bucket `[512..4096]` prefill CUDA graph + `qwen3_coder` tool parser + `qwen3` reasoning parser |
+| **Long-Context Needles (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,353–17,937 tok/s` (`7.15–7.39 s`)** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s` (`2.04 ms` TPOT)** · **474K (`477K`) `15,848 tok/s` (`30.12 s`, HIT, `+16%` vs Qwen3.8!)** | Native SM120 FP8 TC QSA Prefill MQA (`0122`, `1.71×`) + Zero-Spill QSA FP4 Prefill (`0118`) + `ZenMoE-SM120` |
+| **Quality, VL, Tools & VRAM Headroom** | **`eval-kl 98.44%` Top-1 (`Mean Sym-KL 0.0139`, 512K YaRN vs 256K PASS)** · **5/5 PASS** · **`1.45M–1.48M` KV (`1,605–2,035 MiB` free)** or **`DFlash2` `1.70M` KV (`2,719–2,945 MiB` free)** | `-128 MiB` right-sized QSA workspace + `0` default MoE warnings + `512K` stability |
 
 ## Architecture & Repository Layout
 

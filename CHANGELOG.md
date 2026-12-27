@@ -4,6 +4,35 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.36.1] - 2026-12-27
+
+### Highlights
+- **SM120 Cold-L2 Tuned Block-FP8 MTP MoE Configs (`0123`)**: Added empirically tuned RTX PRO 6000 Blackwell (Workstation & Server) Triton configs for `E=512, N=640, dtype=fp8_w8a8, block_shape=[128, 128]` (`up` + `down` projections across `M=1..4096`), replacing SGLang's untuned `BLOCK_SIZE_M=64, BLOCK_SIZE_N=128` fallback with `BLOCK_SIZE_M=16` small-batch SM-saturating tiles — delivering **`12/12` Cold-L2 wins (`1.04×–1.16×` across `M=1..16`, up to `135 µs` saved per 3-step MTP cycle)**, eliminating `Using default MoE kernel config` warnings, and boosting live `Agent-Venus-125B` throughput across every concurrency point (**`C1` `ITL95` `-36.8%` `13.25 → 8.38 ms`**, **`C2` `+14.3%` `355 → 406–433 tok/s`**, **`C4` `+6.0%` & `-50%` `ITL95` (`29.1 → 14.7 ms`)**, **`C8` `+6.1%` (`777.5 tok/s`)**, **`C16` `986.8–1,008.1 tok/s` (`T=0.0`) / `1,022.6 tok/s` (`T=0.7`)**, peak engine throughput **`1,247 tok/s`**).
+- **Verified `Agent-Venus-125BA6B-NVFP4` `512K` YaRN ×2 (`agent-venus-125b-512k`) & `1.48M` KV Default**: Validated lossless `524,288`-token YaRN ×2 context extension on `1× RTX PRO 6000 Blackwell (96 GB · 350 W)` — **`eval-kl` `98.44%` Top-1 (`378/384`, `Mean Sym-KL 0.0139`, PASS)** vs native `256K`, **3/3 diverse non-repetitive needles HIT** (`128K` **`17,353 tok/s`** in `7.39 s`, `386K` **`16,316 tok/s`** in `23.80 s` @ `2.04 ms` TPOT, **`474K` (`477,347 tok`) `15,848 tok/s`** in `30.12 s` @ `2.42 ms` TPOT — `+16.1%` faster than `Qwen3.8` at `474K`!), and bumped `agent-venus-125b*` 96 GB defaults to **`1.48M` NVFP4 KV (`mem_fraction_static=0.930`)** with **`1,605–2,035 MiB`** post-stress free VRAM headroom.
+
+### Live `Agent-Venus-125BA6B-NVFP4` `512K` YaRN Improvement (`1× RTX PRO 6000 · 350 W`)
+
+| Workload (`agent-venus-125b-512k`, Unique-Prompt, `0` errors) | `v0.36.0` (Default FP8 MTP) | **`v0.36.1` (`0123` Tuned + `1.48M` KV)** | Delta |
+|---|---:|---:|---:|
+| **`C1` `T=0.0` ITL p95** | `13.25 ms` | **`8.38–8.96 ms`** | **`-36.8%` tail** |
+| **`C2` `T=0.0` Agg** | `355.2 tok/s` | **`406.0–433.4 tok/s`** | **`+14.3%–+22.0%`** |
+| **`C4` `T=0.0` Agg / ITL p95** | `507.1 tok/s` / `29.13 ms` | **`537.5 tok/s` / `14.70 ms`** | **`+6.0%` · `-49.5%` ITL95** |
+| **`C8` `T=0.0` Agg** | `732.5 tok/s` | **`775.2–777.5 tok/s`** | **`+6.1%`** |
+| **`C16` `T=0.0` / `T=0.7` Agg** | `948.1 / 979.9 tok/s` | **`986.8–1,008.1 / 1,022.6 tok/s`** | **`+4.1%–+6.3%`** |
+| **`128K` / `386K` / `474K` Diverse Needle HIT** | `17.2K / 16.3K / 15.8K tok/s` | **`17.4K / 16.3K / 15.8K tok/s` (all HIT)** | **`eval-kl 98.44%` PASS** |
+| **Default MoE Config Warnings / Free VRAM** | `2` warnings / `1,155 MiB` | **`0` warnings / `1,605–2,035 MiB`** | **Cleaner + safer headroom** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.36.1
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.36.0] - 2026-12-27
 
 ### Highlights

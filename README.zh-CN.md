@@ -111,7 +111,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.36.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.36.1`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -156,14 +156,14 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **精度门禁、多模态 & Anthropic** | **`eval-kl` `94.79%–97.14%` Top-1（PASS）** · **5/5 PASS**（双色 VL `0.165 s` + Anthropic 思考） | 每版本全量 KL 精度门禁与 `0` 报错实机验收 |
 | **GPU NVFP4 KV 池 (单卡 96 GB)** | **1,700,000 tokens**（**启动余 `2,385 MiB` / `386K` 后余 `2,213 MiB` — 再多 `+40 MiB` 余量！** `C16`，`mamba=64`，4 桶 Graph，`0` 报错） | 多桶 `record_stream` 显存回收 + FP8 E4M3 Draft Ring（`0.36 GB`）+ Zero-`normed` HC v2/v3b |
 
-### C. `Agent-Venus-125BA6B-NVFP4`（原生 256K `ModelOpt MIXED_PRECISION`，零外部草稿 FP8 MTP 或跨模型 `DFlash2`）
+### C. `Agent-Venus-125BA6B-NVFP4`（原生 256K / 实测无损 512K YaRN，调优块量化 FP8 MTP 或跨模型 `DFlash2`）
 
-| 指标 | 实测成绩（`v0.36.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.36.1`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与并发解码 (`T=0` / `T=0.7`)** | **原生 FP8 MTP（接受长度 `3.13` / `71.1%`）**：**C1 `272.9 tok/s`**、C4 `536`、C8 `747`、**C16 `947` (`T=0`) / `992.6 tok/s` (`T=0.7`)** · **跨模型 `DFlash2`**：**C1 `281.7 tok/s`（`ITL95 8.16 ms`）**、**C8 `796`**、**C16 `1,001–1,012 tok/s`** | 自动识别 `modelopt_mixed` + 保留原生块量化 FP8 MTP + `0072` NVFP4 草稿头 + SM120 FP8 TC QSA Prefill MQA（`1.71×`）+ CUDA TC HC `M=17..128` |
-| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `579.7 tok/s`**（`6.47×` 缓存，`189 ms` TTFT）· **C8 T3 `888.0 tok/s`**（`8.41×` 缓存，`173 ms` TTFT；`DFlash2` `870.1` @ `9.51×`） | 4 桶 `[512..4096]` Prefill CUDA Graph + `qwen3_coder` 工具解析 + `qwen3` 思考解析 |
-| **原生超长上下文检索 (`128K` / `240K`)** | **128K `16,685–17,937 tok/s`（`7.15–7.67 s`）** · **240K `16,940–17,743 tok/s`（`13.58–14.24 s`，全部 HIT）** — 无需 YaRN！ | 原生 SM120 FP8 TC QSA Prefill MQA（`0122`，`1.71×`）+ 零溢出 QSA FP4 Prefill（`0118`）+ `ZenMoE-SM120` |
-| **精度门禁、多模态 & 显存余量** | **`eval-kl 97.66%` Top-1（`Mean Sym-KL 0.0141`，PASS）** · **5/5 PASS**（视觉/工具/Anthropic/Responses）· **`1.36M` KV（240K 压测后仍余 `2,213 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `C16` 与 `240K` 零报错 |
+| **单路与并发解码 (`T=0` / `T=0.7`)** | **SM120 调优 FP8 MTP (`0123`, `3.13` 接受)**：**C1 `273–296 tok/s`（`ITL95 8.38 ms`）**、**C2 `406–433`**、C4 `538`、**C8 `778`**、**C16 `987–1,008` (`T=0`) / `1,022.6 tok/s` (`T=0.7`)** · **跨模型 `DFlash2`**：**C1 `281.7`（`ITL95 8.16 ms`）**、**C8 `796`**、**C16 `1,001–1,012 tok/s`** | 自动识别 `modelopt_mixed` + Cold-L2 调优 SM120 FP8 MTP (`0123`, `1.04×–1.16×`) + `0072` NVFP4 草稿头 + SM120 QSA Prefill MQA (`1.71×`) |
+| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `580.5 tok/s`**（`8.45×` 缓存，`157 ms` TTFT）· **C8 T3 `888.0 tok/s`**（`8.41×–9.35×` 缓存，`156–173 ms` TTFT；`DFlash2` `870.1` @ `9.51×`） | 4 桶 `[512..4096]` Prefill CUDA Graph + `qwen3_coder` 工具解析 + `qwen3` 思考解析 |
+| **超长上下文检索 (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,353–17,937 tok/s`（`7.15–7.39 s`）** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s`（`2.04 ms` TPOT）** · **474K (`477K`) `15,848 tok/s`（`30.12 s`，全部 HIT，领先 Qwen3.8 `+16%`！）** | 原生 SM120 FP8 TC QSA Prefill MQA（`0122`，`1.71×`）+ 零溢出 QSA FP4 Prefill（`0118`）+ `ZenMoE-SM120` |
+| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.45M–1.48M` KV（余 `1,605–2,035 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `0` 默认配置警告 + `512K` 全程零报错 |
 
 ---
 
