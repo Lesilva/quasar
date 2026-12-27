@@ -3562,8 +3562,8 @@ def test_agent_venus_profiles_and_mixed_precision():
             assert "Resolved profile: agent-venus-125b" in out_256k, out_256k
             assert "--quantization modelopt_mixed" in out_256k, out_256k
             assert "--speculative-draft-model-quantization modelopt_mixed" in out_256k, out_256k
-            assert "--max-total-tokens 1400000" in out_256k, out_256k
-            assert "--mem-fraction-static 0.925" in out_256k, out_256k
+            assert "--max-total-tokens 1480000" in out_256k, out_256k
+            assert "--mem-fraction-static 0.93" in out_256k, out_256k
             assert "--context-length 262144" in out_256k, out_256k
             assert "--json-model-override-args" not in out_256k, out_256k
             assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_256k, out_256k

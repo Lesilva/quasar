@@ -1336,12 +1336,12 @@ def recommend_profile_plan(
             **q38_meta,
         )
     if eff_vram >= 90.0:
-        # 1x RTX PRO 6000 96G (verified 1.40M KV w/ native FP8 MTP or 1.70M w/ DFlash2), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
+        # 1x RTX PRO 6000 96G (verified 1.48M KV w/ native FP8 MTP or 1.70M w/ DFlash2), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
         return ProfilePlan(
             profile=profile,
             context_length=q38_ctx,
-            max_total_tokens=1400000 if is_agent_venus_125b else 2000000,
-            mem_fraction_static=0.88 if hw.is_uma else (0.925 if is_agent_venus_125b else 0.962),
+            max_total_tokens=1480000 if is_agent_venus_125b else 2000000,
+            mem_fraction_static=0.88 if hw.is_uma else (0.930 if is_agent_venus_125b else 0.962),
             max_mamba_cache_size=64,
             max_running_requests=16,
             ple_offload=True,
@@ -1350,7 +1350,7 @@ def recommend_profile_plan(
             tp_size=tp,
             fits=True,
             estimated_kv_note=(
-                "1.40M NVFP4 KV on 1x 96 GB (256K native + native block-FP8 MTP + 0072 NVFP4 head + 4-bucket chunk=4096; >=1.5 GiB headroom)"
+                "1.48M NVFP4 KV on 1x 96 GB (256K native / 512K YaRN + tuned block-FP8 MTP + 0072 NVFP4 head + 4-bucket; >=1.5 GiB headroom)"
                 if (is_agent_venus_125b and not hw.is_uma)
                 else (
                     "1.70M–2.15M NVFP4 KV (verified on 1x 96 GB: full C16 DFlash2 Ring or NEXTN)"
