@@ -1011,11 +1011,11 @@ def recommend_profile_plan(
             )
         elif eff_vram >= 90.0:
             max_tot = 0
-            mem_frac = 0.88 if hw.is_uma else 0.94
-            mamba, max_req, fits = 48, 9, True
+            mem_frac = 0.88 if hw.is_uma else 0.945
+            mamba, max_req, fits = 80, 16, True
             note = (
-                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.77M FP8 Sparse-MQA KV "
-                "on 96 GB PRO 6000 / 128 GB UMA + 48 GDP slots + Marlin SM12x MoE + NEXTN (FP8 draft KV)"
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.5M FP8 Sparse-MQA KV "
+                "on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) + Marlin SM12x MoE + NEXTN (FP8 draft KV)"
             )
         elif eff_vram >= 78.0:
             max_tot, mem_frac, mamba, max_req, fits = 0, 0.93, 32, 8, True
@@ -1469,7 +1469,7 @@ def recommend_profile_plan(
             profile=profile,
             context_length=q38_ctx,
             max_total_tokens=1480000 if is_agent_venus_125b else 2000000,
-            mem_fraction_static=0.88 if hw.is_uma else (0.930 if is_agent_venus_125b else 0.962),
+            mem_fraction_static=0.88 if hw.is_uma else (0.955 if is_agent_venus_125b else 0.962),
             max_mamba_cache_size=64,
             max_running_requests=16,
             ple_offload=True,

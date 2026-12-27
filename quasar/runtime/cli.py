@@ -928,6 +928,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["QUASAR_SESSION_PIN_TTL_S"] = str(args.session_pin_ttl)
     if getattr(args, "b12x_moe_min_tokens", None) is not None:
         runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
+    if (
+        profile in ("agent-venus-125b", "agent-venus-125b-512k")
+        and "SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4" not in runtime_env
+    ):
+        # Agent-Venus-125B ships native block-FP8 MTP experts; online NVFP4 draft lm_head
+        # degrades MTP acceptance from ~3.13 -> 2.03 on SM120. Preserve BF16/FP8 draft head.
+        runtime_env["SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4"] = "1"
     if use_dflash_ring:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "1"
     elif getattr(args, "dflash_draft_kv_ring", None) is False:

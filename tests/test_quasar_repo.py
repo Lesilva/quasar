@@ -3563,7 +3563,7 @@ def test_agent_venus_profiles_and_mixed_precision():
             assert "--quantization modelopt_mixed" in out_256k, out_256k
             assert "--speculative-draft-model-quantization modelopt_mixed" in out_256k, out_256k
             assert "--max-total-tokens 1480000" in out_256k, out_256k
-            assert "--mem-fraction-static 0.93" in out_256k, out_256k
+            assert "--mem-fraction-static 0.955" in out_256k, out_256k
             assert "--context-length 262144" in out_256k, out_256k
             assert "--json-model-override-args" not in out_256k, out_256k
             assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_256k, out_256k
@@ -3697,7 +3697,7 @@ def test_mistral5_nano_profiles_and_params_json():
         p84 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="84g"))
         p72 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="72g"))
         p48_tp2 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="48g", tp_size=2))
-        assert p96.fits and p96.context_length == 1048576 and p96.max_mamba_cache_size == 48
+        assert p96.fits and p96.context_length == 1048576 and p96.max_mamba_cache_size == 80
         assert p84.fits and p84.max_mamba_cache_size == 32
         assert (not p72.fits) and p48_tp2.fits
 

@@ -1,0 +1,50 @@
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 3beb8948..8ff8dee5 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1514,6 +1514,28 @@ class ModelRunner:
+ 
+     def prewarm_sampling(self) -> SamplingPrewarmResult:
+         """Warm the sampling path after graph initialization."""
++        if getattr(self, "device", None) == "cuda":
++            try:
++                import flashinfer
++
++                vocab_size = int(self.model_config.vocab_size)
++                probs = torch.full(
++                    (1, vocab_size),
++                    1.0 / max(vocab_size, 1),
++                    dtype=torch.float32,
++                    device="cuda",
++                )
++                top_ks = torch.tensor([20], dtype=torch.int32, device="cuda")
++                top_ps = torch.tensor([0.95], dtype=torch.float32, device="cuda")
++                min_ps = torch.tensor([0.05], dtype=torch.float32, device="cuda")
++                flashinfer.sampling.top_k_top_p_sampling_from_probs(
++                    probs, top_ks, top_ps, filter_apply_order="joint"
++                )
++                flashinfer.sampling.top_p_sampling_from_probs(probs, top_ps)
++                flashinfer.sampling.min_p_sampling_from_probs(probs, min_ps)
++                torch.cuda.synchronize()
++            except Exception as exc:
++                logger.debug("Quasar FlashInfer sampling prewarm skipped: %s", exc)
+         self.sampling_prewarm_result = SamplingPrewarmResult()
+         return self.sampling_prewarm_result
+ 
+diff --git a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+index 15e1a173..7c132a9a 100644
+--- a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
++++ b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+@@ -168,6 +168,12 @@ def _kernels_take_flashinfer_tactics(
+     )
+ 
+     if model_quantization in ("mxfp8", "minimax_m3_nvfp4", "mistral5_mx"):
++        if (
++            for_speculative_draft
++            and model_quantization == "mistral5_mx"
++            and __import__("os").environ.get("QUASAR_MISTRAL5_DRAFT_AUTOTUNE", "0") != "1"
++        ):
++            return False
+         fp8_gemm_needs_autotune = resolve_mxfp8_dense_gemm_backend().is_flashinfer()
+     elif model_quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
+         fp8_gemm_needs_autotune = flashinfer_per_tensor_fp8_supported()
