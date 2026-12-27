@@ -113,7 +113,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.40.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.41.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -167,13 +167,13 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **超长上下文检索 (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,353–17,937 tok/s`（`7.15–7.39 s`）** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s`（`2.04 ms` TPOT）** · **474K (`477K`) `15,848 tok/s`（`30.12 s`，全部 HIT，领先 Qwen3.8 `+16%`！）** | 原生 SM120 FP8 TC QSA Prefill MQA（`0122`，`1.71×`）+ 零溢出 QSA FP4 Prefill（`0118`）+ `ZenMoE-SM120` |
 | **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.48M` KV（`v0.40.0` mixed-chunk 余 `2,005 → 1,557 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + `0017` 跨块压缩 + `0` 警告零报错 |
 
-### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + 精确 WY-GDP）
+### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + `H=4` Indexer + 精确 WY-GDP）
 
-| 指标 | 实测成绩（`v0.40.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.41.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,335 → 1,973 MiB` 显存** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出，较 Triton FP8 快 `1.09×–1.71×`）+ NVFP4 草稿头（`1.61 → 0.45 GB`） |
-| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `270–279 tok/s`（`TPOT 3.59 ms`、`ITL95 9.15 ms`）** · **C4 `718`** · **C8 `1,102`** · **C16 `1,648 tok/s`（`ITL95 21.9 ms`）** | Marlin W4A16 MXFP4 `ReLU²` MoE（解码较 CUTLASS W4A8 快 `1.24×–2.2×`）+ 无损 FP8 草稿 KV（`2.78` 接受 / `59.2%`） |
-| **冷启采样与超长预填充 (`32K`–`327K`)** | **首次 `T=0.7` 冷 TTFT `58.1 ms`（较 `7,445 ms` 快 `128×`）** · **纯 GPU 预填充 `32K 14,072` / `102K 12,932` / `327K 9,780 tok/s`** · **`141K`/`242K` 非重复大海捞针 2/2 HIT（`11.3K`/`10.1K tok/s`）** | 精确 SM120 分块 WY-GDP（修复上游 `gdp_prefill_fla` 1-ULP `safe_exp` 缺陷，`cos 0.999989`，误差降 `113×`，快 `1.06×–2.40×`）+ `0014` 采样预热 |
+| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,811 → 2,111 MiB` 显存（`327K` 压测后）** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出，较 Triton FP8 快 `1.09×–1.71×`）+ 4 桶 `[512..4096]` Prefill Graph + NVFP4 草稿头 |
+| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `254–279 tok/s`（`TPOT 3.59–3.94 ms`、`ITL95 9.10 ms`）** · **C4 `611–718`** · **C8 `869–1,102`** · **C16 `1,158–1,648 tok/s`** | Marlin W4A16 MXFP4 `ReLU²` MoE + `mxfp8_gemm` 策略锁定（`C1` 冷 TTFT `803 → 116 ms`，快 `6.9×`）+ 无损 FP8 草稿 KV |
+| **冷启采样与超长预填充 (`32K`–`327K`)** | **首次 `T=0.7` 冷 TTFT `58.1 ms`（快 `128×`）** · **纯 GPU 预填充 `32K 14,360` / `102K 13,810` / `327K 12,243 tok/s`（`26.77 s`，`+25.2%`！）** · **非重复大海捞针 2/2 HIT（`13.3K` / `13.2K tok/s`，`2.90 ms` TPOT）** | 原生 SM120 `H=4` 零填充 FP8 TC Sparse-MQA Indexer（较 DeepGEMM 32H 快 `3.33×–4.80×`，`0.000e+00` 逐比特一致）+ 精确 SM120 分块 WY-GDP（`cos 0.999989`，误差降 `113×`） |
 | **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 98.18%` Top-1（`377/384`，`Mean Sym-KL 0.003374`，PASS — 优于阈值 `15×`）** · **5/5 PASS**（双色 VL `0.52s` + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容（`0005`） |
 
 ---

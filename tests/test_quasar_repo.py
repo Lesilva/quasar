@@ -40,13 +40,14 @@ def test_csrc_present():
         "hc_boundary_fp8_sm120.cu",
         "qf_pdl_gemv.cu",
         "sparse_mqa_sm120.cu",
+        "sparse_mqa_indexer_sm120.cu",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 11 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 12 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -3699,6 +3700,9 @@ def test_mistral5_nano_profiles_and_params_json():
             assert "--mem-fraction-static 0.935" in out_96g, out_96g
             assert "--page-size 64" in out_96g, out_96g
             assert "--mamba-ssm-dtype float32" in out_96g, out_96g
+            assert "--disable-flashinfer-autotune" in out_96g, out_96g
+            assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_96g, out_96g
+            assert "--weight-loader-drop-cache-after-load" in out_96g, out_96g
             assert "--speculative-draft-model-quantization unquant" not in out_96g, out_96g
             assert "--qsa-indexer-dtype" not in out_96g, out_96g
             assert "--ple-offload-embedding" not in out_96g, out_96g

@@ -136,6 +136,31 @@ at::Tensor sparse_mqa_sm120_nvfp4_fwd(
     int64_t num_splits_override,
     bool pdl);
 
+at::Tensor sparse_mqa_indexer_paged_sm120(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& k_cache,
+    const at::Tensor& block_table,
+    const at::Tensor& context_lens,
+    int64_t score_width,
+    int64_t num_heads,
+    int64_t group_rows,
+    const c10::optional<at::Tensor>& row_to_req,
+    const c10::optional<at::Tensor>& out_opt,
+    bool clean_logits,
+    bool pdl);
+at::Tensor sparse_mqa_indexer_ragged_sm120(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& k,
+    const at::Tensor& k_scales,
+    const at::Tensor& starts,
+    const at::Tensor& ends,
+    int64_t num_heads,
+    const c10::optional<at::Tensor>& out_opt,
+    bool clean_logits,
+    bool pdl);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -233,5 +258,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("scale") = 0.0625,
           py::arg("out") = c10::nullopt,
           py::arg("num_splits") = 0,
+          py::arg("pdl") = true);
+    m.def("sparse_mqa_indexer_paged_sm120", &sparse_mqa_indexer_paged_sm120,
+          "SM120/SM121 AOT FP8 Tensor-Core Paged Sparse-MQA Indexer (H in {4,8,16}, D=128, PAGE=64, 0 head-padding)",
+          py::arg("q"), py::arg("weights"), py::arg("k_cache"),
+          py::arg("block_table"), py::arg("context_lens"),
+          py::arg("score_width") = 0,
+          py::arg("num_heads") = 0,
+          py::arg("group_rows") = 0,
+          py::arg("row_to_req") = c10::nullopt,
+          py::arg("out") = c10::nullopt,
+          py::arg("clean_logits") = false,
+          py::arg("pdl") = true);
+    m.def("sparse_mqa_indexer_ragged_sm120", &sparse_mqa_indexer_ragged_sm120,
+          "SM120/SM121 AOT FP8 Tensor-Core Ragged Sparse-MQA Indexer (H in {4,8,16}, D=128, 0 head-padding)",
+          py::arg("q"), py::arg("weights"), py::arg("k"), py::arg("k_scales"),
+          py::arg("starts"), py::arg("ends"),
+          py::arg("num_heads") = 0,
+          py::arg("out") = c10::nullopt,
+          py::arg("clean_logits") = false,
           py::arg("pdl") = true);
 }

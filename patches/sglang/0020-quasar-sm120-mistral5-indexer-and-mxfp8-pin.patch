@@ -1,0 +1,198 @@
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index 57ad8499..57d29d2e 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -151,6 +151,18 @@ class SparseMqaAttnBackend(AttentionBackend):
+         self.req_to_token_pool = model_runner.req_to_token_pool
+         self.req_to_token = model_runner.req_to_token_pool.req_to_token
+         self.index_topk = text_config.index_topk
++        self.index_n_heads = text_config.index_n_heads
++        self.index_head_dim = text_config.index_head_dim
++        try:
++            from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                sparse_mqa_indexer_sm120_enabled,
++            )
++
++            self._use_sm120_indexer = sparse_mqa_indexer_sm120_enabled(
++                n_heads=self.index_n_heads, head_dim=self.index_head_dim
++            )
++        except ImportError:
++            self._use_sm120_indexer = False
+         # FlashMLA's sparse kernels tile top-k slots by 128.
+         if self.index_topk % 128 != 0:
+             raise ValueError(
+@@ -240,9 +252,13 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 )
+                 if planned
+                 else (),
+-                schedules=tuple(
+-                    _mqa_schedule(rows.context_lens[i : i + chunk], self.num_sms)
+-                    for i in range(0, count, chunk)
++                schedules=(
++                    tuple(
++                        _mqa_schedule(rows.context_lens[i : i + chunk], self.num_sms)
++                        for i in range(0, count, chunk)
++                    )
++                    if not self._use_sm120_indexer
++                    else ()
+                 ),
+             )
+ 
+@@ -584,7 +600,8 @@ class SparseMqaAttnBackend(AttentionBackend):
+         total = int(forward_batch.seq_lens_cpu.sum()) if max_len is not None else 0
+         packed = 0 < total <= 1 << 20 and self.index_topk == 2048
+         if packed:
+-            import deep_gemm
++            if not self._use_sm120_indexer:
++                import deep_gemm
+ 
+             lens = forward_batch.seq_lens.to(torch.int32)
+             keys, scales = self.token_to_kv_pool.get_index_k_scale_buffer(
+@@ -615,12 +632,66 @@ class SparseMqaAttnBackend(AttentionBackend):
+             requests = rows.requests[part]
+             context_lens = rows.context_lens[part]
+             if packed:
+-                scores = deep_gemm.fp8_mqa_logits(
++                if self._use_sm120_indexer:
++                    from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                        sparse_mqa_indexer_ragged_sm120,
++                    )
++
++                    scores = sparse_mqa_indexer_ragged_sm120(
++                        index_q[part],
++                        kv,
++                        index_weights[part],
++                        starts[part],
++                        ends[part],
++                        num_heads=self.index_n_heads,
++                        clean_logits=False,
++                    )
++                else:
++                    scores = deep_gemm.fp8_mqa_logits(
++                        index_q[part],
++                        kv,
++                        index_weights[part],
++                        starts[part],
++                        ends[part],
++                        clean_logits=False,
++                    )
++            elif self._use_sm120_indexer:
++                from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                    sparse_mqa_indexer_paged_sm120,
++                )
++
++                mode = forward_batch.forward_mode
++                if mode.is_decode():
++                    bt = page_table[part]
++                    r2r = None
++                    grp = 1
++                elif mode.is_target_verify():
++                    draft_n = int(forward_batch.spec_info.draft_token_num)
++                    aligned = (start % draft_n == 0) and (
++                        context_lens.numel() % draft_n == 0
++                    )
++                    if decode and decode.topk_plans:
++                        bt = page_table[part]
++                        r2r = None
++                        grp = draft_n if aligned else 1
++                    else:
++                        bt = page_table
++                        r2r = requests
++                        grp = draft_n if aligned else 0
++                else:
++                    bt = page_table
++                    r2r = requests
++                    grp = 0
++                scores = sparse_mqa_indexer_paged_sm120(
+                     index_q[part],
+-                    kv,
+                     index_weights[part],
+-                    starts[part],
+-                    ends[part],
++                    index_keys,
++                    bt,
++                    context_lens,
++                    score_width=width,
++                    num_heads=self.index_n_heads,
++                    group_rows=grp,
++                    row_to_req=r2r,
+                     clean_logits=False,
+                 )
+             else:
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index a9ba8014..662a535b 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -1307,8 +1307,21 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
+             and "_raw_flashinfer_mm_mxfp8" in globals()
+             and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+         ):
+-            return partial(_b12x_or_cutlass_mxfp8_linear, pin_tactic=False)
+-        return partial(flashinfer_mxfp8_blockscaled_linear, backend="cutlass")
++            _pin = os.environ.get("QUASAR_MXFP8_PIN_TACTIC", "1").strip().lower() not in (
++                "0",
++                "false",
++                "no",
++                "off",
++            )
++            return partial(_b12x_or_cutlass_mxfp8_linear, pin_tactic=_pin)
++        _pin_cutlass = (
++            get_platform().is_sm120
++            and os.environ.get("QUASAR_MXFP8_PIN_TACTIC", "1").strip().lower()
++            not in ("0", "false", "no", "off")
++        )
++        return partial(
++            flashinfer_mxfp8_blockscaled_linear, backend="cutlass", pin_tactic=_pin_cutlass
++        )
+     elif backend.is_flashinfer_cutedsl():
+         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cute-dsl")
+     elif backend.is_halops():
+diff --git a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+index 783eca7b..467eb41c 100644
+--- a/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
++++ b/python/sglang/srt/model_executor/runner/flashinfer_autotune.py
+@@ -169,9 +169,10 @@ def _kernels_take_flashinfer_tactics(
+ 
+     if model_quantization in ("mxfp8", "minimax_m3_nvfp4", "mistral5_mx"):
+         if (
+-            for_speculative_draft
+-            and model_quantization == "mistral5_mx"
+-            and __import__("os").environ.get("QUASAR_MISTRAL5_DRAFT_AUTOTUNE", "0") != "1"
++            model_quantization == "mistral5_mx"
++            and torch.cuda.get_device_capability()[0] == 12
++            and not moe_needs_autotune
++            and __import__("os").environ.get("QUASAR_MISTRAL5_FLASHINFER_AUTOTUNE", "0") != "1"
+         ):
+             return False
+         fp8_gemm_needs_autotune = resolve_mxfp8_dense_gemm_backend().is_flashinfer()
+diff --git a/python/sglang/srt/models/mistral_large_5_indexer.py b/python/sglang/srt/models/mistral_large_5_indexer.py
+index 5ff0a05b..e5428501 100644
+--- a/python/sglang/srt/models/mistral_large_5_indexer.py
++++ b/python/sglang/srt/models/mistral_large_5_indexer.py
+@@ -56,6 +56,17 @@ class MistralLarge5Indexer(nn.Module):
+                 f"Mistral 5 index head_dim must be {_QUANT_BLOCK}, got {self.head_dim}"
+             )
+         self.padded_heads = next(h for h in _DEEP_GEMM_HEADS if h >= self.n_heads)
++        try:
++            from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                sparse_mqa_indexer_sm120_enabled,
++            )
++
++            _use_sm120_idx = sparse_mqa_indexer_sm120_enabled(
++                n_heads=self.n_heads, head_dim=self.head_dim
++            )
++        except ImportError:
++            _use_sm120_idx = False
++        self.q_padded_heads = self.n_heads if _use_sm120_idx else self.padded_heads
+         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
+         eps = config.index_norm_eps
+         self.q_input_norm = LayerNorm(hidden, eps=eps)
+@@ -106,7 +117,7 @@ class MistralLarge5Indexer(nn.Module):
+             weights = kw[:, self.head_dim : self.head_dim + self.n_heads]
+             q = q.view(num_tokens, self.n_heads, self.head_dim)
+             q_fp8, weights = quantize_sparse_mqa_queries(
+-                q, weights, self.padded_heads, self.weights_scale
++                q, weights, self.q_padded_heads, self.weights_scale
+             )
+         return {
+             "mqa_index_q": q_fp8,

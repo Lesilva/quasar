@@ -419,7 +419,9 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_SM120_SPARSE_PREFILL": jit_ok,
         "QUASAR_TINY_ROUTER": "1" if is_sm120 else "0",
         "QUASAR_SPARSE_MQA_NVFP4": "1" if is_sm12x else "0",
+        "QUASAR_SPARSE_MQA_INDEXER_SM120": "1" if is_sm12x else "0",
         "QUASAR_GDP_CHUNK_SM120": "1" if is_sm12x else "0",
+        "QUASAR_MXFP8_PIN_TACTIC": "1" if is_sm12x else "0",
         "SGLANG_QSA_NVFP4_KV": "1",
         "SGLANG_FP8_W8A16_GEMV": "1" if is_sm120 else "0",
         "SGLANG_SM120_ONLINE_MXFP8": "true" if is_sm120 else "false",
@@ -678,26 +680,30 @@ def cmd_serve(args: argparse.Namespace) -> int:
         decode_bs.append(str(max_running_requests))
     runtime_env = _build_native_runtime_env(hw)
     auto_disable_fi_autotune = (
-        hw.is_sm120
-        and profile
-        in (
-            "qwen38-512k",
-            "agent-venus-125b",
-            "agent-venus-125b-512k",
-            "agent-venus-35b",
-            "agent-venus-35b-8m",
-            "qwen4-35b-1m",
-            "qwen4-35b-8m",
-            "qwen4-35b-12m",
+        (
+            hw.is_sm120
+            and profile
+            in (
+                "qwen38-512k",
+                "agent-venus-125b",
+                "agent-venus-125b-512k",
+                "agent-venus-35b",
+                "agent-venus-35b-8m",
+                "qwen4-35b-1m",
+                "qwen4-35b-8m",
+                "qwen4-35b-12m",
+            )
+            and resolved_quant in ("modelopt_fp4", "modelopt_mixed")
+            and runtime_env.get("QUASAR_MOE", "0") != "0"
+            and _has_aot_qfuse_ext()
         )
-        and resolved_quant in ("modelopt_fp4", "modelopt_mixed")
-        and runtime_env.get("QUASAR_MOE", "0") != "0"
-        and _has_aot_qfuse_ext()
-        and runtime_env.get("QUASAR_ENABLE_FLASHINFER_AUTOTUNE", "0") != "1"
+        or (is_mistral5 and hw.is_sm12x)
+    ) and (
+        runtime_env.get("QUASAR_ENABLE_FLASHINFER_AUTOTUNE", "0") != "1"
         and "--disable-flashinfer-autotune" not in extra
     )
     auto_drop_cache = (
-        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k")
+        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
         and "--weight-loader-drop-cache-after-load" not in extra
     )
     resolved_chunked_prefill = (
@@ -718,7 +724,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
     explicit_prefill_graph = getattr(args, "prefill_cuda_graph_bs", None)
     if explicit_prefill_graph is None:
-        if profile in ("agent-venus-125b", "agent-venus-125b-512k") and resolved_chunked_prefill == 4096:
+        if profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano") and resolved_chunked_prefill == 4096:
             resolved_prefill_graph_bs = [512, 1024, 2048, 4096]
         else:
             resolved_prefill_graph_bs = [resolved_chunked_prefill]
@@ -860,7 +866,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 *(["--disable-flashinfer-autotune"] if auto_disable_fi_autotune else []),
             ]
             if not is_generic
-            else []
+            else (
+                [
+                    *(["--weight-loader-drop-cache-after-load"] if auto_drop_cache else []),
+                    *(["--disable-flashinfer-autotune"] if auto_disable_fi_autotune else []),
+                ]
+                if is_mistral5
+                else []
+            )
         ),
         *hicache_flags,
         *spec_flags,
@@ -871,7 +884,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if extra_overrides_prefill_graph
             else (
                 ["--cuda-graph-bs-prefill", *[str(b) for b in resolved_prefill_graph_bs]]
-                if (not is_generic and resolved_prefill_graph_bs)
+                if ((not is_generic or is_mistral5) and resolved_prefill_graph_bs)
                 else (["--disable-prefill-cuda-graph"] if not is_generic else [])
             )
         ),

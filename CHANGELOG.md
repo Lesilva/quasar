@@ -4,6 +4,40 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.41.0] - 2026-12-27
+
+### Highlights
+- **Native SM120 Zero-Padding `H=4` FP8 Tensor-Core Sparse-MQA Indexer (`sparse_mqa_indexer_sm120.cu`, `0020`) — `+25.2%` Faster `327K` Prefill on `NemoChonk-Nano-95B`**: Replaced DeepGEMM's 32-head zero-padded FP8 MQA indexer (`8×` compute/bandwidth waste on `NemoChonk-Nano`'s `H=4, D=128` NoPE indexer) with a zero-spill SM120/SM121 AOT FP8 Tensor-Core (`mma.sync.m16n8k32.e4m3.f32`) kernel supporting exact `H ∈ {4, 8, 16}` (`0` spills across all entry points, **`max_abs_err = 0.000e+00` bit-exact to DeepGEMM**, **`100.00%` Top-2048 overlap**, 3/3 bit-exact CUDA Graph replay). Cold-L2 benchmarks deliver **`3.33×–4.80×`** prefill speedup (`4K → 320K`, cutting 8L `320K` indexer latency from **`208.1 → 43.4 ms/chunk`** at up to `302.5 TFLOP/s`) and **`2.55×–2.60×`** K-cache reuse on speculative target-verify (`G=4`), accelerating live end-to-end `NemoChonk-Nano-95B` **`327K` pure GPU prefill by `+25.2%` (`9,780 → 12,242.7 tok/s`, `33.51 s → 26.77 s`, `-6.75 s` saved!)** and `102K` prefill by **`+6.8%` (`13,809.8 tok/s`)**.
+- **Eliminated `NemoChonk-Nano` Runtime `mxfp8_gemm` Autotune Stall (`6.9×` Lower `C1` TTFT) & 4-Bucket Prefill CUDA Graphs (`+476 MiB` Free VRAM)**: Pinned SM12x `b12x`/`cutlass` MXFP8 dense GEMM tactics (`QUASAR_MXFP8_PIN_TACTIC=1`, `0020`), disabled redundant `mistral5_mx` FlashInfer autotune under Marlin MoE, and enabled 4-bucket `[512, 1024, 2048, 4096]` breakable prefill CUDA graphs + `--weight-loader-drop-cache-after-load` — slashing `NemoChonk-Nano` first-request `C1` TTFT from **`803.3 → 116.0 ms` (`6.9×` faster)**, lifting `C1` unique-prompt aggregate **`+53.4%` (`149.0 → 228.6 tok/s`)**, cutting cold boot by **`-46 s` (`289 s → 243 s`)**, and reclaiming **`+476 MiB` startup free VRAM (`2,335 → 2,811 MiB`; `2,111 MiB` still free after `327K` stress)**.
+- **Full SM120 Fusion Re-Unlock on `Agent-Venus-125B` (`512K YaRN`) & `Qwen4-35B-A3B` (`8.0M` NVFP4 + DFlash2) (`0018`, `0019`)**:
+  - Restored zero-spill in-place SM120 NVFP4-pool QSA sparse prefill (`0018`, eliminating full BF16 KV dequantization via `pack_qsa_prefill_kv` on `128K–474K` contexts) and wired **`fused_gate=True`** end-to-end into both `qsa_fp4_prefill_sm120` and `qsa_sm120_fp4_verify`.
+  - Restored full SM120 AOT CUDA PDL HyperConnection boundary fusion (`_QuasarGate` + `_QuasarPendingCombine`), PLE+HC boundary fusion + 1-pass verify/decode/tiled-varlen short-conv, GDN `qf_pdl_fp8_gemv_norm_gated` + `in_proj_ba` BF16 GEMV, MoE router PDL GEMV + fused shared-expert gate-add, `prefill_fp8_fusion`, and rowwise-FP8 `draft_lm_head_nvfp4` (`0019`).
+  - Live `v0.40.0 → v0.41.0` gains (`1× RTX PRO 6000 · 350 W · --enable-mixed-chunk`, `0` errors): **`Qwen4-35B-A3B`** `C4` surges **`+58.5%` (`574.2 → 910.3 tok/s`, TTFT `215.4 → 94.3 ms`, TPOT `5.68 → 3.28 ms`)** and hits sub-4 s **`128K` diverse needle (`32,249.9 tok/s`, `3.971 s`, `19,797 MiB` free)**; **`Agent-Venus-125B` 512K** cuts `C4` TTFT **`2.1×` (`542 → 257 ms`)**, lifts `C4` **`+51 tok/s` (`406.5 → 457.3` `T=0` / `475.2` `T=0.7`)**, reaches **`C16 T=0.7 944.3 tok/s`**, and hits **`128K` diverse needle (`16,457.3 tok/s`, `2.54 ms` TPOT, `1,539 MiB` free)**.
+
+### Live `v0.40.0 → v0.41.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`)
+
+| Model & Metric (True SSE, `0` errors, `0` warnings) | `v0.40.0` | **`v0.41.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B`** Pure GPU Prefill `327K` (`327,680 tok`) | `9,780 tok/s` (`33.51 s`) | **`12,242.7 tok/s` (`26.77 s`)** | **`+25.2%` (`-6.75 s`!)** |
+| **`NemoChonk-Nano-95B`** Pure GPU Prefill `102K` / `32K` | `12,932` / `14,072 tok/s` | **`13,809.8` / `14,360.0 tok/s`** | **`+6.8%` / `+2.0%`** |
+| **`NemoChonk-Nano-95B`** Cold `C1` TTFT / `C1` Agg (`unique`) | `803.3 ms` / `149.0 tok/s` | **`116.0 ms` / `228.6 tok/s`** | **`6.9×` TTFT · `+53.4%` Agg** |
+| **`NemoChonk-Nano-95B`** Cold Boot / Startup Free VRAM | `289 s` / `2,335 MiB` | **`243 s` / `2,811 MiB`** (`2,111` post-327K) | **`-46 s` · `+476 MiB` free** |
+| **`Agent-Venus-125B` 512K** `C4` TTFT / `C4` Agg (`T=0` / `T=0.7`) | `542 ms` / `406.5 tok/s` | **`257 ms` / `457.3` (`475.2` `T=0.7`)** | **`2.1×` TTFT · `+12.5%` Agg** |
+| **`Agent-Venus-125B` 512K** `128K` Diverse Needle / `C16 T=0.7` | `pack_qsa_prefill_kv` BF16 | **`16,457 tok/s` HIT (`2.54 ms` TPOT) · `944.3`** | **In-place NVFP4 QSA + `fused_gate`** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `C4` Agg / TTFT / TPOT | `574.2` / `215.4 ms` / `5.68 ms` | **`910.3 tok/s` / `94.3 ms` / `3.28 ms`** | **`+58.5%` Agg · `2.3×` TTFT** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `128K` Diverse Needle / Free VRAM | `pack_qsa_prefill_kv` BF16 | **`32,250 tok/s` (`3.97 s`, HIT) · `19.3 GiB` free** | **Sub-4 s `128K` restored** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.41.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.40.0] - 2026-12-27
 
 ### Highlights
