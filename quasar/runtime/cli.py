@@ -748,8 +748,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if explicit_prefill_graph is None:
         if (
             profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
-            or _use_qwen4_35b_4k
-        ) and resolved_chunked_prefill == 4096:
+            and resolved_chunked_prefill == 4096
+        ):
             resolved_prefill_graph_bs = [512, 1024, 2048, 4096]
         else:
             resolved_prefill_graph_bs = [resolved_chunked_prefill]

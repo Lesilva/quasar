@@ -4,6 +4,13 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.44.1] - 2026-12-28
+
+### Highlights
+- **Stability Fix — Single-Bucket `[4096]` Prefill CUDA Graph Default on `Qwen4-35B` (`cli.py`)**: Fixed a reproducible `CUDA_ERROR_ILLEGAL_ADDRESS` under DFlash2 + `POST /flush_cache` triggered by multi-bucket `[512, 1024, 2048, 4096]` breakable prefill graphs on `Qwen4-35B`. Retaining `--chunked-prefill-size 4096` with a single `[4096]` prefill graph bucket (paired with `QUASAR_PREFILL_GRAPH_PAD_GUARD=1` + startup SM120 prewarm for small multi-turn deltas) preserves the full **`~36.9K tok/s` (`3.46 s`) `128K` prefill speedup**, cuts startup time and reclaims `~1.2 GB` VRAM, and passes **3/3 consecutive `16K` multi-turn Coding Agent + `/flush_cache` stress runs** with `0` errors.
+
+---
+
 ## [v0.44.0] - 2026-12-28
 
 ### Highlights

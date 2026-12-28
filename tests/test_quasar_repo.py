@@ -1965,7 +1965,7 @@ def test_v023_wave2_prefill_guard_and_mixed_effort():
         check=True,
     )
     assert "--chunked-prefill-size 4096" in p_q4_def.stdout, p_q4_def.stdout
-    assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in p_q4_def.stdout, p_q4_def.stdout
+    assert "--cuda-graph-bs-prefill 4096" in p_q4_def.stdout, p_q4_def.stdout
 
     # 2. qwen38-512k auto-resolves chunk=4096 + prefill CUDA graph 4096
     p_q38 = subprocess.run(
