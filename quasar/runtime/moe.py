@@ -291,10 +291,10 @@ def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, i
       - Qwen4-35B TP=1 (2048, 512, 8): DP4A wins at T=1..8; fused G1+SwiGLU+Quant2 TC
         wins from T=9..128 (1.17x-1.28x over CUTLASS & ZenMoE-BM64 even under Zipf 1.2);
         ZenMoE-SM120 BM64 takes over seamlessly at T>=129 (zero T=65..255 dead zone!).
-      - Qwen3.8-85B TP=1 (2560, 640, 10): with Wave 2 fused DP4A shared-expert
-        gate-sigmoid-mul-add, DP4A beats TC across T=1..6 (-0.10 to -0.40 ms/48L
-        Cold-L2, accelerating NEXTN C1 and DFlash2 adaptive widths 4 & 6);
-        fused TC wins at T=7..128 (1.14x-1.28x over CUTLASS, -6.0 to -9.2 ms/48L at T=96..128);
+      - Qwen3.8-85B / Agent-Venus-125B TP=1 (2560, 640, 10): DP4A beats TC at T=1..2
+        (-5.4 to -6.6 us/layer at T=1, -1.0 to -2.1 us/layer at T=2); with Dual-N +
+        non-persistent GEMM1 + capped-persistent GEMM2, fused TC wins from T=3..128
+        (including T=4 NEXTN verify across Zipf/Hot-100/Uniform, -1.3 to -2.5 us/layer);
         ZenMoE-SM120 BM64 takes over seamlessly at T>=129.
       - Other / TP>1 shapes: fused TC covers T=1..128.
     Explicit env vars QUASAR_MOE_MAX_T / QUASAR_MOE_TC_MIN_T / QUASAR_MOE_TC_MAX_T always override.
@@ -303,7 +303,7 @@ def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, i
     if tp_size == 1 and (H, I, topk) == (2048, 512, 8):
         default_max_t = 8
     elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):
-        default_max_t = 6
+        default_max_t = 2
     else:
         default_max_t = 0
     default_tc_min_t = (default_max_t + 1) if default_max_t > 0 else 1

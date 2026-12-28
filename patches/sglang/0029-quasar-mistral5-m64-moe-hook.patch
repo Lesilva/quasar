@@ -7,7 +7,7 @@ index aaecce41..f3716014 100644
          and not is_gated
          and activation == "relu2"
 -        and M <= 16
-+        and M <= 64
++        and M >= 1
          and K == 768
          and N == 4096
          and topk == 10

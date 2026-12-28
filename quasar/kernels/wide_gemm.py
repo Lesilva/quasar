@@ -146,7 +146,17 @@ def _per_token_fp8_quant_wide_kernel(
     pdl_trigger(USE_PDL)
 
 
-def _launch_fp8tc(x, w, s, out=None, *, max_1pass_k=None, wide_bk=2048, wide_warps=8):
+def _launch_fp8tc(
+    x,
+    w,
+    s,
+    out=None,
+    *,
+    out_dtype=torch.bfloat16,
+    max_1pass_k=None,
+    wide_bk=2048,
+    wide_warps=8,
+):
     """Per-token FP8 quant + native SM120 cuBLASLt FP8xFP8 Tensor Core (_scaled_mm).
 
     Uses single-pass register-resident quant when K <= max_1pass_k (default 8192,
@@ -170,19 +180,20 @@ def _launch_fp8tc(x, w, s, out=None, *, max_1pass_k=None, wide_bk=2048, wide_war
             x, xq, xs, M, K, x.stride(0),
             BLOCK_K=wide_bk, USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=wide_warps,
         )
+    eff_dtype = out.dtype if out is not None else out_dtype
     if out is not None:
         return torch._scaled_mm(
             xq, w.t(),
             scale_a=xs,
             scale_b=s.view(1, -1),
-            out_dtype=torch.bfloat16,
+            out_dtype=eff_dtype,
             out=out,
         )
     return torch._scaled_mm(
         xq, w.t(),
         scale_a=xs,
         scale_b=s.view(1, -1),
-        out_dtype=torch.bfloat16,
+        out_dtype=eff_dtype,
     )
 
 
@@ -276,7 +287,7 @@ def _w8a16_mtile_kernel(
             scale = tl.load(s_ptr + offs_n)
         else:
             scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
-        out = (acc * scale[None, :]).to(tl.bfloat16)
+        out = (acc * scale[None, :]).to(y_ptr.dtype.element_ty)
         if EARLY_PDL:
             pdl_trigger(USE_PDL)
         y_dst = y_ptr + offs_m.to(tl.int64)[:, None] * stride_ym + offs_n[None, :]
@@ -344,7 +355,7 @@ def _splitk_reduce_kernel(
             acc += tl.load(p_ptr, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
         else:
             acc += tl.load(p_ptr, mask=m_mask[:, None] & n_mask[None, :], other=0.0, eviction_policy="evict_first")
-    out = (acc * scale[None, :]).to(tl.bfloat16)
+    out = (acc * scale[None, :]).to(y_ptr.dtype.element_ty)
     if EARLY_PDL:
         pdl_trigger(USE_PDL)
     y_dst = y_ptr + m64[:, None] * stride_ym + offs_n[None, :]
@@ -494,12 +505,12 @@ def m_bucket(M: int) -> int:
 # tile cfg:   ("tile", BLOCK_M, BLOCK_N, BLOCK_K, warps, stages[, evict_w[, fp16_mma[, split_k]]])
 # splitk cfg: ("splitk", BLOCK_N, BLOCK_K, SPLITS, warps, stages[, M_PAD[, fp16_mma]])
 TUNED = {
-    # Qwen3.8 Flash-Next (H=2560) target head, FR-Spec hot head & Dynamic FR-Spec (99,328)
-    (248320, 2560, 32): ("tile", 32, 128, 256, 8, 3),         # 436.2 us (1.98x bf16, 1.17x prev)
-    (248320, 2560, 48): ("tile", 16, 64, 256, 4, 3, True, True),  # 442.4 us vs 456.7 us (1.03x tile_f16, exact W8A16)
-    (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3),         # 462.8 us (1.58x bf16, 1.16x prev)
-    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),         # 499.7 us (exact W8A16 for target logits KL)
-    (248320, 2560, 128): ("tile", 64, 128, 128, 8, 2, True, True),  # 610.3 us vs 628.7 us (1.03x FP16-MMA, exact W8A16)
+    # Qwen3.8 Flash-Next / Agent-Venus-125B (H=2560) target head, FR-Spec hot head & Dynamic FR-Spec (99,328)
+    (248320, 2560, 32): ("tile", 32, 128, 256, 8, 3, True, False),  # 414.3 us vs 434.7 us (1.05x Cold-L2, exact W8A16)
+    (248320, 2560, 48): ("tile", 16, 64, 256, 4, 3, True, True),    # 442.4 us vs 456.7 us (1.03x tile_f16, exact W8A16)
+    (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3, True, False),  # 446.8 us vs 463.2 us (1.04x Cold-L2, exact W8A16)
+    (248320, 2560, 96): ("tile", 32, 128, 128, 8, 3),               # 481.5 us (exact W8A16 for target logits KL)
+    (248320, 2560, 128): ("tile", 64, 256, 128, 4, 2, False, False),  # 538.5 us vs 601.9 us (1.12x BN=256, exact W8A16)
     (98304, 2560, 32): ("tile", 32, 64, 256, 4, 2, False, True),  # 178.2 us vs 184.3 us (1.03x tile_f16)
     (98304, 2560, 48): ("tile", 64, 128, 128, 8, 3),
     (98304, 2560, 64): ("fp8tc",),                            # 202.8 us vs 208.9 us W8A16 (1.03x 1-pass)
@@ -515,7 +526,7 @@ TUNED = {
     (2560, 6144, 48): ("tile", 16, 64, 128, 4, 3, True, True, 3),   # 18.4 us vs 22.5 us (1.22x tile_sk3 x 48L!)
     (2560, 6144, 64): ("tile", 32, 128, 128, 4, 4, False, True, 3), # 18.4 us vs 22.5 us (1.22x tile_sk3 x 48L!)
     (2560, 6144, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3), # 20.5 us vs 26.6 us (1.30x tile_sk3 x 48L!)
-    (2560, 6144, 128): ("tile", 32, 128, 128, 4, 3, False, True, 4), # 24.6 us vs 28.7 us (1.17x tile_sk4 x 48L!)
+    (2560, 6144, 128): ("tile", 32, 128, 128, 4, 3, True, False, 4), # 19.0 us vs 20.1 us GraphSpan (1.06x x 48L!)
     (16384, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # GDN in_proj_qkvz            34.8 us (1.88x bf16)
     (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3, False, True),  # 36.9 us vs 38.9 us (1.06x FP16-MMA x 36L)
     (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3, False, True),  # 36.9 us vs 38.9 us (1.06x FP16-MMA x 36L)
@@ -524,7 +535,7 @@ TUNED = {
     (13312, 2560, 32): ("tile", 32, 128, 256, 8, 3),          # attention qkv               30.7 us (2.07x bf16)
     (13312, 2560, 48): ("tile", 16, 128, 256, 4, 2, True, True),  # 30.7 us vs 32.8 us (1.07x tile_f16 x 12L)
     (13312, 2560, 64): ("tile", 32, 64, 128, 4, 3),               # 32.8 us (1.69x bf16)
-    (13312, 2560, 96): ("tile", 32, 128, 128, 4, 3, True, True),  # 32.8 us vs 36.9 us (1.12x FP16-MMA)
+    (13312, 2560, 96): ("tile", 32, 128, 128, 4, 3, True, False), # 29.9 us vs 31.0 us GraphSpan (1.04x x 12L)
     (13312, 2560, 128): ("fp8tc",),                           #                             37.9 us vs 51.2 us W8A16 (1.35x x 12L!)
     (10240, 2560, 32): ("tile", 16, 64, 128, 8, 4, False, True),  # Qwen3.8 aux proj 24.6 us vs 26.6 us (1.08x tile_f16)
     (10240, 2560, 48): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us
@@ -578,10 +589,10 @@ TUNED = {
     (15360, 2560, 64): ("tile", 32, 64, 128, 4, 3),               # 36.9 us (2.06x bf16, 1.44x prev)
     (15360, 2560, 96): ("tile", 32, 128, 128, 4, 3, True, True),  # 34.8 us vs 38.9 us (1.12x FP16-MMA)
     (15360, 2560, 128): ("fp8tc",),                           #                             ~39 us vs 53.3 us W8A16
-    # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096; 200 MB cold-L2 swept v0.31.0 Wave 1B)
-    (248320, 2048, 32): ("tile", 16, 64, 256, 4, 3),          # target lm_head
+    # Qwen4-35B-A3B (hs=2048, shared_inter=512, gdn_v=4096, q_heads=16*256=4096; 208 MiB Cold-L2 swept SM120)
+    (248320, 2048, 32): ("tile", 32, 128, 256, 8, 3, True, False),  # target lm_head 341.0 us vs 361.0 us Cold-L2 (1.06x, exact W8A16)
     (248320, 2048, 48): ("tile", 16, 64, 256, 4, 3),
-    (248320, 2048, 64): ("tile", 32, 128, 256, 8, 3),
+    (248320, 2048, 64): ("tile", 64, 128, 128, 8, 3, True, False),  # target lm_head 357.3 us vs 375.0 us Cold-L2 (1.05x, exact W8A16)
     (248320, 2048, 96): ("tile", 32, 128, 128, 4, 3, True, True), # 708.6 us vs 743.5 us (1.05x tile_f16, exact W8A16)
     (248320, 2048, 128): ("tile", 64, 128, 64, 4, 3),         # 557.1 us (exact W8A16)
     (98304, 2048, 32): ("tile", 32, 128, 128, 4, 2, False, True), # FR-Spec hot head 143.4 us vs 149.5 us (1.04x tile_f16)
@@ -597,12 +608,12 @@ TUNED = {
     (2048, 4096, 32): ("tile", 16, 128, 128, 4, 4, False, True, 4), # GDN out_proj / o_proj 12.3 us vs 16.4 us (1.33x tile_sk4 x 40L!)
     (2048, 4096, 48): ("tile", 16, 128, 128, 8, 4, False, True, 3), #                       14.3 us vs 16.4 us (1.14x tile_sk3 x 40L!)
     (2048, 4096, 64): ("tile", 16, 128, 128, 4, 3, True, True, 4),  #                       14.3 us vs 20.5 us (1.43x tile_sk4 x 40L!)
-    (2048, 4096, 96): ("tile", 32, 64, 128, 8, 4, True, True, 3),   #                       16.4 us vs 18.4 us (1.12x tile_sk3 x 40L!)
-    (2048, 4096, 128): ("tile", 32, 64, 128, 8, 3, False, True, 4), #                       18.4 us vs 20.5 us (1.11x tile_sk4 x 40L!)
+    (2048, 4096, 96): ("tile", 32, 64, 128, 4, 4, True, False, 3),  # 10.1 us vs 11.9 us RG / 12.3 vs 14.3 us 1G (1.17x x 40L!)
+    (2048, 4096, 128): ("tile", 32, 64, 128, 4, 3, True, False, 4), # 15.9 us vs 17.5 us CUPTI / 12.4 vs 13.3 us RG (1.10x x 40L!)
     (12288, 2048, 32): ("tile", 32, 128, 128, 8, 4, False, True),   # GDN in_proj_qkvz 24.6 us vs 28.7 us (1.17x tile_f16 x 30L!)
     (12288, 2048, 48): ("tile", 16, 64, 128, 4, 3, False, True),    #                  24.6 us vs 26.6 us (1.08x tile_f16 x 30L!)
     (12288, 2048, 64): ("tile", 32, 64, 128, 4, 3),
-    (12288, 2048, 96): ("tile", 32, 128, 128, 4, 3, False, True), # 26.6 us vs 30.7 us (1.15x FP16-MMA x 30L!)
+    (12288, 2048, 96): ("tile", 32, 128, 128, 4, 3, True, False),   # 20.9 us vs 23.4 us RG / 23.3 vs 24.8 us 1G (1.12x x 30L!)
     (12288, 2048, 128): ("fp8tc",),                           # 29.7 us vs 41.0 us W8A16 (1.38x x 30L!)
     (9216, 2048, 32): ("tile", 32, 128, 256, 8, 3),           # attention qkv
     (9216, 2048, 48): ("tile", 32, 128, 256, 8, 3),           # 20.5 us vs 26.6 us (1.30x x 10L!)
@@ -639,7 +650,7 @@ TUNED = {
     # Qwen4-35B PLE key_proj (8192x2048 x 40L) & QSA index_qk_proj (640/512x2048 x 10L) (v0.32.0 Wave 3)
     (8192, 2048, 32): ("tile", 16, 64, 256, 8, 3, False, True),     # PLE key_proj           18.4 us vs 22.5 us (1.22x x 40L!)
     (8192, 2048, 48): ("tile", 16, 64, 128, 4, 3, False, True),     #                        20.5 us vs 22.5 us (1.10x x 40L!)
-    (8192, 2048, 64): ("tile", 16, 128, 128, 4, 3, False, True),    #                        20.5 us vs 22.5 us (1.10x x 40L!)
+    (8192, 2048, 64): ("tile", 32, 128, 128, 8, 4, True, False),    #                        13.5 us vs 15.5 us RG / 15.3 vs 16.4 us 1G (1.15x x 40L!)
     (8192, 2048, 96): ("fp8tc",),                                   #                        21.5 us vs 26.6 us (1.24x x 40L!)
     (8192, 2048, 128): ("fp8tc",),                                  #                        22.5 us vs 24.6 us (1.09x x 40L!)
     (640, 2048, 32): ("tile", 16, 32, 128, 4, 4, False, True, 3),   # index_qk_proj 640       8.2 us vs 14.3 us (1.75x x 10L!)
@@ -892,6 +903,22 @@ TUNED = {
     (99328, 4096, 64): ("fp8tc",),
     (99328, 4096, 96): ("fp8tc",),
     (99328, 4096, 128): ("fp8tc",),
+    # Mistral 5 Nano / NemoChonk-Nano-95B (H=3072, vocab=262144; 208 MiB Cold-L2 swept on SM120)
+    (18528, 3072, 32): ("tile", 32, 128, 256, 4, 3),               # gdp_in_proj M=24/32 43.0 us (1.05x base, 1.95x-2.24x BF16)
+    (18528, 3072, 48): ("tile", 32, 128, 256, 4, 2),               # gdp_in_proj M=48    45.1 us (1.27x base, 1.82x BF16)
+    (18528, 3072, 64): ("tile", 64, 128, 128, 8, 4, False, True),  # gdp_in_proj M=64    45.1 us (1.27x base, 1.82x BF16)
+    (18528, 3072, 96): ("fp8tc",),                                 # gdp_in_proj M=96    49.2 us (1.25x base, 1.75x BF16)
+    (18528, 3072, 128): ("fp8tc",),                                # gdp_in_proj M=128   50.9 us (1.93x base, 1.73x BF16)
+    (3072, 1536, 32): ("tile", 16, 64, 256, 4, 4, False, True),    # gdp_out_proj M=24/32 8.2 us (1.50x-1.75x base, 2.00x-2.25x BF16)
+    (3072, 1536, 48): ("tile", 16, 64, 256, 4, 4, False, True),    # gdp_out_proj M=48    8.2 us (1.50x base, 1.75x BF16)
+    (3072, 1536, 64): ("tile", 16, 64, 128, 4, 3, False, True, 2), # gdp_out_proj M=64   10.2 us (1.20x base, 1.20x BF16)
+    (3072, 1536, 96): ("tile", 32, 64, 256, 4, 4, False, True),    # gdp_out_proj M=96   10.2 us (1.20x base, 1.80x BF16)
+    (3072, 1536, 128): ("tile", 16, 64, 128, 4, 3, True, True),    # gdp_out_proj M=128  12.3 us (1.17x base, 1.33x BF16)
+    (262144, 3072, 32): ("tile", 32, 128, 128, 4, 2, True, True),  # lm_head M=32       534.6 us (1.05x base, 2.12x BF16, exact W8A16)
+    (262144, 3072, 48): ("fp8tc",),                                # lm_head M=48       586.1 us (1.44x base, 2.87x BF16, cos=0.99965)
+    (262144, 3072, 64): ("fp8tc",),                                # lm_head M=64       594.0 us (1.82x base, 2.87x BF16, cos=0.99965)
+    (262144, 3072, 96): ("fp8tc",),                                # lm_head M=96       606.7 us (2.01x base, 2.93x BF16, cos=0.99965)
+    (262144, 3072, 128): ("fp8tc",),                               # lm_head M=128      621.6 us (2.54x base, 1.95x BF16, cos=0.99965)
 }
 
 
@@ -901,9 +928,9 @@ TUNED = {
 # killswitch back to v0.35.0. Together with single-wave Split-K early PDL on (2560, 6144, 96)
 # (1.104x x 48L), gives 10 proven >= 1.02x winners with zero regressions.
 TUNED_V36 = {
-    # Qwen4-35B-A3B (H=2048): 2-pass Cold-L2 verified winners (zero regressions)
-    (248320, 2048, 128): ("tile", 64, 128, 128, 8, 2, True, True),   # 1.157x-1.162x (-76 us/step target lm_head!)
-    (2048, 512, 96): ("tile", 16, 64, 256, 4, 3, False, True),       # 1.297x-1.328x (40L shared_down!)
+    # Qwen4-35B-A3B (H=2048): 208 MiB Cold-L2 verified winners (zero regressions)
+    (248320, 2048, 128): ("tile", 64, 256, 128, 4, 2, False, True), # 439.2 us vs 487.8 us Cold-L2 (1.11x BN=256, exact W8A16)
+    (2048, 512, 96): ("tile", 16, 64, 256, 4, 3, False, True),      # 1.297x-1.328x (40L shared_down!)
     # Day-0 H=3072
     (12288, 3072, 48): ("tile", 16, 64, 128, 4, 3, False, True),     # 1.067x (PLE key_proj)
     (3072, 1024, 64): ("tile", 16, 64, 128, 4, 3, False, True),      # 1.200x-1.201x (sh_down I=1024)
@@ -962,11 +989,12 @@ def supported(x, w, scale) -> bool:
 _SEEN = set()
 
 
-def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
-    """x [M, K] bf16 (17 <= M <= 128); w fp8 [N, K] K-contiguous; scale fp32 [N] -> bf16 [M, N]."""
+def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?", out_dtype=None):
+    """x [M, K] bf16 (17 <= M <= 128); w fp8 [N, K] K-contiguous; scale fp32 [N] -> bf16/fp32 [M, N]."""
     M, K = x.shape
     N = w.shape[0]
     s = scale.reshape(-1)
+    eff_dtype = out.dtype if out is not None else (out_dtype if out_dtype is not None else torch.bfloat16)
     if cfg is None:
         cfg = plan(M, N, K)
         key = (tag, N, K, M)
@@ -976,8 +1004,8 @@ def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
 
             logging.getLogger(__name__).info("hillclimb %s wide W8A16: N=%d K=%d M=%d cfg=%s", tag, N, K, M, cfg)
     if cfg[0] == "fp8tc":
-        return _launch_fp8tc(x, w, s, out)
-    y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+        return _launch_fp8tc(x, w, s, out, out_dtype=eff_dtype)
+    y = out if out is not None else torch.empty((M, N), dtype=eff_dtype, device=x.device)
     if cfg[0] == "tile":
         _launch_tile(x, w, s, y, cfg)
     else:
@@ -1262,6 +1290,23 @@ def prewarm_model_shapes(
                     BLOCK_K=bk, USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=w_fp8,
                 )
             del x_q, xq, xs
+
+    # Also prewarm eager M < 1536 HC Prefill v3 Triton branches (sk2/sk1 + quad + aux)
+    # so fresh containers never hit mid-serving Triton JIT stalls on first C4/C8 traffic.
+    hc_lowrank_map = {2048: 256, 2560: 320, 3072: 384, 4096: 512}
+    if hs in hc_lowrank_map:
+        try:
+            from quasar.kernels import hc_mix_prefill as _hcp
+
+            _hcp.prewarm(
+                dev,
+                hidden_size=hs,
+                hc_count=4,
+                hc_lowrank=hc_lowrank_map[hs],
+                with_aux=True,
+            )
+        except Exception:
+            pass
 
     _PREWARMED_SHAPES.add(dedup_key)
     return {

@@ -1,0 +1,326 @@
+diff --git a/python/sglang/srt/mem_cache/decode_tracking.py b/python/sglang/srt/mem_cache/decode_tracking.py
+index 0c8db3ea..bfe99c86 100644
+--- a/python/sglang/srt/mem_cache/decode_tracking.py
++++ b/python/sglang/srt/mem_cache/decode_tracking.py
+@@ -123,13 +123,23 @@ def prepare_decode_tracking(
+     if batch.reqs:
+         if lazy:
+             mask = _reserve_boundary_slots(batch, mask)
+-        slots = resolve_request_track_slots(
+-            batch.req_to_token_pool, batch.req_pool_indices, batch.reqs
+-        )
+-        positions = tuple(slots.positions)
+-        indices = slots.indices
++        pool = batch.req_to_token_pool
++        if hasattr(pool, "empty_track_mask") and not mask.any():
++            # Completion still needs the launch positions under overlap.
++            positions = tuple(req.kv.mamba_next_track_idx or 0 for req in batch.reqs)
++            size = len(batch.reqs)
++            indices = pool.empty_track_indices[:size]
++            device_mask = pool.empty_track_mask[:size]
++        else:
++            slots = resolve_request_track_slots(
++                pool, batch.req_pool_indices, batch.reqs
++            )
++            positions = tuple(slots.positions)
++            indices = slots.indices
++            device_mask = mask.pin_memory().to(device=batch.device, non_blocking=True)
+     else:
+         positions = ()
++        device_mask = mask.to(device=batch.device)
+         indices = torch.empty((0,), dtype=torch.int64, device=batch.device)
+ 
+     plan = DecodeTracking(
+@@ -142,7 +152,7 @@ def prepare_decode_tracking(
+     )
+     return plan, StateTrackMetadata(
+         indices=indices,
+-        mask=mask.pin_memory().to(device=batch.device, non_blocking=True),
++        mask=device_mask,
+     )
+ 
+ 
+diff --git a/python/sglang/srt/mem_cache/kv/alloc/chain.py b/python/sglang/srt/mem_cache/kv/alloc/chain.py
+index 312c938f..77dfbeb0 100644
+--- a/python/sglang/srt/mem_cache/kv/alloc/chain.py
++++ b/python/sglang/srt/mem_cache/kv/alloc/chain.py
+@@ -418,6 +418,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
+             )
+             if b is not None
+         )
++        self._request_bands = frozenset(self.request_allocators.values())
++        self._token_band_count = 1 + len(self.window_allocators)
+         # A lazy chain hands a freed page out again from the schedule stream
+         # (zeroing, compaction), so its freed pages wait for the steps in flight.
+         self.forward_steps: Optional[ForwardSteps] = (
+@@ -1603,13 +1605,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
+         hands ``state_slots_virtual`` over, so the state band keeps it as its
+         ledger's copy. Bands that record the same ids share one copy."""
+         with record_function("ChainAllocator.set_inflight_forward"):
+-            requests = set(self.request_allocators.values())
+-            token_bands = sum(
+-                member is not self.mamba_allocator and member not in requests
+-                for member in self.members
+-            )
++            requests = self._request_bands
+             tokens, copy_tokens = _shared_copy(
+-                None if token_writes_unknown else out_cache_loc_virtual, token_bands
++                None if token_writes_unknown else out_cache_loc_virtual,
++                self._token_band_count,
+             )
+             rows, copy_rows = _shared_copy(request_rows, len(requests))
+             for member in self.members:
+diff --git a/python/sglang/srt/mem_cache/kv/alloc/forward_steps.py b/python/sglang/srt/mem_cache/kv/alloc/forward_steps.py
+index 5b2d5c5a..1a48cedb 100644
+--- a/python/sglang/srt/mem_cache/kv/alloc/forward_steps.py
++++ b/python/sglang/srt/mem_cache/kv/alloc/forward_steps.py
+@@ -48,17 +48,23 @@ def record_forward_writes(
+     on another stream. Neither write set is safe to gather on this stream.
+     """
+     unknown = not batch.spec_algorithm.is_none()
++    state_slots = ()
++    if not unknown:
++        track = batch.mamba_track_indices
++        if track is not None and batch.forward_mode.is_decode():
++            plan = batch.decode_tracking
++            if plan is not None and plan.boundaries is not None:
++                if not any(plan.boundaries.mask):
++                    track = None
++        cow = batch.pending_state_init.cow_destinations
++        if track is not None or cow is not None:
++            state_slots = (track, cow)
+     storage.record_forward(
+         forward_done,
+         written_tokens=written_tokens,
+         token_writes_unknown=unknown,
+         req_pool_indices=batch.req_pool_indices,
+-        state_slots=()
+-        if unknown
+-        else (
+-            batch.mamba_track_indices,
+-            batch.pending_state_init.cow_destinations,
+-        ),
++        state_slots=state_slots,
+         state_writes_unknown=unknown,
+     )
+ 
+diff --git a/python/sglang/srt/mem_cache/kv/requests.py b/python/sglang/srt/mem_cache/kv/requests.py
+index d61bb36f..d7861bb7 100644
+--- a/python/sglang/srt/mem_cache/kv/requests.py
++++ b/python/sglang/srt/mem_cache/kv/requests.py
+@@ -157,6 +157,14 @@ class RequestTable:
+                 self._num_rows, dtype=torch.int32, device=device
+             )
+             if tracking.extra_buffer:
++                # Read-only inputs for decode steps without a checkpoint. The
++                # graph still needs a fresh false mask after a tracking step.
++                self.empty_track_mask = torch.zeros(
++                    self._num_rows, dtype=torch.bool, device=device
++                )
++                self.empty_track_indices = torch.zeros(
++                    self._num_rows, dtype=torch.int64, device=device
++                )
+                 # int64, as the slot tensors written into it.
+                 self.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.zeros(
+                     (self._num_rows, tracking.track_slots),
+diff --git a/python/sglang/srt/mem_cache/kv/storage.py b/python/sglang/srt/mem_cache/kv/storage.py
+index 387e0d39..ad2d060e 100644
+--- a/python/sglang/srt/mem_cache/kv/storage.py
++++ b/python/sglang/srt/mem_cache/kv/storage.py
+@@ -1185,17 +1185,22 @@ class KVStorage:
+         runs on."""
+         state = None
+         if self._allocator.mamba_allocator is not None and not state_writes_unknown:
+-            written = [self.requests.get_mamba_indices(req_pool_indices)]
+-            written += [slots for slots in state_slots if slots is not None]
+-            pieces = [slots.reshape(-1).to(torch.int64) for slots in written]
+-            # The table gather is a fresh tensor, and so is a cat: the state
+-            # band's ledger keeps it without a copy of its own.
+-            state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
++            # The gather owns its storage. Keep native int32 working slots
++            # until translation and only concatenate on steps with extra writes.
++            state = self.requests.get_mamba_indices(req_pool_indices)
++            if state_slots:
++                extra = [
++                    slots.reshape(-1) for slots in state_slots if slots is not None
++                ]
++                if extra:
++                    state = torch.cat([state.reshape(-1), *extra])
+         self._allocator.set_inflight_forward(
+             forward_done,
+             written_tokens,
+             state,
+-            request_rows=req_pool_indices.reshape(-1).to(torch.int64),
++            request_rows=req_pool_indices.reshape(-1).to(torch.int64)
++            if self._allocator.request_allocators
++            else None,
+             token_writes_unknown=token_writes_unknown,
+             state_writes_unknown=state_writes_unknown,
+             state_slots_owned=True,
+diff --git a/python/sglang/kernels/ops/mamba/mamba_state_indices_triton.py b/python/sglang/kernels/ops/mamba/mamba_state_indices_triton.py
+index 1187bc39..10063016 100644
+--- a/python/sglang/kernels/ops/mamba/mamba_state_indices_triton.py
++++ b/python/sglang/kernels/ops/mamba/mamba_state_indices_triton.py
+@@ -86,3 +86,71 @@ def fused_replay_state_indices(
+         HAS_V2P=v2p is not None,
+     )
+     return out_state_indices[:total_bs]
++
++
++@triton.jit(do_not_specialize=["bs", "n_slots"])
++def _unified_decode_state_indices_kernel(
++    req_ptr,
++    mapping_ptr,
++    v2p_ptr,
++    track_ptr,
++    state_out,
++    track_out,
++    starts_out,
++    bs,
++    n_slots,
++    BLOCK: tl.constexpr,
++):
++    rows = tl.arange(0, BLOCK)
++    mask = rows < bs
++    # The unified request table reserves row zero. The graph registry
++    # clears the padded suffix before replay, so no host length is needed.
++    req = tl.load(req_ptr + rows, mask=mask, other=0)
++    live = req != 0
++    slot = tl.load(mapping_ptr + req, mask=live, other=0)
++    state = tl.load(v2p_ptr + slot, mask=live, other=-1)
++    tl.store(state_out + rows, state, mask=mask)
++    if track_ptr is not None:
++        dst = tl.load(track_ptr + rows, mask=live, other=0)
++        # Preserve the state table's -1 for freed slots. The tracking
++        # scatter skips negative destinations under overlap. Only padding
++        # gets a zero destination regardless of the table.
++        valid = live & (dst >= 0) & (dst < n_slots)
++        physical = tl.load(v2p_ptr + dst, mask=valid, other=-1)
++        tl.store(track_out + rows, tl.where(live, physical, 0), mask=mask)
++    count = tl.sum(live.to(tl.int32), axis=0)
++    tl.store(starts_out + rows, tl.minimum(rows, count), mask=mask)
++    tl.store(starts_out + bs, count)
++
++
++def unified_decode_state_indices(
++    *,
++    req_pool_indices: torch.Tensor,
++    mamba_index_mapping: torch.Tensor,
++    v2p: torch.Tensor,
++    track_indices: Optional[torch.Tensor],
++    out_state_indices: torch.Tensor,
++    out_track_indices: Optional[torch.Tensor],
++    query_start_loc: torch.Tensor,
++) -> None:
++    """Refresh the unified decode graph's working slots, checkpoints and offsets.
++
++    Inputs are graph slots with a zero-padded request suffix. Both mappings
++    are read at replay time, after any compaction or request row reuse.
++    """
++    bs = out_state_indices.numel()
++    assert req_pool_indices.numel() >= bs and query_start_loc.numel() == bs + 1
++    if track_indices is not None:
++        assert track_indices.numel() >= bs and out_track_indices.numel() >= bs
++    _unified_decode_state_indices_kernel[(1,)](
++        req_pool_indices,
++        mamba_index_mapping,
++        v2p,
++        track_indices,
++        out_state_indices,
++        out_track_indices,
++        query_start_loc,
++        bs,
++        v2p.numel(),
++        BLOCK=max(64, triton.next_power_of_2(bs)),
++    )
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 37719634..37738955 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -23,12 +23,16 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
+     gdn_track_ssm_state,
+ )
+ from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
++from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
++    unified_decode_state_indices,
++)
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+     HybridLinearAttnBackend,
+     MambaAttnBackendBase,
++    _validate_mamba_replay_state_indices,
+ )
+ from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+     GDNPrefillGraphMetadata,
+@@ -736,10 +740,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             )
+         return metadata.arena_verify_indices.layer(state.view_layer_id)
+ 
++    def _capture_decode_state(self, forward_batch: ForwardBatch) -> bool:
++        return (
++            forward_batch.forward_mode.is_decode()
++            and forward_batch.spec_info is None
++            and self._fused_state_indices_ok
++            and self._state_ids.read_v2p is not None
++            and self.replayssm_write_pos_list is None
++            and not self.request_rows_list
++            and not self.request_units_list
++            and not _validate_mamba_replay_state_indices
++        )
++
+     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+         # Warmup and capture share one metadata object: drop the previous run's
+         # build so the capture records its own.
+         super().init_forward_metadata_in_graph(forward_batch)
++        if self._capture_decode_state(forward_batch):
++            metadata = self.forward_metadata
++            unified_decode_state_indices(
++                req_pool_indices=forward_batch.req_pool_indices,
++                mamba_index_mapping=self.req_to_token_pool.req_index_to_mamba_index_mapping,
++                v2p=self._state_ids.read_v2p,
++                track_indices=forward_batch.mamba_track_indices,
++                out_state_indices=metadata.mamba_cache_indices,
++                out_track_indices=metadata.mamba_track_indices,
++                query_start_loc=metadata.query_start_loc,
++            )
+         if self.forward_metadata is not None:
+             self.forward_metadata.arena_verify_indices = None
+ 
+@@ -1047,7 +1074,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
+     ):
+         # Graph replay must not reuse an eager batch's schedule.
+         self.kernel_prefill_metadata = None
+-        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
++        if self._capture_decode_state(forward_batch):
++            # Bind the same buffers at capture and replay. The in-graph node
++            # refreshes their contents before any recurrent layer reads them.
++            bs = forward_batch.batch_size
++            self.forward_metadata = ForwardMetadata(
++                query_start_loc=self.query_start_loc_list[bs - 1],
++                mamba_cache_indices=self.state_indices_list[bs - 1],
++                mamba_track_indices=self.mamba_track_indices_buf[:bs]
++                if forward_batch.mamba_track_indices is not None
++                else None,
++            )
++        else:
++            super().init_forward_metadata_out_graph(
++                forward_batch, in_capture=in_capture
++            )
+         if not in_capture:
+             self._fold_decode_ring_before_extend(forward_batch)
+         self._init_target_verify_qkv_routing(forward_batch)
+diff --git a/python/sglang/kernels/ops/attention/verify_splitkv.py b/python/sglang/kernels/ops/attention/verify_splitkv.py
+index c978c556..75634ae7 100644
+--- a/python/sglang/kernels/ops/attention/verify_splitkv.py
++++ b/python/sglang/kernels/ops/attention/verify_splitkv.py
+@@ -564,7 +564,7 @@ class VerifySplitKV:
+             BLOCK_DMODEL=triton.next_power_of_2(self.head_dim),
+             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
+             HAS_SINK=sinks is not None,
+-            num_warps=1,
++            num_warps=8,
+             num_stages=1,
+         )
+ 

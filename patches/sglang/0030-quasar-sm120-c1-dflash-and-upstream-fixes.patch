@@ -1,0 +1,1016 @@
+# Quasar 0030: SM120 DFlash2 C1 Optimizations & Upstream SGLang Bugfix Backports
+# - Re-enables SM12x NVFP4 Marlin draft lm_head by default for DFlash2
+#   (SGLANG_SM120_DFLASH_LM_HEAD_NVFP4=True; respects explicit
+#   --speculative-dflash-lm-head-dtype, QUASAR_DRAFT_LM_HEAD_DTYPE=fp8|bf16,
+#   and SGLANG_SM120_DFLASH_LM_HEAD_NVFP4=0 opt-outs). Unlocks split 96K NVFP4
+#   Marlin base + 1K dynamic CLOCK-2 ring tail + 1-kernel PDL two_stage_candidate_topk
+#   on SM120 (1.50x-1.79x faster vs FP8, -88 MB VRAM on FR-Spec).
+# - Re-enables DraftL2Prefetch on SM120 alongside the 3 already-wired runtime flags
+#   (AUX_OVERLAP, COMMIT_METADATA, BATCHED_SMALL_COPY) with JIT prewarm + killswitch
+#   QUASAR_DFLASH_L2_PREFETCH=0.
+# - Restores QUASAR_DFLASH_DIRECT_KV=1 default (single-launch PDL
+#   _fused_norm_rope_store_stacked_kernel direct into FP8/BF16 draft KV pool,
+#   saving 5 store_prefix launches + intermediate K/V HBM traffic per step; guarded
+#   against post_capture_active pools).
+# - Switches greedy DFlash verify/draft argmax from torch.argmax to vectorized PDL
+#   CUDA JIT sampling_argmax with startup prewarm in prewarm_sampling().
+# - Eliminates wasted B=1 eager survival staging (4 GPU ops + D2H + event) when
+#   bs < min_batch_size in DFlashAdaptiveVerifyController, avoids mean(dim=0) at bs=1,
+#   and uses direct 1D slice for ring_block_locs at bs=1.
+# - Backports 3 upstream SGLang bugfixes from bc47ea1a..main:
+#   * PR #54309 (2bbf9d09): Apply routed_scaling_factor once under KT and on
+#     CompressedTensors NVFP4 / Mxfp4MoEMethod FlashInfer paths that skipped it.
+#   * PR #61903 (f11783bc): Keep Python GC disabled across EAGLE post-verify CUDA
+#     graph captures (prevents PyTorch 2.15 CUDACachingAllocator SIGABRT).
+#   * PR #52538 (131c841a): Allocate DSA compress-tail buffers under the KV
+#     memory-saver region.
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index bef87a96..bc39ba5e 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -385,8 +385,8 @@ class Envs:
+     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
+     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
+     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+-    # SM12x (SM120/SM121): opt-in private NVFP4 Marlin draft lm_head for DFLASH.
+-    SGLANG_SM120_DFLASH_LM_HEAD_NVFP4 = EnvBool(False)
++    # SM12x (SM120/SM121): private NVFP4 Marlin draft lm_head for DFLASH (set 0 to disable).
++    SGLANG_SM120_DFLASH_LM_HEAD_NVFP4 = EnvBool(True)
+     # Opt-in: fold DFLASH greedy verify accept/bonus into target-verify CUDA graph
+     # via SkippableGraphNodes (default False; keep_graph=True adds replay overhead
+     # on RTX PRO 6000 vs overlap-scheduled eager Triton accept_bonus + accept_sampling_triton).
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 608bc007..83feb3b8 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -121,6 +121,10 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
+     # The LoRA MoE runner applies routed scaling in its own finalize.
+     if runner_backend is not None and runner_backend.is_lora():
+         return False
++    # KT runs the wrapped method's runner for its GPU experts, so the wrapped
++    # method decides where the scale goes.
++    if isinstance(quant_method, KTEPWrapperMethod):
++        quant_method = quant_method.gpu_method
+     return (
+         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
+         or (
+diff --git a/python/sglang/srt/layers/moe/hash_topk.py b/python/sglang/srt/layers/moe/hash_topk.py
+index bf29616c..9e916930 100644
+--- a/python/sglang/srt/layers/moe/hash_topk.py
++++ b/python/sglang/srt/layers/moe/hash_topk.py
+@@ -74,14 +74,12 @@ class HashTopK(nn.Module):
+         )
+         self._init_default_tid2eid()
+ 
++        # Folding scales the whole row, shared columns included, by the factor
++        # a later epilogue would apply. Per-rank and Waterfill shared slots read
++        # this flag to pick their weight.
+         self.apply_routed_scaling_factor_on_output = (
+             apply_routed_scaling_factor_on_output
+         )
+-        if apply_routed_scaling_factor_on_output and self.num_shared_topk_slots > 0:
+-            raise NotImplementedError(
+-                "HashTopK + apply_routed_scaling_factor_on_output is not supported "
+-                "with fused shared experts; pass --disable-shared-experts-fusion."
+-            )
+ 
+     def routing_inputs(self):
+         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
+diff --git a/python/sglang/srt/layers/moe/kt_ep_wrapper.py b/python/sglang/srt/layers/moe/kt_ep_wrapper.py
+index e66c68b0..e3a851f0 100644
+--- a/python/sglang/srt/layers/moe/kt_ep_wrapper.py
++++ b/python/sglang/srt/layers/moe/kt_ep_wrapper.py
+@@ -373,11 +373,17 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
+         # This runs in parallel with CPU computation
+         gpu_combine_input = self.gpu_method.apply(layer, masked_dispatch_output)
+ 
+-        # Step 4: Synchronize CPU results and merge with GPU results
++        # Step 4: Synchronize CPU results and merge with GPU results.
++        # The GPU runner applies routed_scaling_factor unless top-k already folded
++        # it into the weights; the CPU experts never do, so scale their sum here
++        # and the model sees the same output as without KT.
+         output = gpu_combine_input.hidden_states
++        scale = self.moe_runner_config.routed_scaling_factor
++        if scale is None or layer.should_fuse_routed_scaling_factor_in_topk:
++            scale = 1.0
+         if self.tp_rank == 0:
+             cpu_output = self.sync(x)
+-            output = output + cpu_output
++            output = output.add(cpu_output, alpha=scale)
+ 
+         return StandardCombineInput(hidden_states=output)
+ 
+diff --git a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+index 94ccbb50..6cea5b66 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
++++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+@@ -449,9 +449,7 @@ def _run_flashinfer_cutlass(
+         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+     )[0]
+ 
+-    if quant_info.quant_type in ("bf16", "fp8"):
+-        _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
+-    return output
++    return _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
+ 
+ 
+ class FlashInferCutlassRunnerCore(MoeRunnerCore):
+diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+index 848ea46b..231afd56 100644
+--- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -1752,10 +1752,11 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
+     def create_moe_runner(
+         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+     ):
+-        self.fuse_routed_scaling_factor_in_topk = getattr(
+-            layer.scheme, "fuse_routed_scaling_factor_in_topk", False
+-        )
+         result = layer.scheme.create_moe_runner(layer, moe_runner_config)
++        # Read by FusedMoE once the runner exists.
++        self.fuse_routed_scaling_factor_in_topk = (
++            layer.scheme.fuse_routed_scaling_factor_in_topk
++        )
+         self.runner = layer.scheme.runner
+         return result
+ 
+diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_scheme.py b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_scheme.py
+index 0019f21e..18294219 100644
+--- a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_scheme.py
++++ b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_scheme.py
+@@ -70,6 +70,8 @@ class CompressedTensorsMoEScheme(BaseMoEScheme):
+     """
+ 
+     load_up_proj_weight_first = False
++    # Set by create_moe_runner for the runners that take the scale in top-k.
++    fuse_routed_scaling_factor_in_topk = False
+ 
+     @classmethod
+     def get_min_capability(cls) -> int:
+diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py
+index b2607893..e36832c9 100644
+--- a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py
++++ b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py
+@@ -307,6 +307,9 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
+             self.runner = MoeRunner(
+                 MoeRunnerBackend.FLASHINFER_CUTLASS, moe_runner_config
+             )
++            # Same kernel as ModelOpt NVFP4: scale the top-k weights, so A2A
++            # model epilogues, which read the top-k config, do not scale again.
++            self.fuse_routed_scaling_factor_in_topk = True
+ 
+     def apply_weights(
+         self,
+@@ -372,6 +375,6 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
+                 swiglu_alpha=swiglu_alpha,
+                 swiglu_beta=swiglu_beta,
+                 swiglu_limit=swiglu_limit,
+-                apply_routed_scaling_factor=False,
++                apply_routed_scaling_factor=not layer.should_fuse_routed_scaling_factor_in_topk,
+             )
+             return self.runner.run(dispatch_output, quant_info)
+diff --git a/python/sglang/srt/layers/quantization/gguf.py b/python/sglang/srt/layers/quantization/gguf.py
+index a152d8bf..e8fba7e6 100644
+--- a/python/sglang/srt/layers/quantization/gguf.py
++++ b/python/sglang/srt/layers/quantization/gguf.py
+@@ -713,6 +713,9 @@ class GGUFMoEMethod(FusedMoEMethodBase):
+         quant_config: The GGUF quantization config.
+     """
+ 
++    # GGUF applies the routing weights during the final expert reduction.
++    fuse_routed_scaling_factor_in_topk = True
++
+     def __init__(self, quant_config: GGUFConfig):
+         self.quant_config = quant_config
+         self._run_experts = fused_moe_gguf
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+index 873995a9..639c33fe 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -456,8 +456,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
+         self.use_marlin = get_moe_runner_backend().is_marlin()
+         self.use_cutedsl = get_moe_runner_backend().is_flashinfer_cutedsl()
+-        # MXFP4 Marlin and CuTe-DSL sum routes without applying an output scale.
+-        self.fuse_routed_scaling_factor_in_topk = self.use_marlin or self.use_cutedsl
+         # Weight layout, post-load processing and apply() must agree with the
+         # runner create_moe_runner() builds: an explicit --moe-runner-backend
+         # wins over SGLANG_USE_AITER, which only applies in auto mode.
+@@ -481,6 +479,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         # MoE runner, so it needs the same unpadded checkpoint layout and
+         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
+         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
++        # MXFP4 Marlin and CuTe-DSL sum routes without applying an output scale,
++        # and neither FlashInfer MXFP4 runner applies one, so top-k folds the
++        # factor in. MegaMoE scales in its own gate.
++        self.fuse_routed_scaling_factor_in_topk = (
++            self.use_marlin
++            or self.use_cutedsl
++            or (self.use_flashinfer and not self.use_mega_moe)
++        )
+         (
+             self.use_deepgemm_mxfp4_w4a16_valu,
+             self.use_deepgemm_mxfp4_w4a16_mma,
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index 72d0edfd..69c5af6d 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -6841,9 +6841,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
+         tail_dtype = torch.bfloat16
+         tail_width = index_kpool + tail_extra_slots
+         with (
+-            torch.cuda.use_mem_pool(self.custom_mem_pool)
+-            if self.custom_mem_pool
+-            else nullcontext()
++            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
++            (
++                torch.cuda.use_mem_pool(self.custom_mem_pool)
++                if self.custom_mem_pool
++                else nullcontext()
++            ),
+         ):
+             self._compress_tail_k: Optional[List[torch.Tensor]] = [
+                 torch.zeros(
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index f7d09a5c..941b03e2 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -123,7 +123,6 @@ from sglang.srt.layers.moe import (
+ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+ from sglang.srt.layers.moe.hash_topk import HashTopK
+-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+ from sglang.srt.layers.moe.token_dispatcher.base import (
+     BaseDispatcher,
+     CombineInput,
+@@ -1506,7 +1505,6 @@ class DeepseekV2MoE(nn.Module):
+             not _is_cuda
+             and not _is_musa
+             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+         ):
+             final_hidden_states *= self.routed_scaling_factor
+ 
+@@ -1723,7 +1721,6 @@ class DeepseekV2MoE(nn.Module):
+             and not _is_xpu
+             and not _is_mlu
+             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+         ):
+             final_hidden_states *= self.routed_scaling_factor
+ 
+diff --git a/python/sglang/srt/models/glm4_moe.py b/python/sglang/srt/models/glm4_moe.py
+index 14de1c65..1be07b6c 100644
+--- a/python/sglang/srt/models/glm4_moe.py
++++ b/python/sglang/srt/models/glm4_moe.py
+@@ -64,7 +64,6 @@ from sglang.srt.layers.moe import (
+ )
+ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+ from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
+ from sglang.srt.layers.moe.utils import (
+     RoutingMethodType,
+@@ -595,9 +594,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
+             router_logits = self.gate(hidden_states)
+             topk_output = self.topk(hidden_states, router_logits)
+             final_hidden_states = self.experts(hidden_states, topk_output)
+-            if (
+-                not _is_cuda or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+-            ) and not self.routed_scaling_fused_in_topk:
++            if not _is_cuda and not self.routed_scaling_fused_in_topk:
+                 final_hidden_states *= self.routed_scaling_factor
+ 
+         current_stream.wait_stream(self.alt_stream)
+diff --git a/python/sglang/srt/models/glm4_moe_lite.py b/python/sglang/srt/models/glm4_moe_lite.py
+index accea2bb..4b222e58 100644
+--- a/python/sglang/srt/models/glm4_moe_lite.py
++++ b/python/sglang/srt/models/glm4_moe_lite.py
+@@ -58,7 +58,6 @@ from sglang.srt.layers.moe import (
+ )
+ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+ from sglang.srt.layers.moe.topk import (
+     TopK,
+     TopKOutputFormat,
+@@ -336,7 +335,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
+             router_logits = self.gate(hidden_states)
+             topk_output = self.topk(hidden_states, router_logits)
+             final_hidden_states = self.experts(hidden_states, topk_output)
+-            if not _is_cuda or isinstance(self.experts.quant_method, KTEPWrapperMethod):
++            if not _is_cuda:
+                 final_hidden_states *= self.routed_scaling_factor
+ 
+         current_stream.wait_stream(self.alt_stream)
+@@ -357,7 +356,12 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
+             topk_output = self.topk.empty_topk_output(hidden_states.device)
+ 
+         final_hidden_states = self.experts(hidden_states, topk_output)
+-        if not _is_cuda and not _is_xpu and not _use_aiter:
++        if (
++            not _is_cuda
++            and not _is_xpu
++            and not _use_aiter
++            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
++        ):
+             final_hidden_states *= self.routed_scaling_factor
+         if shared_output is not None:
+             with use_symmetric_memory(
+diff --git a/python/sglang/srt/models/minicpm5.py b/python/sglang/srt/models/minicpm5.py
+index a8edc25b..8c169d2f 100644
+--- a/python/sglang/srt/models/minicpm5.py
++++ b/python/sglang/srt/models/minicpm5.py
+@@ -45,7 +45,6 @@ from sglang.srt.layers.moe import (
+ )
+ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+ from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
+ from sglang.srt.layers.moe.utils import (
+     RoutingMethodType,
+@@ -316,8 +315,6 @@ class MiniCPM5Moe(nn.Module):
+             with torch.cuda.stream(self.alt_stream):
+                 routed_output = self._forward_routed(hidden_states)
+             current_stream.wait_stream(self.alt_stream)
+-            if isinstance(self.experts.quant_method, KTEPWrapperMethod):
+-                routed_output.mul_(self.routed_scaling_factor)
+         elif (
+             _is_npu
+             and self._enable_a2a_moe
+@@ -341,7 +338,11 @@ class MiniCPM5Moe(nn.Module):
+         if self._enable_a2a_moe:
+             if not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config):
+                 scale = self.routed_scaling_factor
+-        elif not _is_cuda and not _use_aiter:
++        elif (
++            not _is_cuda
++            and not _use_aiter
++            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
++        ):
+             routed_output.mul_(self.routed_scaling_factor)
+ 
+         if shared_output is None:
+diff --git a/python/sglang/srt/speculative/dflash_adaptive_verify.py b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+index db53bb27..5804bf2f 100644
+--- a/python/sglang/srt/speculative/dflash_adaptive_verify.py
++++ b/python/sglang/srt/speculative/dflash_adaptive_verify.py
+@@ -633,8 +633,11 @@ class DFlashAdaptiveVerifyController:
+         if hasattr(confidence, "is_cuda") and confidence.is_cuda:
+             import torch
+ 
+-            surv = torch.cumprod(confidence.float().clamp(0.0, 1.0), dim=1).mean(dim=0)
+-            self._stage_survival_vector_async(surv, min(self.gamma, int(surv.numel())))
++            surv = torch.cumprod(confidence.float().clamp(0.0, 1.0), dim=1)
++            surv_1d = surv[0] if surv.shape[0] == 1 else surv.mean(dim=0)
++            self._stage_survival_vector_async(
++                surv_1d, min(self.gamma, int(surv_1d.numel()))
++            )
+         else:
+             survival = compute_prefix_survival(confidence)
+             if survival:
+@@ -733,7 +736,8 @@ class DFlashAdaptiveVerifyController:
+             )
+             self.stage_confidence_async(confidence)
+         else:
+-            self._poll_lagged_survival()
++            if batch_size >= self.config.min_batch_size:
++                self._poll_lagged_survival()
+             plan = select_uniform_verify_width(
+                 confidence=None,
+                 candidate_widths=widths,
+@@ -748,7 +752,7 @@ class DFlashAdaptiveVerifyController:
+                 current_width=prev_width,
+                 switch_hysteresis=self.config.switch_hysteresis,
+             )
+-            if confidence is not None:
++            if confidence is not None and batch_size >= self.config.min_batch_size:
+                 self.stage_confidence_async(confidence)
+ 
+         self._last_step_ts = now_ts
+diff --git a/python/sglang/srt/speculative/dflash_lm_head_quant.py b/python/sglang/srt/speculative/dflash_lm_head_quant.py
+index bb886b3b..4d7be455 100644
+--- a/python/sglang/srt/speculative/dflash_lm_head_quant.py
++++ b/python/sglang/srt/speculative/dflash_lm_head_quant.py
+@@ -13,6 +13,7 @@ carrying ``_sm120_rowwise_scale`` by reusing
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from typing import Literal, Optional, Tuple
+ 
+ import msgspec
+@@ -64,11 +65,23 @@ def resolve_dflash_lm_head_dtype(
+ 
+     Precedence:
+       1. Explicit ``--speculative-dflash-lm-head-dtype`` ('nvfp4' or 'fp8').
+-      2. ``SGLANG_SM120_DFLASH_LM_HEAD_NVFP4=1`` on SM12x (SM120 / SM121) CUDA.
+-      3. Quasar ``QUASAR_DRAFT_LM_HEAD_DTYPE`` / SM121 auto-enable helper if installed.
++      2. Explicit ``QUASAR_DRAFT_LM_HEAD_DTYPE`` ('nvfp4', 'fp8', or 'bf16' opt-out).
++      3. ``SGLANG_SM120_DFLASH_LM_HEAD_NVFP4`` on SM12x (SM120 / SM121) CUDA
++         (defaults to True; explicit 0 opts out).
++      4. Quasar ``resolve_draft_lm_head_dtype()`` fallback if installed.
+     """
+     if explicit_dtype in ("fp8", "nvfp4"):
+         return explicit_dtype
++    quasar_raw = os.environ.get("QUASAR_DRAFT_LM_HEAD_DTYPE", "").strip().lower()
++    if quasar_raw in ("fp8", "nvfp4"):
++        return quasar_raw
++    if quasar_raw == "bf16":
++        return None
++    if (
++        envs.SGLANG_SM120_DFLASH_LM_HEAD_NVFP4.is_set()
++        and not envs.SGLANG_SM120_DFLASH_LM_HEAD_NVFP4.get()
++    ):
++        return None
+     if envs.SGLANG_SM120_DFLASH_LM_HEAD_NVFP4.get() and _is_sm12x_cuda():
+         return "nvfp4"
+     try:
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 2763de33..04df3673 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -13,6 +13,7 @@ import msgspec
+ import torch
+ 
+ from sglang.kernels.ops.memory.small_copy import try_small_copy
++from sglang.kernels.ops.sampling import argmax as sampling_argmax
+ from sglang.kernels.ops.speculative.cache_locs import (
+     assign_extend_cache_locs_func,
+     rebuild_compact_draft_req_to_token_func,
+@@ -386,7 +387,7 @@ class _DflashDraftSampler:
+                     hs = hs.to(self.weight.dtype)
+                 logits = torch.matmul(hs, self.weight[: self.num_org].T)
+         if self.tp_size == 1:
+-            tokens = torch.argmax(logits, dim=-1).to(torch.long)
++            tokens = sampling_argmax(logits).to(torch.long)
+             if self.org_vocab_start:
+                 tokens += self.org_vocab_start
+             self.out[:n].copy_(tokens)
+@@ -1274,6 +1275,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             and os.environ.get("QUASAR_DFLASH_SM120_RUNTIME", "1").strip().lower()
+             not in ("0", "false", "no", "off")
+         )
++        self._sm120_dflash_opt = sm120_dflash_opt
+         k31_runtime = k31_dflash_runtime_enabled() or sm120_dflash_opt
+         self._use_commit_metadata = k31_runtime and (is_cuda() or is_hip())
+         self._use_aux_graph = (
+@@ -1612,7 +1614,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+         """The draft KV cache the fused helper stores into directly: one plain
+         MHA pool (compute dtype or CUDA FP8 E4M3) holding every draft layer,
+         else None."""
+-        if os.environ.get("QUASAR_DFLASH_DIRECT_KV", "0") != "1":
++        if os.environ.get("QUASAR_DFLASH_DIRECT_KV", "0").strip().lower() in (
++            "0",
++            "false",
++            "no",
++            "off",
++        ):
+             return None
+         pool = self.draft_model_runner.token_to_kv_pool
+         is_fp8_e4m3 = (
+@@ -1625,6 +1632,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._fused_kv_helper is None
+             or type(pool) is not MHATokenToKVPool
+             or pool.is_quantized_kv_cache
++            or getattr(pool, "post_capture_active", False)
+             or (pool.store_dtype != pool.dtype and not is_fp8_e4m3)
+             or pool.kv_cache_layout not in ("nhd", "hnd")
+         ):
+@@ -1808,7 +1816,11 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     )
+                 if (
+                     is_cuda()
+-                    and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
++                    and not is_hip()
++                    and (
++                        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
++                        or self._sm120_dflash_opt
++                    )
+                 ):
+                     self._install_draft_l2_prefetch()
+             if self._draft_sampler is None and self._draft_lm_head_dtype is not None:
+@@ -1949,7 +1961,28 @@ class DFlashWorkerV2(BaseSpecWorker):
+         )
+ 
+     def _install_draft_l2_prefetch(self) -> None:
+-        prefetch = DraftL2Prefetch(draft_l2_prefetch_tensors(self.draft_model))
++        if os.environ.get("QUASAR_DFLASH_L2_PREFETCH", "1").strip().lower() in (
++            "0",
++            "false",
++            "no",
++            "off",
++        ):
++            return
++        tensors = draft_l2_prefetch_tensors(self.draft_model)
++        if not tensors:
++            return
++        prefetch = DraftL2Prefetch(tensors)
++        try:
++            from sglang.kernels.ops.speculative.l2_prefetch import l2_prefetch
++
++            l2_prefetch(prefetch.table)
++            torch.cuda.synchronize(self.device)
++        except Exception as exc:
++            logger.warning(
++                "DFLASH draft L2 prefetch JIT prewarm failed; skipping L2 prefetch: %s",
++                exc,
++            )
++            return
+         self.draft_model_runner.capture_head_hooks.append(prefetch.capture_head_hook)
+         # Appended after the sampler's tail hook: the prefetch joins at the graph's end.
+         self.draft_model_runner.capture_tail_hooks.append(prefetch.capture_tail_hook)
+@@ -2066,6 +2099,13 @@ class DFlashWorkerV2(BaseSpecWorker):
+     def prewarm_sampling(self) -> SamplingPrewarmResult:
+         """Rehearse the non-greedy verify path so an undersized graph-pool
+         borrow surfaces at startup rather than under traffic."""
++        if self._hosts_draft and is_cuda() and not is_hip():
++            try:
++                for dt in (torch.float32, torch.bfloat16):
++                    sampling_argmax(torch.zeros((1, 256), dtype=dt, device=self.device))
++                torch.cuda.synchronize(self.device)
++            except Exception as exc:
++                logger.debug("DFLASH sampling_argmax prewarm skipped: %s", exc)
+         if self._hosts_draft and is_cuda() and top_p_one_call():
+             try:
+                 from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+@@ -4396,7 +4436,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus_tokens)
+         else:
+             if target_predict is None:
+-                target_predict = torch.argmax(next_token_logits, dim=-1)
++                target_predict = sampling_argmax(next_token_logits)
+             target_predict = target_predict.view(bs, effective_width)
+             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+             if cutoff_verify_lens is not None:
+@@ -5874,13 +5914,16 @@ class DFlashWorkerV2(BaseSpecWorker):
+             write_virtual=verify_cache_loc,
+             read_extent=verify_width,
+         )
+-        verify_ring_block_locs = (
+-            ring_block_locs.view(bs, block_size)[:, :verify_width]
+-            .contiguous()
+-            .reshape(-1)
+-            if ring_block_locs is not None
+-            else None
+-        )
++        if ring_block_locs is None:
++            verify_ring_block_locs = None
++        elif bs == 1:
++            verify_ring_block_locs = ring_block_locs[:verify_width]
++        else:
++            verify_ring_block_locs = (
++                ring_block_locs.view(bs, block_size)[:, :verify_width]
++                .contiguous()
++                .reshape(-1)
++            )
+         return (
+             verify_draft_tokens,
+             verify_positions,
+diff --git a/python/sglang/srt/speculative/eagle_post_verify_graphs.py b/python/sglang/srt/speculative/eagle_post_verify_graphs.py
+index f3963a77..c75baddc 100644
+--- a/python/sglang/srt/speculative/eagle_post_verify_graphs.py
++++ b/python/sglang/srt/speculative/eagle_post_verify_graphs.py
+@@ -17,6 +17,7 @@ temporaries live in the pool."""
+ 
+ from __future__ import annotations
+ 
++import gc
+ import logging
+ import os
+ from types import SimpleNamespace
+@@ -571,31 +572,39 @@ class _PostVerifyGraphs:
+             # once, at the first dense sampled key: greedy, compact top-k and
+             # shard-local bodies need no vocab-wide sampling scratch
+             presize, self.presize = self.presize(slot), None
+-        graph = torch.cuda.CUDAGraph()
+-        with graph_capture(stream=torch.cuda.current_stream()) as ctx:
++        gc_was_enabled = gc.isenabled()
++        # A collection here can destroy an unreachable older graph, which is not
++        # permitted on a capturing stream and aborts the process.
++        gc.disable()
++        try:
++            graph = torch.cuda.CUDAGraph()
++            with graph_capture(stream=torch.cuda.current_stream()) as ctx:
++                with torch.cuda.graph(
++                    graph,
++                    pool=self._pool,
++                    stream=ctx.stream,
++                    capture_error_mode="thread_local",
++                ):
++                    if presize:  # one segment for the largest key; later keys split it
++                        scratch = torch.empty(
++                            presize, dtype=torch.uint8, device=slot.device
++                        )
++                        del scratch
++                    _copy_outputs(slot.outputs, self._body(slot))
++            # Captured after the main graph in the same pool and replayed after it.
++            commit_graph = torch.cuda.CUDAGraph()
++            self._side_stream.wait_stream(torch.cuda.current_stream())
+             with torch.cuda.graph(
+-                graph,
++                commit_graph,
+                 pool=self._pool,
+-                stream=ctx.stream,
++                stream=self._side_stream,
+                 capture_error_mode="thread_local",
+             ):
+-                if presize:  # one segment for the largest key; later keys split it
+-                    scratch = torch.empty(
+-                        presize, dtype=torch.uint8, device=slot.device
+-                    )
+-                    del scratch
+-                _copy_outputs(slot.outputs, self._body(slot))
+-        # Captured after the main graph in the same pool and replayed after it.
+-        commit_graph = torch.cuda.CUDAGraph()
+-        self._side_stream.wait_stream(torch.cuda.current_stream())
+-        with torch.cuda.graph(
+-            commit_graph,
+-            pool=self._pool,
+-            stream=self._side_stream,
+-            capture_error_mode="thread_local",
+-        ):
+-            self._commit(slot, slot.outputs)
+-        torch.cuda.current_stream().wait_stream(self._side_stream)
++                self._commit(slot, slot.outputs)
++            torch.cuda.current_stream().wait_stream(self._side_stream)
++        finally:
++            if gc_was_enabled:
++                gc.enable()
+         slot.graph, slot.commit_graph = graph, commit_graph
+         logger.info(
+             "Captured the EAGLE post-verify graphs for batch size %d",
+diff --git a/test/registered/unit/layers/moe/test_fused_shared_expert_scaling.py b/test/registered/unit/layers/moe/test_fused_shared_expert_scaling.py
+index f3a574d8..8a71708e 100644
+--- a/test/registered/unit/layers/moe/test_fused_shared_expert_scaling.py
++++ b/test/registered/unit/layers/moe/test_fused_shared_expert_scaling.py
+@@ -1,11 +1,14 @@
+ """Routed and shared contributions must each receive their scale exactly once."""
+ 
+ from sglang.srt.configs.shared_experts import SharedExpertsConfig
++from sglang.srt.environ import envs
++from sglang.srt.runtime_context import get_model
+ from sglang.test.ci.ci_register import register_cpu_ci
+ 
+ register_cpu_ci(est_time=62, suite="base-a-test-cpu")
+ 
+ import unittest
++from contextlib import contextmanager
+ from types import SimpleNamespace
+ from unittest.mock import patch
+ 
+@@ -13,10 +16,15 @@ import torch
+ 
+ from sglang.srt.batch_overlap.operations import _StateDict
+ from sglang.srt.layers.moe import topk as topk_module
+-from sglang.srt.layers.moe.topk import TopKConfig
+-from sglang.srt.layers.moe.utils import MoeA2ABackend
++from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
++from sglang.srt.layers.moe.token_dispatcher.standard import (
++    StandardCombineInput,
++    StandardDispatchOutput,
++)
++from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKConfig
++from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+ from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.runtime_context import get_context, get_parallel
+ from sglang.test.test_utils import CustomTestCase
+ 
+ 
+@@ -105,6 +113,51 @@ class TestFusedSharedExpertScaling(CustomTestCase):
+             )
+         return out.topk_ids, out.topk_weights
+ 
++    def test_hash_topk_fold_with_a_fused_shared_slot_matches_later_scaling(self):
++        """Folding scales the whole row, shared column included, by the factor
++        the runner or model applies later without it, so the fused shared
++        expert keeps the weight it has without folding."""
++        from sglang.srt.layers.moe import hash_topk as hash_topk_module
++
++        logits = torch.randn(3, 8)
++        input_ids = torch.tensor([0, 5, 9])
++        for per_rank in (False, True):
++            outputs = {}
++            for fold in (False, True):
++                with (
++                    self.subTest(per_rank=per_rank, fold=fold),
++                    get_context().override_server_args(
++                        model_path="dummy", device="cpu"
++                    ),
++                    get_model().override(
++                        shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
++                    ),
++                    get_parallel().override(moe_ep_size=1, moe_ep_rank=0),
++                    patch.object(
++                        hash_topk_module,
++                        "has_per_rank_fused_shared_slots",
++                        return_value=per_rank,
++                    ),
++                    envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
++                ):
++                    router = hash_topk_module.HashTopK(
++                        2,
++                        8,
++                        vocab_size=16,
++                        routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
++                        apply_routed_scaling_factor_on_output=fold,
++                        layer_id=0,
++                        is_draft=True,
++                    )
++                    outputs[fold] = router(torch.zeros(3, 4), logits, input_ids)
++            self.assertEqual(
++                outputs[True].topk_ids.tolist(), outputs[False].topk_ids.tolist()
++            )
++            torch.testing.assert_close(
++                outputs[True].topk_weights,
++                outputs[False].topk_weights * self.ROUTED_SCALING_FACTOR,
++            )
++
+     def test_per_rank_slot_routes_like_no_fusion(self):
+         """With per-rank shared slots the router must pick and renormalize the
+         routed experts alone. Asked for top_k with the shared slot counted, it
+@@ -136,5 +189,232 @@ class TestFusedSharedExpertScaling(CustomTestCase):
+         )
+ 
+ 
++class TestKtRoutedScaling(CustomTestCase):
++    """KTEPWrapperMethod scales the CPU experts' sum the way the wrapped GPU
++    method scales its own output, so models need no KT special case."""
++
++    ROUTED_SCALING_FACTOR = 2.5
++    NUM_GPU_EXPERTS = 4
++
++    @contextmanager
++    def _cpu_tp1(self):
++        with (
++            get_context().override_server_args(model_path="dummy", device="cpu"),
++            get_parallel().override(tp_size=1, tp_rank=0),
++        ):
++            yield
++
++    def _wrap(self, gpu_method):
++        from sglang.srt.layers.moe import kt_ep_wrapper
++
++        with patch.object(kt_ep_wrapper, "KTRANSFORMERS_AVAILABLE", True):
++            return kt_ep_wrapper.KTEPWrapperMethod(
++                gpu_method, SimpleNamespace(num_gpu_experts=self.NUM_GPU_EXPERTS)
++            )
++
++    def _ct_nvfp4_cutlass_scheme(self):
++        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
++            compressed_tensors_w4a4_nvfp4_moe as ct_nvfp4,
++        )
++
++        # The scheme refuses to build off Blackwell and reads its backend at init.
++        with (
++            patch.object(
++                ct_nvfp4,
++                "get_platform",
++                return_value=SimpleNamespace(is_blackwell=True),
++            ),
++            patch.object(
++                ct_nvfp4,
++                "get_moe_runner_backend",
++                return_value=MoeRunnerBackend.FLASHINFER_CUTLASS,
++            ),
++        ):
++            return ct_nvfp4.CompressedTensorsW4A4Nvfp4MoE()
++
++    def test_cpu_experts_get_the_scale_the_gpu_runner_applies(self):
++        torch.manual_seed(0)
++        x = torch.randn(3, 8)
++        gpu_out = torch.randn(3, 8)
++        cpu_out = torch.randn(3, 8)
++        dispatch_output = StandardDispatchOutput(
++            hidden_states=x,
++            hidden_states_scale=None,
++            topk_output=StandardTopKOutput(
++                topk_weights=torch.rand(3, 2),
++                topk_ids=torch.tensor([[0, 5], [1, 2], [6, 7]], dtype=torch.int32),
++                router_logits=torch.randn(3, 8),
++            ),
++        )
++        for fused_in_topk in (False, True):
++            with self.subTest(fused_in_topk=fused_in_topk), self._cpu_tp1():
++                method = self._wrap(
++                    SimpleNamespace(
++                        apply=lambda layer, d: StandardCombineInput(gpu_out.clone())
++                    )
++                )
++                method.moe_runner_config = MoeRunnerConfig(
++                    routed_scaling_factor=self.ROUTED_SCALING_FACTOR
++                )
++                layer = SimpleNamespace(
++                    should_fuse_routed_scaling_factor_in_topk=fused_in_topk
++                )
++                with (
++                    patch.object(method, "submit"),
++                    patch.object(method, "sync", return_value=cpu_out),
++                ):
++                    output = method.apply(layer, dispatch_output).hidden_states
++
++                # Top-k fusion already scaled the weights the CPU experts used.
++                cpu_scale = 1.0 if fused_in_topk else self.ROUTED_SCALING_FACTOR
++                torch.testing.assert_close(output, gpu_out + cpu_scale * cpu_out)
++
++    def test_topk_fusion_follows_the_wrapped_method(self):
++        from sglang.srt.layers.moe.fused_moe_triton.layer import (
++            _fuses_routed_scaling_factor_in_topk,
++        )
++        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
++        from sglang.srt.layers.quantization.gguf import GGUFConfig, GGUFMoEMethod
++
++        with self._cpu_tp1():
++            gpu = Fp8MoEMethod(
++                Fp8Config(
++                    is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
++                )
++            )
++            wrapped = self._wrap(gpu)
++            wrapped_gguf = self._wrap(GGUFMoEMethod(GGUFConfig()))
++        for backend in (MoeRunnerBackend.CUTLASS, MoeRunnerBackend.TRITON):
++            self.assertEqual(
++                _fuses_routed_scaling_factor_in_topk(wrapped, backend),
++                _fuses_routed_scaling_factor_in_topk(gpu, backend),
++            )
++        # Fp8 + CUTLASS folds the factor into top-k; it must under KT too.
++        self.assertTrue(
++            _fuses_routed_scaling_factor_in_topk(wrapped, MoeRunnerBackend.CUTLASS)
++        )
++        # GGUF never scales its output, so top-k must fold the factor.
++        self.assertTrue(_fuses_routed_scaling_factor_in_topk(wrapped_gguf, None))
++
++    def test_ct_nvfp4_cutlass_folds_the_scale_into_topk(self):
++        """On CUTLASS, compressed-tensors NVFP4 folds the factor into top-k, as
++        ModelOpt NVFP4 does, so A2A model epilogues do not apply it again."""
++        from sglang.srt.layers.moe.fused_moe_triton.layer import (
++            _fuses_routed_scaling_factor_in_topk,
++        )
++        from sglang.srt.layers.quantization.compressed_tensors import (
++            compressed_tensors as ct,
++        )
++        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
++            compressed_tensors_w4a4_nvfp4_moe as ct_nvfp4,
++        )
++
++        backend = MoeRunnerBackend.FLASHINFER_CUTLASS
++        scheme = self._ct_nvfp4_cutlass_scheme()
++        layer = SimpleNamespace(scheme=scheme)
++        method = ct.CompressedTensorsFusedMoEMethod(quantization_config=None)
++        with patch.object(ct_nvfp4, "MoeRunner"):
++            method.create_moe_runner(layer, MoeRunnerConfig())
++        self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
++        with self._cpu_tp1():
++            wrapped = self._wrap(method)
++        self.assertTrue(_fuses_routed_scaling_factor_in_topk(wrapped, backend))
++
++    def test_cutlass_runner_honors_the_flag_for_every_quant_type(self):
++        """The CUTLASS runner scales fp4 output exactly when the flag is set."""
++        from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass
++
++        kernel_out = torch.full((2, 4), 3.0)
++
++        def fake_kernel(*, output, **_):
++            return [output.copy_(kernel_out)]
++
++        runner_config = SimpleNamespace(
++            apply_router_weight_on_input=False,
++            is_gated=True,
++            routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
++            moe_ep_size=1,
++            moe_ep_rank=0,
++            moe_tp_size=1,
++            moe_tp_rank=0,
++        )
++        dispatch_output = StandardDispatchOutput(
++            hidden_states=torch.zeros(2, 4, dtype=torch.bfloat16),
++            hidden_states_scale=None,
++            topk_output=StandardTopKOutput(
++                topk_weights=torch.ones(2, 1),
++                topk_ids=torch.zeros(2, 1, dtype=torch.int32),
++                router_logits=torch.zeros(2, 1),
++            ),
++        )
++        scales = [torch.zeros(1)] * 6
++        with (
++            patch.object(
++                flashinfer_cutlass,
++                "_flashinfer_cutlass_fused_moe",
++                return_value=(fake_kernel, None),
++            ),
++            patch.object(flashinfer_cutlass, "_activation_type", return_value=None),
++            patch.object(
++                flashinfer_cutlass, "_cutlass_moe_tune_max_num_tokens", return_value=8
++            ),
++            patch.object(flashinfer_cutlass, "is_sm120", return_value=False),
++        ):
++            for apply_scale in (True, False):
++                with self.subTest(apply_routed_scaling_factor=apply_scale):
++                    quant_info = flashinfer_cutlass.FlashInferCutlassMoeQuantInfo(
++                        quant_type="fp4",
++                        w13_weight=torch.zeros(8, dtype=torch.uint8),
++                        w2_weight=torch.zeros(8, dtype=torch.uint8),
++                        quant_scales=scales,
++                        output_dtype=torch.float32,
++                        apply_routed_scaling_factor=apply_scale,
++                    )
++                    output = flashinfer_cutlass._run_flashinfer_cutlass(
++                        dispatch_output=dispatch_output,
++                        quant_info=quant_info,
++                        runner_config=runner_config,
++                        output=torch.empty(2, 4),
++                    )
++                    scale = self.ROUTED_SCALING_FACTOR if apply_scale else 1.0
++                    torch.testing.assert_close(output, kernel_out * scale)
++
++    def test_mxfp4_runners_without_an_output_scale_fold_it_into_topk(self):
++        """The MXFP4 Marlin, CuTe-DSL and FlashInfer runners never apply the
++        factor, so top-k must."""
++        from sglang.srt.layers.moe.fused_moe_triton.layer import (
++            _fuses_routed_scaling_factor_in_topk,
++        )
++        from sglang.srt.layers.quantization import mxfp4
++
++        cases = [
++            (MoeRunnerBackend.MARLIN, MoeA2ABackend.NONE, True),
++            (MoeRunnerBackend.MARLIN, MoeA2ABackend.MEGAMOE, True),
++            (MoeRunnerBackend.FLASHINFER_MXFP4, MoeA2ABackend.NONE, True),
++            (MoeRunnerBackend.FLASHINFER_MXFP4, MoeA2ABackend.MEGAMOE, False),
++            (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeA2ABackend.NONE, True),
++            (MoeRunnerBackend.TRITON, MoeA2ABackend.NONE, False),
++        ]
++        # The FlashInfer MXFP4 method picks its kernel from the GPU at init.
++        sm100 = SimpleNamespace(is_sm100=True, is_sm120=False, is_sm90=False)
++        for runner_backend, a2a_backend, expected in cases:
++            with (
++                self.subTest(runner=runner_backend, a2a=a2a_backend),
++                self._cpu_tp1(),
++                patch.object(
++                    mxfp4, "get_moe_runner_backend", return_value=runner_backend
++                ),
++                patch.object(mxfp4, "get_moe_a2a_backend", return_value=a2a_backend),
++                patch.object(mxfp4, "get_platform", return_value=sm100),
++            ):
++                method = mxfp4.Mxfp4MoEMethod(prefix="")
++                wrapped = self._wrap(method)
++            for quant_method in (method, wrapped):
++                self.assertIs(
++                    _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend),
++                    expected,
++                )
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/spec/test_eagle_post_verify_graphs.py b/test/registered/unit/spec/test_eagle_post_verify_graphs.py
+index cc7b9b41..a86b45f5 100644
+--- a/test/registered/unit/spec/test_eagle_post_verify_graphs.py
++++ b/test/registered/unit/spec/test_eagle_post_verify_graphs.py
+@@ -16,6 +16,7 @@ greedy, compact top-k and dense sampled, at batch sizes up to 64, and the graphs
+ still match eager sampling. A round's outputs must survive the next round's replay,
+ and the async host copy must read the round it was handed."""
+ 
++import gc
+ import os
+ import unittest
+ from contextlib import contextmanager
+@@ -404,6 +405,38 @@ class TestPostVerifyGraphs(CustomTestCase):
+             ],
+         )
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
++    def test_automatic_gc_stays_off_through_both_captures(self):
++        """Automatic GC is off while the main and the commit graph capture, since a
++        collection can destroy an older graph mid-capture, and is back as it was after."""
++        seen = []
++        graphs = eagle_post_verify_graphs._PostVerifyGraphs(
++            body=lambda slot: seen.append(gc.isenabled()) or (slot.outputs[0] + 1,),
++            commit=lambda slot, outputs: seen.append(gc.isenabled()),
++            sim_rng=torch.Generator(),
++        )
++        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
++        with (
++            torch.cuda.stream(torch.cuda.Stream()),
++            patch(
++                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
++            ),
++        ):
++            for enabled in (True, False):
++                (gc.enable if enabled else gc.disable)()
++                seen.clear()
++                slot = SimpleNamespace(
++                    num_requests=1,
++                    facts=SamplingFacts(all_greedy=True),
++                    max_top_k=None,
++                    sampled_vocab=0,
++                    device="cuda",
++                    outputs=(torch.zeros(1, device="cuda"),),
++                )
++                graphs._capture(slot)
++                self.assertEqual(seen, [False, False])
++                self.assertEqual(gc.isenabled(), enabled)
++
+     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
+         """With the post-verify graphs on, they and the eager verify draw each round's
+         forced length from the worker's one generator, seeded from the server seed:

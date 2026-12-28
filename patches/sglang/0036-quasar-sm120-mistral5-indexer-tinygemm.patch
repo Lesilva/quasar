@@ -1,0 +1,13 @@
+diff --git a/python/sglang/srt/models/mistral_large_5_indexer.py b/python/sglang/srt/models/mistral_large_5_indexer.py
+index 7a1d5b44..c4d9f102 100644
+--- a/python/sglang/srt/models/mistral_large_5_indexer.py
++++ b/python/sglang/srt/models/mistral_large_5_indexer.py
+@@ -100,7 +100,7 @@ class MistralLarge5Indexer(nn.Module):
+         num_tokens = hidden_states.shape[0]
+         if (
+             self.tiny_kw
+-            and 16 < num_tokens <= 128
++            and 1 <= num_tokens <= 128
+             and hidden_states.is_cuda
+             and hidden_states.dtype == self.wk_weights.weight.dtype == torch.bfloat16
+             and not batch_invariant_or_deterministic()

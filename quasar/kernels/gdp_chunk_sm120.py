@@ -24,6 +24,8 @@ This module fuses:
 
 from __future__ import annotations
 
+import functools
+import logging
 import os
 from typing import Optional
 
@@ -31,16 +33,94 @@ import torch
 import triton
 import triton.language as tl
 
+logger = logging.getLogger(__name__)
+
 _CHUNK_SIZE = 64
+_LOGGED_CUDA_ACTIVE = False
 
 
-def gdp_chunk_sm120_enabled() -> bool:
-    return os.environ.get("QUASAR_GDP_CHUNK_SM120", "1").strip().lower() not in (
+def _env_flag(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() not in (
         "0",
         "false",
         "no",
         "off",
     )
+
+
+def gdp_chunk_sm120_enabled() -> bool:
+    return _env_flag("QUASAR_GDP_CHUNK_SM120", "1")
+
+
+def gdp_prefill_cuda_sm120_enabled() -> bool:
+    return _env_flag("QUASAR_GDP_PREFILL_CUDA_SM120", "1")
+
+
+@functools.lru_cache(maxsize=1)
+def _is_sm12x_device() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major == 12 and minor in (0, 1)
+
+
+def _get_cuda_prefill_op():
+    if not gdp_prefill_cuda_sm120_enabled() or not _is_sm12x_device():
+        return None
+    try:
+        from quasar.runtime.moe import _load_ext
+
+        ext = _load_ext()
+    except Exception:
+        return None
+    if ext is None:
+        return None
+    return getattr(ext, "gdp_prefill_sm120", None)
+
+
+def _can_use_cuda_prefill(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> bool:
+    if torch.compiler.is_compiling():
+        return False
+    if key.ndim != 4 or value.ndim != 4 or query.ndim != 3:
+        return False
+    if key.shape[1] != 3 or key.shape[3] != 128 or value.shape[3] != 64:
+        return False
+    if (
+        not query.is_cuda
+        or query.dtype != torch.bfloat16
+        or key.dtype != torch.bfloat16
+        or value.dtype != torch.bfloat16
+    ):
+        return False
+    if (
+        not ssm_states.is_cuda
+        or ssm_states.dtype != torch.float32
+        or ssm_states.ndim != 4
+        or ssm_states.stride(3) != 1
+        or (ssm_states.data_ptr() & 15) != 0
+        or (ssm_states.stride(2) & 3) != 0
+    ):
+        return False
+    if (
+        not cache_indices.is_cuda
+        or cache_indices.dtype not in (torch.int32, torch.int64)
+        or not cu_seqlens.is_cuda
+        or cu_seqlens.ndim != 1
+        or cu_seqlens.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    if not alpha.is_cuda or alpha.ndim != 2 or not beta.is_cuda or beta.ndim not in (2, 3):
+        return False
+    return True
 
 
 @triton.jit
@@ -152,11 +232,39 @@ def gdp_prefill_chunked_sm120(
     cache_indices: torch.Tensor,
     cu_seqlens: torch.Tensor,
 ) -> torch.Tensor:
-    """Exact SM120 Chunked Tensor-Core WY-GDP prefill (0 ULP drops, fused Q/K L2-norm)."""
+    """Exact SM120 Chunked Tensor-Core WY-GDP prefill (AOT CUDA fast path + Triton fallback)."""
+    global _LOGGED_CUDA_ACTIVE
     num_tokens, n, num_heads, head_k_dim = key.shape
     head_v_dim = value.shape[-1]
     if num_tokens == 0:
         return value.new_empty((0, num_heads, head_v_dim))
+
+    cuda_op = _get_cuda_prefill_op()
+    if cuda_op is not None and _can_use_cuda_prefill(
+        query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
+    ):
+        use_pdl = _env_flag("QUASAR_GDP_PREFILL_CUDA_PDL", "1")
+        if not _LOGGED_CUDA_ACTIVE:
+            _LOGGED_CUDA_ACTIVE = True
+            logger.info(
+                "Quasar: SM120/SM121 AOT 2-Stage BF16 TC WY-GDP Prefill active "
+                "(first=(T=%d, H=%d, K=128, V=64, N=3, B=%d), pdl=%s)",
+                num_tokens,
+                num_heads,
+                int(cu_seqlens.shape[0]) - 1,
+                use_pdl,
+            )
+        return cuda_op(
+            query,
+            key,
+            value,
+            alpha,
+            beta,
+            ssm_states,
+            cache_indices.contiguous(),
+            cu_seqlens.contiguous(),
+            use_pdl,
+        )
 
     # Very short sequences (e.g. T <= 64, single batch) are faster on the single-launch
     # register-resident Triton kernel than 4 chunked FLA launches.

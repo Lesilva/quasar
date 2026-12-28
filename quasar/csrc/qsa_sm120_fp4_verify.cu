@@ -39,7 +39,6 @@ constexpr int kHD = 256;
 constexpr int kKVRow = 144;    // 128B E2M1 codes + 16B E4M3 scales (9 * 16B, 0-conflict)
 constexpr int kVT = 32;        // KV tokens per cp.async stage
 constexpr int kSTG = 2;        // Double-buffered cp.async stages
-constexpr int kSlotRing = 3;   // 3-slot index ring -> 100% cp.async overlap with QK^T + PV!
 constexpr float kLog2e = 1.44269504088896340736f;
 
 // ---------------------------------------------------------------------------
@@ -160,30 +159,41 @@ __device__ __forceinline__ int sp_row(int kv) {
     return ((kv & 1) << 4) | (kv >> 1);
 }
 
-// ---------------------------------------------------------------------------
-// Champion V1+: 4-Warp HD-Split VT=32 SM120 PTX Tensor-Core Verify Kernel
-// ---------------------------------------------------------------------------
+// 2-op SM120 lop3.b32 nibble interleave: out = (a & 0x0F0F0F0F) | (b & 0xF0F0F0F0) (LUT 0xE4).
+__device__ __forceinline__ uint32_t pack_nibbles_lop3(uint32_t w0, uint32_t w1, bool odd_nib) {
+    const uint32_t a = odd_nib ? (w0 >> 4) : w0;
+    const uint32_t b = odd_nib ? w1 : (w1 << 4);
+    uint32_t out;
+    asm("lop3.b32 %0, %1, %2, %3, 0xE4;" : "=r"(out) : "r"(a), "r"(b), "r"(0x0F0F0F0Fu));
+    return out;
+}
 
-template <int N_SLICE>
+// ---------------------------------------------------------------------------
+// Champion V2: Zero-SMEM-Slot 4-CTA/SM HD-Split VT=32 SM120 PTX Verify Kernel
+// ---------------------------------------------------------------------------
+//   - Warp-local register slot resolution + __shfl_sync broadcast eliminates s_slot
+//     and s_valid from SMEM completely (0B slot ring, 0 pre-loop syncs).
+//   - COMPACT12 stores exact 12-head s_partial for Venus G=12 -> 24,576 B exact SMEM
+//     and 126 regs (0 spills) -> 4 CTAs/SM (752 concurrent CTAs on 188 SMs, +33% occ!).
+
+template <int N_SLICE, bool COMPACT12>
 struct VerifySmemLayout {
-    static constexpr int RAW_K_BYTES = kSTG * kVT * kKVRow;                    // 9,216 B
-    static constexpr int RAW_V_BYTES = kSTG * kVT * kKVRow;                    // 9,216 B
-    static constexpr int SP_BYTES    = 4 * N_SLICE * kVT * 8 * sizeof(float);  // 4,096 or 8,192 B
-    static constexpr int SLOT_BYTES  = kSlotRing * kVT * sizeof(int64_t);      // 768 B
-    static constexpr int META_BYTES  = 16;                                     // valid[3] + pad
+    static constexpr int RAW_K_BYTES = kSTG * kVT * kKVRow;                         // 9,216 B
+    static constexpr int RAW_V_BYTES = kSTG * kVT * kKVRow;                         // 9,216 B
+    static constexpr int SP_HEADS    = (N_SLICE == 1) ? 8 : (COMPACT12 ? 12 : 16);
+    static constexpr int SP_BYTES    = 4 * kVT * SP_HEADS * sizeof(float);          // 4096 / 6144 / 8192 B
 
     static constexpr int OFF_RAW_K = 0;
     static constexpr int OFF_RAW_V = OFF_RAW_K + RAW_K_BYTES;
     static constexpr int OFF_SP    = OFF_RAW_V + RAW_V_BYTES;
-    static constexpr int OFF_SLOT  = OFF_SP + SP_BYTES;
-    static constexpr int OFF_META  = OFF_SLOT + SLOT_BYTES;
-    static constexpr int TOTAL     = OFF_META + META_BYTES;
-    // N_SLICE=1: 23,312 B (~22.8 KB -> 4 CTAs/SM!)
-    // N_SLICE=2: 27,408 B (~26.8 KB -> 3 CTAs/SM!)
+    static constexpr int TOTAL     = OFF_SP + SP_BYTES;
+    // N_SLICE=1 (G<=8):         22,528 B (22.0 KB -> 4 CTAs/SM!)
+    // N_SLICE=2, COMPACT12:     24,576 B (24.0 KB -> 4 CTAs/SM!)
+    // N_SLICE=2, !COMPACT12:    26,624 B (26.0 KB -> 3 CTAs/SM)
 };
 
-template <int N_SLICE, bool SINGLE_SPLIT, bool IS_BLOCK_IDX>
-__global__ void __launch_bounds__(128, (N_SLICE == 1) ? 4 : 3)
+template <int N_SLICE, bool COMPACT12, bool SINGLE_SPLIT, bool IS_BLOCK_IDX>
+__global__ void __launch_bounds__(128, (N_SLICE == 1 || COMPACT12) ? 4 : 3)
 qsa_sm120_fp4_verify_kernel(
     const __nv_bfloat16* __restrict__ q_ptr,
     const uint8_t* __restrict__ k_codes,
@@ -226,12 +236,11 @@ qsa_sm120_fp4_verify_kernel(
 
     pdl_wait();
 
+    using Layout = VerifySmemLayout<N_SLICE, COMPACT12>;
     extern __shared__ __align__(16) uint8_t smem[];
-    uint8_t* raw_k   = smem + VerifySmemLayout<N_SLICE>::OFF_RAW_K;
-    uint8_t* raw_v   = smem + VerifySmemLayout<N_SLICE>::OFF_RAW_V;
-    float* s_partial = reinterpret_cast<float*>(smem + VerifySmemLayout<N_SLICE>::OFF_SP);
-    int64_t* s_slot  = reinterpret_cast<int64_t*>(smem + VerifySmemLayout<N_SLICE>::OFF_SLOT);
-    uint32_t* s_valid = reinterpret_cast<uint32_t*>(smem + VerifySmemLayout<N_SLICE>::OFF_META);
+    uint8_t* raw_k   = smem + Layout::OFF_RAW_K;
+    uint8_t* raw_v   = smem + Layout::OFF_RAW_V;
+    float* s_partial = reinterpret_cast<float*>(smem + Layout::OFF_SP);
 
     // 1. Load Q into registers once (8 regs for N_SLICE=1, 16 regs for N_SLICE=2)
     uint32_t q_reg[N_SLICE][4][2];
@@ -283,8 +292,7 @@ qsa_sm120_fp4_verify_kernel(
         l_cur[hs] = 0.f;
     }
 
-    // Loop-invariant cp.async address bases: col16=(tid+c*128)&7=tid&7, is_v=((tid+c*128)>>3)&1=(tid>>3)&1.
-    // Replaces 4 live 64-bit pointers + 576 64-bit multiplies/tile with 2 live pointers + bit-shifts.
+    // Loop-invariant cp.async address bases.
     const int st_kv_row0 = tid >> 4;
     const int st_is_v    = (tid >> 3) & 1;
     const int st_col16   = tid & 7;
@@ -295,44 +303,38 @@ qsa_sm120_fp4_verify_kernel(
     const uint8_t* sc_src_base    = sc_is_v ? v_scales : k_scales;
     uint8_t* sc_dst_base          = (tid < 64) ? ((sc_is_v ? raw_v : raw_k) + sc_kv_row * kKVRow + 128) : nullptr;
 
-    auto resolve_tile = [&](int it, int rslot) {
-        if (tid < kVT) {
-            const int e = split_start + it * kVT + tid;
-            int32_t pos = -1;
-            if (e < split_end) {
-                if constexpr (IS_BLOCK_IDX) {
-                    const int32_t blk = __ldg(idx_row + (e >> 2));
-                    pos = (blk >= 0) ? (blk * 4 + (e & 3)) : -1;
-                } else {
-                    pos = __ldg(idx_row + e);
-                }
-            }
-            const bool valid = (pos >= 0 && pos < seq_len);
-            const uint32_t mask = __ballot_sync(0xffffffffu, valid);
-            const int64_t slot = valid ? static_cast<int64_t>(__ldg(r2t_row + pos)) : 0LL;
-            s_slot[rslot * kVT + tid] = slot * heads_kv + kvh;
-            if (tid == 0) {
-                s_valid[rslot] = mask;
+    // Warp-local register slot resolution: 0 bytes SMEM, 0 pre-loop barriers, __shfl_sync broadcast!
+    auto resolve_reg = [&](int it, uint32_t& my_slot, uint32_t& vmask) {
+        const int e = split_start + it * kVT + lane;
+        int32_t pos = -1;
+        if (e < split_end) {
+            if constexpr (IS_BLOCK_IDX) {
+                const int32_t blk = __ldg(idx_row + (e >> 2));
+                pos = (blk >= 0) ? (blk * 4 + (e & 3)) : -1;
+            } else {
+                pos = __ldg(idx_row + e);
             }
         }
+        const bool valid = (pos >= 0 && pos < seq_len);
+        vmask = __ballot_sync(0xffffffffu, valid);
+        const uint32_t slot = valid ? static_cast<uint32_t>(__ldg(r2t_row + pos)) : 0u;
+        my_slot = slot * static_cast<uint32_t>(heads_kv) + static_cast<uint32_t>(kvh);
     };
 
-    auto stage_tile = [&](int buf, int rslot) {
-        const uint32_t vmask = s_valid[rslot];
+    auto stage_reg = [&](int buf, uint32_t my_slot, uint32_t vmask) {
         if (vmask == 0u) return;
-        const int64_t* sl = s_slot + rslot * kVT;
         const int buf_byte_off = buf * kVT * kKVRow;
         uint8_t* dst_base = codes_dst_base + buf_byte_off;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const int kv_row   = st_kv_row0 + c * 8;
-            const int sz       = ((vmask >> kv_row) & 1u) ? 16 : 0;
-            const int64_t srow = sl[kv_row];
+            const int kv_row = st_kv_row0 + c * 8;
+            const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
+            const uint64_t srow = static_cast<uint64_t>(__shfl_sync(0xffffffffu, my_slot, kv_row));
             cp_async16_pred_l2_128b(dst_base + c * 8 * kKVRow, codes_src_base + (srow << 7), sz);
         }
-        if (tid < 64) {
-            const int sz       = ((vmask >> sc_kv_row) & 1u) ? 16 : 0;
-            const int64_t srow = sl[sc_kv_row];
+        if (w < 2) {
+            const int sz        = ((vmask >> sc_kv_row) & 1u) ? 16 : 0;
+            const uint64_t srow = static_cast<uint64_t>(__shfl_sync(0xffffffffu, my_slot, sc_kv_row));
             cp_async16_pred(sc_dst_base + buf_byte_off, sc_src_base + (srow << 4), sz);
         }
     };
@@ -341,38 +343,38 @@ qsa_sm120_fp4_verify_kernel(
     const uint32_t sel_k = static_cast<uint32_t>(t) | (static_cast<uint32_t>(4 + t) << 4);
     const int g_byte = g >> 1;
     const uint32_t sel_v = static_cast<uint32_t>(g_byte) | (static_cast<uint32_t>(4 + g_byte) << 4);
-    const int nib_sh = (g & 1) * 4;
+    const bool odd_nib = (g & 1) != 0;
 
     bool any_valid = false;
+    uint32_t vmask_cur = 0u, my_slot_nxt = 0u, vmask_nxt = 0u;
     if (n_tiles > 0) {
-        resolve_tile(0, 0);
-        __syncthreads();
-        stage_tile(0, 0);
+        uint32_t my_slot_0 = 0u;
+        resolve_reg(0, my_slot_0, vmask_cur);
+        stage_reg(0, my_slot_0, vmask_cur);
         cp_async_commit();
         if (n_tiles > 1) {
-            resolve_tile(1, 1);
+            resolve_reg(1, my_slot_nxt, vmask_nxt);
         }
     }
 
+    constexpr int kWarpSpStride = kVT * Layout::SP_HEADS;
+
     for (int it = 0; it < n_tiles; ++it) {
-        const int cur  = it & 1;
-        const int nxt  = cur ^ 1;
-        const int rs_c = it % kSlotRing;
-        const int rs_n = (it + 1) % kSlotRing;
+        const int cur = it & 1;
+        const int nxt = cur ^ 1;
+        const uint32_t vmask = vmask_cur;
 
         cp_async_wait<0>();
-        __syncthreads();  // Sync 1: buf `cur` ready, s_slot[rs_n] ready, all warps done with buf `nxt`!
-
-        const uint32_t vmask = s_valid[rs_c];
+        __syncthreads();  // Sync 1: buf `cur` ready, all warps done with buf `nxt`!
 
         // Launch cp.async for tile it+1 RIGHT HERE -> 100% overlapped with QK^T + softmax + PV!
         if (it + 1 < n_tiles) {
-            stage_tile(nxt, rs_n);
+            stage_reg(nxt, my_slot_nxt, vmask_nxt);
             cp_async_commit();
-        }
-        // Resolve tile it+2 into ring slot (it+2)%3 (unused since it-1, 100% race-free!)
-        if (it + 2 < n_tiles) {
-            resolve_tile(it + 2, (it + 2) % kSlotRing);
+            vmask_cur = vmask_nxt;
+            if (it + 2 < n_tiles) {
+                resolve_reg(it + 2, my_slot_nxt, vmask_nxt);
+            }
         }
 
         if (vmask == 0u) continue;
@@ -430,13 +432,20 @@ qsa_sm120_fp4_verify_kernel(
 
             const int rU = sp_row(sub * 16 + g);
             const int rL = sp_row(sub * 16 + g + 8);
-#pragma unroll
-            for (int hs = 0; hs < N_SLICE; ++hs) {
-                float* sp_base = s_partial + (w * N_SLICE + hs) * (kVT * 8);
-                *reinterpret_cast<float2*>(sp_base + rU * 8 + 2 * t) =
-                    make_float2(s_acc[hs][0], s_acc[hs][1]);
-                *reinterpret_cast<float2*>(sp_base + rL * 8 + 2 * t) =
-                    make_float2(s_acc[hs][2], s_acc[hs][3]);
+            float* sp_w = s_partial + w * kWarpSpStride;
+            *reinterpret_cast<float2*>(sp_w + rU * 8 + 2 * t) = make_float2(s_acc[0][0], s_acc[0][1]);
+            *reinterpret_cast<float2*>(sp_w + rL * 8 + 2 * t) = make_float2(s_acc[0][2], s_acc[0][3]);
+            if constexpr (N_SLICE == 2) {
+                float* sp_w1 = sp_w + kVT * 8;
+                if constexpr (COMPACT12) {
+                    if (t < 2) {
+                        *reinterpret_cast<float2*>(sp_w1 + rU * 4 + 2 * t) = make_float2(s_acc[1][0], s_acc[1][1]);
+                        *reinterpret_cast<float2*>(sp_w1 + rL * 4 + 2 * t) = make_float2(s_acc[1][2], s_acc[1][3]);
+                    }
+                } else {
+                    *reinterpret_cast<float2*>(sp_w1 + rU * 8 + 2 * t) = make_float2(s_acc[1][0], s_acc[1][1]);
+                    *reinterpret_cast<float2*>(sp_w1 + rL * 8 + 2 * t) = make_float2(s_acc[1][2], s_acc[1][3]);
+                }
             }
         }
 
@@ -455,15 +464,18 @@ qsa_sm120_fp4_verify_kernel(
 
 #pragma unroll
         for (int hs = 0; hs < N_SLICE; ++hs) {
-            const float* sp0 = s_partial + (0 * N_SLICE + hs) * (kVT * 8);
-            const float* sp1 = s_partial + (1 * N_SLICE + hs) * (kVT * 8);
-            const float* sp2 = s_partial + (2 * N_SLICE + hs) * (kVT * 8);
-            const float* sp3 = s_partial + (3 * N_SLICE + hs) * (kVT * 8);
+            const int h_stride = (hs == 0 || !COMPACT12) ? 8 : 4;
+            const int hs_off   = (hs == 0) ? 0 : (kVT * 8);
+            const float* sp0 = s_partial + 0 * kWarpSpStride + hs_off;
+            const float* sp1 = s_partial + 1 * kWarpSpStride + hs_off;
+            const float* sp2 = s_partial + 2 * kWarpSpStride + hs_off;
+            const float* sp3 = s_partial + 3 * kWarpSpStride + hs_off;
+            const int g_eff  = (hs == 1 && COMPACT12) ? (g & 3) : g;
             float sc[8];
             float mx = -INFINITY;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int off = sr_idx[i] * 8 + g;
+                const int off = sr_idx[i] * h_stride + g_eff;
                 const float sum = sp0[off] + sp1[off] + sp2[off] + sp3[off];
                 const float val = ((vmask >> kv_idx[i]) & 1u) ? (sum * eff_scale_log2) : -INFINITY;
                 sc[i] = val;
@@ -510,7 +522,7 @@ qsa_sm120_fp4_verify_kernel(
             }
         }
 
-        // 4. PV: broadcast uint2 (LDS.64) + PRMT + 4-op SIMD nibble-pack + e2m1x8 + mma.m16n8k16!
+        // 4. PV: broadcast uint2 (LDS.64) + PRMT + 2-op lop3 nibble-pack + e2m1x8 + mma.m16n8k16!
         const uint8_t* rv = raw_v + cur * kVT * kKVRow;
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
@@ -545,20 +557,24 @@ qsa_sm120_fp4_verify_kernel(
                                                 __byte_perm(v2_8.x, v2_8.y, sel_v), 0x5410u);
                 const uint32_t w1 = __byte_perm(__byte_perm(v1_8.x, v1_8.y, sel_v),
                                                 __byte_perm(v3_8.x, v3_8.y, sel_v), 0x5410u);
-                const uint32_t packed =
-                    ((w0 >> nib_sh) & 0x0F0F0F0Fu) |
-                    (((w1 >> nib_sh) & 0x0F0F0F0Fu) << 4);
+                const uint32_t packed = pack_nibbles_lop3(w0, w1, odd_nib);
 
                 uint32_t vf[4];
                 e2m1x8_to_f16x8(packed, vf);
-                vf[0] = hmul2_u32(vf[0], sc01);
-                vf[1] = hmul2_u32(vf[1], sc01);
-                vf[2] = hmul2_u32(vf[2], sc23);
-                vf[3] = hmul2_u32(vf[3], sc23);
-
+                if constexpr (N_SLICE == 1) {
+                    // Fold V-scales into P_B (2 HMUL2 instead of 4 HMUL2 per kb -> -16 HMUL2/warp/tile!).
+                    const uint32_t pb0 = hmul2_u32(p_b[sub][0][0], sc01);
+                    const uint32_t pb1 = hmul2_u32(p_b[sub][0][1], sc23);
+                    mma_f16_f32acc(vf, pb0, pb1, acc[kb][0]);
+                } else {
+                    vf[0] = hmul2_u32(vf[0], sc01);
+                    vf[1] = hmul2_u32(vf[1], sc01);
+                    vf[2] = hmul2_u32(vf[2], sc23);
+                    vf[3] = hmul2_u32(vf[3], sc23);
 #pragma unroll
-                for (int hs = 0; hs < N_SLICE; ++hs) {
-                    mma_f16_f32acc(vf, p_b[sub][hs][0], p_b[sub][hs][1], acc[kb][hs]);
+                    for (int hs = 0; hs < N_SLICE; ++hs) {
+                        mma_f16_f32acc(vf, p_b[sub][hs][0], p_b[sub][hs][1], acc[kb][hs]);
+                    }
                 }
             }
         }
@@ -646,9 +662,10 @@ qsa_sm120_fp4_verify_kernel(
 
 // ---------------------------------------------------------------------------
 // Fused Split-K Merge + v_global_scale + Optional Output Gate Kernel
+// (64 threads/CTA: vectorized float4 LDG.128 partial loads + uint2 STG.64 BF16 stores)
 // ---------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(64, 8)
 qsa_sm120_fp4_merge_gated_kernel(
     const float* __restrict__ m_in,
     const float* __restrict__ l_in,
@@ -666,16 +683,19 @@ qsa_sm120_fp4_merge_gated_kernel(
     // Pre-wait independent work: output_gate is produced by qkv_proj BEFORE verify_kernel
     // and v_global_scale is static, so load & fast_sigmoid while verify_kernel drains its epilogue.
     const float vg = __ldg(v_global_scale);
-    float sg0 = 1.0f, sg1 = 1.0f;
+    float sg0 = 1.0f, sg1 = 1.0f, sg2 = 1.0f, sg3 = 1.0f;
     if (gate_ptr != nullptr) {
         const int row  = rh / heads_q;
         const int head = rh - row * heads_q;
         const __nv_bfloat16* gp = gate_ptr +
             static_cast<int64_t>(row) * gate_stride_row +
-            static_cast<int64_t>(head) * gate_stride_head + 2 * tid;
-        const float2 gf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(gp)));
-        sg0 = fast_sigmoid(gf.x);
-        sg1 = fast_sigmoid(gf.y);
+            static_cast<int64_t>(head) * gate_stride_head + 4 * tid;
+        const float2 gf0 = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(gp)));
+        const float2 gf1 = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(gp + 2)));
+        sg0 = fast_sigmoid(gf0.x);
+        sg1 = fast_sigmoid(gf0.y);
+        sg2 = fast_sigmoid(gf1.x);
+        sg3 = fast_sigmoid(gf1.y);
     }
 
     pdl_wait();
@@ -723,27 +743,29 @@ qsa_sm120_fp4_merge_gated_kernel(
     // early onto idle SMs so it streams FP8 weights from HBM during the split-K reduction.
     pdl_trigger();
 
-    float acc0 = 0.f, acc1 = 0.f;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
     const float inv_l = s_inv_l;
     if (inv_l != 0.f) {
         const int64_t base = static_cast<int64_t>(rh) * num_splits;
-        const float2* acc_p = reinterpret_cast<const float2*>(acc_in + base * kHD + 2 * tid);
+        const float4* acc_p = reinterpret_cast<const float4*>(acc_in + base * kHD + 4 * tid);
         for (int s = 0; s < num_splits; ++s) {
             const float ws = s_w[s];
             if (ws > 0.f) {
-                const float2 p = __ldg(acc_p + s * (kHD / 2));
+                const float4 p = __ldg(acc_p + s * (kHD / 4));
                 acc0 = fmaf(ws, p.x, acc0);
                 acc1 = fmaf(ws, p.y, acc1);
+                acc2 = fmaf(ws, p.z, acc2);
+                acc3 = fmaf(ws, p.w, acc3);
             }
         }
-        const float scale0 = (gate_ptr != nullptr) ? (inv_l * sg0) : inv_l;
-        const float scale1 = (gate_ptr != nullptr) ? (inv_l * sg1) : inv_l;
-        acc0 *= scale0;
-        acc1 *= scale1;
+        acc0 *= inv_l * sg0;
+        acc1 *= inv_l * sg1;
+        acc2 *= inv_l * sg2;
+        acc3 *= inv_l * sg3;
     }
 
-    __nv_bfloat16* op = out_ptr + static_cast<int64_t>(rh) * kHD + 2 * tid;
-    *reinterpret_cast<uint32_t*>(op) = pack_bf16(acc0, acc1);
+    __nv_bfloat16* op = out_ptr + static_cast<int64_t>(rh) * kHD + 4 * tid;
+    *reinterpret_cast<uint2*>(op) = make_uint2(pack_bf16(acc0, acc1), pack_bf16(acc2, acc3));
 }
 
 // ---------------------------------------------------------------------------
@@ -782,28 +804,29 @@ int choose_num_splits(int rows, int heads_kv, int group, int topk, int sm_count)
     (void)sm_count;
     int splits;
     if (rows <= 2) {
-        // C1 decode (rows=1..2): 16 splits only occupies 32..64 CTAs on 188 SMs!
-        // Use 32 splits (64 splits for rows=1 & topk>=4096) keeping >=2 KV tiles/CTA for cp.async overlap.
         if (rows == 1 && topk >= 4096 && heads_kv <= 2) {
             splits = 64;
         } else {
             splits = std::min(32, (topk + 63) / 64);
         }
     } else if (rows <= 8) {
-        splits = std::min(16, (topk + 31) / 32);
+        // B=1 verify (M=4..8): 32 splits occupies 256..512 CTAs (<=1 wave at 4 CTAs/SM),
+        // winning +12.5%..+28.6% Cold-L2 on both Venus G=12 and Qwen4 G=8.
+        splits = std::min(32, (topk + 63) / 64);
+    } else if (rows <= 16) {
+        // B=4 W=4 (M=16): 16 splits occupies 512 CTAs (1 full wave), winning +22.7%..+25.0%.
+        splits = std::min(16, (topk + 63) / 64);
     } else if (rows <= 32) {
         splits = std::min(8, (topk + 63) / 64);
     } else if (rows <= 64) {
-        // Cold-L2 RTX PRO 6000 sweep (208 MiB): s=8 wins on G<=8 (rows=48..64, -0.06ms),
-        // s=6 wins on G=12 (rows=48, 1.16x/-0.10ms; rows=64 ties s=4).
-        splits = (group <= 8) ? std::min(8, (topk + 63) / 64)
-                              : std::min(6, (topk + 95) / 96);
+        // B=8/16 (M=64): 4 splits gives exact 512 CTAs (1 wave, exact 16 tiles/split for topk=2048),
+        // winning +19%..+24% on Venus G=12 and +8%..+11% on Qwen4 G=8.
+        splits = std::min(4, (topk + 63) / 64);
     } else if (rows <= 96) {
-        // C16 W=6 (rows=96): G=12 s=4 beats old s=2 by 1.41x (98.3->69.7 us, -0.344 ms/12L).
         splits = (group <= 8) ? 6 : 4;
     } else {
-        // C16 W=8 (rows=128): G=12 s=6 beats old s=2 by 1.27x (106.5->84.0 us, -0.270 ms/12L).
-        splits = 6;
+        // B=16 W=8 (M=128): G=8 s=8 (2048 CTAs, 4 CTAs/SM), G=12 s=2 (512 CTAs, 1 exact wave).
+        splits = std::min((group <= 8) ? 8 : 2, std::max(1, (topk + 63) / 64));
     }
     if (const char* env_max = std::getenv("QUASAR_QSA_VERIFY_MAX_SPLITS")) {
         int cap = std::atoi(env_max);
@@ -953,15 +976,16 @@ at::Tensor qsa_sm120_fp4_verify(
     const auto* slen_p = slen_i32.data_ptr<int32_t>();
     auto* out_p = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
 
-    auto dispatch = [&](auto ns_tag, auto single_tag, auto blk_tag) {
+    auto dispatch = [&](auto ns_tag, auto c12_tag, auto single_tag, auto blk_tag) {
         constexpr int NS = decltype(ns_tag)::value;
+        constexpr bool C12 = decltype(c12_tag)::value;
         constexpr bool SINGLE = decltype(single_tag)::value;
         constexpr bool BLK = decltype(blk_tag)::value;
-        constexpr size_t smem_bytes = VerifySmemLayout<NS>::TOTAL;
+        constexpr size_t smem_bytes = VerifySmemLayout<NS, C12>::TOTAL;
         dim3 grid = SINGLE ? dim3(rows, heads_kv) : dim3(rows, num_splits, heads_kv);
         launch_pdl(
             stream, grid, dim3(128), smem_bytes, pdl,
-            qsa_sm120_fp4_verify_kernel<NS, SINGLE, BLK>,
+            qsa_sm120_fp4_verify_kernel<NS, C12, SINGLE, BLK>,
             q_p, kc_p, vc_p, ks_p, vs_p, kg_p, vg_p,
             r2t_p, rreq_p, idx_p, slen_p,
             gate_ptr, m_ptr, l_ptr, acc_ptr, out_p,
@@ -974,25 +998,33 @@ at::Tensor qsa_sm120_fp4_verify(
     const bool single = (num_splits == 1);
     if (group <= 8) {
         if (single) {
-            if (is_block_indices) dispatch(std::integral_constant<int, 1>{}, std::true_type{},  std::true_type{});
-            else                  dispatch(std::integral_constant<int, 1>{}, std::true_type{},  std::false_type{});
+            if (is_block_indices) dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{},  std::true_type{});
+            else                  dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{},  std::false_type{});
         } else {
-            if (is_block_indices) dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{});
-            else                  dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
+            if (is_block_indices) dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{}, std::true_type{});
+            else                  dispatch(std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{}, std::false_type{});
+        }
+    } else if (group <= 12) {
+        if (single) {
+            if (is_block_indices) dispatch(std::integral_constant<int, 2>{}, std::true_type{},  std::true_type{},  std::true_type{});
+            else                  dispatch(std::integral_constant<int, 2>{}, std::true_type{},  std::true_type{},  std::false_type{});
+        } else {
+            if (is_block_indices) dispatch(std::integral_constant<int, 2>{}, std::true_type{},  std::false_type{}, std::true_type{});
+            else                  dispatch(std::integral_constant<int, 2>{}, std::true_type{},  std::false_type{}, std::false_type{});
         }
     } else {
         if (single) {
-            if (is_block_indices) dispatch(std::integral_constant<int, 2>{}, std::true_type{},  std::true_type{});
-            else                  dispatch(std::integral_constant<int, 2>{}, std::true_type{},  std::false_type{});
+            if (is_block_indices) dispatch(std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{},  std::true_type{});
+            else                  dispatch(std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{},  std::false_type{});
         } else {
-            if (is_block_indices) dispatch(std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-            else                  dispatch(std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{});
+            if (is_block_indices) dispatch(std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{}, std::true_type{});
+            else                  dispatch(std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{}, std::false_type{});
         }
     }
 
     if (!single) {
         launch_pdl(
-            stream, dim3(rows * heads_q), dim3(128), 0, pdl,
+            stream, dim3(rows * heads_q), dim3(64), 0, pdl,
             qsa_sm120_fp4_merge_gated_kernel,
             m_ptr, l_ptr, acc_ptr, vg_p, gate_ptr, out_p,
             gate_stride_row, gate_stride_head, heads_q, num_splits);

@@ -10,6 +10,19 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
                             int64_t shared_event_handle);
 bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t);
 
+at::Tensor mxfp4_moe_relu2_prefill(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out,
+    bool pdl,
+    int64_t variant);
+
 at::Tensor nvfp4_moe_tc_decode(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
                                const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
                                const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
@@ -219,6 +232,46 @@ at::Tensor gdp_decode_verify_sm120(
     int64_t steps,
     bool pdl);
 
+std::tuple<at::Tensor, c10::optional<at::Tensor>> wide_residual_norm_sm120(
+    const at::Tensor& streams,
+    const at::Tensor& read1,
+    const at::Tensor& norm1,
+    double eps1,
+    const c10::optional<at::Tensor>& update,
+    const c10::optional<at::Tensor>& extra,
+    const c10::optional<at::Tensor>& write_scale,
+    const c10::optional<at::Tensor>& retain,
+    const c10::optional<at::Tensor>& read2,
+    const c10::optional<at::Tensor>& norm2,
+    double eps2,
+    bool pdl);
+
+at::Tensor clamped_relu2_sm120(
+    const at::Tensor& x,
+    double limit,
+    bool inplace,
+    bool pdl);
+
+at::Tensor gdp_prefill_sm120(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& alpha,
+    const at::Tensor& beta,
+    const at::Tensor& ssm_states,
+    const at::Tensor& cache_indices,
+    const at::Tensor& cu_seqlens,
+    bool pdl);
+
+at::Tensor rowwise_fp8_w8a16_gemv(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& scale,
+    const c10::optional<at::Tensor>& out,
+    const c10::optional<at::Tensor>& bias,
+    bool pdl,
+    int64_t variant);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -352,10 +405,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("like"), py::arg("max_m") = 16, py::arg("hidden") = 768,
           py::arg("inter") = 4096, py::arg("top_k") = 10);
     m.def("mxfp4_moe_relu2_decode", &mxfp4_moe_relu2_decode,
-          "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights (M=1..16)",
+          "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights (M=1..128)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
           py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
           py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("mxfp4_moe_relu2_prefill", &mxfp4_moe_relu2_prefill,
+          "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 Prefill MoE over Marlin-repacked weights (M>=129, 0 persistent VRAM)",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
+          py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("variant") = 0);
     m.def("gdp_sm120_prealloc", &gdp_sm120_prealloc,
           "Preallocate persistent L2 workspace for SM120/SM121 AOT PDL Fused GDP Decode/Verify",
           py::arg("like"), py::arg("max_tokens") = 128, py::arg("num_heads") = 24,
@@ -369,4 +428,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("window") = c10::nullopt, py::arg("window_rows") = c10::nullopt,
           py::arg("scratch") = c10::nullopt, py::arg("scratch_rows") = c10::nullopt,
           py::arg("num_householder") = 3, py::arg("steps") = 1, py::arg("pdl") = true);
+    m.def("wide_residual_norm_sm120", &wide_residual_norm_sm120,
+          "SM120/SM121 AOT PDL single-pass 3-stream wide_residual_norm (fast-pathed H=3072, generic H<=4096, H%16==0)",
+          py::arg("streams"), py::arg("read1"), py::arg("norm1"), py::arg("eps1"),
+          py::arg("update") = c10::nullopt, py::arg("extra") = c10::nullopt,
+          py::arg("write_scale") = c10::nullopt, py::arg("retain") = c10::nullopt,
+          py::arg("read2") = c10::nullopt, py::arg("norm2") = c10::nullopt,
+          py::arg("eps2") = 0.0, py::arg("pdl") = true);
+    m.def("clamped_relu2_sm120", &clamped_relu2_sm120,
+          "SM120/SM121 AOT PDL vectorized BF16 clamped ReLU^2 (in-place or out-of-place, NaN-safe <=0 fast-path)",
+          py::arg("x"), py::arg("limit"), py::arg("inplace") = false, py::arg("pdl") = true);
+    m.def("gdp_prefill_sm120", &gdp_prefill_sm120,
+          "SM120/SM121 AOT 2-Stage BF16 TC Chunk-16 WY-GDP Prefill (N=3, K=128, V=64, 0 spills, CUDA-Graph safe)",
+          py::arg("query"), py::arg("key"), py::arg("value"),
+          py::arg("alpha"), py::arg("beta"), py::arg("ssm_states"),
+          py::arg("cache_indices"), py::arg("cu_seqlens"),
+          py::arg("pdl") = true);
+    m.def("rowwise_fp8_w8a16_gemv", &rowwise_fp8_w8a16_gemv,
+          "SM120/SM121 AOT PDL Rowwise-FP8 W8A16 GEMV (batched FMA M=1..4 + exact-K=1536 FP16-TC, BF16 & direct FP32 out)",
+          py::arg("x"), py::arg("weight"), py::arg("scale"),
+          py::arg("out") = c10::nullopt,
+          py::arg("bias") = c10::nullopt,
+          py::arg("pdl") = true,
+          py::arg("variant") = 0);
 }

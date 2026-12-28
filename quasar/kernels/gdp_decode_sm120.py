@@ -1,23 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quasar v0.43.0 Track 3: SM120/SM121 AOT CUDA PDL Fused GDP Decode & Verify.
+"""Quasar SM120/SM121 AOT CUDA Fused GDP Decode & Verify.
 
 Replaces the 2-kernel Triton path (``prepare_gdp`` + ``gdp_decode_triton`` /
 ``gdp_verify_triton``) across all 32 GDP linear-attention layers of Mistral 5 /
-NemoChonk-Nano-95B with a zero-SMEM, zero-barrier, zero-spill PDL-overlapped
-AOT CUDA pipeline:
-  1. ``gdp_prep_kernel`` fuses width-4 causal conv1d + SiLU + register warp-shuffle
-     L2-norm(Q, K) + FP32 gates (alpha, beta) + conv_state/window updates into a
-     tiny persistent L2-resident scratch buffer (zero per-layer tensor allocs,
-     eliminating 8x redundant L2-norms per head).
-  2. ``gdp_state_kernel`` pre-loads FP32 ``ssm_states`` BEFORE ``pdl_wait()``
-     (overlapping 768 KB/req HBM read with conv1d + L2-norm), runs vectorized
-     ``float4`` Householder updates across 4 warps/CTA (192 CTAs at B=1 -> full
-     188-SM SM120 saturation), and uses ``st.global.cs.v4.f32`` streaming stores
-     for verify scratch so 3 MB/req intermediate states don't thrash L2 cache.
+NemoChonk-Nano-95B with a two-regime, zero-spill, CUDA-Graph-safe AOT CUDA
+pipeline:
+  1. Single-kernel SMEM-fused ``(H, B)`` CTA (all ``V=64`` decode batches and
+     ``V=64`` verify ``B>=3``): fuses packed ``bf162`` width-4 causal conv1d +
+     SiLU + warp-shuffle L2-norm(Q, K) + FP32 gates + vectorized ``uint4``
+     dedup window stores into ~2.8-11.3 KiB SMEM (eliminating all global/L2
+     q/k/v workspace traffic and a full kernel launch), then updates 8 V-rows
+     per warp in FP32 registers (<=80 regs, 0 spills -> 3 CTAs/SM = 564
+     concurrent CTAs on SM120, eliminating wave-tail stalls at B=16).
+  2. 2-stage PDL 8-way prep + 1-warp/4-row state update (low-batch verify
+     ``B<=2`` and generic ``V!=64``): saturates all 188 SMs at B=1..2 and
+     overlaps HBM ``ssm_states`` reads with conv1d + L2-norm via SM120 PDL.
 
 Environment controls:
   - ``QUASAR_GDP_DECODE_SM120`` (default ``"1"``): set ``"0"`` to fall back to Triton.
-  - ``QUASAR_GDP_DECODE_PDL`` (default ``"1"``): enable SM120 PDL overlap.
+  - ``QUASAR_GDP_DECODE_PDL`` (default ``"1"``): enable SM120 PDL overlap (2-stage path).
+  - ``QUASAR_GDP_DECODE_MAX_B`` (default ``"32"``): max batch size for decode fast path.
+  - ``QUASAR_GDP_VERIFY_MAX_B`` (default ``"16"``): max batch size for verify fast path.
 """
 
 from __future__ import annotations
@@ -121,11 +124,12 @@ def can_use_gdp_decode_sm120(
     if num_householder < 1 or num_householder > 3 or steps < 1 or steps > 8:
         return False
     # 208 MiB Cold-L2 calibrated batch gates on RTX PRO 6000 (SM120):
-    #   - decode (steps==1): wins at B<=4 (B=1 1.30x, B=2 1.03x, B=4 1.02x); hand off B>=8 to Triton.
-    #   - verify (steps>1): wins at B==1 (1.05x); hand off B>=2 to Triton (0.87x-1.00x).
+    #   - decode (steps==1): SMEM-fused wins across B=1..32 (1.06x-1.32x clean Cold-L2).
+    #   - verify (steps>1): 2-stage PDL (B<=2) + 3-CTA/SM SMEM-fused (B>=3) wins across
+    #     B=1..16 on both clean (1.05x-1.26x, B=16 1.13x) and dirty (1.08x-1.27x, B=16 1.11x) Cold-L2.
     batch = mixed_qkv.shape[0] // steps
-    max_b_dec = int(os.environ.get("QUASAR_GDP_DECODE_MAX_B", "4"))
-    max_b_ver = int(os.environ.get("QUASAR_GDP_VERIFY_MAX_B", "1"))
+    max_b_dec = int(os.environ.get("QUASAR_GDP_DECODE_MAX_B", "32"))
+    max_b_ver = int(os.environ.get("QUASAR_GDP_VERIFY_MAX_B", "16"))
     if (steps == 1 and batch > max_b_dec) or (steps > 1 and batch > max_b_ver):
         return False
     if getattr(layer, "bias", None) is not None:

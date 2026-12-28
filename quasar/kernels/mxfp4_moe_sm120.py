@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quasar v0.44.0 Track 3: SM120/SM121 AOT CUDA PDL Fused MXFP4 Non-Gated Clamped-ReLU^2 MoE.
+"""Quasar SM120/SM121 AOT CUDA PDL Fused MXFP4 Non-Gated Clamped-ReLU^2 MoE.
 
 Directly consumes Marlin's exact resident in-place repacked weights & E8M0 group-32
 scales (``w1: [E, 48, 8192] int32``, ``w1_scale: [E, 24, 4096] float8_e8m0fnu``,
 ``w2: [E, 256, 1536] int32``, ``w2_scale: [E, 128, 768] float8_e8m0fnu``) with ZERO
 extra weight VRAM, replacing 6-7 upstream Marlin launches (align, memset, GEMM1,
 unfused ``fused_clamped_relu2``, GEMM2, ``moe_topk_sum``) at decode/verify batch
-sizes ``1 <= M <= QUASAR_MXFP4_MOE_MAX_M`` (default ``64``, covering C1..C16
+sizes ``1 <= M <= QUASAR_MXFP4_MOE_MAX_M`` (default ``128``, covering C1..C32
 NEXTN target-verify).
 
 Environment controls:
   - ``QUASAR_MXFP4_MOE_SM120`` (default ``"1"``): set ``"0"`` to fall back to Marlin.
-  - ``QUASAR_MXFP4_MOE_MAX_M`` (default ``"64"``): max tokens routed to this kernel
-    (clamped to ``[0, 64]``).
+  - ``QUASAR_MXFP4_MOE_MAX_M`` (default ``"128"``): max tokens routed to this kernel
+    (clamped to ``[0, 128]``).
   - ``QUASAR_MXFP4_MOE_PDL`` (default ``"1"``): enable SM120 Programmatic Dependent Launch.
 """
 
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_HIDDEN = 768
 SUPPORTED_INTER = 4096
 SUPPORTED_TOPK = 10
-MAX_SUPPORTED_M = 64
+MAX_SUPPORTED_M = 128
 
 _LOGGED_ACTIVE = False
 _PREALLOC_DEVICES: set[int] = set()
@@ -64,6 +64,18 @@ def _default_pdl() -> bool:
     return _env_flag("QUASAR_MXFP4_MOE_PDL", "1")
 
 
+def _prefill_variant() -> int:
+    raw = os.environ.get("QUASAR_MXFP4_MOE_PREFILL_VARIANT", "").strip()
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    if not _env_flag("QUASAR_MXFP4_MOE_PREFILL_W4A8", "1"):
+        return -1
+    return 0
+
+
 @functools.lru_cache(maxsize=1)
 def _is_sm12x_device() -> bool:
     if not torch.cuda.is_available():
@@ -87,6 +99,15 @@ def enabled() -> bool:
         return False
     ext = _get_ext()
     return ext is not None and hasattr(ext, "mxfp4_moe_relu2_decode")
+
+
+def prefill_enabled() -> bool:
+    if not _env_flag("QUASAR_MXFP4_MOE_PREFILL_SM120", "1"):
+        return False
+    if not _is_sm12x_device():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "mxfp4_moe_relu2_prefill")
 
 
 def prealloc(
@@ -156,8 +177,11 @@ def can_use_mxfp4_moe_relu2_sm120(
         return False
 
     m, k = hidden_states.shape
-    if m < 1 or m > max_m() or k != SUPPORTED_HIDDEN:
+    if m < 1 or k != SUPPORTED_HIDDEN:
         return False
+    if m > max_m():
+        if not prefill_enabled() or int(w1.shape[0]) > 2048:
+            return False
     if (
         topk_ids.ndim != 2
         or topk_ids.shape != (m, SUPPORTED_TOPK)
@@ -232,14 +256,35 @@ def mxfp4_moe_relu2_sm120(
             "qfuse_ext.mxfp4_moe_relu2_decode is not compiled in this Quasar build"
         )
 
-    _log_active_once(int(hidden_states.shape[0]), int(w1.shape[0]))
+    m = int(hidden_states.shape[0])
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    clim = float(clamp_limit) if clamp_limit is not None else 0.0
+    if m > max_m():
+        if ext is None or not hasattr(ext, "mxfp4_moe_relu2_prefill"):
+            raise RuntimeError(
+                "qfuse_ext.mxfp4_moe_relu2_prefill is not compiled in this Quasar build"
+            )
+        _log_active_once(m, int(w1.shape[0]))
+        return ext.mxfp4_moe_relu2_prefill(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale.view(torch.uint8),
+            w2,
+            w2_scale.view(torch.uint8),
+            clim,
+            out,
+            use_pdl,
+            _prefill_variant(),
+        )
+
+    _log_active_once(m, int(w1.shape[0]))
 
     dev_idx = hidden_states.device.index or 0
     if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
         prealloc(hidden_states)
 
-    use_pdl = _default_pdl() if pdl is None else bool(pdl)
-    clim = float(clamp_limit) if clamp_limit is not None else 0.0
     return ext.mxfp4_moe_relu2_decode(
         hidden_states,
         topk_ids,

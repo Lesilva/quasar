@@ -4,6 +4,47 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.45.0] - 2026-12-28
+
+### Highlights
+- **SM120 Native Block-Scaled W4A8 MXFP4 Prefill MoE & `M=1..128` Decode/Verify Pipeline (`qf_moe_mxfp4_prefill.cu`, `qf_moe_mxfp4_relu2.cu`, `mxfp4_moe_sm120.py`, `0029`) — `NemoChonk-Nano-95B` Breaks `20K+ tok/s` Prefill & Sweeps All 6 `16K` Coding Agent Turns**:
+  - Added a zero-spill native SM120 block-scaled W4A8 MXFP4 Clamped-ReLU² prefill MoE kernel (`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0`, `1,083.2 TFLOP/s` raw, 42/42 zero-spill entry points) reading Marlin's resident repacked weights in-place (**0 B extra weight VRAM**, `-159.3 MB` lower transient scratch, `2.00×–2.52×` vs Marlin at `M=4096`).
+  - Extended `qf_moe_mxfp4_relu2.cu` across `M=1..128` with a direct no-route 4-way split-K `M==1` fast path (`up_m1_direct_kernel` + `down_m1_splitk_kernel`), fast 4-warp `route_mxfp4_small512` (`M=2..8`), hybrid 16-row single-weight-load MMA (`M=9..128`), and strict post-`griddepcontrol.wait` L1-coherent metadata reads.
+  - Combined with the new AOT CUDA 2-stage WY-GDP prefill kernel (`qf_gdp_prefill_sm120.cu`, `3.17×` at `T=4096`, `cos >= 0.999988`), SM120 rowwise-FP8 GDP/lm_head GEMV (`qf_rowwise_fp8_gemv.cu`, `0031`, `0034`), AOT CUDA Shortcut `wide_residual_norm` + in-place `clamped_relu2` (`qf_shortcut_sm120.cu`, `0032`), SMEM-fused GDP decode/verify (`B=1..16`), Wide-N MXFP8 FP16-TC (`M=1..16`), PDL BF16 projections (`0036`, `0038`), Sparse-MQA & Indexer upgrades (`1.20×–1.76×`), and `--hybrid-cache-checkpoints-level 3` (`cli.py`):
+    - **`NemoChonk-Nano-95B` (`6.50M` NVFP4 KV)** surges **`+54.5%`** on long-context prefill to **`20,385.2 tok/s` (`103K`, `5.076 s`) / `20,802.5 tok/s` (`67K`, `3.218 s`)** — beating latest `Basalt main (566b9dbb)` by **`+9.5%–+10.3%`**!
+    - Sweeps **all 6/6 `16K` Coding Agent turns** vs Basalt (`C4 T1 920.0 ms` vs `940.1 ms` — `2.34×` faster than prior checkpointing; `C4 T2/T3 665.4 / 721.5 tok/s`; `C8 T1 1,023.2 ms`; `C8 T2/T3 994.2 / 1,204.5 tok/s` = **`+23.3% / +32.4%`** over Basalt!).
+    - Hits **`C1` decode `335.4 tok/s` (`2.98 ms` TPOT)**, **`C8 1,190.0 tok/s` (`+9.7%` vs Basalt)**, **`C16 T=0.0 1,698.9 tok/s` (`+20.9%` vs Basalt)**, **`C16 T=0.7 1,536.4 tok/s` (`+17.8%` vs Basalt)**, **`eval-kl 98.18%` Top-1 (`377/384`, `Mean Sym-KL 0.005479`, `6/6 PASS`)**, and **`2,909 MiB` free VRAM** (`0` errors).
+- **SM120 QSA `COMPACT12` Verify, Union-FP8 Prefill, Dual-N NVFP4 MoE TC, Zero-Spill Two-Stage PDL NormGated GEMV & HC Quad Prefill (`qsa_sm120_fp4_verify.cu`, `qf_pdl_gemv.cu`, `qf_moe_tc.cu`, `qf_moe_zen_prefill.cu`, `hc_boundary_fp8_sm120.cu`, `hc_mix_prefill.py`, `0033`, `0035`) — New All-Time Records on `Agent-Venus-125B` (`1,214.9 tok/s` `C16`) & `Qwen4-35B` (`2,704.4 tok/s` `C16`, `38.4K` `128K` Prefill)**:
+  - Upgraded `qsa_sm120_fp4_verify.cu` with `COMPACT12` register-slot broadcast, lifting `G=12` occupancy from 3 → **4 CTAs/SM (`+33%`)** with `1.04×–1.33×` gains across 64/64 shapes (`0` spills), and added `union_attn_fp8` prefill (`0035`, `+45%`) plus `ZenMoE-SM120` prefill (`+4%–+11%`) and Dual-N NVFP4 MoE TC (`qf_moe_tc.cu`).
+  - Upgraded `qf_pdl_gemv.cu` with a zero-spill two-stage L2-resident PDL `norm_gate_to_f16` + FP16-input FP8 GEMV (`1.04×–1.82×` on Venus/Qwen4 GDN `out_proj`, `1.18×–2.36×` at `M=1`, eliminating all remaining register spills across the file), upgraded `hc_boundary_fp8_sm120.cu` (`1.23×–1.84×`) and `hc_mix_prefill.py` quad prefill + startup prewarm, and hardened `Agent-Venus` draft head routing (`0033`).
+  - Pushed live **`Agent-Venus-125B` (`512K YaRN`, `--enable-mixed-chunk`)** to a new all-time **`C16 T=0.0 1,214.9 tok/s`** (**`4.41×`** Upstream SGLang `e605cff8`!), **`C16 T=0.7 1,140.7 tok/s`** (**`4.55×`** Upstream), **`C1 280.6 tok/s` (`3.56 ms` TPOT)**, **`128K / 131K` needle `17,435.7 / 18,482.5 tok/s`** (**`3.17×`** Upstream), **`16K` Agent `C8 T3 888.0 tok/s` (`3.36×` Upstream)**, and `1,499 MiB` free VRAM (`5/5 PASS`).
+- **Auto-Adaptive DFlash2 (`4,6,8`) Defaults, Upstream Decode/GDN Graph Optimizations & Cold-JIT Elimination (`cli.py`, `wide_gemm.py`, `0030`, `0037`) — `Qwen4-35B` Surges to `2,704.4 tok/s` `C16` & `38,359 tok/s` `128K` Prefill**:
+  - Auto-enabled `--adaptive-verify-widths 4,6,8` in `quasar serve` for `qwen4-35b-* --spec-algo dflash`, added `hc_mix_prefill.prewarm()` into startup shape prewarming, and backported upstream SGLang decode tracking, DFlash2 `C1` optimizations, and GDN CUDA-graph fixes (`0030`, `0037`).
+  - Pushed live **`Qwen4-35B-A3B-NVFP4` (`8.0M` NVFP4 + DFlash2 + `qwen4-mixed-96k.pt`)** to new all-time records: **`C16 T=0.0 2,704.4 tok/s`** (`+160.3 tok/s` vs `v0.44.1`), **`C16 T=0.7 2,536.9 tok/s`** (`12.75 ms` ITL95), **`128K` diverse needle `38,358.7 tok/s` (`3.338 s` TTFT — `+1,428 tok/s` vs `v0.44.1` and `+13.9%` faster than Basalt `nvfp4`!)**, `C1` `500.1 tok/s` (`struct_json 1,062.9 tok/s` @ `0.94 ms` TPOT), `16K` Agent `C4 T1 611.7 ms` / `C8 T2 1,606.1 tok/s`, and **`19,355 MiB` free VRAM** (`0` errors, `5/5 PASS`).
+
+### Live `v0.44.1 → v0.45.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.44.0 / v0.44.1` | **`v0.45.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.5M** `103K` / `67K` Prefill (`HIT`) | `13,301–13,810 tok/s` | **`20,385.2` / `20,802.5 tok/s`** | **`+54.5%` · beats Basalt `+9.5%–+10.3%`!** |
+| **`NemoChonk-Nano-95B` 6.5M** `C1` Decode / `C8` / `C16` (`T=0.0`) | `310.9` / `1,037.8` / `1,476.3` | **`335.4` (`2.98 ms`) / `1,190.0` / `1,698.9 tok/s`** | **`+7.9%` / `+14.7%` / `+15.1%` (`+20.9%` vs Basalt)** |
+| **`NemoChonk-Nano-95B` 6.5M** `16K` Agent `C4 T1` / `C4 T3` / `C8 T3` | `2,157 ms` / `653.0` / `843.2` | **`920.0 ms` / `721.5` / `1,204.5 tok/s`** | **`2.34×` T1 · `+42.8%` `C8 T3` (`+32.4%` vs Basalt!)** |
+| **`Agent-Venus-125B` 512K** `C16 T=0.0` / `C16 T=0.7` Agg | `1,119.8` / `1,064.3 tok/s` | **`1,214.9` / `1,140.7 tok/s`** | **`+8.5%` / `+7.2%` — `4.41×–4.55×` vs Upstream!** |
+| **`Agent-Venus-125B` 512K** `128K` / `131K` Prefill (`2/2 HIT`) | `17,266.6 tok/s` | **`17,435.7` / `18,482.5 tok/s`** | **`+1,216 tok/s` (`3.17×` vs Upstream)** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `128K` Diverse Needle Prefill | `36,930.4 tok/s` (`3.463 s`) | **`38,358.7 tok/s` (`3.338 s`)** | **`+1,428 tok/s` — ALL-TIME RECORD (`+13.9%` vs Basalt!)** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `C16 T=0.0` / `C16 T=0.7` (`ITL95`) | `2,544.1` / `2,523.1` (`13.24 ms`) | **`2,704.4` / `2,536.9 tok/s` (`12.75 ms`)** | **`+160.3 tok/s` `C16` — ALL-TIME RECORD!** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.45.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.44.1] - 2026-12-28
 
 ### Highlights

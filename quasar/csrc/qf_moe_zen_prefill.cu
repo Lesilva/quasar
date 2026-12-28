@@ -312,6 +312,16 @@ __device__ __forceinline__ void red_global_add_bf16x2(__nv_bfloat162* addr, __nv
   asm volatile("red.global.add.noftz.bf16x2 [%0], %1;\n" ::"l"(addr), "r"(v));
 }
 
+__device__ __forceinline__ void red_global_add_v2_bf16x2(__nv_bfloat162* addr, uint2 val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("red.global.add.noftz.v2.bf16x2 [%0], {%1, %2};\n"
+               ::"l"(addr), "r"(val.x), "r"(val.y));
+#else
+  red_global_add_bf16x2(addr, *reinterpret_cast<const __nv_bfloat162*>(&val.x));
+  red_global_add_bf16x2(addr + 1, *reinterpret_cast<const __nv_bfloat162*>(&val.y));
+#endif
+}
+
 __device__ __forceinline__ int swz64(int r) {
   return (r >> 1) & 3;
 }
@@ -412,7 +422,7 @@ template <int H, bool TwoLimb, bool FastPrologue, int SharedGateMode>
 constexpr int kPrologueMinBlocks() {
   if constexpr (!FastPrologue || TwoLimb) return 1;
   if constexpr (H == 2048) return (SharedGateMode == 2 || SharedGateMode == 4) ? 2 : 3;
-  if constexpr (H == 2560) return (SharedGateMode == 0) ? 3 : 2;
+  if constexpr (H == 2560) return (SharedGateMode == 0) ? 3 : ((SharedGateMode == 2) ? 1 : 2);
   if constexpr (H == 3072) return (SharedGateMode == 0 || SharedGateMode == 3) ? 2 : 1;
   if constexpr (H == 4096) return (SharedGateMode == 0) ? 2 : 1;
   return 1;
@@ -877,6 +887,10 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
   __shared__ int s_off[MaxE];
   __shared__ int s_toff[MaxE + 1];
   __shared__ int s_cur[MaxE];
+  __shared__ uint16_t s_rank[UsePDL ? MaxE : 1];
+  __shared__ int s_htoff[UsePDL ? (MaxE + 1) : 1];
+  __shared__ int s_n_hot;
+  __shared__ int s_n_cold;
 
   const int tid = threadIdx.x;
   const int chunk = blockIdx.x;
@@ -984,6 +998,63 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
   }
   __syncthreads();
 
+  if constexpr (UsePDL) {
+    if (chunk == 0) {
+      if (tid < 32) {
+        constexpr int kPerLane = MaxE / 32;
+        const int base = tid * kPerLane;
+        int hs = 0, cs = 0, hts = 0;
+#pragma unroll 4
+        for (int k = 0; k < kPerLane; ++k) {
+          const int c = s_tot[base + k];
+          if (c > BM) {
+            ++hs;
+            hts += (c + BM - 1) >> kBMShift;
+          } else if (c > 0) {
+            ++cs;
+          }
+        }
+        int h_sum = hs, c_sum = cs, ht_sum = hts;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+          const int ah = __shfl_up_sync(0xffffffff, h_sum, d);
+          const int ac = __shfl_up_sync(0xffffffff, c_sum, d);
+          const int aht = __shfl_up_sync(0xffffffff, ht_sum, d);
+          if (tid >= d) {
+            h_sum += ah;
+            c_sum += ac;
+            ht_sum += aht;
+          }
+        }
+        int cur_h = h_sum - hs;
+        int cur_c = c_sum - cs;
+        int cur_ht = ht_sum - hts;
+#pragma unroll 4
+        for (int k = 0; k < kPerLane; ++k) {
+          const int idx = base + k;
+          const int c = s_tot[idx];
+          if (c > BM) {
+            s_rank[idx] = static_cast<uint16_t>(cur_h);
+            s_htoff[cur_h] = cur_ht;
+            ++cur_h;
+            cur_ht += (c + BM - 1) >> kBMShift;
+          } else if (c > 0) {
+            s_rank[idx] = static_cast<uint16_t>(cur_c);
+            ++cur_c;
+          } else {
+            s_rank[idx] = 0u;
+          }
+        }
+        if (tid == 31) {
+          s_htoff[h_sum] = ht_sum;
+          s_n_hot = h_sum;
+          s_n_cold = c_sum;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
 #pragma unroll
   for (int j = 0; j < kExpPerThr; ++j) {
     const int e = tid + j * 256;
@@ -992,10 +1063,48 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
       if (chunk == 0) {
         p.counts[e] = tot[j];
         p.offsets[e] = s_off[e];
-        const int t0 = s_toff[e];
-        const int t1 = s_toff[e + 1];
-        for (int u = t0; u < t1; ++u) {
-          p.tile_desc[u] = e | ((u - t0) << 16);
+        if constexpr (UsePDL) {
+          const int n_hot = s_n_hot;
+          const int n_cold = s_n_cold;
+          if (n_hot == 0 || n_cold == 0) {
+            const int t0 = s_toff[e];
+            const int t1 = s_toff[e + 1];
+            for (int u = t0; u < t1; ++u) {
+              p.tile_desc[u] = e | ((u - t0) << 16);
+            }
+          } else {
+            // Tile-proportional hot-cold spread: keep each multi-tile expert's tg=0..nt-1
+            // consecutive for 100% L2 weight reuse while spacing distinct hot experts across
+            // the sequential single-tile stream proportionally to tile count (O(1) bijection).
+            const uint32_t ht_sum = static_cast<uint32_t>(s_htoff[n_hot]);
+            const uint32_t nc_u = static_cast<uint32_t>(n_cold);
+            const int c = tot[j];
+            if (c > BM) {
+              const int rh = static_cast<int>(s_rank[e]);
+              const int nt = (c + BM - 1) >> kBMShift;
+              const uint32_t h_off = static_cast<uint32_t>(s_htoff[rh]);
+              const int base_u = static_cast<int>(h_off + (h_off * nc_u) / ht_sum);
+              for (int tg = 0; tg < nt; ++tg) {
+                p.tile_desc[base_u + tg] = e | (tg << 16);
+              }
+            } else if (c > 0) {
+              const uint32_t rc = static_cast<uint32_t>(s_rank[e]);
+              const int thresh = static_cast<int>(((rc + 1u) * ht_sum - 1u) / nc_u);
+              int lo = 0, hi = n_hot;
+              while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (s_htoff[mid] <= thresh) lo = mid + 1;
+                else hi = mid;
+              }
+              p.tile_desc[static_cast<int>(rc) + s_htoff[lo]] = e;
+            }
+          }
+        } else {
+          const int t0 = s_toff[e];
+          const int t1 = s_toff[e + 1];
+          for (int u = t0; u < t1; ++u) {
+            p.tile_desc[u] = e | ((u - t0) << 16);
+          }
         }
       }
     }
@@ -1047,7 +1156,8 @@ __device__ __forceinline__ void mma_mainloop(
     const uint8_t* xsf1_base,
     const int* s_row_idx,
     int m0_direct,
-    int mcount) {
+    int mcount,
+    bool do_pdl_wait = true) {
   static_assert(K % 64 == 0, "K must be a multiple of 64");
   static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
   static_assert(!PreloadW0 || (OptMainloop && K >= 128), "PreloadW0 requires OptMainloop and K >= 128");
@@ -1112,7 +1222,9 @@ __device__ __forceinline__ void mma_mainloop(
         cp_async8_l2_128(smem + sf_dst_off, sf_src0);
       }
       cp_commit();
-      pdl_wait<true>();
+      if (do_pdl_wait) {
+        pdl_wait<true>();
+      }
     }
 
 #pragma unroll
@@ -1141,9 +1253,11 @@ __device__ __forceinline__ void mma_mainloop(
     if constexpr (PreloadW0) {
 #pragma unroll
       for (int i = 0; i < kXIter; ++i) {
-        cp_async16_pred_l2_128(smem + SL::OFF_X0 + i * 4096 + sw_off0, x0_src0[i], x_valid[i] ? 16 : 0);
-        if constexpr (TwoLimb) {
-          cp_async16_pred_l2_128(smem + SL::OFF_X1 + i * 4096 + sw_off0, x1_src0[i], x_valid[i] ? 16 : 0);
+        if (i == 0 || mcount > 64) {
+          cp_async16_pred_l2_128(smem + SL::OFF_X0 + i * 4096 + sw_off0, x0_src0[i], x_valid[i] ? 16 : 0);
+          if constexpr (TwoLimb) {
+            cp_async16_pred_l2_128(smem + SL::OFF_X1 + i * 4096 + sw_off0, x1_src0[i], x_valid[i] ? 16 : 0);
+          }
         }
       }
       if (tid >= 128 && (BM == 128 || tid < 128 + BM)) {
@@ -1171,9 +1285,11 @@ __device__ __forceinline__ void mma_mainloop(
         cp_async16_l2_256(sw + 4096 + sw_off0, w_src0[1] + k_off);
 #pragma unroll
         for (int i = 0; i < kXIter; ++i) {
-          cp_async16_pred_l2_128(sx0 + i * 4096 + sw_off0, x0_src0[i] + k_off, x_valid[i] ? 16 : 0);
-          if constexpr (TwoLimb) {
-            cp_async16_pred_l2_128(sx1 + i * 4096 + sw_off0, x1_src0[i] + k_off, x_valid[i] ? 16 : 0);
+          if (i == 0 || mcount > 64) {
+            cp_async16_pred_l2_128(sx0 + i * 4096 + sw_off0, x0_src0[i] + k_off, x_valid[i] ? 16 : 0);
+            if constexpr (TwoLimb) {
+              cp_async16_pred_l2_128(sx1 + i * 4096 + sw_off0, x1_src0[i] + k_off, x_valid[i] ? 16 : 0);
+            }
           }
         }
       }
@@ -1841,6 +1957,14 @@ __global__ void __launch_bounds__(64) zen_init_shared_gated_out_kernel(PrefillPa
 // Kernel 4: Fused GEMM2 + Vectorized red.global.add.noftz.bf16x2 Scatter-Reduce
 // ============================================================================
 
+template <int H, bool OptMainloop>
+constexpr int kGemm2SubIters() {
+  if constexpr (!OptMainloop) return 1;
+  if constexpr (H >= 2560 && ((H / kBN) % 4 == 0)) return 4;
+  if constexpr ((H / kBN) % 2 == 0) return 2;
+  return 1;
+}
+
 template <int H, int I, int BM, int Stages, bool TwoLimb, int MinBlocks, bool UsePDL, bool OptMainloop, bool SwappedGrid>
 __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(PrefillParams p) {
   const int u = SwappedGrid ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
@@ -1906,85 +2030,103 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(Prefi
     __syncthreads();
   }
 
-  mma_mainloop<I, BM, Stages, TwoLimb, false, OptMainloop, kPreloadW0>(
-      acc,
-      smem,
-      wbase,
-      wsfbase,
-      sub * kBN,
-      sub * kBN + kSeg,
-      p.aq0,
-      p.asf0,
-      p.aq1,
-      p.asf1,
-      OptMainloop ? nullptr : s_slot,
-      m0,
-      mcount);
+  constexpr int kG2SubIters = kGemm2SubIters<H, OptMainloop>();
+  for (int si = 0; si < kG2SubIters; ++si) {
+    const int cur_sub = (kG2SubIters > 1) ? (sub * kG2SubIters + si) : sub;
+    if (si > 0) __syncthreads();
 
-  __syncthreads();
+    mma_mainloop<I, BM, Stages, TwoLimb, false, OptMainloop, kPreloadW0>(
+        acc,
+        smem,
+        wbase,
+        wsfbase,
+        cur_sub * kBN,
+        cur_sub * kBN + kSeg,
+        p.aq0,
+        p.asf0,
+        p.aq1,
+        p.asf1,
+        OptMainloop ? nullptr : s_slot,
+        m0,
+        mcount,
+        si == 0);
 
-  constexpr int kOutLd = kBN + 8;
-  __nv_bfloat16* sm_out = reinterpret_cast<__nv_bfloat16*>(smem);
+    __syncthreads();
 
-  if constexpr (OptMainloop) {
-    if (__all_sync(0xffffffffu, wm * kMPerWarp < mcount)) {
+    constexpr int kOutLd = kBN + 8;
+    __nv_bfloat16* sm_out = reinterpret_cast<__nv_bfloat16*>(smem);
+
+    if constexpr (OptMainloop) {
+      if (__all_sync(0xffffffffu, wm * kMPerWarp < mcount)) {
 #pragma unroll
-      for (int nt = 0; nt < kNT; ++nt) {
-        const int tok0 = wm * kMPerWarp + nt * 8 + 2 * tig + 0;
-        const int tok1 = tok0 + 1;
-        const float sc0 = s_scale[tok0];
-        const float sc1 = s_scale[tok1];
+        for (int nt = 0; nt < kNT; ++nt) {
+          const int tok0 = wm * kMPerWarp + nt * 8 + 2 * tig + 0;
+          const int tok1 = tok0 + 1;
+          const float sc0 = s_scale[tok0];
+          const float sc1 = s_scale[tok1];
 #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
-          const float v0 = acc[mt][nt][0] * sc0;
-          const float v1 = acc[mt][nt][1] * sc1;
-          const float v2 = acc[mt][nt][2] * sc0;
-          const float v3 = acc[mt][nt][3] * sc1;
-          const float p0 = __shfl_xor_sync(0xffffffffu, v0, 4);
-          const float p1 = __shfl_xor_sync(0xffffffffu, v1, 4);
-          const float p2 = __shfl_xor_sync(0xffffffffu, v2, 4);
-          const float p3 = __shfl_xor_sync(0xffffffffu, v3, 4);
-          if ((g & 1) == 0) {
-            const int col0 = wn * 64 + mt * 16 + g;
-            const int col1 = col0 + 8;
-            *reinterpret_cast<__nv_bfloat162*>(sm_out + tok0 * kOutLd + col0) = __floats2bfloat162_rn(v0, p0);
-            *reinterpret_cast<__nv_bfloat162*>(sm_out + tok1 * kOutLd + col0) = __floats2bfloat162_rn(v1, p1);
-            *reinterpret_cast<__nv_bfloat162*>(sm_out + tok0 * kOutLd + col1) = __floats2bfloat162_rn(v2, p2);
-            *reinterpret_cast<__nv_bfloat162*>(sm_out + tok1 * kOutLd + col1) = __floats2bfloat162_rn(v3, p3);
+          for (int mt = 0; mt < 4; ++mt) {
+            const float v0 = acc[mt][nt][0] * sc0;
+            const float v1 = acc[mt][nt][1] * sc1;
+            const float v2 = acc[mt][nt][2] * sc0;
+            const float v3 = acc[mt][nt][3] * sc1;
+            const float p0 = __shfl_xor_sync(0xffffffffu, v0, 4);
+            const float p1 = __shfl_xor_sync(0xffffffffu, v1, 4);
+            const float p2 = __shfl_xor_sync(0xffffffffu, v2, 4);
+            const float p3 = __shfl_xor_sync(0xffffffffu, v3, 4);
+            if ((g & 1) == 0) {
+              const int col0 = wn * 64 + mt * 16 + g;
+              const int col1 = col0 + 8;
+              *reinterpret_cast<__nv_bfloat162*>(sm_out + tok0 * kOutLd + col0) = __floats2bfloat162_rn(v0, p0);
+              *reinterpret_cast<__nv_bfloat162*>(sm_out + tok1 * kOutLd + col0) = __floats2bfloat162_rn(v1, p1);
+              *reinterpret_cast<__nv_bfloat162*>(sm_out + tok0 * kOutLd + col1) = __floats2bfloat162_rn(v2, p2);
+              *reinterpret_cast<__nv_bfloat162*>(sm_out + tok1 * kOutLd + col1) = __floats2bfloat162_rn(v3, p3);
+            }
           }
         }
       }
-    }
-  } else {
+    } else {
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
+      for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
-      for (int nt = 0; nt < kNT; ++nt) {
-        const int tok0 = wm * kMPerWarp + nt * 8 + 2 * tig + 0;
-        const int tok1 = wm * kMPerWarp + nt * 8 + 2 * tig + 1;
-        const float sc0 = s_scale[tok0];
-        const float sc1 = s_scale[tok1];
-        const int col0 = wn * 64 + mt * 16 + g;
-        const int col1 = col0 + 8;
-        sm_out[tok0 * kOutLd + col0] = __float2bfloat16_rn(acc[mt][nt][0] * sc0);
-        sm_out[tok1 * kOutLd + col0] = __float2bfloat16_rn(acc[mt][nt][1] * sc1);
-        sm_out[tok0 * kOutLd + col1] = __float2bfloat16_rn(acc[mt][nt][2] * sc0);
-        sm_out[tok1 * kOutLd + col1] = __float2bfloat16_rn(acc[mt][nt][3] * sc1);
+        for (int nt = 0; nt < kNT; ++nt) {
+          const int tok0 = wm * kMPerWarp + nt * 8 + 2 * tig + 0;
+          const int tok1 = wm * kMPerWarp + nt * 8 + 2 * tig + 1;
+          const float sc0 = s_scale[tok0];
+          const float sc1 = s_scale[tok1];
+          const int col0 = wn * 64 + mt * 16 + g;
+          const int col1 = col0 + 8;
+          sm_out[tok0 * kOutLd + col0] = __float2bfloat16_rn(acc[mt][nt][0] * sc0);
+          sm_out[tok1 * kOutLd + col0] = __float2bfloat16_rn(acc[mt][nt][1] * sc1);
+          sm_out[tok0 * kOutLd + col1] = __float2bfloat16_rn(acc[mt][nt][2] * sc0);
+          sm_out[tok1 * kOutLd + col1] = __float2bfloat16_rn(acc[mt][nt][3] * sc1);
+        }
       }
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  // Trigger downstream consumer (e.g. _fused_gate_sigmoid_mul_add_kernel) while scatter-reduce drains.
-  pdl_trigger<UsePDL>();
+    if (si == kG2SubIters - 1) {
+      // Trigger downstream consumer (e.g. _fused_gate_sigmoid_mul_add_kernel) while scatter-reduce drains.
+      pdl_trigger<UsePDL>();
+    }
 
-  const int col_base = sub * kBN;
-  for (int row = warp; row < mcount; row += 8) {
-    const int tok = s_tok[row];
-    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(p.out + static_cast<size_t>(tok) * H + col_base);
-    const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(sm_out + row * kOutLd);
-    red_global_add_bf16x2(dst + lane, src[lane]);
-    red_global_add_bf16x2(dst + 32 + lane, src[32 + lane]);
+    const int col_base = cur_sub * kBN;
+    if constexpr (OptMainloop) {
+      for (int row = warp; row < mcount; row += 8) {
+        const int tok = s_tok[row];
+        __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(p.out + static_cast<size_t>(tok) * H + col_base) + lane * 2;
+        const uint2 v = reinterpret_cast<const uint2*>(sm_out + row * kOutLd)[lane];
+        red_global_add_v2_bf16x2(dst, v);
+      }
+    } else {
+      for (int row = warp; row < mcount; row += 8) {
+        const int tok = s_tok[row];
+        __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(p.out + static_cast<size_t>(tok) * H + col_base);
+        const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(sm_out + row * kOutLd);
+        red_global_add_bf16x2(dst + lane, src[lane]);
+        red_global_add_bf16x2(dst + 32 + lane, src[32 + lane]);
+      }
+    }
   }
 }
 
@@ -2162,8 +2304,9 @@ void launch_prefill_impl(
   const size_t k1_smem = static_cast<size_t>(E) * sizeof(int);
   constexpr uint32_t smem_bytes = static_cast<uint32_t>(StageLayout<BM, Stages, TwoLimb>::kSmemBytes);
 
+  constexpr int kG2GridN = (H / kBN) / kGemm2SubIters<H, OptMainloop>();
   const dim3 g1_grid = SwappedGrid ? dim3(I / kSeg, max_m_tiles) : dim3(max_m_tiles, I / kSeg);
-  const dim3 g2_grid = SwappedGrid ? dim3(H / kBN, max_m_tiles) : dim3(max_m_tiles, H / kBN);
+  const dim3 g2_grid = SwappedGrid ? dim3(kG2GridN, max_m_tiles) : dim3(max_m_tiles, kG2GridN);
 
   if (shared_gate_mode == 1) {
     launch_zen_kernel<UsePDL>(
@@ -2465,9 +2608,12 @@ at::Tensor nvfp4_moe_zen_prefill(
 
   int64_t eff_variant = variant;
   if (eff_variant < 0) {
-    // Empirically tuned on RTX PRO 6000 (SM120) Cold-L2 Graph-PDL across Qwen3.8 & Qwen4-35B:
-    // BM64 S3 PDL SwappedGrid (variant 0) wins T<=512; BM128 S2 PDL SwappedGrid (variant 1) wins T>512.
-    eff_variant = (T <= 512) ? 0 : 1;
+    // Empirically tuned on RTX PRO 6000 (SM120) Cold-L2 Graph-PDL across Agent-Venus-125B,
+    // Qwen3.8 & Qwen4-35B (previously: eff_variant = (T <= 512) ? 0 : 1;):
+    // With dead-x1 cp.async skip + multi-sub GEMM2 + red.v2.bf16x2, BM128 (variant 1) wins
+    // across E<=256 and high-token E>=512, while BM64 Stages=3 (variant 0) edges out for
+    // E>=512 with low/medium mean tokens/expert (T * TopK <= E * 40, i.e., T <= 2048 on Venus-125B).
+    eff_variant = (E >= 512 && T * TopK <= E * 40) ? 0 : 1;
   }
   const bool two_limb = (eff_variant == 2);
 

@@ -815,6 +815,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     if "--mamba-track-interval" not in extra
                     else []
                 ),
+                *(
+                    ["--hybrid-cache-checkpoints-level", "3"]
+                    if "--hybrid-cache-checkpoints-level" not in extra
+                    else []
+                ),
             ]
             if is_mistral5
             else []
@@ -859,7 +864,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "64",
                 "--enable-linear-replayssm-spec",
                 *(
-                    ["--linear-replayssm-cache-len", "32"]
+                    [
+                        "--linear-replayssm-cache-len",
+                        "16"
+                        if (
+                            profile in ("agent-venus-125b", "agent-venus-125b-512k")
+                            and spec_algo != "dflash"
+                        )
+                        else "32",
+                    ]
                     if "--linear-replayssm-cache-len" not in extra
                     else []
                 ),
@@ -935,8 +948,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         *(["--enable-metrics"] if "--enable-metrics" not in extra and "--disable-metrics" not in extra else []),
         *extra,
     ]
-    if getattr(args, "adaptive_verify_widths", None):
-        runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(args.adaptive_verify_widths)
+    resolved_adaptive_widths = getattr(args, "adaptive_verify_widths", None)
+    if (
+        resolved_adaptive_widths is None
+        and spec_algo == "dflash"
+        and dflash_block_size == 8
+        and profile in ("qwen4-35b-1m", "qwen4-35b-8m", "qwen4-35b-12m", "agent-venus-35b", "agent-venus-35b-8m")
+        and "SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS" not in runtime_env
+    ):
+        resolved_adaptive_widths = "4,6,8"
+    if resolved_adaptive_widths and str(resolved_adaptive_widths).strip().lower() not in ("0", "none", "off", "false"):
+        runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS"] = str(resolved_adaptive_widths)
     if getattr(args, "adaptive_verify_bs_caps", None):
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_BS_CAPS"] = str(args.adaptive_verify_bs_caps)
     if getattr(args, "adaptive_verify_min_survival", None) is not None:
@@ -947,7 +969,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             )
         runtime_env["SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL"] = str(min_surv)
     elif (
-        getattr(args, "adaptive_verify_widths", None)
+        resolved_adaptive_widths
+        and str(resolved_adaptive_widths).strip().lower() not in ("0", "none", "off", "false")
         and "SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_SURVIVAL" not in runtime_env
     ):
         # Live-verified SM120 sweet spot on both Qwen3.8 (85B) and Qwen4-35B (+6%..+28%
@@ -969,13 +992,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["QUASAR_SESSION_PIN_TTL_S"] = str(args.session_pin_ttl)
     if getattr(args, "b12x_moe_min_tokens", None) is not None:
         runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
-    if (
-        profile in ("agent-venus-125b", "agent-venus-125b-512k")
-        and "SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4" not in runtime_env
-    ):
-        # Agent-Venus-125B ships native block-FP8 MTP experts; online NVFP4 draft lm_head
-        # degrades MTP acceptance from ~3.13 -> 2.03 on SM120. Preserve BF16/FP8 draft head.
-        runtime_env["SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4"] = "1"
     if use_dflash_ring:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "1"
     elif getattr(args, "dflash_draft_kv_ring", None) is False:

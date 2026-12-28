@@ -1,0 +1,119 @@
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 03ccbac4..0bf6830d 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -1106,7 +1106,11 @@ class LogitsProcessor(nn.Module):
+         output_dtype = (
+             torch.float32
+             if self.use_fp32_lm_head or self.use_fp32_lm_head_output
+-            else lm_head.weight.dtype
++            else (
++                hidden_states.dtype
++                if lm_head.weight.dtype == torch.float8_e4m3fn
++                else lm_head.weight.dtype
++            )
+         )
+         flat = backing.view(output_dtype).reshape(-1)
+         shape = (hidden_states.shape[0], lm_head.weight.shape[0])
+@@ -1904,6 +1908,8 @@ class LogitsProcessor(nn.Module):
+         mm_dtype_copy = weight.nbytes if is_batch_invariant_mode_enabled() else 0
+         if type(self)._compute_lm_head is not LogitsProcessor._compute_lm_head:
+             return mm_dtype_copy, 0
++        if weight.dtype == torch.float8_e4m3fn:
++            return 0, 0
+         if _lm_head_uses_mm_out_dtype(hidden_states, weight) and (
+             self.use_fp32_lm_head or self.use_fp32_lm_head_output
+         ):
+@@ -1945,10 +1951,22 @@ class LogitsProcessor(nn.Module):
+                 lm_head.weight.shape[0],
+             ):
+                 out = None
+-            use_mm_out_dtype = _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
+-            # A shared FP32 buffer must not change the lm_head's output precision.
+-            # Keep the same rounding as the unbuffered path unless FP32 is enabled.
+-            if use_mm_out_dtype and (
++            if lm_head.weight.dtype == torch.float8_e4m3fn:
++                from quasar.kernels.sm120_online_fp8 import (
++                    rowwise_fp8_lm_head_logits,
++                )
++
++                logits = rowwise_fp8_lm_head_logits(
++                    hidden_states,
++                    lm_head.weight,
++                    out_dtype=(
++                        torch.float32
++                        if (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
++                        else None
++                    ),
++                    out=out,
++                )
++            elif _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight) and (
+                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
+             ):
+                 from sglang.srt.layers.quantization.unquant import (
+@@ -1994,12 +2012,6 @@ class LogitsProcessor(nn.Module):
+                 )
+             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
+                 logits = tgemm.mm(hidden_states, lm_head.weight)
+-            elif lm_head.weight.dtype == torch.float8_e4m3fn:
+-                from quasar.kernels.sm120_online_fp8 import (
+-                    rowwise_fp8_lm_head_logits,
+-                )
+-
+-                logits = rowwise_fp8_lm_head_logits(hidden_states, lm_head.weight)
+             else:
+                 lhs = hidden_states.to(lm_head.weight.dtype)
+                 if out is not None and out.dtype == lm_head.weight.dtype:
+diff --git a/python/sglang/srt/models/mistral_large_5.py b/python/sglang/srt/models/mistral_large_5.py
+index 2c4f63fb..af88d8c4 100644
+--- a/python/sglang/srt/models/mistral_large_5.py
++++ b/python/sglang/srt/models/mistral_large_5.py
+@@ -395,6 +395,14 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
+ 
+     def post_load_weights(self) -> None:
+         self.model.language_model.prepare_inference_gates()
++        try:
++            from quasar.kernels.mistral5_gdp_fp8 import (
++                quantize_mistral5_lm_head_fp8,
++            )
++
++            quantize_mistral5_lm_head_fp8(self)
++        except ImportError:
++            pass
+ 
+ 
+ def _load_mistral_large_5_weights(
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 76a88c05..320b55fb 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -1430,11 +1430,15 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
+             )
+         warn_unloaded_params(params_dict, loaded)
+         try:
+-            from quasar.kernels.mistral5_gdp_fp8 import quantize_mistral5_gdp_linears
++            from quasar.kernels.mistral5_gdp_fp8 import (
++                quantize_mistral5_gdp_linears,
++                quantize_mistral5_lm_head_fp8,
++            )
+ 
+             quantize_mistral5_gdp_linears(
+                 self.model.language_model, gdp_mixer_cls=NemotronShortcutGDPMixer
+             )
++            quantize_mistral5_lm_head_fp8(self)
+         except ImportError:
+             pass
+ 
+diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+index b3bae28e..0fcf87cd 100644
+--- a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
++++ b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+@@ -130,7 +130,7 @@ def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
+         weight.dtype == torch.float8_e4m3fn
+         and _extract_rowwise_fp8_scale(head, weight) is not None
+     )
+-    if weight.dtype != torch.bfloat16 and not (is_qwen and is_rowwise_fp8):
++    if weight.dtype != torch.bfloat16 and not is_rowwise_fp8:
+         return False
+ 
+     capability = torch.cuda.get_device_capability(weight.device)

@@ -169,6 +169,22 @@ __device__ __forceinline__ float2 load_f32x2_cg(float const* ptr) {
   return v;
 }
 
+__device__ __forceinline__ void store_f32x4_cg(float* ptr, float4 v) {
+  asm volatile("st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ float4 load_f32x4_cg(float const* ptr) {
+  float4 v;
+  asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(ptr)
+               : "memory");
+  return v;
+}
+
 __device__ __forceinline__ float low_bf16(uint32_t pair) {
   return __uint_as_float(pair << 16);
 }
@@ -476,13 +492,15 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
   constexpr int kStreamThreads = kHidden / kVecBf16;   // 128 (H=2048), 160 (H=2560)
   constexpr int kStreamWarps = kStreamThreads / 32;    // 4 (H=2048), 5 (H=2560)
   constexpr int kDownChunks32 = kWidth / kSlices / kSpan32;  // 4 for BOTH H=2048 & H=2560!
-  constexpr int kDownBlocks = kRank / kLowMRowsPerBlock;
+  constexpr int kRowsPerBlock = (kHidden == 2560) ? 4 : kLowMRowsPerBlock;
+  constexpr int kPairsPerBlock = kRowsPerBlock / 2;
+  constexpr int kDownBlocks = kRank / kRowsPerBlock;
   constexpr float kInvHidden = 1.0f / static_cast<float>(kHidden);
   static_assert(kDownChunks32 == 4);
 
   __shared__ u32x8 s_value[kThreads];
   __shared__ float s_square[kSlices];
-  __shared__ float2 s_part[kSlices];
+  __shared__ float2 s_part[kSlices][kPairsPerBlock];
 
   int const tid = threadIdx.x;
   int const lane = tid & 31;
@@ -490,7 +508,7 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
   int const group = lane >> 2;
   int const quarter = lane & 3;
   bool const is_inject = (blockIdx.x >= kDownBlocks);
-  int const first = (is_inject ? (blockIdx.x - kDownBlocks) : blockIdx.x) * kLowMRowsPerBlock;
+  int const first = (is_inject ? (blockIdx.x - kDownBlocks) : blockIdx.x) * kRowsPerBlock;
   int const col32 = warp * (kDownChunks32 * kSpan32) + quarter * kVecFp8;
 
   // Pre-wait: for H=2048 (0 spills pre-unpacked), keep full w_f16 pre-unpack hidden behind
@@ -500,19 +518,19 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
   u32x8 const scale = load32_stream_now(norm_w + tid * kVecBf16);
   u32x8 w_raw[kPreUnpack ? 1 : kDownChunks32];
   u32x8 w_f16[kPreUnpack ? (2 * kDownChunks32) : 1];
-  bf16 const* ip = inject_bf16 + static_cast<int64_t>(first + (group < kLowMRowsPerBlock ? group : 0)) * kWidth + col32;
+  bf16 const* ip = inject_bf16 + static_cast<int64_t>(first + (group < kRowsPerBlock ? group : 0)) * kWidth + col32;
   if constexpr (kPreUnpack) {
     if (!is_inject) {
       u32x8 raw[kDownChunks32];
       uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
 #pragma unroll
       for (int c = 0; c < kDownChunks32; ++c) {
-        raw[c] = (group < kLowMRowsPerBlock) ? load32_stream_now(wp + c * kSpan32) : u32x8{};
+        raw[c] = (group < kRowsPerBlock) ? load32_stream_now(wp + c * kSpan32) : u32x8{};
       }
       pdl_trigger(PDL);
 #pragma unroll
       for (int c = 0; c < kDownChunks32; ++c) {
-        if (group < kLowMRowsPerBlock) {
+        if (group < kRowsPerBlock) {
           unpack_fp8x32_to_f16x32(raw[c], w_f16[2 * c], w_f16[2 * c + 1]);
         } else {
           w_f16[2 * c] = u32x8{};
@@ -522,13 +540,13 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
     } else {
 #pragma unroll
       for (int c = 0; c < kDownChunks32; ++c) {
-        w_f16[2 * c] = (group < kLowMRowsPerBlock) ? load32_stream_now(ip + c * kSpan32) : u32x8{};
-        w_f16[2 * c + 1] = (group < kLowMRowsPerBlock) ? load32_stream_now(ip + c * kSpan32 + kVecBf16) : u32x8{};
+        w_f16[2 * c] = (group < kRowsPerBlock) ? load32_stream_now(ip + c * kSpan32) : u32x8{};
+        w_f16[2 * c + 1] = (group < kRowsPerBlock) ? load32_stream_now(ip + c * kSpan32 + kVecBf16) : u32x8{};
       }
       pdl_trigger(PDL);
 #pragma unroll
       for (int c = 0; c < 2 * kDownChunks32; ++c) {
-        if (group < kLowMRowsPerBlock) {
+        if (group < kRowsPerBlock) {
           w_f16[c] = convert_bf16x16_to_f16x16(w_f16[c]);
         }
       }
@@ -538,16 +556,16 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
       uint8_t const* wp = down_fp8 + static_cast<int64_t>(first + group) * kWidth + col32;
 #pragma unroll
       for (int c = 0; c < kDownChunks32; ++c) {
-        if (group < kLowMRowsPerBlock) {
+        if (group < kRowsPerBlock) {
           w_raw[c] = load32_stream_now(wp + c * kSpan32);
         }
       }
       pdl_trigger(PDL);
     } else {
-      // Only 2 inject CTAs total: preload chunks 0..1 (4 u32x8 = 32 regs) pre-wait; stream 2..3 in MMA.
+      // Only 1 inject CTA total for H=2560 (4 rows): preload chunks 0..1 (32 regs) pre-wait; stream 2..3 in MMA.
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
-        if (group < kLowMRowsPerBlock) {
+        if (group < kRowsPerBlock) {
           w_raw[2 * c] = load32_stream_now(ip + c * kSpan32);
           w_raw[2 * c + 1] = load32_stream_now(ip + c * kSpan32 + kVecBf16);
         }
@@ -678,28 +696,29 @@ __global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_down
     }
   }
 
-  if (group == 0 && quarter == 0) {
-    s_part[warp] = make_float2(acc[0], acc[1]);
+  if (group == 0 && quarter < kPairsPerBlock) {
+    s_part[warp][quarter] = make_float2(acc[0], acc[1]);
   }
   __syncthreads();
 
-  // Warp-0 parallel shuffle reduction (1 LDS.64/lane instead of 16..20 serialized LDS.64 on tid=0).
-  if (warp == 0) {
-    float2 v = (lane < kSlices) ? s_part[lane] : make_float2(0.0f, 0.0f);
+  // Parallel warp shuffle reduction across kPairsPerBlock warps (1 warp per output pair).
+  if (warp < kPairsPerBlock) {
+    float2 v = (lane < kSlices) ? s_part[lane][warp] : make_float2(0.0f, 0.0f);
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
       v.x = __fadd_rn(v.x, __shfl_xor_sync(kFull, v.x, d));
       v.y = __fadd_rn(v.y, __shfl_xor_sync(kFull, v.y, d));
     }
     if (lane == 0) {
+      int const out_idx = first + 2 * warp;
       if (is_inject) {
-        gate_out[first] = v.x;
-        gate_out[first + 1] = v.y;
+        gate_out[out_idx] = v.x;
+        gate_out[out_idx + 1] = v.y;
       } else {
-        float const a = __fmul_rn(__fmul_rn(v.x, __ldg(s_down + first)), kInvStreams);
-        float const b = __fmul_rn(__fmul_rn(v.y, __ldg(s_down + first + 1)), kInvStreams);
+        float const a = __fmul_rn(__fmul_rn(v.x, __ldg(s_down + out_idx)), kInvStreams);
+        float const b = __fmul_rn(__fmul_rn(v.y, __ldg(s_down + out_idx + 1)), kInvStreams);
         store_t_pair<T_IS_FP16>(
-            reinterpret_cast<uint16_t*>(t_out) + first,
+            reinterpret_cast<uint16_t*>(t_out) + out_idx,
             __fmul_rn(a, fast_sigmoid(a)),
             __fmul_rn(b, fast_sigmoid(b)));
       }
@@ -739,10 +758,11 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_fp8_kernel(
   int64_t const offset = static_cast<int64_t>(blockIdx.x) * kHidden + tid * kVecBf16;
 
   // Pre-wait independent work: load norm_w (coherent so ptxas keeps it strictly before pdl_wait),
-  // trigger K1 immediately, and sequentially warm L2 for down/inject/up.
+  // trigger K1 immediately; under PDL K1/K2 already stream weights directly via 32B .nc loads,
+  // so skip redundant K0 L2 prefetches that delay norm completion and contend with K1/K2.
   u32x8 const scale = load32_stream_coherent(norm_w + stream * kHidden + tid * kVecBf16);
   pdl_trigger(PDL);
-  if constexpr (PREFETCH) {
+  if constexpr (PREFETCH && !PDL) {
     int const total_threads = gridDim.x * kThreads;
     int const begin = (blockIdx.x * kThreads + tid) * kPrefetchStep;
     int const step = total_threads * kPrefetchStep;
@@ -804,10 +824,11 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_fp8_kernel(
   store32(normed + offset, value);
 }
 
-// K0-aux: Per-token loop over all 4 HC streams (zero-atomic strided aux_out stream-mean).
+// K0-aux: Parallel 4-stream per-token combine + Gemma RMSNorm + zero-atomic aux_out stream-mean.
+// Processes all 4 HC streams concurrently in 4*(H/16) threads with a single __syncthreads() (no serial stream loop).
 // Launched ONLY when aux_out != nullptr so non-aux layers run untouched boundary_norm_fp8_kernel.
 template <int kHidden, int kRank, bool COMBINE, bool GATE_PARTIAL, bool PREFETCH, bool PDL>
-__global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kernel(
+__global__ void __launch_bounds__((kStreams * kHidden) / kVecBf16) boundary_norm_aux_fp8_kernel(
     bf16 const* __restrict__ x,
     bf16 const* __restrict__ y,
     float const* __restrict__ gate_in,
@@ -820,21 +841,27 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kern
     bf16* __restrict__ aux_out,
     int64_t aux_stride,
     float eps) {
-  constexpr int kThreads = kHidden / kVecBf16;  // 128 (H=2048), 160 (H=2560), 192 (H=3072), 256 (H=4096)
-  constexpr int kWarps = kThreads / 32;         // 4, 5, 6, 8
+  constexpr int kStreamThreads = kHidden / kVecBf16;  // 128 (H=2048), 160 (H=2560), 192 (H=3072), 256 (H=4096)
+  constexpr int kThreads = kStreams * kStreamThreads; // 512, 640, 768, 1024
+  constexpr int kWarps = kThreads / 32;               // 16, 20, 24, 32
+  constexpr int kStreamWarps = kStreamThreads / 32;   // 4, 5, 6, 8
   constexpr int kWidth = kStreams * kHidden;
   constexpr int kFp8WeightBytes = kRank * kWidth;
   constexpr int kInjectBytes = kStreams * kWidth * static_cast<int>(sizeof(bf16));
   constexpr float kInvHidden = 1.0f / static_cast<float>(kHidden);
 
+  __shared__ u32x8 s_val[kThreads];
   __shared__ float s_square[kWarps];
 
   int const tid = threadIdx.x;
   int const m = blockIdx.x;
+  int const stream = tid / kStreamThreads;
+  int const col_t = tid % kStreamThreads;
+  int64_t const offset = static_cast<int64_t>(m) * kWidth + tid * kVecBf16;
 
-  u32x8 const scale0 = load32_stream_coherent(norm_w + tid * kVecBf16);
+  u32x8 const scale = load32_stream_coherent(norm_w + tid * kVecBf16);
   pdl_trigger(PDL);
-  if constexpr (PREFETCH) {
+  if constexpr (PREFETCH && !PDL) {
     int const total_threads = gridDim.x * kThreads;
     int const begin = (blockIdx.x * kThreads + tid) * kPrefetchStep;
     int const step = total_threads * kPrefetchStep;
@@ -850,74 +877,71 @@ __global__ void __launch_bounds__(kHidden / kVecBf16) boundary_norm_aux_fp8_kern
   }
   pdl_wait(PDL);
 
-  u32x8 block{};
+  u32x8 value = load32(x + offset);
   if constexpr (COMBINE) {
-    block = load32(y + static_cast<int64_t>(m) * kHidden + tid * kVecBf16);
-  }
-
-  float aux_lo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  float aux_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-  for (int stream = 0; stream < kStreams; ++stream) {
-    u32x8 const scale = (stream == 0) ? scale0 : load32_stream_now(norm_w + stream * kHidden + tid * kVecBf16);
-    int64_t const offset = (static_cast<int64_t>(m) * kStreams + stream) * kHidden + tid * kVecBf16;
-    u32x8 value = load32(x + offset);
-    if constexpr (COMBINE) {
-      float const a = gate_scale(read_gate_dot<GATE_PARTIAL>(gate_in, m, stream));
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        uint32_t const r = value.v[i];
-        uint32_t const b = block.v[i];
-        value.v[i] = pack_bf16x2(fmaf(a, low_bf16(b), low_bf16(r)), fmaf(a, high_bf16(b), high_bf16(r)));
-      }
-      store32(x_out + offset, value);
-    }
-
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
+    u32x8 const block = load32(y + static_cast<int64_t>(m) * kHidden + col_t * kVecBf16);
+    float const a = gate_scale(read_gate_dot<GATE_PARTIAL>(gate_in, m, stream));
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      float const lo = low_bf16(value.v[i]);
-      float const hi = high_bf16(value.v[i]);
-      aux_lo[i] = __fadd_rn(aux_lo[i], lo);
-      aux_hi[i] = __fadd_rn(aux_hi[i], hi);
-      sum0 = fmaf(lo, lo, sum0);
-      sum1 = fmaf(hi, hi, sum1);
+      uint32_t const r = value.v[i];
+      uint32_t const b = block.v[i];
+      value.v[i] = pack_bf16x2(fmaf(a, low_bf16(b), low_bf16(r)), fmaf(a, high_bf16(b), high_bf16(r)));
     }
-    float sum = __fadd_rn(sum0, sum1);
-#pragma unroll
-    for (int d = 16; d > 0; d >>= 1) {
-      sum = __fadd_rn(sum, __shfl_xor_sync(kFull, sum, d));
-    }
-    if ((tid & 31) == 0) s_square[tid >> 5] = sum;
-    __syncthreads();
-
-    float total = __fadd_rn(__fadd_rn(s_square[0], s_square[2]), __fadd_rn(s_square[1], s_square[3]));
-    if constexpr (kWarps >= 5) total = __fadd_rn(total, s_square[4]);
-    if constexpr (kWarps >= 6) total = __fadd_rn(total, s_square[5]);
-    if constexpr (kWarps >= 7) total = __fadd_rn(total, s_square[6]);
-    if constexpr (kWarps >= 8) total = __fadd_rn(total, s_square[7]);
-    float const factor = rsqrtf(fmaf(total, kInvHidden, eps));
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      uint32_t const pair = value.v[i];
-      float const sf0 = fmaf(low_bf16(scale.v[i]), factor, factor);
-      float const sf1 = fmaf(high_bf16(scale.v[i]), factor, factor);
-      value.v[i] = pack_bf16x2(__fmul_rn(low_bf16(pair), sf0), __fmul_rn(high_bf16(pair), sf1));
-    }
-    store32(normed + offset, value);
-    if (stream + 1 < kStreams) {
-      __syncthreads();
-    }
+    store32(x_out + offset, value);
   }
+  s_val[tid] = value;
 
-  u32x8 aux_v;
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    aux_v.v[i] = pack_bf16x2(__fmul_rn(aux_lo[i], kInvStreams), __fmul_rn(aux_hi[i], kInvStreams));
+    float const lo = low_bf16(value.v[i]);
+    float const hi = high_bf16(value.v[i]);
+    sum0 = fmaf(lo, lo, sum0);
+    sum1 = fmaf(hi, hi, sum1);
   }
-  store32(aux_out + static_cast<int64_t>(m) * aux_stride + tid * kVecBf16, aux_v);
+  float sum = __fadd_rn(sum0, sum1);
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    sum = __fadd_rn(sum, __shfl_xor_sync(kFull, sum, d));
+  }
+  if ((tid & 31) == 0) s_square[tid >> 5] = sum;
+  __syncthreads();
+
+  float const* part = s_square + stream * kStreamWarps;
+  float total = __fadd_rn(__fadd_rn(part[0], part[2]), __fadd_rn(part[1], part[3]));
+  if constexpr (kStreamWarps >= 5) total = __fadd_rn(total, part[4]);
+  if constexpr (kStreamWarps >= 6) total = __fadd_rn(total, part[5]);
+  if constexpr (kStreamWarps >= 7) total = __fadd_rn(total, part[6]);
+  if constexpr (kStreamWarps >= 8) total = __fadd_rn(total, part[7]);
+  float const factor = rsqrtf(fmaf(total, kInvHidden, eps));
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    uint32_t const pair = value.v[i];
+    float const sf0 = fmaf(low_bf16(scale.v[i]), factor, factor);
+    float const sf1 = fmaf(high_bf16(scale.v[i]), factor, factor);
+    value.v[i] = pack_bf16x2(__fmul_rn(low_bf16(pair), sf0), __fmul_rn(high_bf16(pair), sf1));
+  }
+  store32(normed + offset, value);
+
+  if (tid < kStreamThreads) {
+    u32x8 const v0 = s_val[tid];
+    u32x8 const v1 = s_val[tid + kStreamThreads];
+    u32x8 const v2 = s_val[tid + 2 * kStreamThreads];
+    u32x8 const v3 = s_val[tid + 3 * kStreamThreads];
+    u32x8 aux_v;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float const lo01 = __fadd_rn(low_bf16(v0.v[i]), low_bf16(v1.v[i]));
+      float const lo23 = __fadd_rn(low_bf16(v2.v[i]), low_bf16(v3.v[i]));
+      float const hi01 = __fadd_rn(high_bf16(v0.v[i]), high_bf16(v1.v[i]));
+      float const hi23 = __fadd_rn(high_bf16(v2.v[i]), high_bf16(v3.v[i]));
+      aux_v.v[i] = pack_bf16x2(
+          __fmul_rn(__fadd_rn(lo01, lo23), kInvStreams),
+          __fmul_rn(__fadd_rn(hi01, hi23), kInvStreams));
+    }
+    store32(aux_out + static_cast<int64_t>(m) * aux_stride + tid * kVecBf16, aux_v);
+  }
 }
 
 // K1 fallback: Rowwise-FP8 down projection + optional BF16 inject CTA (4 rows/CTA, 16 warps).
@@ -1246,8 +1270,55 @@ __device__ __forceinline__ float2 reduce16_l2_cg(float const* __restrict__ p_blo
   return make_float2(__fadd_rn(t01.x, t23.x), __fadd_rn(t01.y, t23.y));
 }
 
+template <int kSplitK, int kPartialStride>
+__device__ __forceinline__ float4 reduce_sk_f4_cg(float const* __restrict__ p_block, int off) {
+  if constexpr (kSplitK == 4) {
+    float4 const v0 = load_f32x4_cg(p_block + 0 * kPartialStride + off);
+    float4 const v1 = load_f32x4_cg(p_block + 1 * kPartialStride + off);
+    float4 const v2 = load_f32x4_cg(p_block + 2 * kPartialStride + off);
+    float4 const v3 = load_f32x4_cg(p_block + 3 * kPartialStride + off);
+    return make_float4(
+        __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x)),
+        __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y)),
+        __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z)),
+        __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w)));
+  } else {
+    constexpr int kGroups = kSplitK / 4;
+    float4 acc[kGroups];
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+      float4 const v0 = load_f32x4_cg(p_block + (g * 4 + 0) * kPartialStride + off);
+      float4 const v1 = load_f32x4_cg(p_block + (g * 4 + 1) * kPartialStride + off);
+      float4 const v2 = load_f32x4_cg(p_block + (g * 4 + 2) * kPartialStride + off);
+      float4 const v3 = load_f32x4_cg(p_block + (g * 4 + 3) * kPartialStride + off);
+      acc[g] = make_float4(
+          __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x)),
+          __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y)),
+          __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z)),
+          __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w)));
+    }
+    if constexpr (kGroups == 2) {
+      return make_float4(
+          __fadd_rn(acc[0].x, acc[1].x), __fadd_rn(acc[0].y, acc[1].y),
+          __fadd_rn(acc[0].z, acc[1].z), __fadd_rn(acc[0].w, acc[1].w));
+    } else {
+      float4 const t01 = make_float4(
+          __fadd_rn(acc[0].x, acc[1].x), __fadd_rn(acc[0].y, acc[1].y),
+          __fadd_rn(acc[0].z, acc[1].z), __fadd_rn(acc[0].w, acc[1].w));
+      float4 const t23 = make_float4(
+          __fadd_rn(acc[2].x, acc[3].x), __fadd_rn(acc[2].y, acc[3].y),
+          __fadd_rn(acc[2].z, acc[3].z), __fadd_rn(acc[2].w, acc[3].w));
+      return make_float4(
+          __fadd_rn(t01.x, t23.x), __fadd_rn(t01.y, t23.y),
+          __fadd_rn(t01.z, t23.z), __fadd_rn(t01.w, t23.w));
+    }
+  }
+}
+
+constexpr int kM16DownSplitK = 8;
+
 template <int kHidden, int kRank, bool T_IS_FP16, bool PDL, bool HIGH = true>
-__global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)) * 32) boundary_down_m16_fp8_kernel(
+__global__ void __launch_bounds__(((kStreams * kHidden) / (kM16DownSplitK * kSpan32)) * 32) boundary_down_m16_fp8_kernel(
     bf16 const* __restrict__ normed,
     uint8_t const* __restrict__ down_fp8,
     float const* __restrict__ s_down,
@@ -1258,16 +1329,17 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
     uint32_t* __restrict__ counters,
     int rows) {
   constexpr int kWidth = kStreams * kHidden;
-  constexpr int kM16Warps = kWidth / (kM16SplitK * kSpan32);  // 4 (H=2048), 5 (H=2560), 6 (H=3072), 8 (H=4096)
-  constexpr int kM16Threads = kM16Warps * 32;                 // 128, 160, 192, 256
-  constexpr int kNBlocks = kRank / kM16RankTile;              // 8, 10, 12, 16
+  constexpr int kM16Warps = kWidth / (kM16DownSplitK * kSpan32);  // 8 (H=2048), 10 (H=2560), 12 (H=3072), 16 (H=4096)
+  constexpr int kM16Threads = kM16Warps * 32;                     // 256, 320, 384, 512
+  constexpr int kNBlocks = kRank / kM16RankTile;                  // 8, 10, 12, 16
   constexpr int kRowsCap = HIGH ? kMaxRows : 8;
-  constexpr int kPartialStride = kRowsCap * kM16RankTile;     // 256 (M<=8) or 512 (M=9..16) floats per (nb, sk) slice
-  static_assert(kWidth == kM16SplitK * kM16Warps * kSpan32);
+  constexpr int kPartialStride = kRowsCap * kM16RankTile;         // 256 (M<=8) or 512 (M=9..16) floats per (nb, sk) slice
+  static_assert(kWidth == kM16DownSplitK * kM16Warps * kSpan32);
   static_assert(kRank % kM16RankTile == 0);
   static_assert(kNBlocks + 1 <= kMaxM16NBlocks);
 
-  __shared__ float2 s_part[kM16Warps][kRowsCap][kM16RankTile / 2];
+  // +1 float2 padding eliminates 8-way SMEM bank conflicts across groups 0..7.
+  __shared__ float2 s_part[kM16Warps][kRowsCap][kM16RankTile / 2 + 1];
   __shared__ uint32_t s_is_last;
 
   int const tid = threadIdx.x;
@@ -1371,52 +1443,42 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
   }
   __syncthreads();
 
-  // Reduce intra-CTA warps and store 100% coalesced partials directly to L2 (cg).
-  float* const p_block = t_partial + static_cast<int64_t>(nb) * (kM16SplitK * kPartialStride);
+  // Reduce intra-CTA warps and store 16B float4 coalesced partials directly to L2 (cg).
+  float* const p_block = t_partial + static_cast<int64_t>(nb) * (kM16DownSplitK * kPartialStride);
   float* const p_my = p_block + static_cast<int64_t>(sk) * kPartialStride;
 
   if (!is_inject) {
-    int const total_pairs = rows * (kM16RankTile / 2);
-    if constexpr (!HIGH) {
-      if (tid < total_pairs) {
-        int const row = tid >> 4;
-        int const pair = tid & 15;
-        float2 sum = s_part[0][row][pair];
-#pragma unroll
-        for (int w = 1; w < kM16Warps; ++w) {
-          float2 const v = s_part[w][row][pair];
-          sum.x = __fadd_rn(sum.x, v.x);
-          sum.y = __fadd_rn(sum.y, v.y);
-        }
-        store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
-      }
-    } else {
-      for (int idx = tid; idx < total_pairs; idx += kM16Threads) {
-        int const row = idx >> 4;
-        int const pair = idx & 15;
-        float2 sum = s_part[0][row][pair];
-#pragma unroll
-        for (int w = 1; w < kM16Warps; ++w) {
-          float2 const v = s_part[w][row][pair];
-          sum.x = __fadd_rn(sum.x, v.x);
-          sum.y = __fadd_rn(sum.y, v.y);
-        }
-        store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
-      }
-    }
-  } else {
-    int const total_pairs = rows * 2;
-    if (tid < total_pairs) {
-      int const row = tid >> 1;
-      int const pair = tid & 1;
-      float2 sum = s_part[0][row][pair];
+    int const total_quads = rows * (kM16RankTile / 4);
+    if (tid < total_quads) {
+      int const row = tid >> 3;
+      int const q = tid & 7;
+      float2 s0 = s_part[0][row][2 * q];
+      float2 s1 = s_part[0][row][2 * q + 1];
 #pragma unroll
       for (int w = 1; w < kM16Warps; ++w) {
-        float2 const v = s_part[w][row][pair];
-        sum.x = __fadd_rn(sum.x, v.x);
-        sum.y = __fadd_rn(sum.y, v.y);
+        float2 const v0 = s_part[w][row][2 * q];
+        float2 const v1 = s_part[w][row][2 * q + 1];
+        s0.x = __fadd_rn(s0.x, v0.x);
+        s0.y = __fadd_rn(s0.y, v0.y);
+        s1.x = __fadd_rn(s1.x, v1.x);
+        s1.y = __fadd_rn(s1.y, v1.y);
       }
-      store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
+      store_f32x4_cg(p_my + row * kM16RankTile + 4 * q, make_float4(s0.x, s0.y, s1.x, s1.y));
+    }
+  } else {
+    if (tid < rows) {
+      float2 s0 = s_part[0][tid][0];
+      float2 s1 = s_part[0][tid][1];
+#pragma unroll
+      for (int w = 1; w < kM16Warps; ++w) {
+        float2 const v0 = s_part[w][tid][0];
+        float2 const v1 = s_part[w][tid][1];
+        s0.x = __fadd_rn(s0.x, v0.x);
+        s0.y = __fadd_rn(s0.y, v0.y);
+        s1.x = __fadd_rn(s1.x, v1.x);
+        s1.y = __fadd_rn(s1.y, v1.y);
+      }
+      store_f32x4_cg(p_my + tid * kM16RankTile, make_float4(s0.x, s0.y, s1.x, s1.y));
     }
   }
 
@@ -1429,7 +1491,7 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
                  : "=r"(prev)
                  : "l"(counters + nb), "r"(1u)
                  : "memory");
-    uint32_t const last = (prev + 1u == static_cast<uint32_t>(kM16SplitK)) ? 1u : 0u;
+    uint32_t const last = (prev + 1u == static_cast<uint32_t>(kM16DownSplitK)) ? 1u : 0u;
     if (last) {
       asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" : : "l"(counters + nb), "r"(0u) : "memory");
     }
@@ -1438,30 +1500,26 @@ __global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)
   __syncthreads();
   if (!s_is_last) return;
 
-  // Last CTA reduces all 16 L2 partials with 4-way parallel load MLP in deterministic order.
+  // Last CTA reduces all 8 L2 partials via 16B float4 loads in deterministic order.
   if (!is_inject) {
-    int const total_pairs = rows * (kM16RankTile / 2);
-    for (int idx = tid; idx < total_pairs; idx += kM16Threads) {
-      int const row = idx >> 4;
-      int const pair = idx & 15;
-      float2 const tot = reduce16_l2_cg<kPartialStride>(p_block, row * kM16RankTile + 2 * pair);
-      float const sc0 = __ldg(s_down + first + 2 * pair);
-      float const sc1 = __ldg(s_down + first + 2 * pair + 1);
-      float const a = __fmul_rn(__fmul_rn(tot.x, sc0), kInvStreams);
-      float const b = __fmul_rn(__fmul_rn(tot.y, sc1), kInvStreams);
-      store_t_pair<T_IS_FP16>(
-          reinterpret_cast<uint16_t*>(t_out) + row * kRank + first + 2 * pair,
-          __fmul_rn(a, fast_sigmoid(a)),
-          __fmul_rn(b, fast_sigmoid(b)));
+    int const total_quads = rows * (kM16RankTile / 4);
+    if (tid < total_quads) {
+      int const row = tid >> 3;
+      int const q = tid & 7;
+      float4 const tot = reduce_sk_f4_cg<kM16DownSplitK, kPartialStride>(p_block, row * kM16RankTile + 4 * q);
+      float4 const sc = *reinterpret_cast<float4 const*>(s_down + first + 4 * q);
+      float const a0 = __fmul_rn(__fmul_rn(tot.x, sc.x), kInvStreams);
+      float const a1 = __fmul_rn(__fmul_rn(tot.y, sc.y), kInvStreams);
+      float const a2 = __fmul_rn(__fmul_rn(tot.z, sc.z), kInvStreams);
+      float const a3 = __fmul_rn(__fmul_rn(tot.w, sc.w), kInvStreams);
+      uint16_t* const dst = reinterpret_cast<uint16_t*>(t_out) + row * kRank + first + 4 * q;
+      store_t_pair<T_IS_FP16>(dst, __fmul_rn(a0, fast_sigmoid(a0)), __fmul_rn(a1, fast_sigmoid(a1)));
+      store_t_pair<T_IS_FP16>(dst + 2, __fmul_rn(a2, fast_sigmoid(a2)), __fmul_rn(a3, fast_sigmoid(a3)));
     }
   } else {
-    int const total_pairs = rows * 2;
-    if (tid < total_pairs) {
-      int const row = tid >> 1;
-      int const pair = tid & 1;
-      float2 const tot = reduce16_l2_cg<kPartialStride>(p_block, row * kM16RankTile + 2 * pair);
-      gate_out[row * kStreams + 2 * pair] = tot.x;
-      gate_out[row * kStreams + 2 * pair + 1] = tot.y;
+    if (tid < rows) {
+      float4 const tot = reduce_sk_f4_cg<kM16DownSplitK, kPartialStride>(p_block, tid * kM16RankTile);
+      *reinterpret_cast<float4*>(gate_out + tid * kStreams) = tot;
     }
   }
 }
@@ -1523,11 +1581,13 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
   pdl_trigger(PDL);
   pdl_wait(PDL);
 
-  int const low_row = HIGH ? group : ((group < rows) ? group : 0);
+  int const m_base = static_cast<int>(blockIdx.y) << 4;
+  int const rem = min(16, rows - m_base);
+  int const low_row = m_base + ((group < rem) ? group : 0);
   uint16_t const* t_low = reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(low_row) * kRank;
-  bool const has_high = HIGH ? (group + 8 < rows) : false;
+  bool const has_high = HIGH ? (group + 8 < rem) : false;
   uint16_t const* t_high =
-      reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(has_high ? (group + 8) : 0) * kRank;
+      reinterpret_cast<uint16_t const*>(t_in) + static_cast<int64_t>(m_base + (has_high ? (group + 8) : 0)) * kRank;
 
   float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1601,24 +1661,25 @@ __global__ void __launch_bounds__(kStreams * 32) up_mix_m16_fp8_kernel(
   __syncthreads();
 
   // 100% coalesced 32-byte normed reads (8 threads/row x 4B) + stream mean + 32-byte coalesced out stores.
-  int const row = tid >> 3;
+  int const r_local = tid >> 3;
   int const col = (tid & 7) * 2;
-  if (row < rows) {
+  if (r_local < rem) {
+    int const row = m_base + r_local;
     bf16 const* nrow = normed + static_cast<int64_t>(row) * kWidth + j0 + col;
     uint32_t const p0 = *reinterpret_cast<uint32_t const*>(nrow);
     uint32_t const p1 = *reinterpret_cast<uint32_t const*>(nrow + kHidden);
     uint32_t const p2 = *reinterpret_cast<uint32_t const*>(nrow + 2 * kHidden);
     uint32_t const p3 = *reinterpret_cast<uint32_t const*>(nrow + 3 * kHidden);
     float const sum0 = fmaf(
-        s_gate[0][row][col], low_bf16(p0),
-        fmaf(s_gate[1][row][col], low_bf16(p1),
-             fmaf(s_gate[2][row][col], low_bf16(p2),
-                  __fmul_rn(s_gate[3][row][col], low_bf16(p3)))));
+        s_gate[0][r_local][col], low_bf16(p0),
+        fmaf(s_gate[1][r_local][col], low_bf16(p1),
+             fmaf(s_gate[2][r_local][col], low_bf16(p2),
+                  __fmul_rn(s_gate[3][r_local][col], low_bf16(p3)))));
     float const sum1 = fmaf(
-        s_gate[0][row][col + 1], high_bf16(p0),
-        fmaf(s_gate[1][row][col + 1], high_bf16(p1),
-             fmaf(s_gate[2][row][col + 1], high_bf16(p2),
-                  __fmul_rn(s_gate[3][row][col + 1], high_bf16(p3)))));
+        s_gate[0][r_local][col + 1], high_bf16(p0),
+        fmaf(s_gate[1][r_local][col + 1], high_bf16(p1),
+             fmaf(s_gate[2][r_local][col + 1], high_bf16(p2),
+                  __fmul_rn(s_gate[3][r_local][col + 1], high_bf16(p3)))));
     __nv_bfloat162 const out2 = __floats2bfloat162_rn(__fmul_rn(sum0, kInvStreams), __fmul_rn(sum1, kInvStreams));
     *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(row) * kHidden + j0 + col) = out2;
   }
@@ -1667,8 +1728,8 @@ __device__ __forceinline__ float2 reduce_sk_l2_cg(float const* __restrict__ p_bl
   }
 }
 
-template <int kHidden, int kRank, int kSplitK, bool PDL>
-__global__ void __launch_bounds__(((kStreams * kHidden) / (kM16SplitK * kSpan32)) * 32)
+template <int kHidden, int kRank, int kSplitK, int kKSteps, bool PDL>
+__global__ void __launch_bounds__(((kStreams * kHidden) / (kSplitK * kKSteps * kSpan32)) * 32)
 boundary_down_wide_fp8_kernel(
     bf16 const* __restrict__ normed,
     uint8_t const* __restrict__ down_fp8,
@@ -1681,17 +1742,18 @@ boundary_down_wide_fp8_kernel(
     int rows,
     bool t_is_fp16) {
   constexpr int kWidth = kStreams * kHidden;
-  constexpr int kWideWarps = kWidth / (kM16SplitK * kSpan32);  // 4 (H=2048), 5 (H=2560), 6 (H=3072), 8 (H=4096)
-  constexpr int kWideThreads = kWideWarps * 32;                // 128, 160, 192, 256
-  constexpr int kKSteps = kM16SplitK / kSplitK;                // 1 (sk=16), 2 (sk=8), 4 (sk=4)
+  constexpr int kWideWarps = kWidth / (kSplitK * kKSteps * kSpan32);
+  constexpr int kWideThreads = kWideWarps * 32;
   constexpr int kNBlocks = kRank / kM16RankTile;               // 8, 10, 12, 16
   constexpr int kPartialStride = kWideBM * kM16RankTile;       // 1024 floats per (mb, nb, sk) slice
-  static_assert(kM16SplitK % kSplitK == 0);
-  static_assert(kWidth == kM16SplitK * kWideWarps * kSpan32);
+  constexpr int kSmemRows = (kWideWarps * kWideBM > 320) ? 16 : kWideBM;
+  constexpr int kSmemPasses = (kSmemRows < kWideBM) ? 2 : 1;
+  static_assert(kWidth == kSplitK * kKSteps * kWideWarps * kSpan32);
   static_assert(kRank % kM16RankTile == 0);
   static_assert(kNBlocks + 1 <= kMaxM16NBlocks);
 
-  __shared__ float2 s_part[kWideWarps][kWideBM][kM16RankTile / 2];
+  // +1 float2 padding eliminates 8-way SMEM bank conflicts; kSmemRows caps static SMEM <= 43.5 KB.
+  __shared__ float2 s_part[kWideWarps][kSmemRows][kM16RankTile / 2 + 1];
   __shared__ uint32_t s_is_last;
 
   int const tid = threadIdx.x;
@@ -1837,56 +1899,78 @@ boundary_down_wide_fp8_kernel(
     }
   }
 
-  // Dump both M-tiles to SMEM once after the entire K-loop.
-  if (!is_inject) {
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-      if (group < rem) s_part[warp][group][r * 4 + quarter] = make_float2(acc0[r][0], acc0[r][1]);
-      if (group + 8 < rem) s_part[warp][group + 8][r * 4 + quarter] = make_float2(acc0[r][2], acc0[r][3]);
-      if (group + 16 < rem) s_part[warp][group + 16][r * 4 + quarter] = make_float2(acc1[r][0], acc1[r][1]);
-      if (group + 24 < rem) s_part[warp][group + 24][r * 4 + quarter] = make_float2(acc1[r][2], acc1[r][3]);
-    }
-  } else {
-    if (quarter < 2) {
-      if (group < rem) s_part[warp][group][quarter] = make_float2(acc0[0][0], acc0[0][1]);
-      if (group + 8 < rem) s_part[warp][group + 8][quarter] = make_float2(acc0[0][2], acc0[0][3]);
-      if (group + 16 < rem) s_part[warp][group + 16][quarter] = make_float2(acc1[0][0], acc1[0][1]);
-      if (group + 24 < rem) s_part[warp][group + 24][quarter] = make_float2(acc1[0][2], acc1[0][3]);
-    }
-  }
-  __syncthreads();
-
   int const counter_idx = mb * (kNBlocks + 1) + nb;
   float* const p_block = t_partial + static_cast<int64_t>(counter_idx) * (kSplitK * kPartialStride);
   float* const p_my = p_block + static_cast<int64_t>(sk) * kPartialStride;
 
-  if (!is_inject) {
-    int const total_pairs = rem * (kM16RankTile / 2);
-    for (int idx = tid; idx < total_pairs; idx += kWideThreads) {
-      int const row = idx >> 4;
-      int const pair = idx & 15;
-      float2 sum = s_part[0][row][pair];
 #pragma unroll
-      for (int w = 1; w < kWideWarps; ++w) {
-        float2 const v = s_part[w][row][pair];
-        sum.x = __fadd_rn(sum.x, v.x);
-        sum.y = __fadd_rn(sum.y, v.y);
+  for (int sp = 0; sp < kSmemPasses; ++sp) {
+    if (sp > 0) __syncthreads();
+    int const r_off = sp * 16;
+    int const sp_rem = min(kSmemRows, max(0, rem - r_off));
+    if (!is_inject) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        if (sp == 0) {
+          if (group < rem) s_part[warp][group][r * 4 + quarter] = make_float2(acc0[r][0], acc0[r][1]);
+          if (group + 8 < rem) s_part[warp][group + 8][r * 4 + quarter] = make_float2(acc0[r][2], acc0[r][3]);
+          if constexpr (kSmemPasses == 1) {
+            if (group + 16 < rem) s_part[warp][group + 16][r * 4 + quarter] = make_float2(acc1[r][0], acc1[r][1]);
+            if (group + 24 < rem) s_part[warp][group + 24][r * 4 + quarter] = make_float2(acc1[r][2], acc1[r][3]);
+          }
+        } else {
+          if (group + 16 < rem) s_part[warp][group][r * 4 + quarter] = make_float2(acc1[r][0], acc1[r][1]);
+          if (group + 24 < rem) s_part[warp][group + 8][r * 4 + quarter] = make_float2(acc1[r][2], acc1[r][3]);
+        }
       }
-      store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
+    } else if (quarter < 2) {
+      if (sp == 0) {
+        if (group < rem) s_part[warp][group][quarter] = make_float2(acc0[0][0], acc0[0][1]);
+        if (group + 8 < rem) s_part[warp][group + 8][quarter] = make_float2(acc0[0][2], acc0[0][3]);
+        if constexpr (kSmemPasses == 1) {
+          if (group + 16 < rem) s_part[warp][group + 16][quarter] = make_float2(acc1[0][0], acc1[0][1]);
+          if (group + 24 < rem) s_part[warp][group + 24][quarter] = make_float2(acc1[0][2], acc1[0][3]);
+        }
+      } else {
+        if (group + 16 < rem) s_part[warp][group][quarter] = make_float2(acc1[0][0], acc1[0][1]);
+        if (group + 24 < rem) s_part[warp][group + 8][quarter] = make_float2(acc1[0][2], acc1[0][3]);
+      }
     }
-  } else {
-    int const total_pairs = rem * 2;
-    for (int idx = tid; idx < total_pairs; idx += kWideThreads) {
-      int const row = idx >> 1;
-      int const pair = idx & 1;
-      float2 sum = s_part[0][row][pair];
+    __syncthreads();
+
+    if (!is_inject) {
+      int const total_quads = sp_rem * (kM16RankTile / 4);
+      for (int idx = tid; idx < total_quads; idx += kWideThreads) {
+        int const row = idx >> 3;
+        int const q = idx & 7;
+        float2 s0 = s_part[0][row][2 * q];
+        float2 s1 = s_part[0][row][2 * q + 1];
 #pragma unroll
-      for (int w = 1; w < kWideWarps; ++w) {
-        float2 const v = s_part[w][row][pair];
-        sum.x = __fadd_rn(sum.x, v.x);
-        sum.y = __fadd_rn(sum.y, v.y);
+        for (int w = 1; w < kWideWarps; ++w) {
+          float2 const v0 = s_part[w][row][2 * q];
+          float2 const v1 = s_part[w][row][2 * q + 1];
+          s0.x = __fadd_rn(s0.x, v0.x);
+          s0.y = __fadd_rn(s0.y, v0.y);
+          s1.x = __fadd_rn(s1.x, v1.x);
+          s1.y = __fadd_rn(s1.y, v1.y);
+        }
+        store_f32x4_cg(p_my + (r_off + row) * kM16RankTile + 4 * q, make_float4(s0.x, s0.y, s1.x, s1.y));
       }
-      store_f32x2_cg(p_my + row * kM16RankTile + 2 * pair, sum);
+    } else {
+      for (int row = tid; row < sp_rem; row += kWideThreads) {
+        float2 s0 = s_part[0][row][0];
+        float2 s1 = s_part[0][row][1];
+#pragma unroll
+        for (int w = 1; w < kWideWarps; ++w) {
+          float2 const v0 = s_part[w][row][0];
+          float2 const v1 = s_part[w][row][1];
+          s0.x = __fadd_rn(s0.x, v0.x);
+          s0.y = __fadd_rn(s0.y, v0.y);
+          s1.x = __fadd_rn(s1.x, v1.x);
+          s1.y = __fadd_rn(s1.y, v1.y);
+        }
+        store_f32x4_cg(p_my + (r_off + row) * kM16RankTile, make_float4(s0.x, s0.y, s1.x, s1.y));
+      }
     }
   }
 
@@ -1907,34 +1991,36 @@ boundary_down_wide_fp8_kernel(
   __syncthreads();
   if (!s_is_last) return;
 
-  // Last CTA reduces kSplitK L2 partials deterministically and writes pre-activated t_out / gate_out.
+  // Last CTA reduces kSplitK L2 partials via 16B float4 loads deterministically and writes t_out / gate_out.
   if (!is_inject) {
-    int const total_pairs = rem * (kM16RankTile / 2);
-    for (int idx = tid; idx < total_pairs; idx += kWideThreads) {
-      int const row = idx >> 4;
-      int const pair = idx & 15;
-      float2 const tot = reduce_sk_l2_cg<kSplitK, kPartialStride>(p_block, row * kM16RankTile + 2 * pair);
-      float const sc0 = __ldg(s_down + first + 2 * pair);
-      float const sc1 = __ldg(s_down + first + 2 * pair + 1);
-      float const a = __fmul_rn(__fmul_rn(tot.x, sc0), kInvStreams);
-      float const b = __fmul_rn(__fmul_rn(tot.y, sc1), kInvStreams);
-      float const sa = __fmul_rn(a, fast_sigmoid(a));
-      float const sb = __fmul_rn(b, fast_sigmoid(b));
-      uint16_t* const dst = reinterpret_cast<uint16_t*>(t_out) + static_cast<int64_t>(m0 + row) * kRank + first + 2 * pair;
+    int const total_quads = rem * (kM16RankTile / 4);
+    for (int idx = tid; idx < total_quads; idx += kWideThreads) {
+      int const row = idx >> 3;
+      int const q = idx & 7;
+      float4 const tot = reduce_sk_f4_cg<kSplitK, kPartialStride>(p_block, row * kM16RankTile + 4 * q);
+      float4 const sc = *reinterpret_cast<float4 const*>(s_down + first + 4 * q);
+      float const a0 = __fmul_rn(__fmul_rn(tot.x, sc.x), kInvStreams);
+      float const a1 = __fmul_rn(__fmul_rn(tot.y, sc.y), kInvStreams);
+      float const a2 = __fmul_rn(__fmul_rn(tot.z, sc.z), kInvStreams);
+      float const a3 = __fmul_rn(__fmul_rn(tot.w, sc.w), kInvStreams);
+      float const s0 = __fmul_rn(a0, fast_sigmoid(a0));
+      float const s1 = __fmul_rn(a1, fast_sigmoid(a1));
+      float const s2 = __fmul_rn(a2, fast_sigmoid(a2));
+      float const s3 = __fmul_rn(a3, fast_sigmoid(a3));
+      uint16_t* const dst =
+          reinterpret_cast<uint16_t*>(t_out) + static_cast<int64_t>(m0 + row) * kRank + first + 4 * q;
       if (t_is_fp16) {
-        store_t_pair<true>(dst, sa, sb);
+        store_t_pair<true>(dst, s0, s1);
+        store_t_pair<true>(dst + 2, s2, s3);
       } else {
-        store_t_pair<false>(dst, sa, sb);
+        store_t_pair<false>(dst, s0, s1);
+        store_t_pair<false>(dst + 2, s2, s3);
       }
     }
   } else {
-    int const total_pairs = rem * 2;
-    for (int idx = tid; idx < total_pairs; idx += kWideThreads) {
-      int const row = idx >> 1;
-      int const pair = idx & 1;
-      float2 const tot = reduce_sk_l2_cg<kSplitK, kPartialStride>(p_block, row * kM16RankTile + 2 * pair);
-      gate_out[static_cast<int64_t>(m0 + row) * kStreams + 2 * pair] = tot.x;
-      gate_out[static_cast<int64_t>(m0 + row) * kStreams + 2 * pair + 1] = tot.y;
+    for (int row = tid; row < rem; row += kWideThreads) {
+      float4 const tot = reduce_sk_f4_cg<kSplitK, kPartialStride>(p_block, row * kM16RankTile);
+      *reinterpret_cast<float4*>(gate_out + static_cast<int64_t>(m0 + row) * kStreams) = tot;
     }
   }
 }
@@ -2182,7 +2268,8 @@ struct BoundaryArgs {
 template <int kHidden, int kRank, bool COMBINE, bool GATE_PARTIAL, bool T_IS_FP16, bool PDL>
 void launch_m1_fused(cudaStream_t stream, BoundaryArgs const& a) {
   constexpr int kFusedThreads = (kStreams * kHidden) / kVecBf16;
-  int const down_blocks = (kRank / kLowMRowsPerBlock) + (a.has_inject ? (kStreams / kLowMRowsPerBlock) : 0);
+  constexpr int kRowsPerBlock = (kHidden == 2560) ? 4 : kLowMRowsPerBlock;
+  int const down_blocks = (kRank / kRowsPerBlock) + (a.has_inject ? (kStreams / kRowsPerBlock) : 0);
   if (a.aux_out != nullptr) {
     launch_pdl(
         stream, dim3(down_blocks), dim3(kFusedThreads), PDL,
@@ -2205,16 +2292,17 @@ void launch_m1_fused(cudaStream_t stream, BoundaryArgs const& a) {
 template <int kHidden, int kRank, bool COMBINE, bool GATE_PARTIAL, bool T_IS_FP16, bool PDL>
 void launch_k0(cudaStream_t stream, BoundaryArgs const& a) {
   constexpr int kNormThreads = kHidden / kVecBf16;
+  constexpr int kAuxThreads = (kStreams * kHidden) / kVecBf16;
   if (a.aux_out != nullptr) {
     if (a.prefetch) {
       launch_pdl(
-          stream, dim3(a.rows), dim3(kNormThreads), PDL,
+          stream, dim3(a.rows), dim3(kAuxThreads), PDL,
           boundary_norm_aux_fp8_kernel<kHidden, kRank, COMBINE, GATE_PARTIAL, true, PDL>,
           a.x, a.y, a.gate_in, a.x_out, a.norm_w, a.down_fp8, a.up_fp8,
           a.has_inject ? a.inject_bf16 : nullptr, a.normed, a.aux_out, a.aux_stride, a.eps);
     } else {
       launch_pdl(
-          stream, dim3(a.rows), dim3(kNormThreads), PDL,
+          stream, dim3(a.rows), dim3(kAuxThreads), PDL,
           boundary_norm_aux_fp8_kernel<kHidden, kRank, COMBINE, GATE_PARTIAL, false, PDL>,
           a.x, a.y, a.gate_in, a.x_out, a.norm_w, a.down_fp8, a.up_fp8,
           a.has_inject ? a.inject_bf16 : nullptr, a.normed, a.aux_out, a.aux_stride, a.eps);
@@ -2257,14 +2345,14 @@ void launch_m16_tc(cudaStream_t stream, BoundaryArgs const& a) {
     return;
   }
   launch_k0<kHidden, kRank, COMBINE, GATE_PARTIAL, T_IS_FP16, PDL>(stream, a);
-  constexpr int kM16Warps = (kStreams * kHidden) / (kM16SplitK * kSpan32);
+  constexpr int kM16Warps = (kStreams * kHidden) / (kM16DownSplitK * kSpan32);
   int const n_blocks = (kRank / kM16RankTile) + (a.has_inject ? 1 : 0);
   launch_pdl(
-      stream, dim3(n_blocks, kM16SplitK), dim3(kM16Warps * 32), PDL,
+      stream, dim3(n_blocks, kM16DownSplitK), dim3(kM16Warps * 32), PDL,
       boundary_down_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL, HIGH>,
       a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows);
   launch_pdl(
-      stream, dim3(kHidden / 16), dim3(kStreams * 32), PDL,
+      stream, dim3(kHidden / 16, 1), dim3(kStreams * 32), PDL,
       up_mix_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL, HIGH>,
       a.t_buf, a.up_fp8, a.s_up, a.normed, a.out, a.rows);
 }
@@ -2277,32 +2365,71 @@ void launch_wide_tc(cudaStream_t stream, BoundaryArgs const& a) {
       get_m16_workspace(a.dev, stream, partials, counters),
       "hc_boundary_fp8_sm120: persistent split-K workspace must be pre-warmed before CUDA Graph capture for M=17..128");
   launch_k0<kHidden, kRank, COMBINE, GATE_PARTIAL, T_IS_FP16, PDL>(stream, a);
-  constexpr int kWideWarps = (kStreams * kHidden) / (kM16SplitK * kSpan32);
   int const n_blocks = (kRank / kM16RankTile) + (a.has_inject ? 1 : 0);
   int const m_blocks_k1 = (a.rows + kWideBM - 1) / kWideBM;
-  if (m_blocks_k1 == 1) {
-    launch_pdl(
-        stream, dim3(n_blocks, 16, 1), dim3(kWideWarps * 32), PDL,
-        boundary_down_wide_fp8_kernel<kHidden, kRank, 16, PDL>,
-        a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
-  } else if (m_blocks_k1 <= 3 || kHidden == 2048) {
-    launch_pdl(
-        stream, dim3(n_blocks, 8, m_blocks_k1), dim3(kWideWarps * 32), PDL,
-        boundary_down_wide_fp8_kernel<kHidden, kRank, 8, PDL>,
-        a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+  if constexpr (kHidden <= 2560) {
+    if (m_blocks_k1 <= 2) {
+      constexpr int kW = (kStreams * kHidden) / (8 * kSpan32);
+      launch_pdl(
+          stream, dim3(n_blocks, 8, m_blocks_k1), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 8, 1, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    } else {
+      constexpr int kW = (kStreams * kHidden) / (8 * kSpan32);
+      launch_pdl(
+          stream, dim3(n_blocks, 4, m_blocks_k1), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 4, 2, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    }
+  } else if constexpr (kHidden == 3072) {
+    if (m_blocks_k1 == 1) {
+      constexpr int kW = (kStreams * kHidden) / (8 * kSpan32);
+      launch_pdl(
+          stream, dim3(n_blocks, 8, 1), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 8, 1, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    } else if (m_blocks_k1 == 2) {
+      constexpr int kW = (kStreams * kHidden) / (8 * kSpan32);
+      launch_pdl(
+          stream, dim3(n_blocks, 4, 2), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 4, 2, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    } else {
+      constexpr int kW = (kStreams * kHidden) / (16 * kSpan32);
+      launch_pdl(
+          stream, dim3(n_blocks, 4, m_blocks_k1), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 4, 4, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    }
   } else {
-    launch_pdl(
-        stream, dim3(n_blocks, 4, m_blocks_k1), dim3(kWideWarps * 32), PDL,
-        boundary_down_wide_fp8_kernel<kHidden, kRank, 4, PDL>,
-        a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    constexpr int kW = (kStreams * kHidden) / (16 * kSpan32);
+    if (m_blocks_k1 <= 2) {
+      launch_pdl(
+          stream, dim3(n_blocks, 8, m_blocks_k1), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 8, 2, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    } else {
+      launch_pdl(
+          stream, dim3(n_blocks, 4, m_blocks_k1), dim3(kW * 32), PDL,
+          boundary_down_wide_fp8_kernel<kHidden, kRank, 4, 4, PDL>,
+          a.normed, a.down_fp8, a.s_down, a.inject_bf16, a.t_buf, a.gate_out, partials, counters, a.rows, T_IS_FP16);
+    }
   }
   int const total_mtiles = (a.rows + 15) >> 4;
-  int const m_blocks_k2 =
-      (total_mtiles == 3 && kHidden == 2048) ? 3 : ((total_mtiles >= 2 && (kHidden <= 2560 || total_mtiles >= 4)) ? 2 : 1);
-  launch_pdl(
-      stream, dim3(kHidden / 16, m_blocks_k2), dim3(kStreams * 32), PDL,
-      up_mix_wide_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL>,
-      a.t_buf, a.up_fp8, a.s_up, a.normed, a.out, a.rows);
+  if (kHidden <= 2560 && total_mtiles <= 4) {
+    // 1 M-tile (16 rows) per CTA: zero M-tile loop, half SMEM (4.6 KB), lower regs.
+    launch_pdl(
+        stream, dim3(kHidden / 16, total_mtiles), dim3(kStreams * 32), PDL,
+        up_mix_m16_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL, true>,
+        a.t_buf, a.up_fp8, a.s_up, a.normed, a.out, a.rows);
+  } else {
+    int const m_blocks_k2 =
+        (total_mtiles >= 2 && (kHidden <= 2560 || total_mtiles >= 4)) ? 2 : 1;
+    launch_pdl(
+        stream, dim3(kHidden / 16, m_blocks_k2), dim3(kStreams * 32), PDL,
+        up_mix_wide_fp8_kernel<kHidden, kRank, T_IS_FP16, PDL>,
+        a.t_buf, a.up_fp8, a.s_up, a.normed, a.out, a.rows);
+  }
 }
 
 template <int kHidden, int kRank, bool COMBINE, bool GATE_PARTIAL, bool T_IS_FP16, bool PDL>

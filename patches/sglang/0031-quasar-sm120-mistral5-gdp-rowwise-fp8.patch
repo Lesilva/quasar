@@ -1,0 +1,32 @@
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 8ac9e5ec..76a88c05 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -1126,6 +1126,12 @@ class NemotronShortcutTextModel(nn.Module):
+                 )
+             elif isinstance(module, NemotronShortcutWideResidualRead):
+                 module.read_weight = module.logit.sigmoid()
++        try:
++            from quasar.kernels.mistral5_gdp_fp8 import quantize_mistral5_gdp_linears
++
++            quantize_mistral5_gdp_linears(self, gdp_mixer_cls=NemotronShortcutGDPMixer)
++        except ImportError:
++            pass
+ 
+     def _forward_wide(self, streams, forward_batch, comm):
+         first, routed = _wide_step(streams, self.layers[0])
+@@ -1423,6 +1429,14 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
+                 name for name in params_dict if name.startswith("model.vision_tower.")
+             )
+         warn_unloaded_params(params_dict, loaded)
++        try:
++            from quasar.kernels.mistral5_gdp_fp8 import quantize_mistral5_gdp_linears
++
++            quantize_mistral5_gdp_linears(
++                self.model.language_model, gdp_mixer_cls=NemotronShortcutGDPMixer
++            )
++        except ImportError:
++            pass
+ 
+ 
+ _STACKED_QKV = (

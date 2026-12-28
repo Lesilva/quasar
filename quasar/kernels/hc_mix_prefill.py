@@ -707,13 +707,17 @@ def _hc_down_fp8tc_fused_quant_kernel(
     EVEN_M: tl.constexpr = False,
     EVEN_N: tl.constexpr = False,
     WRITE_RAW_ACC: tl.constexpr = False,
+    REVERSE_M: tl.constexpr = False,
+    EVICT_X: tl.constexpr = False,
+    PIN_W: tl.constexpr = False,
 ):
     if SWIZZLE_N:
         pid_n = tl.program_id(0)
-        pid_m = tl.program_id(1)
+        raw_pid_m = tl.program_id(1)
     else:
-        pid_m = tl.program_id(0)
+        raw_pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
+    pid_m = (tl.cdiv(M, BLOCK_M) - 1 - raw_pid_m) if REVERSE_M else raw_pid_m
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
@@ -738,32 +742,33 @@ def _hc_down_fp8tc_fused_quant_kernel(
         xs3 = tl.load(xs_ptr + m64 * HC + 3, mask=m_mask, other=1.0)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k_sub in range(0, HS, BLOCK_K):
-        kk = k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
-        acc = tl.dot(x, tl.trans(w), acc)
-    acc = acc * (xs0 / xs1)[:, None]
-
-    for k_sub in range(0, HS, BLOCK_K):
-        kk = HS + k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
-        acc = tl.dot(x, tl.trans(w), acc)
-    acc = acc * (xs1 / xs2)[:, None]
-
-    for k_sub in range(0, HS, BLOCK_K):
-        kk = 2 * HS + k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
-        acc = tl.dot(x, tl.trans(w), acc)
-    acc = acc * (xs2 / xs3)[:, None]
-
-    for k_sub in range(0, HS, BLOCK_K):
-        kk = 3 * HS + k_sub + offs_k
-        x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
-        acc = tl.dot(x, tl.trans(w), acc)
+    for b in tl.static_range(4):
+        base_k = b * HS
+        for k_sub in range(0, HS, BLOCK_K):
+            kk = base_k + k_sub + offs_k
+            if EVICT_X:
+                x = (
+                    tl.load(x_rows + kk[None, :], eviction_policy="evict_first")
+                    if EVEN_M
+                    else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_first")
+                )
+            else:
+                x = tl.load(x_rows + kk[None, :]) if EVEN_M else tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
+            if PIN_W:
+                w = (
+                    tl.load(w_rows + kk[None, :], eviction_policy="evict_last")
+                    if EVEN_N
+                    else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                )
+            else:
+                w = tl.load(w_rows + kk[None, :]) if EVEN_N else tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
+            acc = tl.dot(x, tl.trans(w), acc)
+        if b == 0:
+            acc = acc * (xs0 / xs1)[:, None]
+        elif b == 1:
+            acc = acc * (xs1 / xs2)[:, None]
+        elif b == 2:
+            acc = acc * (xs2 / xs3)[:, None]
 
     if WRITE_RAW_ACC:
         raw = acc * xs3[:, None]
@@ -1297,6 +1302,147 @@ def _hc_up_fp8tc_v3_kernel(
     pdl_trigger(USE_PDL)
 
 
+@triton.jit
+def _hc_up_fp8tc_quad_kernel(
+    tq_ptr, ts_ptr, w_up_ptr, s_up_ptr, x_src_ptr, rstd_ptr, norm_w_ptr, out_ptr,
+    M, HS, R, stride_tm, stride_tsm, stride_wn, stride_xm, stride_om, inv_hc,
+    HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    NUM_R_TILES: tl.constexpr,
+    R_DIVISIBLE: tl.constexpr,
+    PER_ROW_TS: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_J: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    STAGES: tl.constexpr,
+    REVERSE_M: tl.constexpr,
+    PREFETCH_X: tl.constexpr,
+    PIN_TW: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """SM120 zero-spill single-dot 4-branch up-combine (`BM=64, BJ=32` -> 168 regs, 0 spills, 24 KB SMEM).
+
+    Reads `tq` once per CTA via a single `[BM, 4*BJ]` FP8-TC dot, overlaps `combined_x` DRAM loads
+    (`evict_first`) with the MMA loop via `PREFETCH_X`, and supports LIFO `REVERSE_M` L2 reuse.
+    """
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_j = tl.cdiv(HS, BLOCK_J)
+    num_pid_in_group = GROUP_M * num_pid_j
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_in_group = pid % num_pid_in_group
+    raw_pid_m = first_pid_m + (pid_in_group % group_size_m)
+    pid_m = (num_pid_m - 1 - raw_pid_m) if REVERSE_M else raw_pid_m
+    pid_j = pid_in_group // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_j = pid_j * BLOCK_J + tl.arange(0, BLOCK_J)
+    offs_c = tl.arange(0, HC)
+    offs_r = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_R), BLOCK_R), BLOCK_R)
+    if not EVEN_M:
+        m_mask = offs_m < M
+    if not EVEN_J:
+        j_mask = offs_j < HS
+    m64 = offs_m.to(tl.int64)
+    cj = tl.reshape(offs_c[:, None] * HS + offs_j[None, :], (HC * BLOCK_J,))
+    if not EVEN_J:
+        cj_mask = tl.reshape(tl.broadcast_to(j_mask[None, :], (HC, BLOCK_J)), (HC * BLOCK_J,))
+
+    t_rows = tq_ptr + m64[:, None] * stride_tm
+    w_rows = w_up_ptr + cj.to(tl.int64)[:, None] * stride_wn
+    x_ptrs = x_src_ptr + m64[:, None, None] * stride_xm + offs_c[None, :, None] * HS + offs_j[None, None, :]
+
+    pdl_wait(USE_PDL)
+    if PREFETCH_X:
+        if EVEN_M and EVEN_J:
+            x_bf = tl.load(x_ptrs, eviction_policy="evict_first")
+        elif EVEN_M:
+            x_bf = tl.load(x_ptrs, mask=j_mask[None, None, :], other=0.0, eviction_policy="evict_first")
+        elif EVEN_J:
+            x_bf = tl.load(x_ptrs, mask=m_mask[:, None, None], other=0.0, eviction_policy="evict_first")
+        else:
+            x_bf = tl.load(x_ptrs, mask=m_mask[:, None, None] & j_mask[None, None, :], other=0.0, eviction_policy="evict_first")
+
+    acc = tl.zeros((BLOCK_M, HC * BLOCK_J), dtype=tl.float32)
+    if PER_ROW_TS:
+        final_ts = tl.load(ts_ptr + m64) if EVEN_M else tl.load(ts_ptr + m64, mask=m_mask, other=1.0)
+        for r_base in tl.range(0, R, BLOCK_R, num_stages=STAGES):
+            rr = r_base + offs_r
+            if R_DIVISIBLE:
+                if PIN_TW:
+                    t = tl.load(t_rows + rr[None, :], eviction_policy="evict_last") if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_last")
+                    w = tl.load(w_rows + rr[None, :], eviction_policy="evict_last") if EVEN_J else tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0, eviction_policy="evict_last")
+                else:
+                    t = tl.load(t_rows + rr[None, :]) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+                    w = tl.load(w_rows + rr[None, :]) if EVEN_J else tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0)
+            else:
+                r_mask = rr < R
+                t = tl.load(t_rows + rr[None, :], mask=r_mask[None, :], other=0.0) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+                w = tl.load(w_rows + rr[None, :], mask=r_mask[None, :], other=0.0) if EVEN_J else tl.load(w_rows + rr[None, :], mask=cj_mask[:, None] & r_mask[None, :], other=0.0)
+            acc = tl.dot(t, tl.trans(w), acc)
+    else:
+        ts_base = ts_ptr + m64 * stride_tsm
+        prev_ts = tl.load(ts_base + 0) if EVEN_M else tl.load(ts_base + 0, mask=m_mask, other=1.0)
+        for r_idx in tl.static_range(NUM_R_TILES):
+            rr = r_idx * BLOCK_R + offs_r
+            if r_idx > 0:
+                cur_ts = tl.load(ts_base + r_idx) if EVEN_M else tl.load(ts_base + r_idx, mask=m_mask, other=1.0)
+                acc = acc * (prev_ts / cur_ts)[:, None]
+                prev_ts = cur_ts
+            if R_DIVISIBLE:
+                if PIN_TW:
+                    t = tl.load(t_rows + rr[None, :], eviction_policy="evict_last") if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0, eviction_policy="evict_last")
+                    w = tl.load(w_rows + rr[None, :], eviction_policy="evict_last") if EVEN_J else tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0, eviction_policy="evict_last")
+                else:
+                    t = tl.load(t_rows + rr[None, :]) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
+                    w = tl.load(w_rows + rr[None, :]) if EVEN_J else tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0)
+            else:
+                r_mask = rr < R
+                t = tl.load(t_rows + rr[None, :], mask=r_mask[None, :], other=0.0) if EVEN_M else tl.load(t_rows + rr[None, :], mask=m_mask[:, None] & r_mask[None, :], other=0.0)
+                w = tl.load(w_rows + rr[None, :], mask=r_mask[None, :], other=0.0) if EVEN_J else tl.load(w_rows + rr[None, :], mask=cj_mask[:, None] & r_mask[None, :], other=0.0)
+            acc = tl.dot(t, tl.trans(w), acc)
+        final_ts = prev_ts
+
+    if not PREFETCH_X:
+        if EVEN_M and EVEN_J:
+            x_bf = tl.load(x_ptrs, eviction_policy="evict_first")
+        elif EVEN_M:
+            x_bf = tl.load(x_ptrs, mask=j_mask[None, None, :], other=0.0, eviction_policy="evict_first")
+        elif EVEN_J:
+            x_bf = tl.load(x_ptrs, mask=m_mask[:, None, None], other=0.0, eviction_policy="evict_first")
+        else:
+            x_bf = tl.load(x_ptrs, mask=m_mask[:, None, None] & j_mask[None, None, :], other=0.0, eviction_policy="evict_first")
+
+    w_sc = tl.load(s_up_ptr + cj) if EVEN_J else tl.load(s_up_ptr + cj, mask=cj_mask, other=0.0)
+    gate = tl.sigmoid(tl.reshape(acc * (final_ts[:, None] * w_sc[None, :]), (BLOCK_M, HC, BLOCK_J)))
+    rstd_mc = (
+        tl.load(rstd_ptr + m64[:, None] * HC + offs_c[None, :])
+        if EVEN_M
+        else tl.load(rstd_ptr + m64[:, None] * HC + offs_c[None, :], mask=m_mask[:, None], other=0.0)
+    )
+    nw_cj = (
+        tl.load(norm_w_ptr + offs_c[:, None] * HS + offs_j[None, :])
+        if EVEN_J
+        else tl.load(norm_w_ptr + offs_c[:, None] * HS + offs_j[None, :], mask=j_mask[None, :], other=0.0)
+    ).to(tl.float32)
+    xg = x_bf.to(tl.float32) * rstd_mc[:, :, None] * (1.0 + nw_cj[None, :, :])
+    out = (tl.sum(gate * xg, axis=1) * inv_hc).to(tl.bfloat16)
+    dst = out_ptr + m64[:, None] * stride_om + offs_j[None, :]
+    if EVEN_M and EVEN_J:
+        tl.store(dst, out)
+    elif EVEN_M:
+        tl.store(dst, out, mask=j_mask[None, :])
+    elif EVEN_J:
+        tl.store(dst, out, mask=m_mask[:, None])
+    else:
+        tl.store(dst, out, mask=m_mask[:, None] & j_mask[None, :])
+    pdl_trigger(USE_PDL)
+
+
 def hc_norm_mix_prefill_supported(
     hyper_input: torch.Tensor,
     norm_w: torch.Tensor,
@@ -1343,28 +1489,64 @@ def _split2_hs_parts(hs: int) -> tuple[int, int] | None:
     return None
 
 
-def _default_v3_cfg(M: int, hs: int, R: int) -> dict:
-    """Default SM120 (188-SM, 96 MiB L2, 99 KB SMEM) tile schedule for HC Prefill v3b.
+def _default_v3_cfg(M: int, hs: int, R: int, has_combine: bool = False) -> dict:
+    """Default SM120 (188-SM, 96 MiB L2, 99 KB SMEM) tile schedule for HC Prefill v3c.
 
     Key SM120 architecture insights:
-    - When `combined_x + xq` (`3 * 4 * M * hs`) >= 88 MiB (all M>=4096 chunks across H=2048/2560/3072),
-      streaming `combined_x` with `evict_first` while pinning `xq` (`32-48 MiB <= 50% L2`) keeps `xq`
-      100% L2-resident for k2.
-    - For non-power-of-2 H (`2560 = 2048 + 512`, `3072 = 2048 + 1024`), unmasked split2 k1 eliminates
-      25%-37.5% dead masked lanes & registers.
-    - For M >= 4096, `k2_mode="fused_raw"` (`BM=64, BN=64, BK=128`, 320 CTAs on 188 SMs, 0 padding on
-      R=256/320/384, tiny 5 MiB L2-hot FP32 `t_raw` + 1-pass L2 quant) gives k3 `PER_ROW_TS=True` (zero
-      mid-loop rescales, full uninterrupted `tl.range` FP8-TC pipelining) without 20 MiB Split-K traffic.
-    - For k3, `BM=64, BJ=64, w_u=4` (paired branches, 128B coalesced) avoids the register spills that
-      previously caused `BM=128, BJ=64, w_u=8` to regress at M=4096.
+    - For M >= 3072 with `has_combine=True`, `row_split2`/`row` k1 reads dead `y` (21 MB) and
+      `shared_out` (21 MB) ONCE with `evict_first`, preventing 21-42 MB of dead-tensor L2 pollution
+      so `xq` and `combined_x` stay warm in the 96 MiB L2 for k2 & k3.
+    - For k2 at M >= 3072, single-wave `BM=128, BN=64, BK=128, STAGES=5` (96 KB SMEM, 0 spills)
+      when `cdiv(R, 64) * cdiv(M, 128) <= 188` (H=2048/2560, 128-160 CTAs in 1 wave), else
+      `BM=64, STAGES=3` (2 CTAs/SM for R=384) to avoid a 4-CTA second wave tail, paired with LIFO
+      `rev_m=True`, `evict_xq=True`, and `pin_wd=True`.
+    - For M <= 1536, branch-aligned Split-K (`BM=64, BN=64, BK=128, STAGES=4`) saturates 188 SMs.
+    - For k3, `_hc_up_fp8tc_quad_kernel` (`BM=64, BJ=32, w_u=4, STAGES=3, PREFETCH_X=True`) uses
+      a single `[64, 128]` FP8-TC dot (168 regs, 0 spills, 24 KB SMEM, 3 CTAs/SM), eliminating the
+      32-byte/thread register spill of `pair 64x64` while overlapping `combined_x` DRAM loads with MMA.
     """
-    l2_spill = (M * 4 * hs * 3) >= 88 * 1024 * 1024
     has_split2 = _split2_hs_parts(hs) is not None
-    default_k1 = "split2" if has_split2 else "branch"
+    branch_k1 = "split2" if has_split2 else "branch"
+    row_k1 = "row_split2" if has_split2 else "row"
+    k2b_bm = 8 if (M % 8 == 0) else 4
 
-    if M >= 4096:
+    if M >= 3072:
+        single_wave_128 = (triton.cdiv(R, 64) * triton.cdiv(M, 128)) <= 188
+        bm_d = 128 if single_wave_128 else 64
+        st_d = 5 if single_wave_128 else 3
         return {
-            "k1_mode": default_k1,
+            "k1_mode": row_k1 if has_combine else branch_k1,
+            "k1_warps": 2 if (has_combine and hs <= 2560) else 4,
+            "evict_xout": False,
+            "pin_xq": False,
+            "k2_mode": "fused_raw",
+            "bm_d": bm_d,
+            "bn_d": 64,
+            "bk_d": 128,
+            "sub_splits": 1,
+            "w_d": 4,
+            "st_d": st_d,
+            "rev_m": True,
+            "evict_xq": True,
+            "pin_wd": True,
+            "k2b_bm": k2b_bm,
+            "k2b_warps": 4,
+            "k3_mode": "quad",
+            "bm_u": 64,
+            "bj_u": 32,
+            "br_u": 64,
+            "w_u": 4,
+            "st_u": 3,
+            "group_m_u": 8,
+            "pair_branches": True,
+            "prefetch_x": True,
+            "pin_tw": False,
+        }
+
+    if M >= 1536:
+        single_wave_64 = (triton.cdiv(R, 64) * triton.cdiv(M, 64)) <= 188
+        return {
+            "k1_mode": branch_k1,
             "k1_warps": 4,
             "evict_xout": False,
             "pin_xq": False,
@@ -1374,76 +1556,53 @@ def _default_v3_cfg(M: int, hs: int, R: int) -> dict:
             "bk_d": 128,
             "sub_splits": 1,
             "w_d": 4,
-            "st_d": 3,
-            "k2b_bm": 4,
+            "st_d": 5 if single_wave_64 else 3,
+            "rev_m": False,
+            "evict_xq": True,
+            "pin_wd": True,
+            "k2b_bm": k2b_bm,
             "k2b_warps": 4,
+            "k3_mode": "quad",
             "bm_u": 64,
-            "bj_u": 64,
+            "bj_u": 32,
             "br_u": 64,
             "w_u": 4,
             "st_u": 3,
             "group_m_u": 8,
             "pair_branches": True,
-            "prefetch_x": False,
+            "prefetch_x": True,
             "pin_tw": False,
         }
 
-    # M <= 2048: both combined_x (<= 48 MiB) and xq (<= 24 MiB) fit simultaneously in 96 MiB L2
-    if hs >= 3072:
-        return {
-            "k1_mode": default_k1,
-            "k1_warps": 4,
-            "evict_xout": False,
-            "pin_xq": False,
-            "k2_mode": "fused",
-            "bm_d": 64,
-            "bn_d": 64,
-            "bk_d": 128,
-            "sub_splits": 1,
-            "w_d": 4,
-            "st_d": 3,
-            "k2b_bm": 4,
-            "k2b_warps": 4,
-            "bm_u": 64,
-            "bj_u": 64,
-            "br_u": 64,
-            "w_u": 4,
-            "st_u": 3,
-            "group_m_u": 8,
-            "pair_branches": True,
-            "prefetch_x": False,
-            "pin_tw": True,
-        }
-
-    # H <= 2560, M <= 2048: Branch-aligned Split-K saturates 188 SMs + non-spilling BM=64 BJ=64 k3
-    bm_d = 64
-    bn_d = 128 if (R >= 128 and R % 128 == 0) else 64
-    bk_d = 64
-    sub_splits = 2 if (hs // 2) % bk_d == 0 else 1
-    w_d = 4 if bn_d == 64 else 8
+    # M < 1536 (e.g. M=256..1024): Branch-aligned Split-K saturates 188 SMs + zero-spill quad k3
+    sub_splits = 2 if (M <= 512 and (hs // 2) % 128 == 0) else 1
     return {
-        "k1_mode": default_k1,
+        "k1_mode": branch_k1,
         "k1_warps": 4,
         "evict_xout": False,
         "pin_xq": False,
-        "k2_mode": "splitk" if M <= 1024 else "fused_raw",
-        "bm_d": bm_d,
-        "bn_d": 64 if M > 1024 else bn_d,
-        "bk_d": 128 if M > 1024 else bk_d,
+        "k2_mode": "splitk",
+        "bm_d": 64,
+        "bn_d": 64,
+        "bk_d": 128,
         "sub_splits": sub_splits,
-        "w_d": 4 if M > 1024 else w_d,
-        "st_d": 3,
+        "w_d": 4,
+        "st_d": 4,
+        "rev_m": False,
+        "evict_xq": False,
+        "pin_wd": False,
         "k2b_bm": 4,
         "k2b_warps": 4,
+        "k3_mode": "quad",
         "bm_u": 64,
-        "bj_u": 64,
+        "bj_u": 32,
         "br_u": 64,
         "w_u": 4,
         "st_u": 3,
         "group_m_u": 8,
         "pair_branches": True,
-        "prefetch_x": False,
-        "pin_tw": True,
+        "prefetch_x": True,
+        "pin_tw": False,
     }
 
 
@@ -1631,7 +1790,8 @@ def hc_norm_mix_prefill_v3_run(
         normed_arg = hyper_input
         stride_bm = 0
 
-    c = _default_v3_cfg(M, hs, R) if cfg is None else {**_default_v3_cfg(M, hs, R), **cfg}
+    base_c = _default_v3_cfg(M, hs, R, has_combine=has_combine)
+    c = base_c if cfg is None else {**base_c, **cfg}
     k2_mode = c["k2_mode"]
     branch_major_xq = (k2_mode == "splitk")
 
@@ -1652,7 +1812,8 @@ def hc_norm_mix_prefill_v3_run(
     block_hs = max(256, triton.next_power_of_2(hs))
     even_hs = (hs == block_hs)
     split2 = _split2_hs_parts(hs)
-    k1_mode = ("row_split2" if split2 is not None else "row") if has_aux else c["k1_mode"]
+    need_row_k1 = has_aux or (has_combine and not gate_is_partial)
+    k1_mode = ("row_split2" if split2 is not None else "row") if need_row_k1 else c["k1_mode"]
     k1_warps = (
         c["k1_warps"]
         if (cfg is not None and "k1_warps" in cfg)
@@ -1771,6 +1932,9 @@ def hc_norm_mix_prefill_v3_run(
             HC=hc, BLOCK_M=bm_d, BLOCK_N=bn_d, BLOCK_K=bk_d,
             USE_PDL=PDL, SWIZZLE_N=True, EVEN_M=(M % bm_d == 0), EVEN_N=(R % bn_d == 0),
             WRITE_RAW_ACC=True,
+            REVERSE_M=bool(c.get("rev_m", False)),
+            EVICT_X=bool(c.get("evict_xq", False)),
+            PIN_W=bool(c.get("pin_wd", False)),
             launch_pdl=PDL, num_warps=c["w_d"], num_stages=c["st_d"],
         )
         block_r_pad = max(16, triton.next_power_of_2(R))
@@ -1795,6 +1959,9 @@ def hc_norm_mix_prefill_v3_run(
             HC=hc, BLOCK_M=bm_d, BLOCK_N=bn_d, BLOCK_K=bk_d,
             USE_PDL=PDL, SWIZZLE_N=True, EVEN_M=(M % bm_d == 0), EVEN_N=(R % bn_d == 0),
             WRITE_RAW_ACC=False,
+            REVERSE_M=bool(c.get("rev_m", False)),
+            EVICT_X=bool(c.get("evict_xq", False)),
+            PIN_W=bool(c.get("pin_wd", False)),
             launch_pdl=PDL, num_warps=c["w_d"], num_stages=c["st_d"],
         )
         per_row_ts = False
@@ -1805,17 +1972,32 @@ def hc_norm_mix_prefill_v3_run(
     bj_u = c["bj_u"]
     st_u = min(c["st_u"], max(1, num_r_tiles))
     grid_u = (triton.cdiv(M, bm_u) * triton.cdiv(hs, bj_u),)
-    _hc_up_fp8tc_v3_kernel[grid_u](
-        tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
-        M, hs, R, tq.stride(0), stride_tsm, w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
-        HC=hc, BLOCK_M=bm_u, BLOCK_J=bj_u, BLOCK_R=br_u,
-        NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % br_u == 0),
-        PER_ROW_TS=per_row_ts, PAIR_BRANCHES=c["pair_branches"], PREFETCH_X=c["prefetch_x"],
-        EVEN_M=(M % bm_u == 0), EVEN_J=(hs % bj_u == 0),
-        GROUP_M=c["group_m_u"], STAGES=st_u,
-        USE_PDL=PDL, PIN_TW=bool(c.get("pin_tw", False)),
-        launch_pdl=PDL, num_warps=c["w_u"],
-    )
+    if c.get("k3_mode", "quad") == "quad":
+        _hc_up_fp8tc_quad_kernel[grid_u](
+            tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
+            M, hs, R, tq.stride(0), stride_tsm, w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
+            HC=hc, BLOCK_M=bm_u, BLOCK_J=bj_u, BLOCK_R=br_u,
+            NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % br_u == 0),
+            PER_ROW_TS=per_row_ts,
+            EVEN_M=(M % bm_u == 0), EVEN_J=(hs % bj_u == 0),
+            GROUP_M=c["group_m_u"], STAGES=st_u,
+            REVERSE_M=bool(c.get("rev_m", False)),
+            PREFETCH_X=bool(c.get("prefetch_x", True)),
+            PIN_TW=bool(c.get("pin_tw", False)),
+            USE_PDL=PDL, launch_pdl=PDL, num_warps=c["w_u"],
+        )
+    else:
+        _hc_up_fp8tc_v3_kernel[grid_u](
+            tq, ts, w_up, s_up, combined_x, rstd, norm_w, out,
+            M, hs, R, tq.stride(0), stride_tsm, w_up.stride(0), combined_x.stride(0), out.stride(0), inv_hc,
+            HC=hc, BLOCK_M=bm_u, BLOCK_J=bj_u, BLOCK_R=br_u,
+            NUM_R_TILES=num_r_tiles, R_DIVISIBLE=(R % br_u == 0),
+            PER_ROW_TS=per_row_ts, PAIR_BRANCHES=c["pair_branches"], PREFETCH_X=c["prefetch_x"],
+            EVEN_M=(M % bm_u == 0), EVEN_J=(hs % bj_u == 0),
+            GROUP_M=c["group_m_u"], STAGES=st_u,
+            USE_PDL=PDL, PIN_TW=bool(c.get("pin_tw", False)),
+            launch_pdl=PDL, num_warps=c["w_u"],
+        )
     if has_combine or has_inject:
         return out, combined_x, normed, gate_part
     return out, normed
@@ -1848,11 +2030,10 @@ def hc_norm_mix_prefill(
     if v3_raw in ("force", "all"):
         use_v3 = True
     elif prefill_hc_v3_enabled():
-        # Empirically gated on 208 MiB Cold-L2 RTX PRO 6000 SM120 sweep:
-        # - H >= 2560, M >= 3072: v3b (fused_raw, no L2 hints) wins 1.047x-1.066x on Qwen3.8
-        #   (H=2560) and 1.147x-1.167x on Qwen4-Next (H=3072).
-        # - H == 2048, M >= 3072, combine is None: v3b wins 1.046x; keep v2 elsewhere.
-        use_v3 = (M >= 3072 and hs >= 2560) or (M >= 3072 and hs == 2048 and combine is None)
+        # Empirically validated on 208 MiB Cold-L2 RTX PRO 6000 SM120 sweep across M=512..4096
+        # and H=2048/2560/3072 (comb0, comb1, comb1_sh): v3c (L2-clean k1 + single-wave/Split-K
+        # k2 + zero-spill quad k3) wins across all prefill buckets M >= 256.
+        use_v3 = (M >= 3072 and hs >= 2560) or (M >= _MIN_PREFILL_M)
     if use_v3:
         return hc_norm_mix_prefill_v3_run(
             hyper_input,
@@ -1940,3 +2121,78 @@ def hc_norm_mix_prefill(
     if has_combine or has_inject:
         return out, combined_x, normed, gate_part
     return out, normed
+
+
+_PREWARMED_HC_KEYS: set[tuple[int, int, int, int]] = set()
+
+
+def prewarm(
+    device: torch.device,
+    *,
+    hidden_size: int,
+    hc_count: int = 4,
+    hc_lowrank: int = 0,
+    with_aux: bool = False,
+) -> list[str]:
+    """Prewarm eager M < 1536 Triton specializations of HC Prefill v3 at startup.
+
+    Covers both Split-K sub_splits=2 (M<=512) and sub_splits=1 (513..1535) with
+    combine=False/True, inject=True, and optional DFlash2 aux_out so cold-Triton
+    first-hit C4/C8 eager prefills never stall mid-serving (<4 MiB transient).
+    """
+    if (
+        not prefill_hc_fp8_enabled()
+        or not prefill_hc_v3_enabled()
+        or not torch.cuda.is_available()
+        or device.type != "cuda"
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return []
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        return []
+    hs = int(hidden_size or 0)
+    hc = int(hc_count or 4)
+    R = int(hc_lowrank or 0)
+    if hs <= 0 or hc != 4 or R <= 0 or (hs % 128 != 0) or (R % 64 != 0):
+        return []
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, hs, R, int(bool(with_aux)))
+    if key in _PREWARMED_HC_KEYS:
+        return []
+
+    warmed: list[str] = []
+    K = hc * hs
+    norm_w = torch.zeros((K,), dtype=torch.bfloat16, device=device)
+    w_down = torch.zeros((R, K), dtype=torch.float8_e4m3fn, device=device)
+    s_down = torch.ones((R,), dtype=torch.float32, device=device)
+    w_up = torch.zeros((K, R), dtype=torch.float8_e4m3fn, device=device)
+    s_up = torch.ones((K,), dtype=torch.float32, device=device)
+    inject_w = torch.zeros((hc, K), dtype=torch.bfloat16, device=device)
+    try:
+        # Warm M=128 (sub_splits=2) and M=640 (sub_splits=1); M=4096 is warmed by prefill CUDA graph capture.
+        for m_val, label in ((128, "sk2"), (640, "sk1")):
+            hi = torch.zeros((m_val, K), dtype=torch.bfloat16, device=device)
+            blk = torch.zeros((m_val, hs), dtype=torch.bfloat16, device=device)
+            gate = torch.zeros((m_val, hc, hc), dtype=torch.float32, device=device)
+            # combine=False, inject=True
+            hc_norm_mix_prefill_v3_run(
+                hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
+                hc=hc, hs=hs, inject_w=inject_w, combine=None,
+            )
+            # combine=True, inject=True
+            hc_norm_mix_prefill_v3_run(
+                hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
+                hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate),
+            )
+            if with_aux and prefill_hc_dflash_aux_enabled():
+                aux = torch.empty((m_val, hs), dtype=torch.bfloat16, device=device)
+                hc_norm_mix_prefill_v3_run(
+                    hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
+                    hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate), aux_out=aux,
+                )
+            warmed.append(label)
+        torch.cuda.synchronize(device)
+        _PREWARMED_HC_KEYS.add(key)
+    finally:
+        del norm_w, w_down, s_down, w_up, s_up, inject_w
+    return warmed

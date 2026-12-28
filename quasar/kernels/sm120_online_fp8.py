@@ -1259,10 +1259,40 @@ def w8a16_gemv_supported(
     )
 
 
+def _wide_lmhead_enabled_for(columns: int) -> bool:
+    raw = os.environ.get("QUASAR_WIDE_LMHEAD")
+    if raw is not None:
+        if raw.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+        if raw.strip().lower() in ("0", "false", "no", "off"):
+            return False
+    if os.environ.get("QWEN_I_WIDE_LMHEAD", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return True
+    # NemoChonk / Mistral 5 Nano target lm_head (vocab=262144): enable wide path by default.
+    return columns == 262144
+
+
 def rowwise_fp8_lm_head_logits(
-    hidden_states: torch.Tensor, weight: torch.Tensor
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Project through the resident rowwise-FP8 lm_head without BF16 fallback."""
+    """Project through the resident rowwise-FP8 lm_head without BF16 fallback.
+
+    Args:
+        hidden_states: Input hidden states `[..., K]` (converted to BF16 if needed).
+        weight: Resident `[N, K]` `float8_e4m3fn` weight with `_sm120_rowwise_scale`.
+        out_dtype: Optional output dtype (`None` preserves existing BF16 behavior;
+            `torch.float32` emits FP32 logits directly for FP32 lm_head models).
+        out: Optional preallocated output tensor matching `(*hidden_states.shape[:-1], N)`
+            and `out_dtype` (e.g., SGLang's shared `next_token_logits_buffer`).
+    """
     scale = _require_rowwise_scale(weight)
     if hidden_states.device != weight.device or scale.device != weight.device:
         raise RuntimeError(
@@ -1272,38 +1302,128 @@ def rowwise_fp8_lm_head_logits(
         hidden_states = hidden_states.bfloat16()
     original_shape = hidden_states.shape[:-1]
     hidden_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+    if hidden_2d.stride(1) != 1:
+        hidden_2d = hidden_2d.contiguous()
     if hidden_2d.shape[1] != weight.shape[1]:
         raise RuntimeError(
             "SM120 online FP8 lm_head input width does not match its weight"
         )
-    rows, columns = hidden_2d.shape[0], weight.shape[0]
-    # Accepted low-row candidate: the donor's W8A16 GEMV on the resident
-    # weight/scale as they are, with no requantization and no second copy --
-    # engaged automatically for the eligible default selection (or a saved
-    # explicit SGLANG_FP8_W8A16_GEMV=1).  Everything outside its contract --
-    # larger batches such as C6's 24-row verification and prefill, other
-    # dtypes or layouts -- keeps the original kernel and dequantizing
-    # fallback below, untouched for comparison.
+    rows, columns = int(hidden_2d.shape[0]), int(weight.shape[0])
+    target_dtype = out_dtype if out_dtype is not None else torch.bfloat16
+
+    out_2d: torch.Tensor | None = None
+    if (
+        out is not None
+        and out.is_cuda
+        and out.device == hidden_2d.device
+        and out.dtype == target_dtype
+        and out.is_contiguous()
+        and tuple(out.shape) == (*original_shape, columns)
+    ):
+        out_2d = out if out.ndim == 2 else out.reshape(rows, columns)
+
+    if rows == 0:
+        if out_2d is not None:
+            return out
+        return torch.empty(
+            (*original_shape, columns), dtype=target_dtype, device=hidden_2d.device
+        )
+
+    # Tier 1 (M = 1..16): SM120 AOT PDL / Triton W8A16 GEMV (natively supports BF16 & FP32 out=).
     if w8a16_gemv_supported(hidden_2d, weight, scale):
+        if columns > 32768 and 2 <= rows <= 4 and (int(hidden_2d.shape[1]) % 128 == 0):
+            try:
+                from quasar.kernels.mistral5_gdp_fp8 import try_rowwise_fp8_cuda_gemv
+
+                dest = (
+                    out_2d
+                    if out_2d is not None
+                    else (
+                        torch.empty(
+                            (rows, columns),
+                            dtype=target_dtype,
+                            device=hidden_2d.device,
+                        )
+                        if target_dtype == torch.float32
+                        else None
+                    )
+                )
+                cuda_out = try_rowwise_fp8_cuda_gemv(
+                    hidden_2d, weight, scale, out_2d=dest
+                )
+                if cuda_out is not None:
+                    return out if out_2d is not None else cuda_out.reshape(*original_shape, columns)
+            except Exception:
+                pass
+
         from quasar.kernels.w8a16_gemv import w8a16_gemv
 
+        if out_2d is not None:
+            w8a16_gemv(hidden_2d, weight, scale, out=out_2d)
+            return out
+        if target_dtype == torch.float32:
+            dest = torch.empty(
+                (rows, columns), dtype=torch.float32, device=hidden_2d.device
+            )
+            return w8a16_gemv(hidden_2d, weight, scale, out=dest).reshape(
+                *original_shape, columns
+            )
         return w8a16_gemv(hidden_2d, weight, scale).reshape(*original_shape, columns)
-    # Local patch (2026-11-24, lever I): 17..64 rows (NEXTN verify / draft extend at bs 5..16) through
-    # an M-tiled W8A16 kernel instead of the 32-row kernel (17..32) or the chunked dequant + mm (> 32).
-    import os as _hc_os
 
-    if (
-        _hc_os.environ.get("QUASAR_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on")
-        or _hc_os.environ.get("QWEN_I_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on")
-    ):
+    # Tier 2 (M = 17..128): Quasar SM120 wide_gemm (M-tiled W8A16 or cuBLASLt FP8TC).
+    if _wide_lmhead_enabled_for(columns):
         from quasar.kernels import wide_gemm as _hw
 
         if _hw.supported(hidden_2d, weight, scale):
-            return _hw.w8a16_gemv_wide(hidden_2d, weight, scale, tag="I").reshape(
-                *original_shape, columns
+            res = _hw.w8a16_gemv_wide(
+                hidden_2d,
+                weight,
+                scale,
+                out=out_2d,
+                out_dtype=target_dtype,
+                tag="I",
             )
-    output = torch.empty(
-        (rows, columns), dtype=torch.bfloat16, device=hidden_states.device
+            if out_2d is not None:
+                return out
+            return res.reshape(*original_shape, columns)
+
+    # Tier 3 (M > 128, prefill / large-M): 1-pass per-token FP8 quant + SM120 cuBLASLt FP8TC.
+    if (
+        rows > 128
+        and hidden_2d.is_cuda
+        and weight.stride(1) == 1
+        and (columns % 16 == 0)
+        and (weight.shape[1] % 16 == 0)
+        and target_dtype in (torch.bfloat16, torch.float32)
+    ):
+        from quasar.kernels import wide_gemm as _hw
+
+        if _hw.fp8tc_enabled():
+            pad = (-rows) % 16
+            if pad == 0:
+                res = _hw.launch_fp8tc(
+                    hidden_2d,
+                    weight,
+                    scale,
+                    out=out_2d,
+                    out_dtype=target_dtype,
+                )
+                if out_2d is not None:
+                    return out
+                return res.reshape(*original_shape, columns)
+            x_pad = torch.nn.functional.pad(hidden_2d, (0, 0, 0, pad))
+            res = _hw.launch_fp8tc(
+                x_pad, weight, scale, out_dtype=target_dtype
+            )[:rows]
+            if out_2d is not None:
+                out_2d.copy_(res)
+                return out
+            return res.reshape(*original_shape, columns)
+
+    output = (
+        out_2d
+        if out_2d is not None
+        else torch.empty((rows, columns), dtype=target_dtype, device=hidden_2d.device)
     )
     if rows <= _MAX_KERNEL_ROWS:
         _rowwise_fp8_gemv_kernel[(triton.cdiv(columns, 32),)](
@@ -1340,5 +1460,12 @@ def rowwise_fp8_lm_head_logits(
             dense = (weight[start:stop].float() * scale[start:stop, None]).to(
                 torch.bfloat16
             )
-            output[:, start:stop] = hidden_2d @ dense.T
+            if target_dtype == torch.float32:
+                output[:, start:stop] = torch.mm(
+                    hidden_2d, dense.T, out_dtype=torch.float32
+                )
+            else:
+                output[:, start:stop] = hidden_2d @ dense.T
+    if out_2d is not None:
+        return out
     return output.reshape(*original_shape, columns)

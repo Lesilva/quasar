@@ -1,0 +1,121 @@
+diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+index d2f39db5..b3bae28e 100644
+--- a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
++++ b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ import contextlib
+ import copy
+ import logging
++import os
+ from typing import TYPE_CHECKING, ContextManager, Optional
+ 
+ import torch
+@@ -107,7 +108,15 @@ def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
+     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+     from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+ 
+-    is_qwen = sm120_qwen_request_rows() > 0
++    quasar_dtype = os.environ.get("QUASAR_DRAFT_LM_HEAD_DTYPE", "").strip().lower()
++    if quasar_dtype in ("fp8", "bf16"):
++        return False
++
++    is_qwen = sm120_qwen_request_rows() > 0 or (
++        draft_arch.startswith("Qwen")
++        and get_bf16_gemm_backend().is_auto()
++        and not get_exec().deterministic.enable_deterministic_inference
++    )
+     if not is_qwen and draft_arch not in ("Mistral5ForCausalLMMTP", "MistralLarge5MTP"):
+         return False
+     if envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get() or not isinstance(
+@@ -180,14 +189,18 @@ def quantize_nvfp4(
+         end = min(rows, start + chunk_rows)
+         chunk = weight[start:end].float()
+         if row_scale_col is not None:
+-            chunk = chunk * row_scale_col[start:end]
++            chunk.mul_(row_scale_col[start:end])
+         w = chunk.view(-1, cols // _BLOCK, _BLOCK)
+         scale = (w.abs().amax(-1) / _FP4_MAX / global_scale).to(torch.float8_e4m3fn)
+         block_scales[start:end] = scale
+         step = (scale.float() * global_scale).unsqueeze(-1)
+-        q = torch.where(step > 0, w / step, torch.zeros_like(w))
+-        code = torch.bucketize(q.abs().clamp_max(_FP4_MAX), midpoints).to(torch.uint8)
+-        code |= ((q < 0) & (code > 0)).to(torch.uint8) << 3
++        pos = step > 0
++        w.div_(torch.where(pos, step, torch.ones_like(step)))
++        w.mul_(pos.to(w.dtype))
++        neg = w < 0
++        w.abs_().clamp_max_(_FP4_MAX)
++        code = torch.bucketize(w, midpoints, out_int32=True).to(torch.uint8)
++        code |= (neg & (code > 0)).to(torch.uint8) << 3
+         code = code.view(code.shape[0], cols)
+         # ModelOpt packing: the even element sits in the low nibble.
+         packed[start:end] = code[:, 0::2] | (code[:, 1::2] << 4)
+@@ -204,6 +217,11 @@ class Nvfp4DraftLmHeadMethod(QuantizeMethodBase):
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        params_dtype = getattr(layer, "params_dtype", None)
++        if params_dtype in (torch.bfloat16, torch.float16) and x.dtype != params_dtype:
++            x = x.to(params_dtype)
++        if not x.is_contiguous():
++            x = x.contiguous()
+         return apply_fp4_marlin_linear(
+             input=x,
+             weight=layer.weight,
+@@ -250,10 +268,15 @@ def make_nvfp4_draft_lm_head(
+         if weight.dtype == torch.float8_e4m3fn
+         else None
+     )
++    raw_params_dtype = getattr(source, "params_dtype", None)
+     params_dtype = (
+         weight.dtype
+         if weight.dtype in (torch.bfloat16, torch.float16)
+-        else getattr(source, "params_dtype", torch.bfloat16)
++        else (
++            raw_params_dtype
++            if raw_params_dtype in (torch.bfloat16, torch.float16)
++            else torch.bfloat16
++        )
+     )
+     head = copy.copy(source)
+     # Fresh registries so the copy never writes into the (possibly shared) source.
+@@ -269,6 +292,9 @@ def make_nvfp4_draft_lm_head(
+     for name in _MARLIN_PARAMS:
+         setattr(head, name, getattr(marlin, name))
+     head.workspace = marlin.workspace
++    del marlin
++    if weight.is_cuda:
++        torch.cuda.empty_cache()
+     head.params_dtype = params_dtype
+     head.output_size_per_partition, head.input_size_per_partition = weight.shape
+     head.quant_method = Nvfp4DraftLmHeadMethod()
+@@ -304,6 +330,9 @@ def refresh_nvfp4_draft_lm_head(
+     )
+     for name in _MARLIN_PARAMS:
+         getattr(head, name).data.copy_(getattr(marlin, name).data)
++    del marlin
++    if weight.is_cuda:
++        torch.cuda.empty_cache()
+ 
+ 
+ def refresh_draft_lm_head_from_target(
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 1db3416f..77435fe1 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -520,6 +520,15 @@ class EagleDraftWorker:
+         draft_model = self.draft_runner.model
+         draft_arch = self.draft_runner.model_config.hf_config.architectures[0]
+         if not nvfp4_draft_lm_head_applies(draft_model.lm_head, draft_arch=draft_arch):
++            if envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get() and (
++                draft_arch.startswith("Qwen")
++                or draft_arch in ("Mistral5ForCausalLMMTP", "MistralLarge5MTP")
++            ):
++                logger.info(
++                    "Draft lm_head NVFP4 quantization skipped for %s: "
++                    "SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4=1.",
++                    draft_arch,
++                )
+             return
+         draft_model.lm_head = make_nvfp4_draft_lm_head(
+             draft_model.lm_head,

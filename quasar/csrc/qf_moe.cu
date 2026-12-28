@@ -9,7 +9,7 @@
 
 namespace {
 
-constexpr int MAX_H = 2560, MAX_TOPK = 10;
+constexpr int MAX_H = 2560, MAX_I = 640, MAX_TOPK = 10;
 constexpr int MAXT_CAP = 16;
 constexpr int G1_THREADS = 128;
 constexpr int G2_THREADS = 256, G2_ROWS = 128, MAX_G2_TILES = MAX_H / G2_ROWS;
@@ -419,13 +419,11 @@ void launch_moe_impl(
         const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
         const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
         const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl,
-        at::Tensor & part_out, at::Tensor & done, at::Tensor & out, cudaStream_t s,
+        at::Tensor & part_out, at::Tensor & done, at::Tensor & out,
+        at::Tensor & hq, at::Tensor & hsf, cudaStream_t s,
         const __nv_bfloat16 * shared_out_ptr, const __nv_bfloat16 * shared_gw_ptr,
         float * shared_gate_buf, int64_t shared_event_handle) {
-    constexpr int HB = H / 16, IB = I / 16, G2_TILES = H / G2_ROWS;
-    auto opts = x.options();
-    auto hq = at::empty({(int64_t)T * TOPK * MAXT * (I / 8)}, opts.dtype(at::kInt));
-    auto hsf = at::empty({(int64_t)T * TOPK * MAXT * IB}, opts.dtype(at::kFloat));
+    constexpr int HB = H / 16, G2_TILES = H / G2_ROWS;
     const int g1_smem = T * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float));
     static bool attr_set = false;
     if (!attr_set) {
@@ -473,16 +471,18 @@ void launch_moe_impl(
 
 }  // namespace
 
-static at::Tensor g_part_out, g_done, g_shared_gate;
+static at::Tensor g_part_out, g_done, g_shared_gate, g_hq, g_hsf;
 static int g_maxt_alloc = 0;
 
 bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t) {
     max_t = (max_t <= 8) ? 8 : MAXT_CAP;
-    if (g_part_out.defined() && g_part_out.device() == like.device() && g_maxt_alloc >= max_t && g_shared_gate.defined()) return false;
+    if (g_part_out.defined() && g_part_out.device() == like.device() && g_maxt_alloc >= max_t && g_shared_gate.defined() && g_hq.defined() && g_hsf.defined()) return false;
     auto opts = like.options();
     g_part_out = at::empty({(int64_t) max_t * MAX_TOPK * max_t * MAX_H}, opts.dtype(at::kFloat));
     g_done = at::zeros({MAX_G2_TILES}, opts.dtype(at::kInt));
     g_shared_gate = at::empty({MAXT_CAP}, opts.dtype(at::kFloat));
+    g_hq = at::empty({(int64_t) max_t * MAX_TOPK * max_t * (MAX_I / 8)}, opts.dtype(at::kInt));
+    g_hsf = at::empty({(int64_t) max_t * MAX_TOPK * max_t * (MAX_I / 16)}, opts.dtype(at::kFloat));
     g_maxt_alloc = max_t;
     return true;
 }
@@ -510,7 +510,7 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
     TORCH_CHECK(w13_sf.numel() == w13.size(0) * W13_ROWS * HB && w2_sf.numel() == w2.size(0) * H * IB);
     TORCH_CHECK(w13.size(0) == w2.size(0) && g1_alpha.numel() == w13.size(0) && g2_alpha.numel() == w13.size(0));
     TORCH_CHECK(a1_gs.scalar_type() == at::kFloat && a2_gs.scalar_type() == at::kFloat && (a1_gs.numel() == 1 || a1_gs.numel() == w13.size(0)) && (a2_gs.numel() == 1 || a2_gs.numel() == w13.size(0)));
-    TORCH_CHECK(g_part_out.defined() && g_part_out.device() == x.device() && g_maxt_alloc >= T, "nvfp4_moe_prealloc() insufficient or not called");
+    TORCH_CHECK(g_part_out.defined() && g_part_out.device() == x.device() && g_hq.defined() && g_hsf.defined() && g_maxt_alloc >= T, "nvfp4_moe_prealloc() insufficient or not called");
     const c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t s = at::cuda::getCurrentCUDAStream();
     auto out = at::empty({T, H}, x.options());
@@ -534,15 +534,15 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
     }
     if (shape_qwen38) {
         if (T <= 8) {
-            launch_moe_impl<8, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            launch_moe_impl<8, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         } else {
-            launch_moe_impl<16, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            launch_moe_impl<16, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         }
     } else {
         if (T <= 8) {
-            launch_moe_impl<8, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            launch_moe_impl<8, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         } else {
-            launch_moe_impl<16, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            launch_moe_impl<16, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         }
     }
     return out;

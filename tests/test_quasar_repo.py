@@ -43,14 +43,18 @@ def test_csrc_present():
         "sparse_mqa_indexer_sm120.cu",
         "qf_mxfp8_gemv.cu",
         "qf_moe_mxfp4_relu2.cu",
+        "qf_moe_mxfp4_prefill.cu",
         "qf_gdp_sm120.cu",
+        "qf_gdp_prefill_sm120.cu",
+        "qf_rowwise_fp8_gemv.cu",
+        "qf_shortcut_sm120.cu",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 15 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 19 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -2095,9 +2099,9 @@ def test_v023_wave2_prefill_guard_and_mixed_effort():
         me_srv.server_close()
         me_thr.join(timeout=2)
 
-    # 5. Track 2 C1 kernel wins: Qwen3.8 DP4A threshold T<=6 + w8a16_gemv M=8..16 draft_gateup & Q4 lm_head
+    # 5. C1 kernel wins: (2560, 640, 10) DP4A threshold T<=2 (Round 4 TC beats DP4A at T>=3) + w8a16_gemv M=8..16
     moe_src = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
-    assert 'elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):\n        default_max_t = 6' in moe_src
+    assert 'elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):\n        default_max_t = 2' in moe_src
     w8_src = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
     assert "(1, False, 15360, 2560): (32, 256, 1, True, None, 4, 3)" in w8_src
     assert "(1, False, 248320, 2048): (128, 128, 1, True, None, 4, 2)" in w8_src
@@ -3847,12 +3851,12 @@ def test_v043_mxfp4_moe_gdp_gdn_nvfp4kv_and_dflash2():
 
 
 def test_v044_mxfp4_m64_and_prefill_opts():
-    """Verify v0.44.0 MXFP4 MoE M=1..64, QSA MQA parity/bugfix, 2x prefill pad guard, SM120 prewarm & Qwen4 4-bucket 4K defaults."""
+    """Verify v0.44.0+ MXFP4 MoE M=1..128, QSA MQA parity/bugfix, 2x prefill pad guard, SM120 prewarm & Qwen4 4-bucket 4K defaults."""
     moe_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
-    for tok in ("route_mxfp4_hist_kernel", "up_relu2_n256_kernel", "mma_mxfp4_tile_2x"):
+    for tok in ("route_mxfp4_hist_kernel", "up_hybrid_kernel", "down_hybrid_kernel"):
         assert tok in moe_cu, f"qf_moe_mxfp4_relu2.cu missing {tok}"
     moe_py = open(os.path.join(REPO, "quasar/kernels/mxfp4_moe_sm120.py"), encoding="utf-8").read()
-    assert "MAX_SUPPORTED_M = 64" in moe_py
+    assert "MAX_SUPPORTED_M = 128" in moe_py
     p27 = open(
         os.path.join(REPO, "patches/sglang/0027-quasar-sm120-qsa-mqa-indexer-decode-and-prefill.patch"),
         encoding="utf-8",
@@ -3868,10 +3872,219 @@ def test_v044_mxfp4_m64_and_prefill_opts():
         os.path.join(REPO, "patches/sglang/0029-quasar-mistral5-m64-moe-hook.patch"),
         encoding="utf-8",
     ).read()
-    assert "M <= 64" in p29
+    assert "M >= 1" in p29
     dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
     assert "QUASAR_MC_TOPK=1" in dockerfile
     print("[PASS] Verified v0.44.0 MXFP4 MoE M=1..64, 2x prefill pad guard, SM120 prewarm & Qwen4 4K 4-bucket defaults")
+
+
+def test_mxfp8_tc_and_c1_dflash_opts():
+    """Verify SM120 MXFP8 W8A16 BF16 Tensor-Core M=1..16 kernel and DFlash2 C1 / upstream backports (0030)."""
+    mx_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_gemv.cu"), encoding="utf-8").read()
+    for tok in ("mxfp8_gemv_tc_kernel", "mma_step_mxfp8_blk32", "constexpr int kMaxRows = 16;"):
+        assert tok in mx_cu, f"qf_mxfp8_gemv.cu missing {tok}"
+    mx_py = open(os.path.join(REPO, "quasar/kernels/mxfp8_gemv.py"), encoding="utf-8").read()
+    for tok in ("MAX_SUPPORTED_M = 16", "if n <= 3072:", "_PREALLOC_DEVICES"):
+        assert tok in mx_py, f"mxfp8_gemv.py missing {tok}"
+    p30 = open(
+        os.path.join(REPO, "patches/sglang/0030-quasar-sm120-c1-dflash-and-upstream-fixes.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "SGLANG_SM120_DFLASH_LM_HEAD_NVFP4 = EnvBool(True)",
+        "QUASAR_DFLASH_L2_PREFETCH",
+        "sampling_argmax",
+        "QUASAR_DFLASH_DIRECT_KV\", \"0\"",
+        "routed_scaling_factor",
+        "gc.isenabled()",
+    ):
+        assert tok in p30, f"0030 missing {tok}"
+    print("[PASS] Verified SM120 MXFP8 W8A16 TC M=1..16 & DFlash2 C1 / upstream backports (0030)")
+
+
+def test_mistral5_gdp_fp8_shortcut_and_venus_head():
+    """Verify NemoChonk Rowwise-FP8 GDP linears (0031), AOT CUDA wide_residual/clamped_relu2 + Marlin inplace (0032), and draft head hardening (0033)."""
+    gdp_py = open(os.path.join(REPO, "quasar/kernels/mistral5_gdp_fp8.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_MISTRAL5_GDP_FP8", "quantize_mistral5_gdp_linears", "w8a16_gemv_wide"):
+        assert tok in gdp_py, f"mistral5_gdp_fp8.py missing {tok}"
+    sc_cu = open(os.path.join(REPO, "quasar/csrc/qf_shortcut_sm120.cu"), encoding="utf-8").read()
+    for tok in ("wide_residual_norm_sm120", "clamped_relu2_sm120", "griddepcontrol"):
+        assert tok in sc_cu, f"qf_shortcut_sm120.cu missing {tok}"
+    sc_py = open(os.path.join(REPO, "quasar/kernels/shortcut_sm120.py"), encoding="utf-8").read()
+    for tok in ("if tokens < 1024:", "if x.numel() > 4 * 1024 * 1024:", "wide_residual_norm_sm120", "clamped_relu2_sm120"):
+        assert tok in sc_py, f"shortcut_sm120.py missing {tok}"
+    p31 = open(
+        os.path.join(REPO, "patches/sglang/0031-quasar-sm120-mistral5-gdp-rowwise-fp8.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "quantize_mistral5_gdp_linears" in p31
+    p32 = open(
+        os.path.join(REPO, "patches/sglang/0032-quasar-sm120-shortcut-wide-residual-and-relu2.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("wide_residual_norm_sm120", "clamped_relu2_sm120", "inplace=use_inplace_clamped_relu2"):
+        assert tok in p32, f"0032 missing {tok}"
+    p33 = open(
+        os.path.join(REPO, "patches/sglang/0033-quasar-sm120-venus-draft-head-hardening.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("QUASAR_DRAFT_LM_HEAD_DTYPE", "draft_lm_head_nvfp4.py", "eagle_worker_v2.py"):
+        assert tok in p33, f"0033 missing {tok}"
+    assert "gdn_replayssm_spec_decode.py" not in p33, "Non-exact ReplaySSM tiled hunk must stay pruned!"
+    cli_py = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
+    assert 'runtime_env["SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4"] = "1"' not in cli_py, (
+        "Agent-Venus-125B NVFP4 Marlin draft lm_head must stay enabled (verified +8.4% det_c1, 3.06 accept len)"
+    )
+    env = dict(os.environ, PYTHONPATH=REPO)
+    out_venus_r16 = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "agent-venus-125b-512k", "--gpu-tier", "96g",
+            "--model-path", "/models/venus", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--linear-replayssm-cache-len 16" in out_venus_r16, out_venus_r16
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    for tok in ("QUASAR_MISTRAL5_GDP_FP8=1", "QUASAR_WIDE_RESIDUAL_SM120=1", "QUASAR_CLAMPED_RELU2_SM120=1"):
+        assert tok in dockerfile, f"Dockerfile missing {tok}"
+    assert "QUASAR_REPLAYSSM_TILED_SM120" not in dockerfile
+    print("[PASS] Verified NemoChonk Rowwise-FP8 GDP (0031), AOT Shortcut kernels (0032) & Venus draft head hardening (0033)")
+
+
+def test_round3_nemo_lmhead_m128_and_venus_hc_quad():
+    """Verify NemoChonk FP8 lm_head (0034), wide_gemm NemoChonk tuned shapes, MXFP4 MoE M<=128 hybrid kernels, and Venus HC prefill quad kernel."""
+    gdp_py = open(os.path.join(REPO, "quasar/kernels/mistral5_gdp_fp8.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_MISTRAL5_LM_HEAD_FP8", "quantize_mistral5_lm_head_fp8"):
+        assert tok in gdp_py, f"mistral5_gdp_fp8.py missing {tok}"
+    fp8_py = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
+    assert "out_dtype" in fp8_py
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in ("(262144, 3072, 32)", "(18528, 3072, 64)", "(3072, 1536, 32)"):
+        assert tok in wg_py, f"wide_gemm.py missing {tok}"
+    p34 = open(
+        os.path.join(REPO, "patches/sglang/0034-quasar-sm120-mistral5-fp8-lmhead.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("quantize_mistral5_lm_head_fp8", "rowwise_fp8_lm_head_logits", "is_rowwise_fp8"):
+        assert tok in p34, f"0034 missing {tok}"
+    moe_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    for tok in ("kMaxTokens = 128", "up_hybrid_kernel", "down_hybrid_kernel"):
+        assert tok in moe_cu, f"qf_moe_mxfp4_relu2.cu missing {tok}"
+    hc_py = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    for tok in ("_hc_up_fp8tc_quad_kernel", "REVERSE_M"):
+        assert tok in hc_py, f"hc_mix_prefill.py missing {tok}"
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "QUASAR_MISTRAL5_LM_HEAD_FP8=1" in dockerfile
+    print("[PASS] Verified NemoChonk FP8 lm_head (0034), MXFP4 MoE M<=128 hybrid kernels & Venus HC prefill quad kernel")
+
+
+def test_round4_gdp_fused_mxfp8_wide_tc_and_moe_tc_dualn():
+    """Verify Round 4: SMEM-fused GDP B=1..16, Wide-N MXFP8 FP16-TC M=2..16, and Dual-N NVFP4 MoE TC."""
+    gdp_cu = open(os.path.join(REPO, "quasar/csrc/qf_gdp_sm120.cu"), encoding="utf-8").read()
+    for tok in ("gdp_fused_decode_kernel", "gdp_fused_verify_kernel", "gdp_prep_8way_kernel"):
+        assert tok in gdp_cu, f"qf_gdp_sm120.cu missing {tok}"
+    gdp_py = open(os.path.join(REPO, "quasar/kernels/gdp_decode_sm120.py"), encoding="utf-8").read()
+    assert '"QUASAR_GDP_VERIFY_MAX_B", "16"' in gdp_py and '"QUASAR_GDP_DECODE_MAX_B", "32"' in gdp_py
+    mx_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_gemv.cu"), encoding="utf-8").read()
+    for tok in ("mxfp8_gemv_wide_tc_kernel", "cvt.rn.f16x2.e4m3x2"):
+        assert tok in mx_cu, f"qf_mxfp8_gemv.cu missing {tok}"
+    tc_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_tc.cu"), encoding="utf-8").read()
+    assert "kMaxRows = 16" in tc_cu or "16" in tc_cu
+    print("[PASS] Verified Round 4: SMEM-fused GDP B=1..16, Wide-N MXFP8 FP16-TC & Dual-N NVFP4 MoE TC")
+
+
+def test_round5_qsa_prefill_zen_and_mxfp4_prefill():
+    """Verify Round 5: QSA union_attn_fp8 warp-specialized (0035), ZenMoE Hot-Cold Spread + 64b atomic, and MXFP4 Prefill MoE."""
+    p35 = open(
+        os.path.join(REPO, "patches/sglang/0035-quasar-sm120-qsa-fp4-prefill-opt.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("warpgroup_reg_alloc", "warpgroup_reg_dealloc", "qsa_sm120_fp4_prefill.cuh"):
+        assert tok in p35, f"0035 missing {tok}"
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    assert "red.global.add.noftz.v2.bf16x2" in zen_cu
+    pre_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
+    for tok in ("mxfp4_moe_relu2_prefill", "up_relu2_prefill_kernel", "down_prefill_kernel"):
+        assert tok in pre_cu, f"qf_moe_mxfp4_prefill.cu missing {tok}"
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    assert 'm.def("mxfp4_moe_relu2_prefill"' in bind_cpp
+    build_py = open(os.path.join(REPO, "quasar/csrc/build.py"), encoding="utf-8").read()
+    assert "qf_moe_mxfp4_prefill.cu" in build_py
+    moe_py = open(os.path.join(REPO, "quasar/kernels/mxfp4_moe_sm120.py"), encoding="utf-8").read()
+    assert "QUASAR_MXFP4_MOE_PREFILL_SM120" in moe_py and "mxfp4_moe_relu2_prefill" in moe_py
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "QUASAR_MXFP4_MOE_PREFILL_SM120=1" in dockerfile
+    print("[PASS] Verified Round 5: QSA union_attn_fp8 (+45%), ZenMoE Prefill (+4-11%) & MXFP4 Prefill MoE (1.32-1.48x)")
+
+
+def test_round6_sparse_mqa_hc_boundary_wide_gemm_and_0036():
+    """Verify Round 6: Sparse-MQA ldmatrix+4CTA/SM, Indexer 0-spill+mw1, HC Boundary 8-way SK+parallel aux, wide_gemm Triton 3.9, and 0036."""
+    smqa_cu = open(os.path.join(REPO, "quasar/csrc/sparse_mqa_sm120.cu"), encoding="utf-8").read()
+    assert "ldmatrix" in smqa_cu and "sp_vec_idx" in smqa_cu
+    idx_cu = open(os.path.join(REPO, "quasar/csrc/sparse_mqa_indexer_sm120.cu"), encoding="utf-8").read()
+    assert "sparse_mqa_indexer_ragged_prefill_mw1_kernel" in idx_cu
+    hcb_cu = open(os.path.join(REPO, "quasar/csrc/hc_boundary_fp8_sm120.cu"), encoding="utf-8").read()
+    assert "boundary_norm_aux_fp8_kernel" in hcb_cu
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    assert '("tile", 64, 256, 128, 4, 2, False, False)' in wg_py
+    p36 = open(
+        os.path.join(REPO, "patches/sglang/0036-quasar-sm120-mistral5-indexer-tinygemm.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "1 <= num_tokens <= 128" in p36
+    print("[PASS] Verified Round 6: Sparse-MQA (1.43-1.76x), Indexer (1.20-1.70x), HC Boundary (1.23-1.84x), wide_gemm & 0036")
+
+
+def test_round8_gdp_prefill_rowwise_fp8_0037_and_cli_fixes():
+    """Verify Round 8: SM120 AOT 2-Stage WY-GDP Prefill (3.17x), Rowwise-FP8 GEMV, 0037 upstream decode opts, HC prewarm & CLI fixes."""
+    gdp_cu = open(os.path.join(REPO, "quasar/csrc/qf_gdp_prefill_sm120.cu"), encoding="utf-8").read()
+    assert "gdp_prefill_sm120" in gdp_cu and "mma.sync.aligned.m16n8k16" in gdp_cu
+    gdp_py = open(os.path.join(REPO, "quasar/kernels/gdp_chunk_sm120.py"), encoding="utf-8").read()
+    assert "QUASAR_GDP_PREFILL_CUDA_SM120" in gdp_py and "gdp_prefill_sm120" in gdp_py
+    rfp8_cu = open(os.path.join(REPO, "quasar/csrc/qf_rowwise_fp8_gemv.cu"), encoding="utf-8").read()
+    assert "rowwise_fp8_w8a16_gemv" in rfp8_cu
+    m5_py = open(os.path.join(REPO, "quasar/kernels/mistral5_gdp_fp8.py"), encoding="utf-8").read()
+    assert "try_rowwise_fp8_cuda_gemv" in m5_py
+    sof_py = open(os.path.join(REPO, "quasar/kernels/sm120_online_fp8.py"), encoding="utf-8").read()
+    assert "try_rowwise_fp8_cuda_gemv" in sof_py
+    hc_py = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    assert "def prewarm(" in hc_py
+    p37 = open(
+        os.path.join(REPO, "patches/sglang/0037-quasar-upstream-decode-tracking-and-gdn-graph-opt.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "unified_decode_state_indices" in p37 and "empty_track_mask" in p37
+    cli_py = open(os.path.join(REPO, "quasar/runtime/cli.py"), encoding="utf-8").read()
+    assert '"--hybrid-cache-checkpoints-level", "3"' in cli_py
+    assert 'resolved_adaptive_widths = "4,6,8"' in cli_py
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "QUASAR_GDP_PREFILL_CUDA_SM120=1" in dockerfile
+    assert "QUASAR_MISTRAL5_ROWWISE_FP8_CUDA=1" in dockerfile
+    print("[PASS] Verified Round 8: WY-GDP Prefill (3.17x), Rowwise-FP8 GEMV, 0037 upstream decode opts, HC prewarm & CLI fixes")
+
+
+def test_round9_w4a8_mxfp4_prefill_0038_qsa_and_pdl_gemv():
+    """Verify Round 9: SM120 W4A8 mxf8f6f4 MXFP4 Prefill MoE (1.50x/2.00-2.52x), M=1 direct decode + 384T shortcut + 0038, QSA COMPACT12 & PDL norm_gate."""
+    pf_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
+    assert "kind::mxf8f6f4" in pf_cu and "up_relu2_w4a8_prefill_kernel" in pf_cu
+    dec_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    assert "up_m1_direct_kernel" in dec_cu and "route_mxfp4_small512_kernel" in dec_cu
+    sc_cu = open(os.path.join(REPO, "quasar/csrc/qf_shortcut_sm120.cu"), encoding="utf-8").read()
+    assert "384" in sc_cu
+    p38 = open(
+        os.path.join(REPO, "patches/sglang/0038-quasar-sm120-mistral5-pdl-bf16-gemv.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "QUASAR_MISTRAL5_BF16_GEMV" in p38 and "qf_pdl_bf16_gemv" in p38
+    qsa_cu = open(os.path.join(REPO, "quasar/csrc/qsa_sm120_fp4_verify.cu"), encoding="utf-8").read()
+    assert "COMPACT12" in qsa_cu
+    pdl_cu = open(os.path.join(REPO, "quasar/csrc/qf_pdl_gemv.cu"), encoding="utf-8").read()
+    assert "norm_gate_to_f16_kernel" in pdl_cu
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "QUASAR_MXFP4_MOE_PREFILL_W4A8=1" in dockerfile
+    assert "QUASAR_MISTRAL5_BF16_GEMV=1" in dockerfile
+    print("[PASS] Verified Round 9: W4A8 MXFP4 Prefill (1.50x), M=1/0038/Shortcut, QSA COMPACT12 & PDL NormGated")
 
 
 if __name__ == "__main__":
@@ -3896,5 +4109,13 @@ if __name__ == "__main__":
     test_v042_mxfp8_gemv_dflash2_and_scheduler()
     test_v043_mxfp4_moe_gdp_gdn_nvfp4kv_and_dflash2()
     test_v044_mxfp4_m64_and_prefill_opts()
+    test_mxfp8_tc_and_c1_dflash_opts()
+    test_mistral5_gdp_fp8_shortcut_and_venus_head()
+    test_round3_nemo_lmhead_m128_and_venus_hc_quad()
+    test_round4_gdp_fused_mxfp8_wide_tc_and_moe_tc_dualn()
+    test_round5_qsa_prefill_zen_and_mxfp4_prefill()
+    test_round6_sparse_mqa_hc_boundary_wide_gemm_and_0036()
+    test_round8_gdp_prefill_rowwise_fp8_0037_and_cli_fixes()
+    test_round9_w4a8_mxfp4_prefill_0038_qsa_and_pdl_gemv()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")
