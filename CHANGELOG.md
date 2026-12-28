@@ -4,6 +4,41 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.44.0] - 2026-12-28
+
+### Highlights
+- **SM120/SM121 AOT PDL MXFP4 Clamped-ReLU² MoE Extended Across `M=1..64` (`qf_moe_mxfp4_relu2.cu`, `0029`) — First `310+ tok/s` `C1` Decode & `+22.4%` Gain on `NemoChonk-Nano-95B`**:
+  - Upgraded `qf_moe_mxfp4_relu2.cu` with a single-CTA 512-thread SMEM histogram + warp-shuffle prefix scan router (`route_mxfp4_hist_kernel`), single-weight-load 16-row MMA (`mma_mxfp4_tile_2x`), zero-split-K 4-warp `up_relu2_n256_kernel`, and 4-warp `down_split1_kernel` — still reading Marlin's resident weights in-place (**zero extra weight VRAM**).
+  - Sweeps **10/10 Cold-L2 benchmarks vs Marlin across `M=1..64`** with **`5/5` bit-exact CUDA Graph replay** (`M=1 1.11×`, `M=2 1.20×`, `M=4 1.17×`, `M=8 1.05×`, `M=12 1.08×`, `M=16 1.08×`, `M=24 1.04×`, `M=32 1.05×`, `M=48 1.06×`, `M=64 1.05×` saving up to **`+1.301 ms/31L`** at `C16` target-verify!).
+  - Pushes live **`NemoChonk-Nano-95B` (`6.50M` NVFP4 KV)** past `300+ tok/s` for the first time: **`C1` decode `310.9 tok/s` (`3.22 ms` TPOT, `8.70 ms` ITL95 — `+22.4%` over `v0.41.0`!)**, unique-prompt **`C1 274.7` / `C8 934.8` (`6.40 ms` TPOT) / `C16 1,242.7 tok/s` (`23.18 ms` ITL95)**, standard **`C2 436.9` / `C4 664.1` / `C8 1,037.8` / `C16 1,476.3 tok/s`**, and `2,811 → 2,173 MiB` free VRAM (`0` errors).
+- **4-Bucket `[512..4096]` `chunk=4096` Defaults on High-VRAM `Qwen4-35B`, `2×` Prefill Graph Padding Guard, SM120 Startup Prewarm & `QUASAR_MC_TOPK=1` (`0027`, `0028`, `cli.py`, `Dockerfile`) — New All-Time `36,949 tok/s` (`3.465 s`) `128K` Prefill & `C8 T3 1,680 tok/s` Records**:
+  - Enabled 4-bucket `[512, 1024, 2048, 4096]` prefill CUDA graphs + `chunk=4096` by default on `>= 72 GB` GPUs for `qwen4-35b-*` and `agent-venus-35b*` (keeping `2048` on `32–48 GB` GPUs), restored `QUASAR_MC_TOPK=1` (deterministic `TopK-v2`), ported the `2×` prefill CUDA graph padding guard (`QUASAR_PREFILL_GRAPH_PAD_GUARD=1`), wired startup SM120 `prefill_fp8_fusion` + `wide_gemm` Triton prewarm (`0028`), and fixed an edge-case `keys == 0` guard plus `logits_dtype`/zero-copy parity in `qsa/mqa.py` (`0027`).
+  - Surges live **`Qwen4-35B-A3B` (`8.0M` NVFP4 + Adaptive DFlash2 `4,6,8`)** **`128K` diverse needle prefill `+11.8%` (`33,039 → 36,896–36,949 tok/s`, `3.465–3.470 s` TTFT — new all-time record!)**, lifts **`C4 T=0.0` to `1,204.0 tok/s` (`43.2 ms` TTFT, `2.91 ms` TPOT)**, **`C1` to `525.2 tok/s` (`29.7 ms` TTFT)**, **`16K` Agent `C4 T3 1,101.8 tok/s` (`63.2 ms`, `12.97×`) / `C8 T3 1,680.1 tok/s` (`67.9 ms`, `9.87×`)**, with `19,219 MiB` free VRAM (`0` errors).
+  - Lifts live **`Agent-Venus-125B` (`512K YaRN`, `--enable-mixed-chunk`)** to new all-time **`C16 T=0.7 1,064.3 tok/s` (`31.36 ms` ITL95)**, lowest **`C16 T=0.0` TPOT `12.59 ms` (`1,119.8 tok/s`)**, and **`16K` Agent `C4 T3 590.6` / `C8 T3 876.7 tok/s`**, with zero mid-serving Triton JIT stalls (`9.38 s` startup prewarm for 129 `wide_gemm` + 4 `prefill_fp8` kernels).
+
+### Live `v0.43.0 → v0.44.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.43.0` | **`v0.44.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.5M** `C1` Decode / `C1` Unique Agg | `295.8` / `259.5 tok/s` | **`310.9` (`3.22 ms`) / `274.7 tok/s`** | **First `>310` Decode (`+5.1%` / `+22.4%` vs `v0.41`)** |
+| **`NemoChonk-Nano-95B` 6.5M** Unique `C8` / `C16` (`ITL95`) | `905` / `1,230.5` (`24.44 ms`) | **`934.8` / `1,242.7 tok/s` (`23.18 ms`)** | **All-time records (`M=1..64` 10/10 wins)** |
+| **`NemoChonk-Nano-95B` 6.5M** Standard `C2` / `C8` / `C16` | `420` / `998` / `1,436` | **`436.9` / `1,037.8` / `1,476.3 tok/s`** | **`+40 tok/s` `C8` & `C16` (`2,173 MiB` free)** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `128K` Diverse Needle Prefill | `33,039.3 tok/s` (`3.876 s`) | **`36,896–36,949 tok/s` (`3.465–3.470 s`)** | **`+3,910 tok/s (+11.8%)` — ALL-TIME RECORD!** |
+| **`Qwen4-35B-A3B` 8M DFlash2** Standard `C4` `T=0.0` / `T=0.7` | `1,088.3` / `1,040` | **`1,204.0` (`2.91 ms`) / `1,116.7 tok/s`** | **`+115.7 tok/s` (`43.2 ms` TTFT, `19.2 GB` free)** |
+| **`Agent-Venus-125B` 512K** Standard `C16 T=0.7` / `C16 T=0.0` TPOT | `1,050.6` / `13.04 ms` | **`1,064.3 tok/s` / `12.59 ms` (`1,119.8`)** | **All-time `T=0.7` record · lowest TPOT** |
+| **`Agent-Venus-125B` 512K** `16K` Agent `C4 T3` / `C8 T3` | `586.5` / `866.1 tok/s` | **`590.6` / `876.7 tok/s`** | **All-time `C4 T3` record · `0` JIT stalls** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.44.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.43.0] - 2026-12-28
 
 ### Highlights

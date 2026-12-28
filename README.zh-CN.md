@@ -113,7 +113,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.43.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.44.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -167,14 +167,14 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **超长上下文检索 (`128K` / `240K` / `386K` / `474K` YaRN)** | **128K `17,267–17,937 tok/s`（`7.15–7.42 s`，`2.47 ms` TPOT）** · **240K `16,940–17,743 tok/s`** · **386K `16,316 tok/s`（`2.04 ms` TPOT）** · **474K (`477K`) `15,848 tok/s`（`30.12 s`，全部 HIT，领先 Qwen3.8 `+16%`！）** | 单遍 CUDA GDN 预填充（`1.59×`）+ 零溢出原地 NVFP4 QSA Prefill（`fused_gate=True`）+ `ZenMoE-SM120` |
 | **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.48M` KV（mixed-chunk 余 `2,089 → 1,641 MiB`）** 或 **`DFlash2` `1.70M` KV（余 `2,719–2,945 MiB`）** | QSA 解码工作区优化省 `-128 MiB` + 跨块压缩 + `0` Triton 3.9 回退警告 |
 
-### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + MXFP4 MoE + Fused GDP + MXFP8 GEMV）
+### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 NVFP4 `288B` Sparse-MQA + `M=1..64` MXFP4 MoE + Fused GDP + MXFP8 GEMV）
 
-| 指标 | 实测成绩（`v0.43.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.44.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,829 → 2,133 MiB` 显存（`327K` 压测后）** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出）+ 原地复用 Marlin 权重（0 额外显存）+ 4 桶 `[512..4096]` Prefill Graph |
-| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `271.8–295.8 tok/s`（解码 `295.8`、`TPOT 3.38 ms`、`ITL95 8.70 ms` — 历史新高!）** · **C2 `412–420`** · **C4 `638–718`** · **C8 `905–1,102`** · **C16 `1,231–1,648 tok/s`** | SM120 AOT PDL MXFP4 Clamped-ReLU² MoE（`M=1..16` `1.04×–1.14×`，0 溢出）+ 融合 GDP Decode/Verify（`B=1` `1.30×`）+ MXFP8 W8A16 GEMV（`M=1` `1.18×`）+ `G=1` FP8 Indexer（`2.7 µs`） |
-| **冷启 TTFT 与超长预填充 (`32K`–`327K`)** | **冷启 `C1/C2/C4` TTFT `123.8 / 102.3 / 129.4 ms`（快 `5.5×–7.3×`！）** · **首次 `T=0.7` 冷 TTFT `58.1 ms`（快 `128×`）** · **纯 GPU 预填充 `32K 13,637–14,360` / `102K 13,301–13,810` / `327K 12,159–12,243 tok/s`（`21.9–26.8 s`，HIT）** | 启动短 Prefill 预热 + SM120 `H=4` `BQ=64` FP8 TC Sparse-MQA Indexer（`327K` 8 层 `35.0 ms`、`312 TFLOP/s`）+ 精确 SM120 分块 WY-GDP（`cos 0.999989`） |
-| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 99.48%` Top-1（`382/384`，4/6 全中 `100%`，`Mean Sym-KL 0.001388`，PASS — 优于阈值 `36×`）** · **5/5 PASS**（双色 VL `0.45s` + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容 |
+| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `2,811 → 2,173 MiB` 显存（压测后）** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出）+ 原地复用 Marlin 权重（0 额外显存）+ 4 桶 `[512..4096]` Prefill Graph |
+| **流式并发解码 (`T=0.0`, C1 / C4 / C8 / C16)** | **C1 `274.7–310.9 tok/s`（解码 `310.9`、`TPOT 3.22 ms`、`ITL95 8.66–8.70 ms` — 首次破 310!）** · **C2 `436.9`** · **C4 `664.1–718`** · **C8 `934.8–1,037.8`** · **C16 `1,242.7–1,476.3 tok/s`** | SM120 AOT PDL MXFP4 Clamped-ReLU² MoE（`M=1..64` 10/10 Cold-L2 全胜 `1.04×–1.20×`，单步最高省 `+1.30 ms/31L`，5/5 CUDA Graph 逐 bit 一致）+ 融合 GDP（`B=1` `1.30×`）+ MXFP8 GEMV（`1.18×`） |
+| **冷启 TTFT、`16K` Agent 与超长预填充 (`32K`–`327K`)** | **冷启 `C1/C2/C4` TTFT `111.0 / 99.7 / 142.9 ms`（快 `5.5×–7.3×`！）** · **`16K` Agent `C4 T3 653.0`（`131.6 ms`、`28.2×`!）/ `C8 T3 843.2 tok/s`** · **纯 GPU 预填充 `32K 13,637–14,360` / `102K 13,301–13,810` / `327K 12,159–12,243 tok/s`** | 启动短 Prefill 预热 + SM120 `H=4` `BQ=64` FP8 TC Sparse-MQA Indexer（`327K` 8 层 `35.0 ms`、`312 TFLOP/s`）+ 精确 SM120 分块 WY-GDP（`cos 0.999989`） |
+| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 99.48%` Top-1（`382/384`，4/6 全中 `100%`，`Mean Sym-KL 0.001388`，PASS — 优于阈值 `36×`）** · **5/5 PASS**（双色 VL `0.36s` + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容 |
 
 ---
 

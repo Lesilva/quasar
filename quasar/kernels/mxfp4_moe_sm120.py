@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quasar v0.43.0 Track 3: SM120/SM121 AOT CUDA PDL Fused MXFP4 Non-Gated Clamped-ReLU^2 MoE.
+"""Quasar v0.44.0 Track 3: SM120/SM121 AOT CUDA PDL Fused MXFP4 Non-Gated Clamped-ReLU^2 MoE.
 
 Directly consumes Marlin's exact resident in-place repacked weights & E8M0 group-32
 scales (``w1: [E, 48, 8192] int32``, ``w1_scale: [E, 24, 4096] float8_e8m0fnu``,
 ``w2: [E, 256, 1536] int32``, ``w2_scale: [E, 128, 768] float8_e8m0fnu``) with ZERO
 extra weight VRAM, replacing 6-7 upstream Marlin launches (align, memset, GEMM1,
 unfused ``fused_clamped_relu2``, GEMM2, ``moe_topk_sum``) at decode/verify batch
-sizes ``1 <= M <= QUASAR_MXFP4_MOE_MAX_M`` (default ``16``).
+sizes ``1 <= M <= QUASAR_MXFP4_MOE_MAX_M`` (default ``64``, covering C1..C16
+NEXTN target-verify).
 
 Environment controls:
   - ``QUASAR_MXFP4_MOE_SM120`` (default ``"1"``): set ``"0"`` to fall back to Marlin.
-  - ``QUASAR_MXFP4_MOE_MAX_M`` (default ``"16"``): max tokens routed to this kernel
-    (clamped to ``[0, 16]``).
+  - ``QUASAR_MXFP4_MOE_MAX_M`` (default ``"64"``): max tokens routed to this kernel
+    (clamped to ``[0, 64]``).
   - ``QUASAR_MXFP4_MOE_PDL`` (default ``"1"``): enable SM120 Programmatic Dependent Launch.
 """
 
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_HIDDEN = 768
 SUPPORTED_INTER = 4096
 SUPPORTED_TOPK = 10
-MAX_SUPPORTED_M = 16
+MAX_SUPPORTED_M = 64
 
 _LOGGED_ACTIVE = False
 _PREALLOC_DEVICES: set[int] = set()
@@ -101,7 +102,7 @@ def prealloc(
         return False
     ok = bool(
         ext.mxfp4_moe_relu2_prealloc(
-            like, int(max_m_cap), int(hidden), int(inter), int(top_k)
+            like, max(int(max_m_cap), MAX_SUPPORTED_M), int(hidden), int(inter), int(top_k)
         )
     )
     if ok:

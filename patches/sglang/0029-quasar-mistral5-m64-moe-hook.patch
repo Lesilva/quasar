@@ -1,0 +1,13 @@
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+index aaecce41..f3716014 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+@@ -529,7 +529,7 @@ def fused_marlin_moe(
+         is_mxfp4_marlin
+         and not is_gated
+         and activation == "relu2"
+-        and M <= 16
++        and M <= 64
+         and K == 768
+         and N == 4096
+         and topk == 10

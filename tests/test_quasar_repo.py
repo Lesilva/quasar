@@ -1964,8 +1964,8 @@ def test_v023_wave2_prefill_guard_and_mixed_effort():
         text=True,
         check=True,
     )
-    assert "--chunked-prefill-size 2048" in p_q4_def.stdout, p_q4_def.stdout
-    assert "--cuda-graph-bs-prefill 2048" in p_q4_def.stdout, p_q4_def.stdout
+    assert "--chunked-prefill-size 4096" in p_q4_def.stdout, p_q4_def.stdout
+    assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in p_q4_def.stdout, p_q4_def.stdout
 
     # 2. qwen38-512k auto-resolves chunk=4096 + prefill CUDA graph 4096
     p_q38 = subprocess.run(
@@ -3846,6 +3846,34 @@ def test_v043_mxfp4_moe_gdp_gdn_nvfp4kv_and_dflash2():
     print("[PASS] Verified v0.43.0 SM120 MXFP4 MoE, Fused GDP, 1-launch NVFP4 KV, GDN verify/prefill & DFlash2 FP8 Ring/PDL")
 
 
+def test_v044_mxfp4_m64_and_prefill_opts():
+    """Verify v0.44.0 MXFP4 MoE M=1..64, QSA MQA parity/bugfix, 2x prefill pad guard, SM120 prewarm & Qwen4 4-bucket 4K defaults."""
+    moe_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    for tok in ("route_mxfp4_hist_kernel", "up_relu2_n256_kernel", "mma_mxfp4_tile_2x"):
+        assert tok in moe_cu, f"qf_moe_mxfp4_relu2.cu missing {tok}"
+    moe_py = open(os.path.join(REPO, "quasar/kernels/mxfp4_moe_sm120.py"), encoding="utf-8").read()
+    assert "MAX_SUPPORTED_M = 64" in moe_py
+    p27 = open(
+        os.path.join(REPO, "patches/sglang/0027-quasar-sm120-qsa-mqa-indexer-decode-and-prefill.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "logits_dtype" in p27 and "starts_shared" in p27
+    p28 = open(
+        os.path.join(REPO, "patches/sglang/0028-quasar-dflash2-verify-graph-folding-and-opts.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("QUASAR_PREFILL_GRAPH_PAD_GUARD", "prewarm_quasar_sm120_prefill_and_wide_kernels", "_get_qsa_zero_int32"):
+        assert tok in p28, f"0028 missing {tok}"
+    p29 = open(
+        os.path.join(REPO, "patches/sglang/0029-quasar-mistral5-m64-moe-hook.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "M <= 64" in p29
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "QUASAR_MC_TOPK=1" in dockerfile
+    print("[PASS] Verified v0.44.0 MXFP4 MoE M=1..64, 2x prefill pad guard, SM120 prewarm & Qwen4 4K 4-bucket defaults")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3867,5 +3895,6 @@ if __name__ == "__main__":
     test_mistral5_nano_profiles_and_params_json()
     test_v042_mxfp8_gemv_dflash2_and_scheduler()
     test_v043_mxfp4_moe_gdp_gdn_nvfp4kv_and_dflash2()
+    test_v044_mxfp4_m64_and_prefill_opts()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

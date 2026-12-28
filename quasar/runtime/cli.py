@@ -717,25 +717,39 @@ def cmd_serve(args: argparse.Namespace) -> int:
         profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
         and "--weight-loader-drop-cache-after-load" not in extra
     )
+    _high_vram_4k_profiles = (
+        "qwen38-512k",
+        "qwen4-flash-next",
+        "agent-venus-125b",
+        "agent-venus-125b-512k",
+        "mistral5-nano",
+    )
+    _qwen4_35b_4k_profiles = (
+        "qwen4-35b-1m",
+        "qwen4-35b-8m",
+        "qwen4-35b-12m",
+        "agent-venus-35b",
+        "agent-venus-35b-8m",
+    )
+    _use_qwen4_35b_4k = (
+        profile in _qwen4_35b_4k_profiles
+        and hw.total_vram_gib >= 70.0
+    )
     resolved_chunked_prefill = (
         int(args.chunked_prefill_size)
         if getattr(args, "chunked_prefill_size", None) is not None
         else (
             4096
-            if profile
-            in (
-                "qwen38-512k",
-                "qwen4-flash-next",
-                "agent-venus-125b",
-                "agent-venus-125b-512k",
-                "mistral5-nano",
-            )
+            if (profile in _high_vram_4k_profiles or _use_qwen4_35b_4k)
             else 2048
         )
     )
     explicit_prefill_graph = getattr(args, "prefill_cuda_graph_bs", None)
     if explicit_prefill_graph is None:
-        if profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano") and resolved_chunked_prefill == 4096:
+        if (
+            profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
+            or _use_qwen4_35b_4k
+        ) and resolved_chunked_prefill == 4096:
             resolved_prefill_graph_bs = [512, 1024, 2048, 4096]
         else:
             resolved_prefill_graph_bs = [resolved_chunked_prefill]

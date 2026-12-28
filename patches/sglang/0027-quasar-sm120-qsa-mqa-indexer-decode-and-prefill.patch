@@ -1,0 +1,430 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 9a56529..54afa3b 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -141,11 +141,16 @@ def torch_qsa_mqa_decode(
+     return logits[:, :max_model_len]
+ 
+ 
+-# TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
++# TileLang dtype names of the scoring-kernel operands. The logits default to fp32
++# with optional opt-in bf16 for relative prefill scoring.
+ _TILELANG_DTYPES = {
+     torch.bfloat16: "bfloat16",
+     torch.float8_e4m3fn: "float8_e4m3fn",
+ }
++_TILELANG_LOGITS_DTYPES = {
++    torch.float32: "float32",
++    torch.bfloat16: "bfloat16",
++}
+ 
+ 
+ # Pipeline depth of the prefill kernels. On ROCm one stage: TileLang's HIP codegen
+@@ -251,6 +256,7 @@ if HAS_TILELANG:
+         threads: int = 512,
+         key_splits: int = 1,
+         dtype: str = "bfloat16",
++        logits_dtype: str = "float32",
+     ):
+         """The packed prefill kernel with request-relative columns: row r's score
+         for key ``Starts[r] + j`` lands in ``Logits[r, j]``, so the workspace is
+@@ -265,9 +271,10 @@ if HAS_TILELANG:
+         def kernel(
+             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
+             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
+-            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
++            Logits: T.Tensor([rows, width], logits_dtype),  # type: ignore
+             Starts: T.Tensor([rows], T.int32),  # type: ignore
+             Ends: T.Tensor([rows], T.int32),  # type: ignore
++            InvScale: T.float32,
+         ):
+             with T.Kernel(T.ceildiv(rows, block_q), key_splits, threads=threads) as (
+                 bx,
+@@ -275,6 +282,7 @@ if HAS_TILELANG:
+             ):
+                 q_shared = T.alloc_shared([block_q * heads, head_dim], dtype)
+                 k_shared = T.alloc_shared([block_n, head_dim], dtype)
++                starts_shared = T.alloc_shared([block_q], T.int32)
+                 scores = T.alloc_fragment([block_n, block_q * heads], T.float32)
+                 scores_3d = T.reshape(scores, (block_n, block_q, heads))
+                 reduced = T.alloc_fragment([block_n, block_q], T.float32)
+@@ -283,8 +291,9 @@ if HAS_TILELANG:
+                 end_max = T.alloc_var(T.int32)
+                 start_min = 2147483647
+                 end_max = -2147483648
++                T.copy(Starts[row_base : row_base + block_q], starts_shared)
+                 for qi in T.serial(block_q):
+-                    start_min = T.min(start_min, T.min(Starts[row_base + qi], keys))
++                    start_min = T.min(start_min, T.min(starts_shared[qi], keys))
+                     end_max = T.max(end_max, T.min(Ends[row_base + qi], keys))
+                 num_tiles = T.ceildiv(end_max - start_min, block_n)
+                 tiles_per_split = T.ceildiv(num_tiles, key_splits)
+@@ -307,12 +316,17 @@ if HAS_TILELANG:
+                         scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
+                     T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                     for qi, n in T.Parallel(block_q, block_n):
+-                        column = key_base + n - Starts[row_base + qi]
++                        column = key_base + n - starts_shared[qi]
+                         # A row block can straddle requests; keep each row to
+                         # its own window.
+                         if column >= 0:
+                             if column < width:
+-                                Logits[row_base + qi, column] = reduced[n, qi]
++                                score_val = reduced[n, qi] * InvScale
++                                Logits[row_base + qi, column] = (
++                                    score_val
++                                    if logits_dtype == "float32"
++                                    else T.Cast(logits_dtype, score_val)
++                                )
+ 
+         return kernel
+ 
+@@ -370,7 +384,7 @@ if HAS_TILELANG:
+             PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
+             ContextLens: T.Tensor([batch], T.int32),  # type: ignore
+             Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+-            Scale: T.float32,
++            InvScale: T.float32,
+         ):
+             # groups_per_cta == 0: a fixed number of CTAs per row strides over that
+             # row's groups, so the grid does not scale with the page-table width.
+@@ -439,7 +453,7 @@ if HAS_TILELANG:
+                             for token in T.Parallel(GROUP):
+                                 position = group * GROUP + token
+                                 if position < context_len:
+-                                    Logits[bx, position] = reduced[token] / Scale
++                                    Logits[bx, position] = reduced[token] * InvScale
+ 
+         return kernel
+ 
+@@ -477,7 +491,7 @@ if HAS_TILELANG:
+             PageTable: T.Tensor([batch, max_pages], T.int32),
+             ContextLens: T.Tensor([batch], T.int32),
+             Logits: T.Tensor([batch, max_model_len], T.float32),
+-            Scale: T.float32,
++            InvScale: T.float32,
+         ):
+             # On gfx950 each CTA handles one group; excess CTAs exit early.
+             grid_y = (
+@@ -550,7 +564,7 @@ if HAS_TILELANG:
+                                     and position < ContextLens[row_base + qi]
+                                 ):
+                                     Logits[row_base + qi, position] = (
+-                                        reduced[token, qi] / Scale
++                                        reduced[token, qi] * InvScale
+                                     )
+ 
+         return kernel
+@@ -583,9 +597,28 @@ def tilelang_qsa_mqa_prefill(
+     # doubling the dominant prefill buffer; allocate pre-padded instead.
+     logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
+     scoring_dtype = _scoring_dtype(q, k)
+-    q_padded = q.to(scoring_dtype).contiguous()
+-    starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+-    ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    q_padded = (
++        q
++        if q.dtype == scoring_dtype and q.is_contiguous()
++        else q.to(scoring_dtype).contiguous()
++    )
++    k_2d = k[:, 0]
++    if k_2d.dtype != scoring_dtype or not k_2d.is_contiguous():
++        k_2d = k_2d.to(scoring_dtype).contiguous()
++    starts = (
++        row_starts
++        if row_starts.device == q.device
++        and row_starts.dtype == torch.int32
++        and row_starts.is_contiguous()
++        else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    ends = (
++        row_ends
++        if row_ends.device == q.device
++        and row_ends.dtype == torch.int32
++        and row_ends.is_contiguous()
++        else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    )
+     if padding:
+         q_padded = torch.cat([q_padded, q_padded.new_zeros(padding, heads, head_dim)])
+         starts = torch.cat([starts, starts[-1:].expand(padding)])
+@@ -599,7 +632,7 @@ def tilelang_qsa_mqa_prefill(
+         dtype=_TILELANG_DTYPES[scoring_dtype],
+     )(
+         q_padded.reshape(-1, head_dim),
+-        k[:, 0].to(scoring_dtype).contiguous(),
++        k_2d,
+         logits,
+         starts,
+         ends,
+@@ -633,6 +666,8 @@ def torch_qsa_mqa_prefill_relative(
+     row_ends: torch.Tensor,
+     width: int,
+     score_scale: Optional[float] = None,
++    *,
++    logits_dtype: torch.dtype = torch.float32,
+ ) -> torch.Tensor:
+     """Reference for the request-relative layout: ``out[r, j]`` is row r's
+     score for key ``row_starts[r] + j`` for ``j < row_ends[r] - row_starts[r]``,
+@@ -643,7 +678,8 @@ def torch_qsa_mqa_prefill_relative(
+     )
+     valid = columns < row_ends.to(q.device).long().reshape(-1, 1)
+     gathered = full.gather(1, columns.clamp(max=max(k.shape[0] - 1, 0)))
+-    return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
++    out = gathered.masked_fill_(~valid, -float("inf"))[:, :width]
++    return out if logits_dtype == torch.float32 else out.to(logits_dtype)
+ 
+ 
+ def tilelang_qsa_mqa_prefill_relative(
+@@ -653,11 +689,14 @@ def tilelang_qsa_mqa_prefill_relative(
+     row_ends: torch.Tensor,
+     width: int,
+     score_scale: Optional[float] = None,
++    *,
++    logits_dtype: torch.dtype = torch.float32,
++    out: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """Packed prefill scoring into request-relative columns.
+ 
+-    Returns fp32 [rows, width] where ``[r, :row_ends[r] - row_starts[r]]`` holds
+-    the same values ``tilelang_qsa_mqa_prefill`` puts at
++    Returns ``logits_dtype`` [rows, width] where ``[r, :row_ends[r] - row_starts[r]]``
++    holds the same values ``tilelang_qsa_mqa_prefill`` puts at
+     ``[r, row_starts[r]:row_ends[r]]``. Columns past a row's length are left
+     undefined: callers must read only each row's own section (the fast top-k
+     reads ``[start, start + length)``). ``width`` must cover the longest row
+@@ -665,6 +704,11 @@ def tilelang_qsa_mqa_prefill_relative(
+ 
+     if not HAS_TILELANG:
+         raise RuntimeError("TileLang is unavailable")
++    if logits_dtype not in _TILELANG_LOGITS_DTYPES:
++        raise ValueError(
++            f"Unsupported QSA prefill logits_dtype: {logits_dtype}; "
++            f"expected one of {tuple(_TILELANG_LOGITS_DTYPES)}"
++        )
+     _validate_q(q)
+     _validate_k(k)
+     rows, keys = q.shape[0], k.shape[0]
+@@ -672,20 +716,55 @@ def tilelang_qsa_mqa_prefill_relative(
+     padded_width = qsa_logits_width(width)
+     if not rows or not keys:
+         return torch.full(
+-            (rows, padded_width), -float("inf"), dtype=torch.float32, device=q.device
++            (rows, padded_width), -float("inf"), dtype=logits_dtype, device=q.device
+         )[:, :width]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+     block_n = 64
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+-    logits = torch.empty(
+-        (padded_rows, padded_width), dtype=torch.float32, device=q.device
+-    )
++    need_elems = padded_rows * padded_width
++    if out is not None:
++        if (
++            out.device != q.device
++            or out.dtype != logits_dtype
++            or not out.is_contiguous()
++            or out.numel() < need_elems
++        ):
++            raise ValueError(
++                "QSA prefill relative out buffer must be a contiguous "
++                f"{logits_dtype} tensor on {q.device} with at least "
++                f"{need_elems} elements, got shape={tuple(out.shape)} "
++                f"dtype={out.dtype} device={out.device}"
++            )
++        logits = out.view(-1)[:need_elems].view(padded_rows, padded_width)
++    else:
++        logits = torch.empty(
++            (padded_rows, padded_width), dtype=logits_dtype, device=q.device
++        )
+     scoring_dtype = _scoring_dtype(q, k)
+-    q_padded = q.to(scoring_dtype).contiguous()
+-    starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+-    ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    q_padded = (
++        q
++        if q.dtype == scoring_dtype and q.is_contiguous()
++        else q.to(scoring_dtype).contiguous()
++    )
++    k_2d = k[:, 0]
++    if k_2d.dtype != scoring_dtype or not k_2d.is_contiguous():
++        k_2d = k_2d.to(scoring_dtype).contiguous()
++    starts = (
++        row_starts
++        if row_starts.device == q.device
++        and row_starts.dtype == torch.int32
++        and row_starts.is_contiguous()
++        else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    ends = (
++        row_ends
++        if row_ends.device == q.device
++        and row_ends.dtype == torch.int32
++        and row_ends.is_contiguous()
++        else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++    )
+     if padding:
+         q_padded = torch.cat([q_padded, q_padded.new_zeros(padding, heads, head_dim)])
+         starts = torch.cat([starts, starts[-1:].expand(padding)])
+@@ -701,16 +780,16 @@ def tilelang_qsa_mqa_prefill_relative(
+         ),
+         num_stages=_PREFILL_NUM_STAGES,
+         dtype=_TILELANG_DTYPES[scoring_dtype],
++        logits_dtype=_TILELANG_LOGITS_DTYPES[logits_dtype],
+     )(
+         q_padded.reshape(-1, head_dim),
+-        k[:, 0].to(scoring_dtype).contiguous(),
++        k_2d,
+         logits,
+         starts,
+         ends,
++        float(1.0 / (score_scale or math.sqrt(head_dim))),
+     )
+-    logits = logits[:rows]
+-    logits.div_(score_scale or math.sqrt(head_dim))
+-    return logits[:, :width]
++    return logits[:rows, :width]
+ 
+ 
+ # CTAs per decode row: few enough levels to bound the TileLang specializations, and
+@@ -841,13 +920,35 @@ def tilelang_qsa_mqa_decode(
+             dtype=_TILELANG_DTYPES[scoring_dtype],
+             **gfx95_launch,
+         )
++    q_in = q_kernel.unsqueeze(1)
++    if not q_in.is_contiguous():
++        q_in = q_in.contiguous()
++    k_in = (
++        k_cache
++        if k_cache.dtype == scoring_dtype and k_cache.is_contiguous()
++        else k_cache.to(scoring_dtype).contiguous()
++    )
++    pt_in = (
++        page_table
++        if page_table.device == q.device
++        and page_table.dtype == torch.int32
++        and page_table.is_contiguous()
++        else page_table.to(device=q.device, dtype=torch.int32).contiguous()
++    )
++    cl_in = (
++        context_lens
++        if context_lens.device == q.device
++        and context_lens.dtype == torch.int32
++        and context_lens.is_contiguous()
++        else context_lens.to(device=q.device, dtype=torch.int32).contiguous()
++    )
+     kernel(
+-        q_kernel.unsqueeze(1).contiguous(),
+-        k_cache.to(scoring_dtype).contiguous(),
+-        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
+-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
++        q_in,
++        k_in,
++        pt_in,
++        cl_in,
+         logits,
+-        float(score_scale or math.sqrt(head_dim)),
++        float(1.0 / (score_scale or math.sqrt(head_dim))),
+     )
+     return logits[:, :max_model_len]
+ 
+@@ -911,9 +1012,17 @@ def qsa_mqa_prefill_relative(
+     row_ends: torch.Tensor,
+     width: int,
+     score_scale: Optional[float] = None,
++    *,
++    logits_dtype: torch.dtype = torch.float32,
++    out: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
+     if q.is_cuda:
++        if logits_dtype not in _TILELANG_LOGITS_DTYPES:
++            raise ValueError(
++                f"Unsupported QSA prefill logits_dtype: {logits_dtype}; "
++                f"expected one of {tuple(_TILELANG_LOGITS_DTYPES)}"
++            )
+         _validate_q(q)
+         _validate_k(k)
+         if q.shape[-1] != k.shape[-1]:
+@@ -925,34 +1034,67 @@ def qsa_mqa_prefill_relative(
+         )
+ 
+         if can_use_qsa_mqa_prefill_sm120(
+-            q, k, scoring_dtype, logits_dtype=torch.float32, is_relative=True
++            q, k, scoring_dtype, logits_dtype=logits_dtype, is_relative=True
+         ):
+-            rows = int(q.shape[0])
+-            padded_width = qsa_logits_width(width)
+-            if not rows or width <= 0:
+-                return torch.empty(
+-                    (rows, padded_width), dtype=torch.float32, device=q.device
+-                )[:, : max(width, 0)]
+-            logits = torch.empty(
+-                (rows, padded_width), dtype=torch.float32, device=q.device
+-            )
++            rows, keys = int(q.shape[0]), int(k.shape[0])
++            req_width = max(int(width), 1)
++            padded_width = qsa_logits_width(req_width)
++            if not rows or not keys:
++                return torch.full(
++                    (rows, padded_width),
++                    -float("inf"),
++                    dtype=logits_dtype,
++                    device=q.device,
++                )[:, :req_width]
++            need_elems = rows * padded_width
++            if out is not None:
++                if (
++                    out.device != q.device
++                    or out.dtype != logits_dtype
++                    or not out.is_contiguous()
++                    or out.numel() < need_elems
++                ):
++                    raise ValueError(
++                        "QSA prefill relative out buffer must be a contiguous "
++                        f"{logits_dtype} tensor on {q.device} with at least "
++                        f"{need_elems} elements, got shape={tuple(out.shape)} "
++                        f"dtype={out.dtype} device={out.device}"
++                    )
++                logits = out.view(-1)[:need_elems].view(rows, padded_width)
++            else:
++                logits = torch.empty(
++                    (rows, padded_width), dtype=logits_dtype, device=q.device
++                )
+             return qsa_mqa_prefill_sm120(
+                 q,
+                 k,
+                 row_starts,
+                 row_ends,
+                 logits,
+-                width,
++                req_width,
+                 score_scale,
+                 scoring_dtype=scoring_dtype,
+                 is_relative=True,
+             )
+     if q.is_cuda and HAS_TILELANG:
+         return tilelang_qsa_mqa_prefill_relative(
+-            q, k, row_starts, row_ends, width, score_scale
++            q,
++            k,
++            row_starts,
++            row_ends,
++            width,
++            score_scale,
++            logits_dtype=logits_dtype,
++            out=out,
+         )
+     return torch_qsa_mqa_prefill_relative(
+-        q, k, row_starts, row_ends, width, score_scale
++        q,
++        k,
++        row_starts,
++        row_ends,
++        width,
++        score_scale,
++        logits_dtype=logits_dtype,
+     )
+ 
+ 
