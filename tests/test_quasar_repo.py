@@ -42,13 +42,15 @@ def test_csrc_present():
         "sparse_mqa_sm120.cu",
         "sparse_mqa_indexer_sm120.cu",
         "qf_mxfp8_gemv.cu",
+        "qf_moe_mxfp4_relu2.cu",
+        "qf_gdp_sm120.cu",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 13 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 15 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -3798,6 +3800,52 @@ def test_v042_mxfp8_gemv_dflash2_and_scheduler():
     print("[PASS] Verified v0.42.0 MXFP8 W8A16 GEMV, Sparse-MQA Indexer, DFlash2 SM120 runtime & scheduler fixes")
 
 
+def test_v043_mxfp4_moe_gdp_gdn_nvfp4kv_and_dflash2():
+    """Verify v0.43.0 SM120 MXFP4 ReLU^2 MoE, Fused GDP Decode/Verify, 1-launch NVFP4 KV, GDN prefill/verify, and DFlash2 FP8 Ring/PDL."""
+    # 1. SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 MoE & Fused GDP Decode/Verify
+    moe_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    for tok in ("mxfp4_moe_relu2_decode", "mxfp4_moe_relu2_prealloc", "griddepcontrol"):
+        assert tok in moe_cu, f"qf_moe_mxfp4_relu2.cu missing {tok}"
+    gdp_cu = open(os.path.join(REPO, "quasar/csrc/qf_gdp_sm120.cu"), encoding="utf-8").read()
+    for tok in ("gdp_decode_verify_sm120", "gdp_sm120_prealloc", "griddepcontrol"):
+        assert tok in gdp_cu, f"qf_gdp_sm120.cu missing {tok}"
+    moe_py = open(os.path.join(REPO, "quasar/kernels/mxfp4_moe_sm120.py"), encoding="utf-8").read()
+    assert "QUASAR_MXFP4_MOE_SM120" in moe_py and "mxfp4_moe_relu2_decode" in moe_py
+    gdp_py = open(os.path.join(REPO, "quasar/kernels/gdp_decode_sm120.py"), encoding="utf-8").read()
+    assert "QUASAR_GDP_DECODE_SM120" in gdp_py and "gdp_decode_verify_sm120" in gdp_py
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    for sym in ("mxfp4_moe_relu2_decode", "mxfp4_moe_relu2_prealloc", "gdp_decode_verify_sm120", "gdp_sm120_prealloc"):
+        assert f'm.def("{sym}"' in bind_cpp, f"bind.cpp missing {sym}"
+    build_py = open(os.path.join(REPO, "quasar/csrc/build.py"), encoding="utf-8").read()
+    assert "qf_moe_mxfp4_relu2.cu" in build_py and "qf_gdp_sm120.cu" in build_py
+
+    # 2. Patches 0024, 0025, 0026
+    p24 = open(
+        os.path.join(REPO, "patches/sglang/0024-quasar-sm120-gdn-verify-nvfp4kv-and-prefill.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("QUASAR_NVFP4_KV_FUSED_STORE", "QUASAR_GDN_FUSED_QKV_L2NORM", "return_exp_g", "_try_quasar_1pass_prefill_conv_qkv"):
+        assert tok in p24, f"0024 missing {tok}"
+    p25 = open(
+        os.path.join(REPO, "patches/sglang/0025-quasar-dflash2-fp8-ring-pdl-head-and-sampler.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("dflash_grouped_conv_finish_add_rmsnorm", "lazy_selector_walk_triton", "dspark_top_p_probs", "QUASAR_FUSED_DRAFT_SAMPLE", "QUASAR_DFLASH_DIRECT_KV"):
+        assert tok in p25, f"0025 missing {tok}"
+    p26 = open(
+        os.path.join(REPO, "patches/sglang/0026-quasar-mistral5-decode-kernels-and-prewarm.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("_prewarm_mistral5_short_prefill", "mxfp4_moe_sm120", "gdp_decode_verify_sm120"):
+        assert tok in p26, f"0026 missing {tok}"
+
+    # 3. Dockerfile runtime env defaults
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    for tok in ("QUASAR_MXFP4_MOE_SM120=1", "QUASAR_GDP_DECODE_SM120=1", "QUASAR_NVFP4_KV_FUSED_STORE=1"):
+        assert tok in dockerfile, f"Dockerfile missing {tok}"
+    print("[PASS] Verified v0.43.0 SM120 MXFP4 MoE, Fused GDP, 1-launch NVFP4 KV, GDN verify/prefill & DFlash2 FP8 Ring/PDL")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -3818,5 +3866,6 @@ if __name__ == "__main__":
     test_agent_venus_profiles_and_mixed_precision()
     test_mistral5_nano_profiles_and_params_json()
     test_v042_mxfp8_gemv_dflash2_and_scheduler()
+    test_v043_mxfp4_moe_gdp_gdn_nvfp4kv_and_dflash2()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

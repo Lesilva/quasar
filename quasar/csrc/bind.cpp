@@ -175,6 +175,50 @@ at::Tensor mxfp8_w8a16_gemv(
     bool pdl,
     int64_t variant);
 
+bool mxfp4_moe_relu2_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t hidden,
+    int64_t inter,
+    int64_t top_k);
+at::Tensor mxfp4_moe_relu2_decode(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out,
+    bool pdl);
+
+bool gdp_sm120_prealloc(
+    const at::Tensor& like,
+    int64_t max_tokens,
+    int64_t num_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t num_householder);
+at::Tensor gdp_decode_verify_sm120(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& conv_weights,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const c10::optional<at::Tensor>& decay_upper,
+    const at::Tensor& conv_states,
+    const at::Tensor& ssm_states,
+    const at::Tensor& cache_indices,
+    const c10::optional<at::Tensor>& window,
+    const c10::optional<at::Tensor>& window_rows,
+    const c10::optional<at::Tensor>& scratch,
+    const c10::optional<at::Tensor>& scratch_rows,
+    int64_t num_householder,
+    int64_t steps,
+    bool pdl);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -303,4 +347,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("bias") = c10::nullopt,
           py::arg("pdl") = true,
           py::arg("variant") = 0);
+    m.def("mxfp4_moe_relu2_prealloc", &mxfp4_moe_relu2_prealloc,
+          "Preallocate persistent workspace for SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 MoE",
+          py::arg("like"), py::arg("max_m") = 16, py::arg("hidden") = 768,
+          py::arg("inter") = 4096, py::arg("top_k") = 10);
+    m.def("mxfp4_moe_relu2_decode", &mxfp4_moe_relu2_decode,
+          "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights (M=1..16)",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
+          py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("gdp_sm120_prealloc", &gdp_sm120_prealloc,
+          "Preallocate persistent L2 workspace for SM120/SM121 AOT PDL Fused GDP Decode/Verify",
+          py::arg("like"), py::arg("max_tokens") = 128, py::arg("num_heads") = 24,
+          py::arg("head_k_dim") = 128, py::arg("head_v_dim") = 64, py::arg("num_householder") = 3);
+    m.def("gdp_decode_verify_sm120", &gdp_decode_verify_sm120,
+          "SM120/SM121 AOT PDL Fused conv1d + L2-norm + gates + GDP decode/verify",
+          py::arg("mixed_qkv"), py::arg("a"), py::arg("b"),
+          py::arg("conv_weights"), py::arg("A_log"), py::arg("dt_bias"),
+          py::arg("decay_upper") = c10::nullopt,
+          py::arg("conv_states"), py::arg("ssm_states"), py::arg("cache_indices"),
+          py::arg("window") = c10::nullopt, py::arg("window_rows") = c10::nullopt,
+          py::arg("scratch") = c10::nullopt, py::arg("scratch_rows") = c10::nullopt,
+          py::arg("num_householder") = 3, py::arg("steps") = 1, py::arg("pdl") = true);
 }

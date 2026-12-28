@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Quasar v0.43.0 Track 3: SM120/SM121 AOT CUDA PDL Fused MXFP4 Non-Gated Clamped-ReLU^2 MoE.
+
+Directly consumes Marlin's exact resident in-place repacked weights & E8M0 group-32
+scales (``w1: [E, 48, 8192] int32``, ``w1_scale: [E, 24, 4096] float8_e8m0fnu``,
+``w2: [E, 256, 1536] int32``, ``w2_scale: [E, 128, 768] float8_e8m0fnu``) with ZERO
+extra weight VRAM, replacing 6-7 upstream Marlin launches (align, memset, GEMM1,
+unfused ``fused_clamped_relu2``, GEMM2, ``moe_topk_sum``) at decode/verify batch
+sizes ``1 <= M <= QUASAR_MXFP4_MOE_MAX_M`` (default ``16``).
+
+Environment controls:
+  - ``QUASAR_MXFP4_MOE_SM120`` (default ``"1"``): set ``"0"`` to fall back to Marlin.
+  - ``QUASAR_MXFP4_MOE_MAX_M`` (default ``"16"``): max tokens routed to this kernel
+    (clamped to ``[0, 16]``).
+  - ``QUASAR_MXFP4_MOE_PDL`` (default ``"1"``): enable SM120 Programmatic Dependent Launch.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import os
+from typing import Optional
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_HIDDEN = 768
+SUPPORTED_INTER = 4096
+SUPPORTED_TOPK = 10
+MAX_SUPPORTED_M = 16
+
+_LOGGED_ACTIVE = False
+_PREALLOC_DEVICES: set[int] = set()
+
+_UE8M0_DTYPES: tuple[torch.dtype, ...] = tuple(
+    dt
+    for dt in (getattr(torch, "float8_e8m0fnu", None), torch.uint8)
+    if dt is not None
+)
+
+
+def _env_flag(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def max_m() -> int:
+    raw = os.environ.get("QUASAR_MXFP4_MOE_MAX_M", str(MAX_SUPPORTED_M)).strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = MAX_SUPPORTED_M
+    return max(0, min(MAX_SUPPORTED_M, val))
+
+
+def _default_pdl() -> bool:
+    return _env_flag("QUASAR_MXFP4_MOE_PDL", "1")
+
+
+@functools.lru_cache(maxsize=1)
+def _is_sm12x_device() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major == 12 and minor in (0, 1)
+
+
+def _get_ext():
+    from quasar.runtime.moe import _load_ext
+
+    return _load_ext()
+
+
+def enabled() -> bool:
+    if not _env_flag("QUASAR_MXFP4_MOE_SM120", "1"):
+        return False
+    if max_m() <= 0:
+        return False
+    if not _is_sm12x_device():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "mxfp4_moe_relu2_decode")
+
+
+def prealloc(
+    like: torch.Tensor,
+    *,
+    max_m_cap: int = MAX_SUPPORTED_M,
+    hidden: int = SUPPORTED_HIDDEN,
+    inter: int = SUPPORTED_INTER,
+    top_k: int = SUPPORTED_TOPK,
+) -> bool:
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "mxfp4_moe_relu2_prealloc"):
+        return False
+    ok = bool(
+        ext.mxfp4_moe_relu2_prealloc(
+            like, int(max_m_cap), int(hidden), int(inter), int(top_k)
+        )
+    )
+    if ok:
+        _PREALLOC_DEVICES.add(like.device.index or 0)
+    return ok
+
+
+def can_use_mxfp4_moe_relu2_sm120(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    activation: str,
+    is_gated: bool,
+    expert_map: Optional[torch.Tensor] = None,
+    w1_bias: Optional[torch.Tensor] = None,
+    w2_bias: Optional[torch.Tensor] = None,
+    g_idx1: Optional[torch.Tensor] = None,
+    g_idx2: Optional[torch.Tensor] = None,
+    no_combine: bool = False,
+    apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[object] = None,
+) -> bool:
+    if not enabled():
+        return False
+    if (
+        activation != "relu2"
+        or is_gated
+        or expert_map is not None
+        or w1_bias is not None
+        or w2_bias is not None
+        or g_idx1 is not None
+        or g_idx2 is not None
+        or no_combine
+        or apply_router_weight_on_input
+        or paged_expert_info is not None
+    ):
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    if (
+        not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or not hidden_states.is_contiguous()
+        or hidden_states.ndim != 2
+    ):
+        return False
+
+    m, k = hidden_states.shape
+    if m < 1 or m > max_m() or k != SUPPORTED_HIDDEN:
+        return False
+    if (
+        topk_ids.ndim != 2
+        or topk_ids.shape != (m, SUPPORTED_TOPK)
+        or topk_ids.dtype != torch.int32
+        or not topk_ids.is_contiguous()
+    ):
+        return False
+    if (
+        topk_weights.ndim != 2
+        or topk_weights.shape != (m, SUPPORTED_TOPK)
+        or topk_weights.dtype != torch.float32
+        or not topk_weights.is_contiguous()
+    ):
+        return False
+    if (
+        w1.dtype != torch.int32
+        or w2.dtype != torch.int32
+        or not w1.is_contiguous()
+        or not w2.is_contiguous()
+        or w1.ndim != 3
+        or w2.ndim != 3
+        or w1.shape[0] != w2.shape[0]
+        or w2.shape[1] * 16 != SUPPORTED_INTER
+        or w1.shape[1] * 16 != SUPPORTED_HIDDEN
+    ):
+        return False
+    if (
+        w1_scale.dtype not in _UE8M0_DTYPES
+        or w2_scale.dtype not in _UE8M0_DTYPES
+        or not w1_scale.is_contiguous()
+        or not w2_scale.is_contiguous()
+    ):
+        return False
+
+    return True
+
+
+def _log_active_once(m: int, num_experts: int) -> None:
+    global _LOGGED_ACTIVE
+    if not _LOGGED_ACTIVE:
+        _LOGGED_ACTIVE = True
+        logger.info(
+            "Quasar: SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 MoE active "
+            "(first=(M=%d, E=%d, H=%d, I=%d, top_k=%d), max_m=%d, pdl=%s)",
+            m,
+            num_experts,
+            SUPPORTED_HIDDEN,
+            SUPPORTED_INTER,
+            SUPPORTED_TOPK,
+            max_m(),
+            _default_pdl(),
+        )
+
+
+def mxfp4_moe_relu2_sm120(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    clamp_limit: Optional[float] = None,
+    out: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+) -> torch.Tensor:
+    """Fused SM120 PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights."""
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "mxfp4_moe_relu2_decode"):
+        raise RuntimeError(
+            "qfuse_ext.mxfp4_moe_relu2_decode is not compiled in this Quasar build"
+        )
+
+    _log_active_once(int(hidden_states.shape[0]), int(w1.shape[0]))
+
+    dev_idx = hidden_states.device.index or 0
+    if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
+        prealloc(hidden_states)
+
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    clim = float(clamp_limit) if clamp_limit is not None else 0.0
+    return ext.mxfp4_moe_relu2_decode(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        w1,
+        w1_scale.view(torch.uint8),
+        w2,
+        w2_scale.view(torch.uint8),
+        clim,
+        out,
+        use_pdl,
+    )

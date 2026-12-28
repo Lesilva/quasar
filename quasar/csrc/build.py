@@ -36,6 +36,8 @@ load(
         d + "/sparse_mqa_sm120.cu",
         d + "/sparse_mqa_indexer_sm120.cu",
         d + "/qf_mxfp8_gemv.cu",
+        d + "/qf_moe_mxfp4_relu2.cu",
+        d + "/qf_gdp_sm120.cu",
     ],
     build_directory=bd,
     verbose=True,

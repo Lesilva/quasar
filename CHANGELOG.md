@@ -4,6 +4,44 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.43.0] - 2026-12-28
+
+### Highlights
+- **SM120/SM121 AOT PDL MXFP4 Clamped-ReLU² MoE, Fused GDP Decode/Verify & Cold-TTFT Prewarm (`qf_moe_mxfp4_relu2.cu`, `qf_gdp_sm120.cu`, `0026`) — `+7.7%` Faster `C1` Decode (`295.8 tok/s`), `5.5×–7.3×` Lower Cold TTFT & `99.48%` Top-1 Quality on `NemoChonk-Nano-95B`**:
+  - Added a zero-spill (`0 B` stack / `0 B` local) SM120/SM121 AOT PDL MXFP4 Clamped-ReLU² MoE kernel (`qf_moe_mxfp4_relu2.cu`) reading Marlin's resident repacked weights in-place (**zero extra weight VRAM**), delivering 6/6 Cold-L2 wins across `M=1..16` (`M=1 1.09×`, `M=2 1.14×`, `M=4 1.13×`, `M=8 1.03×`, `M=12 1.06×`, `M=16 1.04×`, `cos = 0.999994–0.999996`, 3/3 bit-exact CUDA Graph replay).
+  - Added a zero-SMEM, zero-spill SM120/SM121 AOT PDL fused `prepare_gdp + gdp_decode/verify` kernel (`qf_gdp_sm120.cu`, `out_cos = 1.000000`, `conv_max = 0.0`), Cold-L2 batch-gated to winning low-batch shapes (`decode B<=4` up to **`1.30×` at `B=1`**, `verify B<=1` **`1.05×`**) with clean handoff to Triton at higher batches.
+  - Added startup short-prefill Triton prewarm (`_prewarm_mistral5_short_prefill`), slashing `NemoChonk-Nano-95B`'s cold first-request TTFT by **`5.5×–7.3×`** (`C1` `681.1 → 123.8 ms`, `C2` `751.7 → 102.3 ms`, `C4` `784.9 → 129.4 ms`), lifting `C1` unique-prompt aggregate **`+63.2%` (`159.0 → 259.5 tok/s`)** and pushing `C1` decode to a new all-time record of **`295.8 tok/s` (`3.38 ms` TPOT, `+7.7%` vs `v0.42.0` / `+16.5%` vs `v0.41.0`)**, while passing **`quasar eval-kl` at `99.48%` Top-1 (`382/384`, 4/6 categories `100%`, `Mean Sym-KL 0.001388` — `36×` tighter than gate)**.
+- **1-Launch Zero-SMEM NVFP4 KV Store, 1-Pass CUDA GDN Prefill on `FlashInferGDNKernel` & SM120 `ReplaySSM` Unlock (`0024`) — `Agent-Venus-125B` Breaks `1,125 tok/s` `C16` & `17.27K` `128K` Prefill**:
+  - Wired Quasar's 1-launch zero-SMEM `nvfp4_kv` kernel into `NVFP4KVCacheMethod.quantize_and_store` (`QUASAR_NVFP4_KV_FUSED_STORE=1`, replacing 5 launches + 2 `.contiguous()` copies per QSA layer): 5/5 bit-exact across `M=1..4096` with **`1.34×` (`M=1`) / `2.17×` (`M=8..64`) / `2.51×` (`M=512`) / `3.08×` (`M=4096`, `37.9 → 12.3 µs`)** Cold-L2 speedup.
+  - Wired the `1.59×` 1-pass CUDA GDN prefill (`qf_gdn_prefill_conv_qkv`) directly onto `FlashInferGDNKernel` (plus short-prefill fused QKV+L2Norm), ported adaptive-width CUDA `gdn_verify_conv (4, 6, 8, 12)` (`1.91×–2.95×`) and `fused_gdn_gating(return_exp_g=True)` (`1.09×–1.34×`), and unlocked SM120 `ReplaySSM` (`HV>=48` `192-CTA` C1 `1.14×–1.17×` + PDL).
+  - Pushed live **`Agent-Venus-125B` (`512K YaRN`, `--enable-mixed-chunk`)** past `1,100` for the first time to **`C16 T=0.0 1,125.3 tok/s` (`30.73 ms` ITL95)**, **`C1 253.1 tok/s` (`Decode 265.3`, `50.0 ms` TTFT)**, **`128K` needle `17,266.6 tok/s` (`7.419 s`, `2.47 ms` TPOT)**, **`16K` Agent `C4 T3 586.5 tok/s` (`+22.7 tok/s`, `11.23×`) / `C8 T3 136.6 ms` (`10.50×`)**, and **`2,089 → 1,641 MiB` free VRAM (`+142 MiB` more headroom than `v0.42.0`)**.
+- **DFlash2 `G_PAD` Conv-Norm Fusion, Single-Launch PDL Lazy Selector & CUDA Top-P / `fused_draft_sample` V2 (`0025`) — All-Time `Qwen4-35B` `16K` Agent `C8 T3 1,637.2 tok/s` & `12.78 ms` `C16` ITL95**:
+  - Ported `dflash_grouped_conv_finish_add_rmsnorm` (`G_PAD` + deferred `mlp_conv` on CUDA, bit-exact `res_max=0.0`, saving 10 launches/step), single-launch PDL `lazy_selector_walk_triton` with direct-write (`exact=True`, eliminating `[B, slots, K, K]` lattice + 3 `.copy_()`), single-call CUDA `dspark_top_p_probs`, `accept_sampling_triton`, `fused_draft_sample` V2 (`QUASAR_FUSED_DRAFT_SAMPLE=1`), and zero-alloc `seq_lens`/ring-buffer reuse.
+  - Pushed live **`Qwen4-35B-A3B` (`8.0M` NVFP4 + Adaptive DFlash2 `4,6,8`, `--enable-mixed-chunk`)** to new highs: **`16K` Agent `C8 T3 1,637.2 tok/s` (`105.9 ms` TTFT, `6.11×`, `+85.2 tok/s` vs `v0.42.0` — all-time record!)**, **`C4 T3 1,041.5 tok/s` (`+7.1%`)**, **`128K` needle `33,039.3 tok/s` (`3.876 s`, `1.71 ms` TPOT = `585 tok/s`)**, lowest-ever **`C16` ITL95 `12.78 ms` (`2,571.6 tok/s`)**, **`48.2%` saved verify tokens**, and **`19,901 MiB` free VRAM (`+124 MiB`)**.
+
+### Live `v0.42.0 → v0.43.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.42.0` | **`v0.43.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.5M** `C1` Decode / `C1` Unique Agg | `274.6` / `159.0 tok/s` | **`295.8` (`3.38 ms`) / `259.5 tok/s`** | **`+7.7%` Decode · `+63.2%` Cold Agg** |
+| **`NemoChonk-Nano-95B` 6.5M** Cold TTFT `C1` / `C2` / `C4` | `681.1 / 751.7 / 784.9 ms` | **`123.8 / 102.3 / 129.4 ms`** | **`5.5×–7.3×` faster cold TTFT** |
+| **`NemoChonk-Nano-95B` 6.5M** `C8` `T=0.7` / `C16` Unique / `eval-kl` | `882.1` / `1,216.0` / `98.96%` | **`904.7` / `1,230.5` / `99.48%` (`0.00139`)** | **`+22.6` / `+14.5` · `36×` tighter KL** |
+| **`Agent-Venus-125B` 512K** Standard `C16` `T=0.0` / `128K` Needle | `1,099.3` / `17,092.4 tok/s` | **`1,125.3` (`30.73 ms`) / `17,266.6 tok/s`** | **First `>1,125` · `+174 tok/s` `128K`** |
+| **`Agent-Venus-125B` 512K** `16K` Agent `C4 T3` / `C8 T3` TTFT / Free VRAM | `563.8` / `150.1 ms` / `1,499 MiB` | **`586.5` (`11.23×`) / `136.6 ms` (`10.50×`) / `1,641 MiB`** | **`+22.7 tok/s` · `-13.5 ms` · `+142 MiB`** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `16K` Agent `C8 T3` / `C4 T3` | `1,552.0` / `972.3 tok/s` | **`1,637.2` (`105.9 ms`) / `1,041.5 tok/s`** | **`+85.2 tok/s` (record!) · `+7.1%`** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `128K` Needle / `C16` ITL95 / Free VRAM | `32,553` / `13.60 ms` / `19,777 MiB` | **`33,039.3` (`1.71 ms`) / `12.78 ms` / `19,901 MiB`** | **`+487 tok/s` · lowest ITL95 · `+124 MiB`** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.43.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.42.0] - 2026-12-27
 
 ### Highlights

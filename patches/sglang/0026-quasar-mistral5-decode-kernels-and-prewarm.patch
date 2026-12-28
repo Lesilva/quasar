@@ -1,0 +1,456 @@
+diff --git a/python/sglang/srt/layers/attention/linear/gdp_backend.py b/python/sglang/srt/layers/attention/linear/gdp_backend.py
+index 1131f4f..60d0dd4 100644
+--- a/python/sglang/srt/layers/attention/linear/gdp_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdp_backend.py
+@@ -403,6 +403,35 @@ class GDPAttnBackend(MambaAttnBackendBase):
+             )
+         )
+         self.track_plan: Optional[GDPTrackPlan] = None
++        if self.fused_gdp and self._use_triton and str(self.device).startswith("cuda"):
++            try:
++                from quasar.kernels.gdp_decode_sm120 import (
++                    enabled as _gdp_sm120_enabled,
++                    prealloc as _gdp_sm120_prealloc,
++                )
++
++                if _gdp_sm120_enabled():
++                    _like = self.state_pool.mamba_cache.temporal[0]
++                    _gdp_sm120_prealloc(
++                        _like,
++                        max_tokens=128,
++                        num_heads=int(_like.shape[1]),
++                        head_k_dim=int(_like.shape[3]),
++                        head_v_dim=int(_like.shape[2]),
++                        num_householder=int(self.num_householder),
++                    )
++            except Exception:
++                pass
++            try:
++                from quasar.kernels.mxfp4_moe_sm120 import (
++                    enabled as _mxfp4_moe_enabled,
++                    prealloc as _mxfp4_moe_prealloc,
++                )
++
++                if _mxfp4_moe_enabled():
++                    _mxfp4_moe_prealloc(self.state_pool.mamba_cache.temporal[0])
++            except Exception:
++                pass
+ 
+     def init_forward_metadata_out_graph(
+         self, forward_batch: ForwardBatch, in_capture: bool = False
+@@ -463,6 +492,50 @@ class GDPAttnBackend(MambaAttnBackendBase):
+         cache_indices = self.forward_metadata.mamba_cache_indices
+ 
+         if self.fused_gdp:
++            if self._use_triton:
++                from sglang.srt.batch_invariant_ops import (
++                    is_batch_invariant_mode_enabled,
++                )
++
++                if not is_batch_invariant_mode_enabled():
++                    try:
++                        from quasar.kernels.gdp_decode_sm120 import (
++                            can_use_gdp_decode_sm120,
++                            gdp_decode_verify_sm120,
++                        )
++
++                        if can_use_gdp_decode_sm120(
++                            layer,
++                            mixed_qkv,
++                            a,
++                            b,
++                            conv_states,
++                            ssm_states,
++                            cache_indices,
++                            self.num_householder,
++                            steps=1,
++                        ):
++                            out = gdp_decode_verify_sm120(
++                                layer=layer,
++                                mixed_qkv=mixed_qkv,
++                                a=a,
++                                b=b,
++                                conv_states=conv_states,
++                                ssm_states=ssm_states,
++                                cache_indices=cache_indices,
++                                num_householder=self.num_householder,
++                                steps=1,
++                            )
++                            self.track_mamba_state_decode(
++                                forward_batch,
++                                conv_states,
++                                ssm_states,
++                                cache_indices,
++                                layer.layer_id,
++                            )
++                            return out.unsqueeze(0)
++                    except ImportError:
++                        pass
+             query, key, value, a, b = prepare_gdp(
+                 layer,
+                 mixed_qkv,
+@@ -588,6 +661,50 @@ class GDPAttnBackend(MambaAttnBackendBase):
+             self.req_to_token_pool.size,
+         )
+         if self.fused_gdp:
++            if self._use_triton:
++                from sglang.srt.batch_invariant_ops import (
++                    is_batch_invariant_mode_enabled,
++                )
++
++                if not is_batch_invariant_mode_enabled():
++                    try:
++                        from quasar.kernels.gdp_decode_sm120 import (
++                            can_use_gdp_decode_sm120,
++                            gdp_decode_verify_sm120,
++                        )
++
++                        if can_use_gdp_decode_sm120(
++                            layer,
++                            mixed_qkv,
++                            a,
++                            b,
++                            layer_cache.conv[0],
++                            layer_cache.temporal,
++                            cache_indices,
++                            self.num_householder,
++                            steps=num_draft_tokens,
++                            window=layer_cache.intermediate_conv_window[0],
++                            window_rows=scratch_rows,
++                            scratch=layer_cache.intermediate_ssm,
++                            scratch_rows=scratch_rows,
++                        ):
++                            return gdp_decode_verify_sm120(
++                                layer=layer,
++                                mixed_qkv=mixed_qkv,
++                                a=a,
++                                b=b,
++                                conv_states=layer_cache.conv[0],
++                                ssm_states=layer_cache.temporal,
++                                cache_indices=cache_indices,
++                                num_householder=self.num_householder,
++                                steps=num_draft_tokens,
++                                window=layer_cache.intermediate_conv_window[0],
++                                window_rows=scratch_rows,
++                                scratch=layer_cache.intermediate_ssm,
++                                scratch_rows=scratch_rows,
++                            )
++                    except ImportError:
++                        pass
+             query, key, value, a, b = prepare_gdp(
+                 layer,
+                 mixed_qkv,
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+index 52f2b11..aaecce4 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+@@ -525,6 +525,61 @@ def fused_marlin_moe(
+             out=output,
+         )
+ 
++    if (
++        is_mxfp4_marlin
++        and not is_gated
++        and activation == "relu2"
++        and M <= 16
++        and K == 768
++        and N == 4096
++        and topk == 10
++        and gemm1_alpha is None
++    ):
++        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++
++        if not is_batch_invariant_mode_enabled():
++            try:
++                from quasar.kernels.mxfp4_moe_sm120 import (
++                    can_use_mxfp4_moe_relu2_sm120,
++                    mxfp4_moe_relu2_sm120,
++                )
++
++                if can_use_mxfp4_moe_relu2_sm120(
++                    hidden_states,
++                    w1,
++                    w2,
++                    w1_scale,
++                    w2_scale,
++                    topk_ids,
++                    topk_weights,
++                    activation=activation,
++                    is_gated=is_gated,
++                    expert_map=expert_map,
++                    w1_bias=w1_bias,
++                    w2_bias=w2_bias,
++                    g_idx1=g_idx1,
++                    g_idx2=g_idx2,
++                    no_combine=no_combine,
++                    apply_router_weight_on_input=apply_router_weight_on_input,
++                    paged_expert_info=paged_expert_info,
++                ):
++                    output = zero_copy_context.get_moe_output(hidden_states)
++                    if output is None and inplace:
++                        output = hidden_states
++                    return mxfp4_moe_relu2_sm120(
++                        hidden_states,
++                        topk_ids,
++                        topk_weights,
++                        w1,
++                        w1_scale,
++                        w2,
++                        w2_scale,
++                        clamp_limit=clamp_limit,
++                        out=output,
++                    )
++            except ImportError:
++                pass
++
+     is_cuda_device = _is_cuda and hidden_states.is_cuda
+     is_sm90 = is_cuda_device and get_platform().is_sm90
+     use_global_experts_for_tile = is_sm90 and is_mxfp4_marlin and expert_map is not None
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 8ff8dee..58bfbe5 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1536,9 +1536,243 @@ class ModelRunner:
+                 torch.cuda.synchronize()
+             except Exception as exc:
+                 logger.debug("Quasar FlashInfer sampling prewarm skipped: %s", exc)
++            self._prewarm_mistral5_short_prefill()
+         self.sampling_prewarm_result = SamplingPrewarmResult()
+         return self.sampling_prewarm_result
+ 
++    def _prewarm_mistral5_short_prefill(self) -> None:
++        """Prewarm non-graph short-prefill Triton/JIT kernels for Mistral 5 / NemoChonk.
++
++        Breakable prefill CUDA graphs only capture power-of-2 buckets (e.g.
++        [512, 1024, 2048, 4096]), leaving C1/C2/C4 eager short prompts (T < 512,
++        non-div16 lengths, and batch=1 T<=64 gdp_prefill_triton) cold on first
++        request (~680-785 ms JIT stall). Warming representative short shapes
++        once at startup (<1 s, zero retained VRAM) eliminates all first-request
++        C1/C2/C4 TTFT spikes.
++        """
++        if self.is_draft_worker:
++            return
++        import os
++
++        if os.environ.get("QUASAR_MISTRAL5_PREWARM", "1").strip().lower() in (
++            "0",
++            "false",
++            "no",
++            "off",
++        ):
++            return
++        try:
++            from sglang.srt.configs.mistral_large_5 import (
++                is_mistral_large_5_text_config,
++            )
++
++            text_cfg = getattr(self.model_config, "hf_text_config", None)
++            if text_cfg is None or not is_mistral_large_5_text_config(text_cfg):
++                return
++        except Exception:
++            return
++
++        try:
++            from types import SimpleNamespace
++
++            from sglang.kernels.ops.attention.dsa.sparse_mqa_indexer import (
++                quantize_sparse_mqa_queries,
++            )
++            from sglang.kernels.ops.attention.fla.layernorm_gated import (
++                RMSNorm as _RMSNormGated,
++            )
++            from sglang.kernels.ops.elementwise.wide_residual import (
++                wide_residual_norm,
++            )
++            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
++            from sglang.kernels.ops.mamba.causal_conv1d_triton import (
++                causal_conv1d_fn,
++            )
++            from sglang.kernels.ops.mamba.gdp import prepare_gdp
++            from sglang.kernels.ops.moe.shortcut import (
++                fused_clamped_relu2,
++                fused_sigmoid_bias_topk,
++            )
++            from sglang.srt.layers.attention.linear.kernels.gdp_triton import (
++                gdp_prefill_triton,
++            )
++
++            device = torch.device("cuda")
++            tp_size = max(1, int(getattr(self, "tp_size", 1)))
++            H = int(text_cfg.gdp_num_heads) // tp_size
++            K = int(text_cfg.gdp_key_head_dim)
++            V = int(text_cfg.gdp_head_dim)
++            N_H = int(text_cfg.gdp_num_householder)
++            hidden = int(text_cfg.hidden_size)
++            inter = int(text_cfg.moe_intermediate_size)
++            latent = int(text_cfg.moe_latent_size)
++            num_experts = int(text_cfg.n_routed_experts)
++            top_k = int(text_cfg.num_experts_per_tok)
++            clamp_val = float(getattr(text_cfg, "activation_clamp_value", 16.0))
++            val_dim = H * V
++            conv_dim = N_H * H * (V + K) + H * K
++            in_proj_dim = val_dim + conv_dim + (N_H + 1) * H
++            split_sizes = [val_dim, conv_dim, N_H * H, H]
++
++            dummy_layer = SimpleNamespace(
++                num_v_heads=H,
++                head_k_dim=K,
++                head_v_dim=V,
++                conv_weights=torch.zeros(
++                    (conv_dim, int(text_cfg.gdp_conv_kernel)),
++                    dtype=torch.bfloat16,
++                    device=device,
++                ),
++                A_log=torch.zeros(H, dtype=torch.float32, device=device),
++                dt_bias=torch.zeros(H, dtype=torch.float32, device=device),
++                decay_upper=None,
++            )
++            conv_states = torch.zeros(
++                (8, int(text_cfg.gdp_conv_kernel) - 1, conv_dim),
++                dtype=torch.bfloat16,
++                device=device,
++            ).transpose(1, 2)
++            ssm_states = torch.zeros(
++                (8, H, V, K), dtype=torch.float32, device=device
++            )
++
++            try:
++                from quasar.kernels.gdp_chunk_sm120 import (
++                    gdp_chunk_sm120_enabled,
++                    gdp_prefill_chunked_sm120,
++                )
++
++                use_chunk_sm120 = gdp_chunk_sm120_enabled()
++            except ImportError:
++                use_chunk_sm120 = False
++                gdp_prefill_chunked_sm120 = None
++
++            # 1. Warm GDP prefill path across C1 (batch=1, T<=64 -> gdp_prefill_triton),
++            #    C2 (batch=2, non-div16 -> chunked WY-GDP), and C4 (batch=4, non-div16).
++            cases = [
++                (17, [17]),
++                (64, [64]),
++                (67, [33, 34]),
++                (133, [33, 33, 33, 34]),
++            ]
++            for total_t, lens in cases:
++                bs = len(lens)
++                proj = torch.zeros(
++                    (total_t, in_proj_dim), dtype=torch.bfloat16, device=device
++                )
++                _, mixed_vkq, b_t, a_t = proj.split(split_sizes, dim=-1)
++                cu = torch.tensor(
++                    [0] + list(torch.tensor(lens).cumsum(0).tolist()),
++                    dtype=torch.int32,
++                    device=device,
++                )
++                slots = torch.arange(bs, dtype=torch.int32, device=device)
++                for has_init in (False, True):
++                    init_mask = torch.full(
++                        (bs,), has_init, dtype=torch.bool, device=device
++                    )
++                    mixed = causal_conv1d_fn(
++                        mixed_vkq.transpose(0, 1),
++                        dummy_layer.conv_weights,
++                        None,
++                        activation="silu",
++                        conv_states=conv_states,
++                        has_initial_state=init_mask,
++                        cache_indices=slots,
++                        query_start_loc=cu,
++                        seq_lens_cpu=lens,
++                    ).transpose(0, 1)[:total_t]
++                q, k, v, alpha, beta = prepare_gdp(
++                    dummy_layer, mixed, a_t, b_t, N_H
++                )
++                if bs == 1 and total_t <= 64:
++                    gdp_prefill_triton(
++                        query=q,
++                        key=k,
++                        value=v,
++                        alpha=alpha,
++                        beta=beta,
++                        ssm_states=ssm_states,
++                        cache_indices=slots,
++                        query_start_loc=cu,
++                    )
++                if use_chunk_sm120 and gdp_prefill_chunked_sm120 is not None:
++                    gdp_prefill_chunked_sm120(
++                        query=q,
++                        key=k,
++                        value=v,
++                        alpha=alpha,
++                        beta=beta,
++                        ssm_states=ssm_states,
++                        cache_indices=slots,
++                        cu_seqlens=cu,
++                    )
++
++            # 2. Warm short-prefill elementwise / router / norm / indexer Triton & JIT ops.
++            streams_w = torch.ones(3, dtype=torch.float32, device=device)
++            norm_w = torch.ones(hidden, dtype=torch.bfloat16, device=device)
++            bias_e = torch.zeros(num_experts, dtype=torch.float32, device=device)
++            gate_w = torch.zeros((num_experts, hidden), dtype=torch.bfloat16, device=device)
++            fc1_w = torch.zeros((latent, hidden), dtype=torch.bfloat16, device=device)
++            rmsnorm_gated = _RMSNormGated(
++                val_dim,
++                eps=float(text_cfg.gdp_norm_eps),
++                group_size=V,
++                norm_before_gate=False,
++                activation="swish",
++            ).to(device=device, dtype=torch.bfloat16)
++            idx_h = int(text_cfg.index_n_heads)
++            idx_d = int(text_cfg.index_head_dim)
++            for m in (17, 67, 133):
++                st = torch.zeros((m, 3 * hidden), dtype=torch.float32, device=device)
++                upd = torch.zeros((m, hidden), dtype=torch.bfloat16, device=device)
++                wide_residual_norm(st, streams_w, norm_w, 1e-5, read2=streams_w, norm2=norm_w, eps2=1e-5)
++                wide_residual_norm(
++                    st, streams_w, norm_w, 1e-5, update=upd, write=streams_w, retain=streams_w
++                )
++                wide_residual_norm(
++                    st,
++                    streams_w,
++                    norm_w,
++                    1e-5,
++                    update=upd,
++                    extra=upd,
++                    write=streams_w,
++                    retain=streams_w,
++                    read2=streams_w,
++                    norm2=norm_w,
++                    eps2=1e-5,
++                )
++                fused_clamped_relu2(
++                    torch.zeros((m, inter), dtype=torch.bfloat16, device=device),
++                    clamp_val,
++                )
++                logits = torch.zeros((m, num_experts), dtype=torch.float32, device=device)
++                fused_sigmoid_bias_topk(logits, bias_e, top_k, True, False, 1.0)
++                if m <= 128:
++                    tiny_gemm_bf16(upd, gate_w, out_dtype=torch.float32)
++                if 16 < m <= 64:
++                    tiny_gemm_bf16(upd, fc1_w)
++                zv = torch.zeros((m, val_dim), dtype=torch.bfloat16, device=device)
++                rmsnorm_gated(zv, zv)
++                iq = torch.zeros((m, idx_h, idx_d), dtype=torch.bfloat16, device=device)
++                iw = torch.ones((m, idx_h), dtype=torch.float32, device=device)
++                quantize_sparse_mqa_queries(iq, iw, idx_h, 1.0)
++            # Also warm M=64 and M=128 boundary for tiny_gemm_bf16 MMA schedules.
++            tiny_gemm_bf16(
++                torch.zeros((128, hidden), dtype=torch.bfloat16, device=device),
++                gate_w,
++                out_dtype=torch.float32,
++            )
++            tiny_gemm_bf16(
++                torch.zeros((33, hidden), dtype=torch.bfloat16, device=device),
++                fc1_w,
++            )
++            torch.cuda.synchronize()
++            logger.info("Quasar: Mistral 5 short-prefill prewarm complete.")
++        except Exception as exc:
++            logger.debug("Quasar Mistral 5 short-prefill prewarm skipped: %s", exc)
++
+     @_in_model_scope
+     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
