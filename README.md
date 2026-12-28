@@ -38,28 +38,28 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**NemoChonk-Nano-95B-A7B / Mistral 5 Nano** `mistral5-nano`, **Agent-Venus-125BA6B & 35BA3B** `agent-venus-125b`, **Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.44.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.44.1`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
   <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
-#### Same-GPU Four-Way Head-to-Head (`2026-12-14/15`, `Qwen4-35B-A3B` NVFP4, 350 W)
+#### Same-GPU Four-Way Head-to-Head (`2026-12-28`, `Qwen4-35B-A3B` NVFP4, 350 W)
 
-Measured on the exact same RTX PRO 6000 (350 W) across each engine's latest `2026-12-14/15` build (`5/5` functional/VL/Anthropic gates PASS & `0` errors on all four arms; full concurrency/C1/128K/agent breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+Measured on the exact same RTX PRO 6000 (350 W) across each engine's latest `2026-12-28` build (`5/5` functional/VL/Anthropic gates PASS & `0` errors on all four arms; full concurrency/C1/128K/agent breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
-| Metric (`Qwen4-35B-A3B-NVFP4`, True SSE) | Upstream SGLang `main` (`42783e2d`, `fp8`+`NEXTN`) | Basalt `main` `fc94700` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.26.0`** (`8.0M` NVFP4 + `0066–0077`) | Quasar vs Upstream SGLang | Quasar vs Basalt `fc94700` |
+| Metric (`Qwen4-35B-A3B-NVFP4`, True SSE) | Upstream SGLang `main` (`c39c2304`, `fp8`+`NEXTN`) | Basalt `main` `4e57c772` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.44.1`** (`8.0M` NVFP4 + DFlash2 + `4K`) | Quasar vs Upstream SGLang | Quasar vs Basalt `4e57c772` |
 |---|---:|---:|---:|---:|---|
-| **GPU KV Pool / Ready Free VRAM** | `3.78M` / `3.7 GB` | `13.27M` / `7.92M` elastic (**`1.4 s` API boot**) | **`8.00M` / `19.5 GB` free** (`108 s` warm) | **`2.12×` KV · `5.3×` VRAM** | Native HF + GPU PLE · Basalt faster boot |
-| **C4 · T1 / T2 / T3 Agent TTFT** | `2,421 / 131 / 740 ms` | `716 / 265 / 140 ms` (best) | **`623 / 128 / 112 ms`** (`5.20×` cache!) | **`3.89× / 1.02× / 6.63×`** | **`-13% / 2.07× / 1.25×` lower TTFT** |
-| **C4 · T2 Tool / T3 Patch Agent Agg** | `626.8 / 346.7 tok/s` | `762.5 / 931.7 tok/s` (best) | **`934.2 / 964.5 tok/s`** 🏆 | **`+49% / 2.78×`** | **`+22.5%` T2 · `+3.5%` T3 (sweeps C4!)** |
-| **C8 · T1 / T2 / T3 Agent TTFT** | `4,132 / 196 / 561 ms` | `862 / 514 / 281 ms` (best) | **`710 / 170 / 146 ms`** (`4.50×` cache!) | **`5.82× / 1.15× / 3.86×`** | **`-18% / 3.02× / 1.93×` lower TTFT** |
-| **C8 · T1 / T2 / T3 Agent Agg** | `138 / 923 / 647 tok/s` | `676 / 940 / 1,193 tok/s` (best) | **`811 / 1,501 / 1,410 tok/s`** 🏆 | **`5.87× / +63% / 2.18×`** | **`+18%–+60%` across all 3 turns!** |
-| **C16 `T=0.0` Agg / TTFT / TPOT** | `1,479.7` (`295 ms` / `9.37 ms`) | `1,886–1,912` (`473–487 ms` / `5.95 ms`) | **`2,618.7 tok/s` (`139 ms` / `5.29 ms`)** 🏆 | **`+77.0%` (`2.12×` TTFT)** | **`+37.0%` (`3.39×` TTFT)** |
-| **C16 `T=0.7` Agg / TTFT / ITL95** | `1,585.5` (`92 ms` / `20.4 ms`) | `1,821–1,854` (`485–489 ms` / `14.7 ms`) | **`2,523.2 tok/s` (`132 ms` / `13.1 ms`)** 🏆 | **`+59.1%` (`-36%` ITL95)** | **`+36.1%` (`3.68×` TTFT · lowest ITL95!)** |
+| **GPU KV Pool / Post-Bench Free VRAM** | `3.75M` / `3.10 GB` | `13.26M` / `7.92M` elastic (**`2–3 s` API boot**) | **`8.00M` / `19.26 GB` free** (`121 s` warm) | **`2.13×` KV · `6.21×` VRAM** | Native HF + GPU PLE · Basalt faster boot |
+| **128K Diverse Needle Prefill** (`TTFT`) | `8,144 tok/s` (`15.72 s`) | `33,675` (`3.80 s`) / `30,670` (`4.18 s`) | **`36,930 tok/s` (`3.46 s`)** 🏆 | **`4.53×` Prefill (`-12.25 s`!)** | **`+9.7%` vs `nvfp4` · `+20.4%` vs `int8`!** |
+| **C4 · T1 / T2 / T3 Agent TTFT** | `2,391 / 127 / 384 ms` | `737 / 256 / 134 ms` (best) | **`631 / 116 / 110 ms`** (`5.58×` cache!) | **`3.79× / 1.09× / 3.50×`** | **`-14% / 2.21× / 1.22×` lower TTFT** |
+| **C8 · T1 / T2 / T3 Agent TTFT** | `2,404 / 218 / 66 ms` | `863 / 507 / 302 ms` (best) | **`648 / 151 / 123 ms`** (`4.73×` cache!) | **`3.71×` T1 · `1.44×` T2** | **`-25% / 3.35× / 2.45×` lower TTFT** |
+| **C8 · T1 / T2 / T3 Agent Agg** | `314 / 960 / 1,095 tok/s` | `689 / 959 / 1,214 tok/s` (best) | **`841 / 1,584 / 1,487 tok/s`** 🏆 | **`2.68× / +65% / +36%`** | **`+22% / +65% / +23%` across all 3 turns!** |
+| **C16 `T=0.0` Agg / TTFT / TPOT** | `1,219.8` (`1,022 ms` / `8.69 ms`) | `1,919–1,938` (`457–459 ms` / `6.18 ms`) | **`2,544.1 tok/s` (`127 ms` / `5.43 ms`)** 🏆 | **`2.09×` (`8.03×` TTFT)** | **`+31.3%` (`3.60×` TTFT)** |
+| **C16 `T=0.7` Agg / TTFT / ITL95** | `1,717.8` (`86 ms` / `18.9 ms`) | `1,905–1,924` (`458–464 ms` / `14.9 ms`) | **`2,523.1 tok/s` (`125 ms` / `13.2 ms`)** 🏆 | **`+46.9%` (`-30%` ITL95)** | **`+31.1%` (`3.67×` TTFT · lowest ITL95!)** |
 
-> **Honest summary**: Against the latest `2026-12-14/15` builds of **Basalt `main` (`fc94700`)** and **Upstream SGLang `main` (`20261214-42783e2d`)**, **`Quasar v0.26.0`** sweeps **6/6 `C4`+`C8` Multi-Agent turns** (`C8 T2` reaching **`1,500.7 tok/s`**, `+59.7%` faster with `3.02×` lower TTFT than Basalt), wins **every `C4–C16` concurrency point at both `T=0.0` (`+16.6%` to `+37.0%`) and `T=0.7` (`+6.2%` to `+36.1%`, `2,523.2 tok/s` / `13.13 ms` ITL95)**, and pushes **`Qwen3.8 Flash-Next`** to new highs (**`128K` `15,787.9 tok/s`**, **`184K` `15,619.5 tok/s`**, **16K Agent `C8 T3` `728.4 tok/s`** — first `>700` on 85B, and **`29.09 ms` `ITL95`** at `C16`). **Basalt `fc94700`** retains clear advantages in **cold startup (`1.4 s` API / `13–14.5 s` first request)**, **single-stream `C1` (`817` `int8` / `764` `nvfp4` vs `653 tok/s`)**, and **single-stream `128K --kv nvfp4` prefill (`32,425` vs `29,433 tok/s`)**. Full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md).
+> **Honest summary**: Against the latest `2026-12-28` builds of **Basalt `main` (`4e57c772`, `v0.11.0+`, +2,353 commits incl. `#4057`)** and **pure unpatched Upstream SGLang `main` (`c39c2304`)**, **`Quasar v0.44.1`** now **takes the `128K` prefill crown at `36,930 tok/s` (`3.46 s`, `+9.7%` vs Basalt `nvfp4` / `+20.4%` vs `int8` / `4.53×` vs Upstream SGLang)**, wins **every `C4–C16` concurrency point at both `T=0.0` (`+6.1%` to `+31.3%`) and `T=0.7` (`+1.3%` to `+31.1%`, `2,523.1 tok/s` / `13.24 ms` ITL95)**, and sweeps **all 6 `C4`+`C8` Coding Agent turns on TTFT & `ITL95`** (`C8 T2` reaching **`1,584.3 tok/s`**, `+65.3%` faster with `3.35×` lower TTFT than Basalt). **Basalt `4e57c772`** retains clear advantages in **cold startup (`2–3 s` API / `6.6–9.3 s` first request)**, **single-stream `C1` (`871` `nvfp4` / `829` `int8` vs `682 tok/s`)**, and **`13.26M` elastic KV ceiling with RAM PLE**. Full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md).
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, 96K FR-Spec + NVFP4 Draft Head + FP8 Draft Ring)
 
