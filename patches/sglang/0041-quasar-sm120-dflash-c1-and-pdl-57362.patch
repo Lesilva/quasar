@@ -1,0 +1,563 @@
+# Quasar Track C: Upstream SGLang PR #57362 (d0cb4ea1) PDL backport + DFlash2 C1 opts
+#   - dflash_grouped_conv: hoist static tap-0 base weight ahead of gdc_wait(), gate PDL on
+#     num_tokens <= 48 across SM90+ (SM90/SM100/SM120/SM121).
+#   - dflash_grouped_conv_finish_add_rmsnorm: hoist static tap-0 base weight & BF16 RMSNorm
+#     weight ahead of gdc_wait(), gate PDL on M <= 48 across SM90+.
+#   - table_qk_norm_rope_ / table_qk_norm_rope_fp8_kv + dflash.py: add use_pdl=True support
+#     with pre-wait static Q/K norm weight & FP8 scale hoisting for T <= 48 on SM90+.
+#   - dflash_commit_block / compute_dflash_correct_drafts_and_bonus: enable PDL for bs <= 48.
+#   - route_warp.cuh: hoist static routing bias load ahead of PDLWaitPrimary<kUsePDL>().
+
+diff --git a/python/sglang/kernels/jit/csrc/moe/route_warp.cuh b/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
+index 1458c7b..a4e5152 100644
+--- a/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
++++ b/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
+@@ -132,8 +132,13 @@ template <
+     typename TB,
+     bool kBias,
+     bool kMuseSpark>
+-SGL_DEVICE RouteSlot route_warp_token(
+-    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
++SGL_DEVICE RouteSlot route_warp_token_impl(
++    const Params& p,
++    const device::AlignedVector<TB, kVecSize<TB, E / 32>>* preloaded_bias,
++    const uint32_t token,
++    const uint32_t lane_id,
++    float* s_val,
++    uint32_t* s_key) {
+   using namespace device;
+   constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
+   constexpr uint32_t L = E / 32;          // experts per lane
+@@ -154,13 +159,6 @@ SGL_DEVICE RouteSlot route_warp_token(
+   for (uint32_t i = 0; i < L / V; ++i) {
+     xv[i].load(row, i);
+   }
+-  AlignedVector<TB, VB> bv[L / VB];
+-  if constexpr (kBias) {
+-#pragma unroll
+-    for (uint32_t i = 0; i < L / VB; ++i) {
+-      bv[i].load(assume_global(bias + base), i);
+-    }
+-  }
+ 
+   float val[L];
+   float biased[L];
+@@ -171,11 +169,11 @@ SGL_DEVICE RouteSlot route_warp_token(
+     if constexpr (kMuseSpark) x *= p.logit_scale;
+     if constexpr (kSoftmax) {
+       // Softmax ranks and weighs the biased logit.
+-      val[j] = kBias ? x + cast<float>(bv[j / VB][j % VB]) : x;
++      val[j] = kBias ? x + cast<float>(preloaded_bias[j / VB][j % VB]) : x;
+       biased[j] = val[j];
+     } else {
+       val[j] = kScoring == Scoring::SIGMOID ? activation::sigmoid(x) : activation::sqrt_softplus(x);
+-      biased[j] = val[j] + cast<float>(bv[j / VB][j % VB]);
++      biased[j] = val[j] + cast<float>(preloaded_bias[j / VB][j % VB]);
+     }
+     // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
+     biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
+@@ -298,6 +296,33 @@ SGL_DEVICE RouteSlot route_warp_token(
+   return {expert, w};
+ }
+ 
++template <
++    uint32_t E,
++    uint32_t K,
++    uint32_t G,
++    uint32_t TG,
++    Scoring kScoring,
++    typename T,
++    typename TB,
++    bool kBias,
++    bool kMuseSpark>
++SGL_DEVICE RouteSlot route_warp_token(
++    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
++  using namespace device;
++  constexpr uint32_t L = E / 32;
++  constexpr uint32_t VB = kVecSize<TB, L>;
++  AlignedVector<TB, VB> bv[L / VB];
++  if constexpr (kBias) {
++    const uint32_t base = lane_id * L;
++#pragma unroll
++    for (uint32_t i = 0; i < L / VB; ++i) {
++      bv[i].load(assume_global(bias + base), i);
++    }
++  }
++  return route_warp_token_impl<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
++      p, bv, token, lane_id, s_val, s_key);
++}
++
+ template <
+     uint32_t E,
+     uint32_t K,
+@@ -333,6 +358,17 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+       bias = static_cast<const TB*>(p.bias_alt);
+     }
+   }
++  // Hoist static routing bias load ahead of PDLWaitPrimary (upstream PR #57362).
++  constexpr uint32_t L = E / 32;
++  constexpr uint32_t VB = kVecSize<TB, L>;
++  AlignedVector<TB, VB> bv[L / VB];
++  if constexpr (kBias) {
++    const uint32_t base = lane_id * L;
++#pragma unroll
++    for (uint32_t i = 0; i < L / VB; ++i) {
++      bv[i].load(assume_global(bias + base), i);
++    }
++  }
+   PDLWaitPrimary<kUsePDL>();
+ 
+   const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
+@@ -355,8 +391,8 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+     return;
+   }
+ 
+-  const auto [expert, w] = route_warp_token<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
+-      p, bias, token, lane_id, s_val[warp_id], s_key[warp_id]);
++  const auto [expert, w] = route_warp_token_impl<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
++      p, bv, token, lane_id, s_val[warp_id], s_key[warp_id]);
+   if (lane_id < k_total) {
+     out_w[lane_id] = w;
+     out_i[lane_id] = static_cast<int32_t>(expert);
+
+diff --git a/python/sglang/kernels/ops/attention/table_qk_norm_rope.py b/python/sglang/kernels/ops/attention/table_qk_norm_rope.py
+index 2b3f1b4..8aac731 100644
+--- a/python/sglang/kernels/ops/attention/table_qk_norm_rope.py
++++ b/python/sglang/kernels/ops/attention/table_qk_norm_rope.py
+@@ -1,3 +1,4 @@
++import os
+ from typing import Optional, Tuple
+ 
+ import torch
+@@ -6,6 +7,27 @@ import triton.language as tl
+ 
+ from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
+ 
++_HAS_TRITON_GDC = (
++    hasattr(getattr(tl, "extra", None), "cuda")
++    and hasattr(tl.extra.cuda, "gdc_wait")
++    and hasattr(tl.extra.cuda, "gdc_launch_dependents")
++)
++_IS_PDL_SUPPORTED = (
++    _HAS_TRITON_GDC
++    and torch.cuda.is_available()
++    and torch.version.hip is None
++    and torch.cuda.get_device_capability()[0] >= 9
++)
++_PDL_MAX_TOKENS = 48
++
++
++def _use_pdl() -> bool:
++    if not _IS_PDL_SUPPORTED:
++        return False
++    return os.environ.get(
++        "SGLANG_TRITON_PDL", os.environ.get("QUASAR_TRITON_PDL", "1")
++    ).strip().lower() in ("1", "true", "yes", "on")
++
+ 
+ @triton.jit
+ def _table_qk_norm_rope_kernel(
+@@ -31,6 +53,7 @@ def _table_qk_norm_rope_kernel(
+     HEADS_PER_PROGRAM: tl.constexpr,
+     KV_OUT: tl.constexpr,
+     Q_OUT: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     t = tl.program_id(0).to(tl.int64)
+     heads = tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
+@@ -40,6 +63,9 @@ def _table_qk_norm_rope_kernel(
+         hv = tl.program_id(1) - NH
+         if hv >= 0:
+             d = tl.arange(0, D)
++            if USE_PDL:
++                tl.extra.cuda.gdc_wait()
++                tl.extra.cuda.gdc_launch_dependents()
+             v = tl.load(qkv_ptr + t * row_stride + q_size + (NHK + hv) * D + d)
+             tl.store(v_out_ptr + (t * NHK + hv) * D + d, v)
+             return
+@@ -47,6 +73,19 @@ def _table_qk_norm_rope_kernel(
+     HALF: tl.constexpr = D // 2
+     half_ar = tl.arange(0, HALF)[None, :]
+     d_ar = tl.arange(0, D)[None, :]
++    is_q = (heads < NHQ)[:, None]
++    # Hoist static Q/K RMSNorm weights ahead of gdc_wait().
++    w1 = tl.where(
++        is_q, tl.load(q_weight_ptr + half_ar), tl.load(k_weight_ptr + half_ar)
++    ).to(tl.float32)
++    w2 = tl.where(
++        is_q,
++        tl.load(q_weight_ptr + HALF + half_ar),
++        tl.load(k_weight_ptr + HALF + half_ar),
++    ).to(tl.float32)
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
+     if MROPE:
+         axis = tl.load(axis_map_ptr + half_ar)
+         pos = tl.load(pos_ptr + axis * pos_stride + t).to(tl.int64)
+@@ -55,7 +94,6 @@ def _table_qk_norm_rope_kernel(
+     cos = tl.load(cos_sin_ptr + pos * D + half_ar)
+     sin = tl.load(cos_sin_ptr + pos * D + HALF + half_ar)
+ 
+-    is_q = (heads < NHQ)[:, None]
+     # Equal to heads * D, but that form changes Triton's codegen and breaks bit-exactness.
+     col0 = tl.where(heads < NHQ, heads * D, q_size + (heads - NHQ) * D).to(tl.int64)
+     row = (qkv_ptr + t * row_stride + col0)[:, None]
+@@ -73,14 +111,6 @@ def _table_qk_norm_rope_kernel(
+         x = tl.load(row + d_ar, mask=mask, other=0).to(tl.float32)
+         ms = tl.sum(x * x, 1) / D
+         inv = (1.0 / tl.sqrt(ms + EPS))[:, None]
+-    w1 = tl.where(
+-        is_q, tl.load(q_weight_ptr + half_ar), tl.load(k_weight_ptr + half_ar)
+-    ).to(tl.float32)
+-    w2 = tl.where(
+-        is_q,
+-        tl.load(q_weight_ptr + HALF + half_ar),
+-        tl.load(k_weight_ptr + HALF + half_ar),
+-    ).to(tl.float32)
+     x1 = tl.load(row + half_ar, mask=mask, other=0).to(tl.float32) * inv * w1
+     x2 = tl.load(row + HALF + half_ar, mask=mask, other=0).to(tl.float32) * inv * w2
+     x1 = x1.to(tl.bfloat16)
+@@ -122,6 +152,7 @@ def table_qk_norm_rope_(
+     axis_map: Optional[torch.Tensor] = None,
+     kv_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+     q_out: Optional[torch.Tensor] = None,
++    use_pdl: bool = False,
+ ) -> None:
+     """In-place QK RMSNorm + table-lookup neox RoPE on the fused QKV tensor.
+ 
+@@ -183,6 +214,11 @@ def table_qk_norm_rope_(
+         grid = (T, num_heads + num_k_heads)
+     else:
+         grid = (T, triton.cdiv(num_heads, heads_per_program))
++    pdl_kwargs = (
++        {"USE_PDL": True, "launch_pdl": True}
++        if use_pdl and _use_pdl() and qkv.is_cuda and T <= _PDL_MAX_TOKENS
++        else {}
++    )
+     _table_qk_norm_rope_kernel[grid](
+         qkv,
+         q_weight,
+@@ -207,6 +243,7 @@ def table_qk_norm_rope_(
+         KV_OUT=kv_out is not None,
+         Q_OUT=q_out is not None,
+         num_warps=num_warps,
++        **pdl_kwargs,
+     )
+ 
+ 
+@@ -238,6 +275,7 @@ def _table_qk_norm_rope_fp8_kv_kernel(
+     NH: tl.constexpr,
+     D: tl.constexpr,
+     EPS: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     t = tl.program_id(0).to(tl.int64)
+     head = tl.program_id(1)
+@@ -246,8 +284,11 @@ def _table_qk_norm_rope_fp8_kv_kernel(
+     hv = head - NH
+     if hv >= 0:
+         d = tl.arange(0, D)
+-        v = tl.load(qkv_ptr + t * row_stride + q_size + (NHK + hv) * D + d)
+         inv_v = tl.div_rn(1.0, tl.load(v_scale_ptr))
++        if USE_PDL:
++            tl.extra.cuda.gdc_wait()
++            tl.extra.cuda.gdc_launch_dependents()
++        v = tl.load(qkv_ptr + t * row_stride + q_size + (NHK + hv) * D + d)
+         v8 = _to_fp8_e4m3_satfinite(v.to(tl.float32) * inv_v)
+         # Slot 0 is reserved for CUDA-graph padding; predicate K/V stores on slot > 0.
+         loc = tl.load(loc_ptr + t).to(tl.int64)
+@@ -263,11 +304,25 @@ def _table_qk_norm_rope_fp8_kv_kernel(
+     HALF: tl.constexpr = D // 2
+     half_ar = tl.arange(0, HALF)[None, :]
+     d_ar = tl.arange(0, D)[None, :]
++    is_q = (heads < NHQ)[:, None]
++    # Hoist static Q/K norm weights and k_scale ahead of gdc_wait().
++    w1 = tl.where(
++        is_q, tl.load(q_weight_ptr + half_ar), tl.load(k_weight_ptr + half_ar)
++    ).to(tl.float32)
++    w2 = tl.where(
++        is_q,
++        tl.load(q_weight_ptr + HALF + half_ar),
++        tl.load(k_weight_ptr + HALF + half_ar),
++    ).to(tl.float32)
++    inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
++
+     pos = tl.load(pos_ptr + t).to(tl.int64)
+     cos = tl.load(cos_sin_ptr + pos * D + half_ar)
+     sin = tl.load(cos_sin_ptr + pos * D + HALF + half_ar)
+ 
+-    is_q = (heads < NHQ)[:, None]
+     col0 = tl.where(heads < NHQ, heads * D, q_size + (heads - NHQ) * D).to(tl.int64)
+     row = (qkv_ptr + t * row_stride + col0)[:, None]
+     mask = (heads < NH)[:, None]
+@@ -275,14 +330,6 @@ def _table_qk_norm_rope_fp8_kv_kernel(
+     x = tl.load(row + d_ar, mask=mask, other=0).to(tl.float32)
+     ms = tl.sum(x * x, 1) / D
+     inv = (1.0 / tl.sqrt(ms + EPS))[:, None]
+-    w1 = tl.where(
+-        is_q, tl.load(q_weight_ptr + half_ar), tl.load(k_weight_ptr + half_ar)
+-    ).to(tl.float32)
+-    w2 = tl.where(
+-        is_q,
+-        tl.load(q_weight_ptr + HALF + half_ar),
+-        tl.load(k_weight_ptr + HALF + half_ar),
+-    ).to(tl.float32)
+     x1 = tl.load(row + half_ar, mask=mask, other=0).to(tl.float32) * inv * w1
+     x2 = tl.load(row + HALF + half_ar, mask=mask, other=0).to(tl.float32) * inv * w2
+     x1 = x1.to(tl.bfloat16)
+@@ -303,7 +350,6 @@ def _table_qk_norm_rope_fp8_kv_kernel(
+     valid_kv = loc > 0
+     safe_loc = tl.where(valid_kv, loc, 0)
+     k_head = tl.where(heads >= NHQ, heads - NHQ, 0)
+-    inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
+     k_row = (k_cache_ptr + safe_loc * k_cache_stride + k_head * D)[:, None]
+     is_k = mask & (heads >= NHQ)[:, None] & valid_kv
+     tl.store(k_row + half_ar, _to_fp8_e4m3_satfinite(o1 * inv_k), mask=is_k)
+@@ -326,6 +372,7 @@ def table_qk_norm_rope_fp8_kv(
+     cache_loc: torch.Tensor,
+     k_scale: torch.Tensor,
+     v_scale: torch.Tensor,
++    use_pdl: bool = False,
+ ) -> torch.Tensor:
+     T = qkv.shape[0]
+     q_size = num_q_heads * head_dim
+@@ -380,6 +427,11 @@ def table_qk_norm_rope_fp8_kv(
+     if T == 0:
+         return q_out
+     num_heads = num_q_heads + num_k_heads
++    pdl_kwargs = (
++        {"USE_PDL": True, "launch_pdl": True}
++        if use_pdl and _use_pdl() and qkv.is_cuda and T <= _PDL_MAX_TOKENS
++        else {}
++    )
+     _table_qk_norm_rope_fp8_kv_kernel[(T, num_heads + num_k_heads)](
+         qkv,
+         q_weight,
+@@ -401,5 +453,6 @@ def table_qk_norm_rope_fp8_kv(
+         D=head_dim,
+         EPS=eps,
+         num_warps=4,
++        **pdl_kwargs,
+     )
+     return q_out
+
+diff --git a/python/sglang/kernels/ops/speculative/dflash.py b/python/sglang/kernels/ops/speculative/dflash.py
+index 267b0c2..e1c7786 100644
+--- a/python/sglang/kernels/ops/speculative/dflash.py
++++ b/python/sglang/kernels/ops/speculative/dflash.py
+@@ -18,8 +18,9 @@ _IS_SM120_PDL = (
+     _HAS_TRITON_GDC
+     and torch.cuda.is_available()
+     and torch.version.hip is None
+-    and torch.cuda.get_device_capability() == (12, 0)
++    and torch.cuda.get_device_capability()[0] >= 9
+ )
++_DFLASH_PDL_MAX_TOKENS = 48
+ 
+ 
+ def _use_sm120_pdl() -> bool:
+@@ -247,9 +248,13 @@ def _dflash_commit_block_kernel(
+     new_seq_lens_stride,
+     block_size,
+     BLOCK: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     cols = tl.arange(0, BLOCK)
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
+     num_correct = tl.load(num_correct_drafts_ptr + row * num_correct_stride)
+     bonus_token = tl.load(bonus_tokens_ptr + row * bonus_stride).to(tl.int64)
+     num_accept = num_correct.to(tl.int32) + 1
+@@ -291,6 +296,13 @@ def dflash_commit_block(
+     if batch_size == 0:
+         return
+     block = triton.next_power_of_2(block_size)
++    pdl_kwargs = (
++        {"USE_PDL": True, "launch_pdl": True}
++        if _use_sm120_pdl()
++        and candidates.is_cuda
++        and batch_size <= _DFLASH_PDL_MAX_TOKENS
++        else {}
++    )
+     _dflash_commit_block_kernel[(batch_size,)](
+         candidates,
+         num_correct_drafts,
+@@ -310,6 +322,7 @@ def dflash_commit_block(
+         block_size,
+         BLOCK=block,
+         num_warps=_pick_num_warps(block),
++        **pdl_kwargs,
+     )
+ 
+ 
+@@ -877,10 +890,14 @@ def _fused_correct_drafts_and_bonus_kernel(
+     bonus_tokens_ptr,
+     block_size,
+     BLOCK: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     b = tl.program_id(0).to(tl.int64)
+     offs = tl.arange(0, BLOCK)
+     in_row = offs < block_size - 1
++    if USE_PDL:
++        tl.extra.cuda.gdc_wait()
++        tl.extra.cuda.gdc_launch_dependents()
+     drafts = tl.load(candidates_ptr + b * block_size + 1 + offs, mask=in_row, other=-1)
+     targets = tl.load(target_predict_ptr + b * block_size + offs, mask=in_row, other=-2)
+     eq = (drafts == targets) & in_row
+@@ -932,6 +949,11 @@ def compute_dflash_correct_drafts_and_bonus(
+             bs, dtype=torch.int32, device=candidates.device
+         )
+         bonus_tokens = torch.empty(bs, dtype=torch.int64, device=candidates.device)
++        pdl_kwargs = (
++            {"USE_PDL": True, "launch_pdl": True}
++            if _use_sm120_pdl() and bs <= _DFLASH_PDL_MAX_TOKENS
++            else {}
++        )
+         _fused_correct_drafts_and_bonus_kernel[(bs,)](
+             candidates.contiguous(),
+             target_predict.contiguous(),
+@@ -939,6 +961,7 @@ def compute_dflash_correct_drafts_and_bonus(
+             bonus_tokens,
+             block_size,
+             BLOCK=triton.next_power_of_2(max(block_size - 1, 1)),
++            **pdl_kwargs,
+         )
+         return num_correct_drafts, bonus_tokens
+ 
+@@ -973,15 +996,17 @@ def _dflash_grouped_conv_kernel(
+     position = row % block_size
+     delta_row = delta_ptr + row * delta_row_stride + groups
+ 
++    # Hoist static tap-0 base weight ahead of gdc_wait() so it streams in parallel
++    # with the preceding kernel_projection GEMM tail (upstream PR #57362).
++    base0 = tl.load(base_ptr + cols, mask=mask).to(tl.float32)
++
+     if USE_PDL:
+         tl.extra.cuda.gdc_wait()
+         tl.extra.cuda.gdc_launch_dependents()
+ 
+     # Same fp32 expression as the compiled reference, rounded once at the store.
+     x = tl.load(hidden_ptr + row * hidden_row_stride + cols, mask=mask)
+-    coef = tl.load(base_ptr + cols, mask=mask).to(tl.float32) + tl.load(
+-        delta_row, mask=mask
+-    ).to(tl.float32)
++    coef = base0 + tl.load(delta_row, mask=mask).to(tl.float32)
+     out = coef * x.to(tl.float32)
+     for tap in tl.static_range(1, TAPS):
+         coef = tl.load(base_ptr + tap * base_tap_stride + cols, mask=mask).to(
+@@ -1017,7 +1042,9 @@ def dflash_grouped_conv(
+     grid = (num_tokens, triton.cdiv(hidden_size, BLOCK))
+     pdl_kwargs = (
+         {"USE_PDL": True, "launch_pdl": True}
+-        if _use_sm120_pdl() and hidden_states.is_cuda
++        if _use_sm120_pdl()
++        and hidden_states.is_cuda
++        and num_tokens <= _DFLASH_PDL_MAX_TOKENS
+         else {}
+     )
+     _dflash_grouped_conv_kernel[grid](
+
+diff --git a/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py b/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
+index 2976023..30b8740 100644
+--- a/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
++++ b/python/sglang/kernels/ops/speculative/dflash_grouped_conv.py
+@@ -29,8 +29,9 @@ _IS_SM120_PDL = (
+     _HAS_TRITON_GDC
+     and torch.cuda.is_available()
+     and torch.version.hip is None
+-    and torch.cuda.get_device_capability() == (12, 0)
++    and torch.cuda.get_device_capability()[0] >= 9
+ )
++_DFLASH_PDL_MAX_TOKENS = 48
+ 
+ 
+ def _use_sm120_pdl() -> bool:
+@@ -317,6 +318,17 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+     c = g[:, None] * GS + tl.arange(0, GS)[None, :]
+     pos = t % block_size
+ 
++    # Hoist static tap-0 base weight and RMSNorm weight ahead of gdc_wait()
++    # (keep w in native BF16 until RMSNorm to minimize register pressure).
++    if EVEN_G:
++        b0 = tl.load(BASE_ptr + c).to(tl.float32)
++        w_bf16 = tl.load(W_ptr + c)
++    else:
++        g_mask = g < G
++        c_mask = g_mask[:, None]
++        b0 = tl.load(BASE_ptr + c, mask=c_mask, other=0.0).to(tl.float32)
++        w_bf16 = tl.load(W_ptr + c, mask=c_mask, other=0.0)
++
+     if USE_PDL:
+         tl.extra.cuda.gdc_wait()
+         tl.extra.cuda.gdc_launch_dependents()
+@@ -324,7 +336,6 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+     # Tap 0 is always in-block (no branch; masked only for non-pow2 G).
+     if EVEN_G:
+         d0 = tl.load(D1_ptr + t * d1_stride_t + g).to(tl.float32)
+-        b0 = tl.load(BASE_ptr + c).to(tl.float32)
+         x0 = tl.load(X_ptr + t * x_stride_t + c).to(tl.float32)
+     else:
+         g_mask = g < G
+@@ -332,7 +343,6 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+         d0 = tl.load(D1_ptr + t * d1_stride_t + g, mask=g_mask, other=0.0).to(
+             tl.float32
+         )
+-        b0 = tl.load(BASE_ptr + c, mask=c_mask, other=0.0).to(tl.float32)
+         x0 = tl.load(X_ptr + t * x_stride_t + c, mask=c_mask, other=0.0).to(tl.float32)
+     acc = (b0 + d0[:, None]) * x0
+ 
+@@ -368,7 +378,7 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+         )
+         tl.store(RO_ptr + t * H + c, s.to(tl.bfloat16))
+         rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
+-        w = tl.load(W_ptr + c).to(tl.float32)
++        w = w_bf16.to(tl.float32)
+         tl.store(Y_ptr + t * H + c, (s * rstd * w).to(tl.bfloat16))
+     else:
+         g_mask = g < G
+@@ -377,7 +387,7 @@ def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+         s = tl.where(c_mask, acc.to(tl.bfloat16).to(tl.float32) + r, 0.0)
+         tl.store(RO_ptr + t * H + c, s.to(tl.bfloat16), mask=c_mask)
+         rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
+-        w = tl.load(W_ptr + c, mask=c_mask, other=0.0).to(tl.float32)
++        w = w_bf16.to(tl.float32)
+         tl.store(Y_ptr + t * H + c, (s * rstd * w).to(tl.bfloat16), mask=c_mask)
+ 
+ 
+@@ -414,7 +424,7 @@ def dflash_grouped_conv_finish_add_rmsnorm(
+     num_warps = 4 if (g_pad * group_size) <= 2048 else 8
+     pdl_kwargs = (
+         {"USE_PDL": True, "launch_pdl": True}
+-        if _use_sm120_pdl() and hidden_states.is_cuda
++        if _use_sm120_pdl() and hidden_states.is_cuda and m <= _DFLASH_PDL_MAX_TOKENS
+         else {}
+     )
+     _dflash_grouped_conv_finish_add_rmsnorm_kernel[(m,)](
+
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index fa174fd..e535ca1 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -470,6 +470,7 @@ class DFlashAttention(nn.Module):
+                     self.q_norm.variance_epsilon,
+                     kv_out=kv_out,
+                     q_out=q_out,
++                    use_pdl=True,
+                 )
+                 q = q_out
+                 if kv_out is None:
+@@ -584,6 +585,7 @@ class DFlashAttention(nn.Module):
+             cache_loc=target.cache_loc,
+             k_scale=target.k_scale,
+             v_scale=target.v_scale,
++            use_pdl=True,
+         )
+ 
+     def apply_qk_rope(self, positions, q, k):

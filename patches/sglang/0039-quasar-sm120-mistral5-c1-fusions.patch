@@ -1,0 +1,232 @@
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 6bae0acc..2b2b5fd6 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -22,6 +22,7 @@ from __future__ import annotations
+ 
+ import functools
+ import logging
++import os
+ from array import array
+ from collections.abc import Iterable
+ from typing import List, Optional
+@@ -117,6 +118,163 @@ from sglang.srt.runtime_context import (
+ 
+ logger = logging.getLogger(__name__)
+ 
++_QUASAR_C1_OFF = frozenset(("0", "false", "no", "off"))
++
++try:
++    from quasar.kernels.mxfp8_gemv import (
++        can_use_mxfp8_w8a16_gemv as _can_use_quasar_mxfp8_gemv,
++        mxfp8_w8a16_gemv as _quasar_mxfp8_gemv,
++        supports_clamped_relu2 as _quasar_mxfp8_supports_relu2,
++    )
++except ImportError:
++    _can_use_quasar_mxfp8_gemv = None
++    _quasar_mxfp8_gemv = None
++    _quasar_mxfp8_supports_relu2 = None
++
++try:
++    from quasar.kernels.mxfp4_moe_sm120 import (
++        can_use_mxfp4_moe_relu2_sm120 as _can_use_quasar_mxfp4_moe,
++        can_use_route_mistral5_sm120 as _can_use_quasar_route_mistral5,
++        max_m as _quasar_mxfp4_moe_max_m,
++        mxfp4_moe_relu2_sm120 as _quasar_mxfp4_moe,
++        route_mistral5_sm120 as _quasar_route_mistral5,
++        supports_fused_fc2_norm as _quasar_mxfp4_supports_fc2_norm,
++    )
++except ImportError:
++    _can_use_quasar_mxfp4_moe = None
++    _can_use_quasar_route_mistral5 = None
++    _quasar_mxfp4_moe_max_m = None
++    _quasar_mxfp4_moe = None
++    _quasar_route_mistral5 = None
++    _quasar_mxfp4_supports_fc2_norm = None
++
++
++def _quasar_env_flag(name: str, default: str = "1") -> bool:
++    return os.environ.get(name, default).strip().lower() not in _QUASAR_C1_OFF
++
++
++def _try_mistral5_fused_mxfp8_up_clamped_relu2(
++    up_proj: ColumnParallelLinear,
++    x: torch.Tensor,
++    clamp_value: float,
++) -> Optional[torch.Tensor]:
++    if (
++        _can_use_quasar_mxfp8_gemv is None
++        or _quasar_mxfp8_supports_relu2 is None
++        or not _quasar_env_flag("QUASAR_MISTRAL5_FUSED_SHARED", "1")
++        or clamp_value is None
++        or clamp_value <= 0.0
++        or batch_invariant_or_deterministic()
++        or torch.compiler.is_compiling()
++        or getattr(up_proj, "gather_output", False)
++        or getattr(up_proj, "skip_bias_add", False)
++    ):
++        return None
++    qmethod = getattr(up_proj, "quant_method", None)
++    qcfg = getattr(qmethod, "quant_config", None)
++    if not getattr(qcfg, "use_mxfp8", False):
++        return None
++    backend = getattr(qmethod, "mxfp8_dense_backend", None)
++    if backend is not None and backend.is_flashinfer_trtllm():
++        return None
++    weight = getattr(up_proj, "weight", None)
++    scale = getattr(up_proj, "weight_scale_inv", None)
++    if (
++        weight is None
++        or scale is None
++        or getattr(weight, "is_shuffled", False)
++        or scale.dtype != torch.uint8
++    ):
++        return None
++    bias = getattr(up_proj, "bias", None)
++    if not _quasar_mxfp8_supports_relu2():
++        return None
++    if not _can_use_quasar_mxfp8_gemv(x, weight, scale, bias, clamp_limit=clamp_value):
++        return None
++    return _quasar_mxfp8_gemv(x, weight, scale, bias, clamp_limit=clamp_value)
++
++
++def _try_mistral5_fused_moe_fc2_norm(
++    moe: NemotronShortcutMoE,
++    latent: torch.Tensor,
++    topk_output,
++) -> Optional[torch.Tensor]:
++    if (
++        _quasar_mxfp4_moe is None
++        or _quasar_mxfp4_supports_fc2_norm is None
++        or moe.reduce_routed
++        or not _quasar_env_flag("QUASAR_MISTRAL5_FUSED_FC2_NORM", "1")
++        or batch_invariant_or_deterministic()
++        or torch.compiler.is_compiling()
++        or not latent.is_cuda
++        or latent.ndim != 2
++        or latent.shape[0] < 1
++        or latent.shape[0] > _quasar_mxfp4_moe_max_m()
++        or getattr(moe.experts, "_dsv4_mxfp4_backend", None) != "marlin"
++        or not _quasar_mxfp4_supports_fc2_norm()
++    ):
++        return None
++    dispatcher = getattr(moe.experts, "dispatcher", None)
++    if getattr(dispatcher, "local_expert_mapping", None) is not None:
++        return None
++    if (
++        getattr(moe.experts, "w13_weight_bias", None) is not None
++        or getattr(moe.experts, "w2_weight_bias", None) is not None
++    ):
++        return None
++    cfg = getattr(moe.experts, "moe_runner_config", None)
++    if (
++        cfg is None
++        or cfg.activation != "relu2"
++        or cfg.is_gated
++        or cfg.gemm1_alpha is not None
++        or cfg.no_combine
++        or cfg.apply_router_weight_on_input
++    ):
++        return None
++    topk_ids = getattr(topk_output, "topk_ids", None)
++    topk_weights = getattr(topk_output, "topk_weights", None)
++    fc2_norm_w = getattr(moe.fc2_norm, "weight", None)
++    if (
++        topk_ids is None
++        or topk_weights is None
++        or fc2_norm_w is None
++        or not fc2_norm_w.is_cuda
++        or not fc2_norm_w.is_contiguous()
++        or fc2_norm_w.dtype != torch.bfloat16
++        or fc2_norm_w.numel() != 768
++        or (fc2_norm_w.data_ptr() & 15) != 0
++    ):
++        return None
++    if not _can_use_quasar_mxfp4_moe(
++        latent,
++        moe.experts.w13_weight,
++        moe.experts.w2_weight,
++        moe.experts.w13_weight_scale,
++        moe.experts.w2_weight_scale,
++        topk_ids,
++        topk_weights,
++        activation=cfg.activation,
++        is_gated=cfg.is_gated,
++        no_combine=cfg.no_combine,
++        apply_router_weight_on_input=cfg.apply_router_weight_on_input,
++    ):
++        return None
++    out = _quasar_mxfp4_moe(
++        latent,
++        topk_ids,
++        topk_weights,
++        moe.experts.w13_weight,
++        moe.experts.w13_weight_scale,
++        moe.experts.w2_weight,
++        moe.experts.w2_weight_scale,
++        clamp_limit=cfg.gemm1_clamp_limit,
++        fc2_norm_weight=fc2_norm_w,
++        fc2_norm_eps=moe.fc2_norm.variance_epsilon,
++    )
++    out._quasar_fc2_normed = True
++    return out
++
+ 
+ def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
+     """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
+@@ -226,6 +384,13 @@ class NemotronShortcutMLP(nn.Module):
+     def forward(
+         self, x: torch.Tensor, *, skip_all_reduce: bool = False
+     ) -> torch.Tensor:
++        if self.fuse_activation and x.is_cuda and x.is_contiguous():
++            fused = _try_mistral5_fused_mxfp8_up_clamped_relu2(
++                self.up_proj, x, self.clamp_value
++            )
++            if fused is not None:
++                x, _ = self.down_proj(fused, skip_all_reduce=skip_all_reduce)
++                return x
+         x, _ = self.up_proj(x)
+         activation = (
+             fused_clamped_relu2
+@@ -530,6 +695,20 @@ def route_mistral5(
+ ):
+     # Selection includes the correction bias, but weights always use the unbiased sigmoid.
+     if gating_output.is_cuda:
++        if (
++            _can_use_quasar_route_mistral5 is not None
++            and _quasar_env_flag("QUASAR_MISTRAL5_CUDA_ROUTE", "0")
++            and not batch_invariant_or_deterministic()
++            and _can_use_quasar_route_mistral5(gating_output, bias, topk)
++        ):
++            return _quasar_route_mistral5(
++                gating_output,
++                bias,
++                topk,
++                renormalize,
++                bias_space == "logit",
++                routed_scale,
++            )
+         return fused_sigmoid_bias_topk(
+             gating_output, bias, topk, renormalize, bias_space == "logit", routed_scale
+         )
+@@ -732,12 +911,19 @@ class NemotronShortcutMoE(nn.Module):
+                 )
+             else:
+                 latent, _ = self.fc1_latent_proj(routed_input)
++        fused = _try_mistral5_fused_moe_fc2_norm(self, latent, topk_output)
++        if fused is not None:
++            return fused
+         return self.experts(latent, topk_output)
+ 
+     def finish_routed(self, routed: torch.Tensor) -> torch.Tensor:
+         if self.reduce_routed:
+             routed = tensor_model_parallel_all_reduce(routed)
+-        normed = self.fc2_norm(routed)
++        normed = (
++            routed
++            if getattr(routed, "_quasar_fc2_normed", False)
++            else self.fc2_norm(routed)
++        )
+         if (
+             self.tiny_fc1
+             and 1 <= normed.shape[0] <= 16

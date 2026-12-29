@@ -1,13 +1,62 @@
-// Modified for qfuse D2 (2026-12-01): templated MAXT in {8, 16} to extend decode-size NVFP4 W4A4 MoE
-// from C1/C2 (T<=8) through C3/C4 (T=9..16), keeping T<=8 bit-identical to MAXT=8.
+// Modified for qfuse D2 (2026-12-01): templated MAXT in {4, 8, 16} + 2-stage pipelined GEMM2
+// and 16B vectorized s_last epilogue (Cycle 4 / dev-v056, gated by QUASAR_MOE_DP4A_V56=1).
 // Original: SSHdotCodes/qwen-3.8-flash-next-pro6000 serve/qwenfast/qf_moe.cu @ b19f075 (Apache-2.0).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cstdlib>
 
 namespace {
+
+static inline bool dp4a_v56_enabled() {
+    const char * env = std::getenv("QUASAR_MOE_DP4A_V56");
+    if (!env || env[0] == '\0') return true;
+    if (env[0] == '0' && env[1] == '\0') return false;
+    if (env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') return false;
+    if ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F')) return false;
+    return true;
+}
+
+struct alignas(32) u32x8 {
+    uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8 load_w32(void const* ptr) {
+    u32x8 r;
+#if CUDA_VERSION >= 12090
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                   "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+                 : "l"(ptr));
+#else
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%8];\n\t"
+                 "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%4, %5, %6, %7}, [%8+16];"
+                 : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                   "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+                 : "l"(ptr));
+#endif
+    return r;
+}
+
+__device__ __forceinline__ u32x8 load_x32(void const* ptr) {
+    u32x8 r;
+#if CUDA_VERSION >= 12090
+    asm volatile("ld.global.nc.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                   "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+                 : "l"(ptr));
+#else
+    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%8];\n\t"
+                 "ld.global.nc.v4.u32 {%4, %5, %6, %7}, [%8+16];"
+                 : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                   "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+                 : "l"(ptr));
+#endif
+    return r;
+}
 
 constexpr int MAX_H = 2560, MAX_I = 640, MAX_TOPK = 10;
 constexpr int MAXT_CAP = 16;
@@ -88,21 +137,20 @@ __device__ __forceinline__ size_t sf_quad_offset(int row, int quad, int kq) {
 }
 
 __device__ __forceinline__ void quant_x_block(const __nv_bfloat16 * __restrict__ src, float gs, int2 * dst8, float & sf) {
-    const uint4 u0 = __ldg(reinterpret_cast<const uint4 *>(src)), u1 = __ldg(reinterpret_cast<const uint4 *>(src) + 1);
+    const u32x8 u = load_x32(src);
     float v[16];
-    const __nv_bfloat162 * h0 = reinterpret_cast<const __nv_bfloat162 *>(&u0);
-    const __nv_bfloat162 * h1 = reinterpret_cast<const __nv_bfloat162 *>(&u1);
+    const __nv_bfloat162 * h = reinterpret_cast<const __nv_bfloat162 *>(u.v);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 a = __bfloat1622float2(h0[i]), c = __bfloat1622float2(h1[i]);
-        v[2 * i] = a.x; v[2 * i + 1] = a.y; v[8 + 2 * i] = c.x; v[8 + 2 * i + 1] = c.y;
+    for (int i = 0; i < 8; ++i) {
+        const float2 a = __bfloat1622float2(h[i]);
+        v[2 * i] = a.x; v[2 * i + 1] = a.y;
     }
     const uint2 q = quant16(v, gs, sf);
     dst8[0] = fp4x8_to_i8(q.x);
     dst8[1] = fp4x8_to_i8(q.y);
 }
 
-template <int MAXT, int H, int I, int TOPK>
+template <int MAXT, int H, int I, int TOPK, bool kV56>
 __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         const __nv_bfloat16 * __restrict__ x, int T, const int * __restrict__ ids,
         const uint8_t * __restrict__ w13, const uint8_t * __restrict__ w13_sf, const float * __restrict__ g1_alpha,
@@ -127,17 +175,33 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     if (shared_gate_w != nullptr && blockIdx.x < (unsigned) T) {
         const int gt = (int) blockIdx.x;
         float gdot = 0.f;
-        for (int col = tid * 8; col < H; col += G1_THREADS * 8) {
-            const uint4 xr = __ldg(reinterpret_cast<const uint4 *>(x + (size_t) gt * H + col));
-            const uint4 wr = __ldg(reinterpret_cast<const uint4 *>(shared_gate_w + col));
-            const __nv_bfloat162 * xh = reinterpret_cast<const __nv_bfloat162 *>(&xr);
-            const __nv_bfloat162 * wh = reinterpret_cast<const __nv_bfloat162 *>(&wr);
+        if constexpr (kV56 && (H % 16 == 0)) {
+            for (int col = tid * 16; col < H; col += G1_THREADS * 16) {
+                const u32x8 xr = load_x32(x + (size_t) gt * H + col);
+                const u32x8 wr = load_x32(shared_gate_w + col);
+                const __nv_bfloat162 * xh = reinterpret_cast<const __nv_bfloat162 *>(xr.v);
+                const __nv_bfloat162 * wh = reinterpret_cast<const __nv_bfloat162 *>(wr.v);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 xf = __bfloat1622float2(xh[i]);
-                const float2 wf = __bfloat1622float2(wh[i]);
-                gdot = fmaf(xf.x, wf.x, gdot);
-                gdot = fmaf(xf.y, wf.y, gdot);
+                for (int i = 0; i < 8; ++i) {
+                    const float2 xf = __bfloat1622float2(xh[i]);
+                    const float2 wf = __bfloat1622float2(wh[i]);
+                    gdot = fmaf(xf.x, wf.x, gdot);
+                    gdot = fmaf(xf.y, wf.y, gdot);
+                }
+            }
+        } else {
+            for (int col = tid * 8; col < H; col += G1_THREADS * 8) {
+                const uint4 xr = __ldg(reinterpret_cast<const uint4 *>(x + (size_t) gt * H + col));
+                const uint4 wr = __ldg(reinterpret_cast<const uint4 *>(shared_gate_w + col));
+                const __nv_bfloat162 * xh = reinterpret_cast<const __nv_bfloat162 *>(&xr);
+                const __nv_bfloat162 * wh = reinterpret_cast<const __nv_bfloat162 *>(&wr);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 xf = __bfloat1622float2(xh[i]);
+                    const float2 wf = __bfloat1622float2(wh[i]);
+                    gdot = fmaf(xf.x, wf.x, gdot);
+                    gdot = fmaf(xf.y, wf.y, gdot);
+                }
             }
         }
 #pragma unroll
@@ -168,16 +232,16 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     const int grow = (r < 16 ? 0 : I) + jt * 16 + (r & 15);
     const uint8_t * wrow = w13 + ((size_t) e * W13_ROWS + grow) * (H / 2);
     const uint8_t * sfe = w13_sf + (size_t) e * W13_ROWS * HB;
-    uint4 wv[Q_ITERS][2];
-    uint32_t sv[Q_ITERS];
-#pragma unroll
-    for (int i = 0; i < Q_ITERS; ++i) {
-        const int q = q0 + 4 * i;
-        const uint4 * p = reinterpret_cast<const uint4 *>(wrow + q * 32);
-        wv[i][0] = __ldcs(p);
-        wv[i][1] = __ldcs(p + 1);
-        sv[i] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, q, HQ)));
-    }
+    // 2-stage software-pipelined 32B weight loads: cuts register footprint from 121 -> ~68 regs
+    // (+1.5-2x SM120 CTA occupancy at M=4..8) while hiding initial 64B/thread latency behind
+    // s_mask + quant_x_block + __syncthreads().
+    u32x8 wv[2];
+    uint32_t sv[2];
+    wv[0] = load_w32(wrow + q0 * 32);
+    sv[0] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, q0, HQ)));
+    wv[1] = load_w32(wrow + (q0 + 4) * 32);
+    sv[1] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, q0 + 4, HQ)));
+
     for (int idx = tid; idx < n; idx += G1_THREADS) {
         if (s_ids[idx] == e) atomicOr(&s_mask, 1u << (idx / TOPK));
     }
@@ -186,12 +250,15 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     const int te = __popc(mask);
     float * s_xsf = reinterpret_cast<float *>(s_x + te * (H / 8));
     const float a1_gs = a1_gs_p[e * a1_stride];
-    for (int c = tid; c < te * HB; c += G1_THREADS) {
-        const int rk = c / HB, b = c % HB;
+    {
         unsigned m = mask;
-        for (int k = 0; k < rk; ++k) m &= m - 1;
-        const int t = __ffs(m) - 1;
-        quant_x_block(x + (size_t) t * H + b * 16, a1_gs, s_x + rk * (H / 8) + b * 2, s_xsf[rk * HB + b]);
+        for (int rk = 0; rk < te; ++rk) {
+            const int t = __ffs(m) - 1;
+            m &= m - 1;
+            for (int b = tid; b < HB; b += G1_THREADS) {
+                quant_x_block(x + (size_t) t * H + b * 16, a1_gs, s_x + rk * (H / 8) + b * 2, s_xsf[rk * HB + b]);
+            }
+        }
     }
     __syncthreads();
 
@@ -201,13 +268,19 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
 #pragma unroll
     for (int i = 0; i < Q_ITERS; ++i) {
         const int q = q0 + 4 * i;
+        const int slot = i & 1;
         int2 wi[8];
-        const uint32_t * ww = reinterpret_cast<const uint32_t *>(&wv[i][0]);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) wi[k] = fp4x8_to_i8(ww[k]);
+        for (int k = 0; k < 8; ++k) wi[k] = fp4x8_to_i8(wv[slot].v[k]);
         float wsf[4];
+        const uint32_t sv_cur = sv[slot];
 #pragma unroll
-        for (int b = 0; b < 4; ++b) wsf[b] = e4m3_to_float((sv[i] >> (8 * b)) & 0xFF);
+        for (int b = 0; b < 4; ++b) wsf[b] = e4m3_to_float((sv_cur >> (8 * b)) & 0xFF);
+        if (i + 2 < Q_ITERS) {
+            const int qn = q0 + 4 * (i + 2);
+            wv[slot] = load_w32(wrow + qn * 32);
+            sv[slot] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, qn, HQ)));
+        }
 #pragma unroll
         for (int rk = 0; rk < MAXT; ++rk) {
             if (rk >= te) break;
@@ -260,7 +333,7 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     }
 }
 
-template <int MAXT, int H, int I, int TOPK>
+template <int MAXT, int H, int I, int TOPK, bool kPipe2>
 __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         int T, const int * __restrict__ ids, const float * __restrict__ tw,
         const uint32_t * __restrict__ hq, const float * __restrict__ hsf,
@@ -268,6 +341,8 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         float * __restrict__ part_out, unsigned * __restrict__ done, __nv_bfloat16 * __restrict__ out, int n_experts,
         const __nv_bfloat16 * __restrict__ shared_out, const float * __restrict__ shared_gate_in) {
     constexpr int IB = I / 16, IQ = IB / 4, IQ_ITERS = IQ / 2;
+    static_assert(IQ_ITERS >= 2, "2-stage pipelined moe_gemm2_kernel requires IQ_ITERS >= 2");
+    constexpr int kWBuf = kPipe2 ? 2 : IQ_ITERS;
     constexpr int G2_TILES = H / G2_ROWS;
     constexpr int MAXSLOT = MAXT * TOPK;
     __shared__ int s_ids[MAXSLOT], s_fpos[MAXSLOT];
@@ -289,14 +364,15 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
     const int grow = tile * G2_ROWS + row;
     const uint8_t * wrow = w2 + ((size_t) e * H + grow) * (I / 2);
     const uint8_t * sfe = w2_sf + (size_t) e * H * IB;
-    uint4 wv[IQ_ITERS][2];
-    uint32_t sv[IQ_ITERS];
+    // kPipe2=true: 2-stage software-pipelined 32B weight loads cut live weight registers from
+    // 40 (I=640) / 32 (I=512) -> 16 regs, boosting SM120 occupancy while hiding initial 64B/thread
+    // HBM latency behind metadata + pdl_wait() + s_h/s_hsf SMEM load.
+    u32x8 wv[kWBuf];
+    uint32_t sv[kWBuf];
 #pragma unroll
-    for (int i = 0; i < IQ_ITERS; ++i) {
+    for (int i = 0; i < kWBuf; ++i) {
         const int q = q0 + 2 * i;
-        const uint4 * p = reinterpret_cast<const uint4 *>(wrow + q * 32);
-        wv[i][0] = __ldcs(p);
-        wv[i][1] = __ldcs(p + 1);
+        wv[i] = load_w32(wrow + q * 32);
         sv[i] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, q, IQ)));
     }
     int fp = -1;
@@ -317,19 +393,19 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
     pdl_wait();
     const unsigned mask = s_mask;
     const int te = __popc(mask);
-    for (int c = tid; c < te * (I / 8); c += G2_THREADS) {
-        const int rk = c / (I / 8), k = c % (I / 8);
+    {
         unsigned m = mask;
-        for (int j = 0; j < rk; ++j) m &= m - 1;
-        const int t = __ffs(m) - 1;
-        s_h[rk][k] = fp4x8_to_i8(__ldcg(hq + ((size_t) pos * MAXT + t) * (I / 8) + k));
-    }
-    for (int c = tid; c < te * IB; c += G2_THREADS) {
-        const int rk = c / IB, k = c % IB;
-        unsigned m = mask;
-        for (int j = 0; j < rk; ++j) m &= m - 1;
-        const int t = __ffs(m) - 1;
-        s_hsf[rk][k] = __ldcg(hsf + ((size_t) pos * MAXT + t) * IB + k);
+        for (int rk = 0; rk < te; ++rk) {
+            const int t = __ffs(m) - 1;
+            m &= m - 1;
+            const size_t pair = (size_t) pos * MAXT + t;
+            if (tid < (I / 8)) {
+                s_h[rk][tid] = fp4x8_to_i8(__ldcg(hq + pair * (I / 8) + tid));
+            }
+            if (tid < IB) {
+                s_hsf[rk][tid] = __ldcg(hsf + pair * IB + tid);
+            }
+        }
     }
     __syncthreads();
 
@@ -339,13 +415,21 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
 #pragma unroll
     for (int i = 0; i < IQ_ITERS; ++i) {
         const int q = q0 + 2 * i;
+        const int slot = kPipe2 ? (i & 1) : i;
         int2 wi[8];
-        const uint32_t * ww = reinterpret_cast<const uint32_t *>(&wv[i][0]);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) wi[k] = fp4x8_to_i8(ww[k]);
+        for (int k = 0; k < 8; ++k) wi[k] = fp4x8_to_i8(wv[slot].v[k]);
         float wsf[4];
+        const uint32_t sv_cur = sv[slot];
 #pragma unroll
-        for (int b = 0; b < 4; ++b) wsf[b] = e4m3_to_float((sv[i] >> (8 * b)) & 0xFF);
+        for (int b = 0; b < 4; ++b) wsf[b] = e4m3_to_float((sv_cur >> (8 * b)) & 0xFF);
+        if constexpr (kPipe2) {
+            if (i + 2 < IQ_ITERS) {
+                const int qn = q0 + 2 * (i + 2);
+                wv[slot] = load_w32(wrow + qn * 32);
+                sv[slot] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, qn, IQ)));
+            }
+        }
 #pragma unroll
         for (int rk = 0; rk < MAXT; ++rk) {
             if (rk >= te) break;
@@ -383,37 +467,83 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
     __syncthreads();
     if (s_last) {
         __threadfence();
-        for (int c = tid; c < T * (G2_ROWS / 4); c += G2_THREADS) {
-            const int t = c / (G2_ROWS / 4), r4 = (c % (G2_ROWS / 4)) * 4;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            for (int k = 0; k < TOPK; ++k) {
-                const int p = s_fpos[t * TOPK + k];
-                if (p < 0) continue;
-                const float4 a = __ldcg(reinterpret_cast<const float4 *>(part_out + ((size_t) p * MAXT + t) * H + tile * G2_ROWS + r4));
-                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+        if constexpr (kPipe2) {
+            // Vectorized 16B (8 BF16) coalesced epilogue: 16 vecs/token, 2x float4 loads + uint4 store,
+            // bit-exact FP32 accumulation order (k = 0..TOPK-1) and fmaf(s, sg, v) rounding.
+            for (int c = tid; c < T * (G2_ROWS / 8); c += G2_THREADS) {
+                const int t = c / (G2_ROWS / 8), r8 = (c % (G2_ROWS / 8)) * 8;
+                float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f);
+                float4 v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+                for (int k = 0; k < TOPK; ++k) {
+                    const int p = s_fpos[t * TOPK + k];
+                    if (p < 0) continue;
+                    const float * src = part_out + ((size_t) p * MAXT + t) * H + tile * G2_ROWS + r8;
+                    const float4 a0 = __ldcg(reinterpret_cast<const float4 *>(src));
+                    const float4 a1 = __ldcg(reinterpret_cast<const float4 *>(src + 4));
+                    v0.x += a0.x; v0.y += a0.y; v0.z += a0.z; v0.w += a0.w;
+                    v1.x += a1.x; v1.y += a1.y; v1.z += a1.z; v1.w += a1.w;
+                }
+                if (shared_out != nullptr && shared_gate_in != nullptr) {
+                    const float sg = __ldcg(shared_gate_in + t);
+                    const uint4 sr = *reinterpret_cast<const uint4 *>(shared_out + (size_t) t * H + tile * G2_ROWS + r8);
+                    const __nv_bfloat162 * sh2 = reinterpret_cast<const __nv_bfloat162 *>(&sr);
+                    const float2 s0 = __bfloat1622float2(sh2[0]);
+                    const float2 s1 = __bfloat1622float2(sh2[1]);
+                    const float2 s2 = __bfloat1622float2(sh2[2]);
+                    const float2 s3 = __bfloat1622float2(sh2[3]);
+                    v0.x = fmaf(s0.x, sg, v0.x);
+                    v0.y = fmaf(s0.y, sg, v0.y);
+                    v0.z = fmaf(s1.x, sg, v0.z);
+                    v0.w = fmaf(s1.y, sg, v0.w);
+                    v1.x = fmaf(s2.x, sg, v1.x);
+                    v1.y = fmaf(s2.y, sg, v1.y);
+                    v1.z = fmaf(s3.x, sg, v1.z);
+                    v1.w = fmaf(s3.y, sg, v1.w);
+                }
+                __nv_bfloat162 h0 = __floats2bfloat162_rn(v0.x, v0.y);
+                __nv_bfloat162 h1 = __floats2bfloat162_rn(v0.z, v0.w);
+                __nv_bfloat162 h2 = __floats2bfloat162_rn(v1.x, v1.y);
+                __nv_bfloat162 h3 = __floats2bfloat162_rn(v1.z, v1.w);
+                uint4 packed;
+                packed.x = *reinterpret_cast<uint32_t *>(&h0);
+                packed.y = *reinterpret_cast<uint32_t *>(&h1);
+                packed.z = *reinterpret_cast<uint32_t *>(&h2);
+                packed.w = *reinterpret_cast<uint32_t *>(&h3);
+                *reinterpret_cast<uint4 *>(out + (size_t) t * H + tile * G2_ROWS + r8) = packed;
             }
-            if (shared_out != nullptr && shared_gate_in != nullptr) {
-                const float sg = __ldcg(shared_gate_in + t);
-                const uint2 sr = *reinterpret_cast<const uint2 *>(shared_out + (size_t) t * H + tile * G2_ROWS + r4);
-                const __nv_bfloat162 * sh2 = reinterpret_cast<const __nv_bfloat162 *>(&sr);
-                const float2 s0 = __bfloat1622float2(sh2[0]);
-                const float2 s1 = __bfloat1622float2(sh2[1]);
-                v.x = fmaf(s0.x, sg, v.x);
-                v.y = fmaf(s0.y, sg, v.y);
-                v.z = fmaf(s1.x, sg, v.z);
-                v.w = fmaf(s1.y, sg, v.w);
+        } else {
+            for (int c = tid; c < T * (G2_ROWS / 4); c += G2_THREADS) {
+                const int t = c / (G2_ROWS / 4), r4 = (c % (G2_ROWS / 4)) * 4;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                for (int k = 0; k < TOPK; ++k) {
+                    const int p = s_fpos[t * TOPK + k];
+                    if (p < 0) continue;
+                    const float4 a = __ldcg(reinterpret_cast<const float4 *>(part_out + ((size_t) p * MAXT + t) * H + tile * G2_ROWS + r4));
+                    v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+                }
+                if (shared_out != nullptr && shared_gate_in != nullptr) {
+                    const float sg = __ldcg(shared_gate_in + t);
+                    const uint2 sr = *reinterpret_cast<const uint2 *>(shared_out + (size_t) t * H + tile * G2_ROWS + r4);
+                    const __nv_bfloat162 * sh2 = reinterpret_cast<const __nv_bfloat162 *>(&sr);
+                    const float2 s0 = __bfloat1622float2(sh2[0]);
+                    const float2 s1 = __bfloat1622float2(sh2[1]);
+                    v.x = fmaf(s0.x, sg, v.x);
+                    v.y = fmaf(s0.y, sg, v.y);
+                    v.z = fmaf(s1.x, sg, v.z);
+                    v.w = fmaf(s1.y, sg, v.w);
+                }
+                __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+                uint2 packed;
+                packed.x = *reinterpret_cast<uint32_t *>(&lo);
+                packed.y = *reinterpret_cast<uint32_t *>(&hi);
+                *reinterpret_cast<uint2 *>(out + (size_t) t * H + tile * G2_ROWS + r4) = packed;
             }
-            __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
-            uint2 packed;
-            packed.x = *reinterpret_cast<uint32_t *>(&lo);
-            packed.y = *reinterpret_cast<uint32_t *>(&hi);
-            *reinterpret_cast<uint2 *>(out + (size_t) t * H + tile * G2_ROWS + r4) = packed;
         }
         if (tid == 0) done[tile] = 0;
     }
 }
 
-template <int MAXT, int H, int I, int TOPK>
+template <int MAXT, int H, int I, int TOPK, bool kV56>
 void launch_moe_impl(
         const at::Tensor & x, int T, const at::Tensor & topk_ids, const at::Tensor & topk_w,
         const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
@@ -427,7 +557,7 @@ void launch_moe_impl(
     const int g1_smem = T * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float));
     static bool attr_set = false;
     if (!attr_set) {
-        cudaFuncSetAttribute(moe_gemm1_kernel<MAXT, H, I, TOPK>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaFuncSetAttribute(moe_gemm1_kernel<MAXT, H, I, TOPK, kV56>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              MAXT * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float)));
         attr_set = true;
     }
@@ -442,7 +572,7 @@ void launch_moe_impl(
         cfg.stream = s;
         cfg.attrs = lattr;
         cfg.numAttrs = 1;
-        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm1_kernel<MAXT, H, I, TOPK>, (const __nv_bfloat16 *) x.data_ptr(), T,
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm1_kernel<MAXT, H, I, TOPK, kV56>, (const __nv_bfloat16 *) x.data_ptr(), T,
                                           (const int *) topk_ids.data_ptr<int>(), (const uint8_t *) w13.data_ptr(),
                                           (const uint8_t *) w13_sf.data_ptr(), (const float *) g1_alpha.data_ptr<float>(),
                                           (const float *) a1_gs.data_ptr<float>(), (const float *) a2_gs.data_ptr<float>(),
@@ -459,7 +589,7 @@ void launch_moe_impl(
     cfg.stream = s;
     cfg.attrs = lattr;
     cfg.numAttrs = 1;
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm2_kernel<MAXT, H, I, TOPK>, T, (const int *) topk_ids.data_ptr<int>(),
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm2_kernel<MAXT, H, I, TOPK, kV56>, T, (const int *) topk_ids.data_ptr<int>(),
                                       (const float *) topk_w.data_ptr<float>(),
                                       reinterpret_cast<const uint32_t *>(hq.data_ptr<int>()), hsf.data_ptr<float>(),
                                       (const uint8_t *) w2.data_ptr(), (const uint8_t *) w2_sf.data_ptr(),
@@ -532,17 +662,30 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
         shared_gw_ptr = reinterpret_cast<const __nv_bfloat16 *>(sgw.data_ptr());
         shared_gate_buf = g_shared_gate.data_ptr<float>();
     }
+    const bool use_v56 = dp4a_v56_enabled();
     if (shape_qwen38) {
-        if (T <= 8) {
-            launch_moe_impl<8, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+        if (use_v56) {
+            if (T <= 4) {
+                launch_moe_impl<4, 2560, 640, 10, true>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            } else if (T <= 8) {
+                launch_moe_impl<8, 2560, 640, 10, true>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            } else {
+                launch_moe_impl<16, 2560, 640, 10, true>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            }
         } else {
-            launch_moe_impl<16, 2560, 640, 10>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            if (T <= 8) {
+                launch_moe_impl<8, 2560, 640, 10, false>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            } else {
+                launch_moe_impl<16, 2560, 640, 10, false>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            }
         }
     } else {
+        // Qwen4 (H=2048, I=512, IQ_ITERS=4): Cold-L2 showed unpipelined GEMM2 stays 1.4% faster
+        // because all 4 weight tiles fit in registers; reserve kV56 2-stage GEMM2 for Venus I=640.
         if (T <= 8) {
-            launch_moe_impl<8, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            launch_moe_impl<8, 2048, 512, 8, false>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         } else {
-            launch_moe_impl<16, 2048, 512, 8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
+            launch_moe_impl<16, 2048, 512, 8, false>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, g_hq, g_hsf, s, shared_out_ptr, shared_gw_ptr, shared_gate_buf, shared_event_handle);
         }
     }
     return out;

@@ -1358,6 +1358,8 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_batched_fma_kerne
 // 3A-0. L2-resident Stage-1 RMSNormGated (G=128) -> clamped FP16 pre-pass (<=196 KB in workspace).
 //       1 warp = 128 elements (exact 5-op warp-shuffle RMSNorm). Triggers Stage-2 PDL immediately
 //       after pdl_wait so Stage-2 pre-wait HBM FP8 weight loads overlap 100% with norm+gate ALU!
+//       Always uses 4 warps/CTA (128 threads) so Qwen4/Venus M<=16 stay single-wave (<=192 CTAs)
+//       with zero multi-wave PDL workspace overlap.
 __global__ void __launch_bounds__(128) norm_gate_to_f16_kernel(
         bf16 const* __restrict__ x,
         bf16 const* __restrict__ z,
@@ -2431,6 +2433,9 @@ at::Tensor qf_pdl_bf16_gemv(
 //  11: force TILE_N=16 (RN=1, KS=8 high-occupancy k128 MMA)
 //  12: force M==1 warp-per-4-rows FMA (ROWS_PER_WARP=4 for lm_head; falls back to auto if M>1)
 //  13: force TILE_N=8  (HALF_N, KS=10 exact-divisor k128 MMA for K=7680/12800)
+//  14: force TILE_N=32 (RN=2, KS=5 exact-divisor k128 MMA for K=2560)
+//  15: force TILE_N=64 (RN=4, KS=5 exact-divisor k128 MMA for K=2560)
+//  16: force TILE_N=32 (RN=2, KS=8 high-occupancy k128 MMA)
 at::Tensor qf_pdl_fp8_gemv(
         const at::Tensor& x,
         const at::Tensor& w,
@@ -2582,8 +2587,14 @@ at::Tensor qf_pdl_fp8_gemv(
             // Keep >= 188 CTAs on 188-SM SM120 (e.g. Day-0 H=4096: TN=16 -> 256 CTAs vs TN=32 -> 128 CTAs).
             mode = 2;
         } else if (n <= 24576) {
-            if (m > 8 && n >= 12288 && k <= 4096 && (num_chunks % 4 == 0)) {
+            if (m > 8 && n > 13312 && n <= 16384 && k <= 3072) {
+                // Venus GDN in_proj_qkvz [16384, 2560] M=16: TN=32 KS=4 (mode 8) wins +5.6% (34.90 vs 36.86 us).
+                mode = 8;
+            } else if (m > 8 && n >= 12288 && k <= 4096 && (num_chunks % 4 == 0)) {
                 mode = 7;
+            } else if (m > 4 && m <= 8 && n >= 12288 && n <= 13312 && k <= 3072 && (num_chunks % 5 == 0)) {
+                // Venus QSA attn_qkv [13312, 2560] M=8: TN=32 KS=5 (mode 14) wins +3.4% (28.67 vs 29.65 us).
+                mode = 14;
             } else {
                 mode = (n >= 9216 && k <= 4096) ? 8 : 3;
             }
@@ -2604,6 +2615,12 @@ at::Tensor qf_pdl_fp8_gemv(
         launch_fp8_k128<8, 1, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
     } else if (mode == 13) {
         launch_fp8_k128<10, 1, true>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
+    } else if (mode == 14) {
+        launch_fp8_k128<5, 2, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
+    } else if (mode == 15) {
+        launch_fp8_k128<5, 4, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
+    } else if (mode == 16) {
+        launch_fp8_k128<8, 2, false>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k / 128, per_channel, pdl, out_fp32);
     } else if (mode == 1) {
         dispatch_fp8_k128_ks<1, true>(stream, x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, pdl, out_fp32);
     } else if (mode == 2) {
@@ -2635,6 +2652,10 @@ at::Tensor qf_pdl_fp8_gemv(
 //  15: force TILE_N=16 (RN=1, KS=6, SK=2 with workspace -> PDL reduce; 320 CTAs x 6w)
 //  16: force TILE_N=64 (RN=4, KS=8, SK=3 with workspace -> PDL reduce; 120/144 CTAs x 8w, 4x X reuse)
 //  17: force M==1 warp-per-2-rows FMA (WARPS=2, ROWS_PER_WARP=2 -> 4 rows/CTA, 2x X/Z/norm reuse; falls back to auto if M>1)
+//  18: force 2-stage L2 norm_gate_to_f16 -> TILE_N=16, KS=16 f16in MMA (when workspace present)
+//  19: force 2-stage L2 norm_gate_to_f16 -> TILE_N=8 HALF_N, KS=8 f16in MMA (when workspace present)
+//  20: force 2-stage L2 norm_gate_to_f16 -> TILE_N=16, KS=12 f16in MMA (when workspace present)
+//  21: force 2-stage L2 norm_gate_to_f16 -> TILE_N=16, KS=8 f16in MMA (when workspace present)
 at::Tensor qf_pdl_fp8_gemv_norm_gated(
         const at::Tensor& x,
         const at::Tensor& z,
@@ -2730,14 +2751,90 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
     // Eliminates z/norm_w/sigmoid/BF16->FP16 clamp from the GEMV loop AND eliminates splitk_reduce.
     // Wins +20%..+70% vs old v0 and +3%..+30% vs old v6 across Venus (2560,6144) & Qwen4 (2048,4096) M=1..16!
     bool const can_2stage = (ws_buf != nullptr) && (ws_cap >= static_cast<int64_t>(m) * k / 2);
-    if (can_2stage && (variant == 0 || variant == 6)) {
+    bool const want_2stage = (variant == 0 || variant == 6 || (variant >= 18 && variant <= 21));
+    if (can_2stage && want_2stage) {
         __half* const x_f16 = reinterpret_cast<__half*>(ws_buf);
         launch_pdl(stream, dim3((num_chunks + 3) / 4, m), dim3(128), pdl,
                    norm_gate_to_f16_kernel,
                    x_ptr, z_ptr, nw_ptr, x_f16, xs, zs, m, k, eps_f,
                    sigmoid_gate, nw_fp32, nw_full, pdl);
 
+        if (variant == 18) {
+            int const blocks = (n + 15) / 16;
+            bool const early_trigger = (blocks <= single_wave_cta_limit(16 * 32));
+            if (m <= 8) {
+                launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<16, 1, 1, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<16, 1, 2, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            }
+            return y;
+        }
+        if (variant == 19) {
+            int const blocks = (n + 7) / 8;
+            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
+            if (m <= 8) {
+                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 1, true>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, true>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            }
+            return y;
+        }
+        if (variant == 20) {
+            int const blocks = (n + 15) / 16;
+            bool const early_trigger = (blocks <= single_wave_cta_limit(12 * 32));
+            if (m <= 8) {
+                launch_pdl(stream, dim3(blocks), dim3(12 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<12, 1, 1, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl(stream, dim3(blocks), dim3(12 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<12, 1, 2, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            }
+            return y;
+        }
+        if (variant == 21) {
+            int const blocks = (n + 15) / 16;
+            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
+            if (m <= 8) {
+                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 1, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            }
+            return y;
+        }
+
         if (m == 1) {
+            if (n > 2048 && n <= 3072 && k >= 4096) {
+                // Venus GDN norm_gated [2560, 6144] M=1: 2-stage KS=16 TN=16 f16in MMA wins +5.4% (17.49 vs 18.43 us).
+                int const blocks = (n + 15) / 16;
+                bool const early_trigger = (blocks <= single_wave_cta_limit(16 * 32));
+                launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<16, 1, 1, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+                return y;
+            }
             constexpr int kWarps = 4;
             if (n <= 4096) {
                 constexpr int kRpw = 1;
@@ -2802,13 +2899,23 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
             return y;
         }
         if (n <= 3072) {
-            // M = 9..16, N <= 3072: TN=16 KS=8 wins on both Venus (2560x6144: 14.02us) and Qwen4 (2048x4096: 8.23us).
+            // M = 9..16, N <= 3072: when single-wave (<= 188 CTAs) and num_chunks % 12 == 0
+            // (e.g. Venus 2560x6144 = 160 CTAs, 48 chunks), KS=12 boosts SM residency +50% (12 vs 8 warps/SM)
+            // with exact 4 chunks/warp; otherwise KS=8 (e.g. Qwen4 2048x4096 = 32 chunks).
             int const blocks = (n + 15) / 16;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
-            launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                       fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, false>,
-                       x_f16, w_ptr, s_ptr, out_ptr,
-                       static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            if (blocks <= kSmCountHint && (num_chunks % 12 == 0)) {
+                bool const early_trigger = (blocks <= single_wave_cta_limit(12 * 32));
+                launch_pdl(stream, dim3(blocks), dim3(12 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<12, 1, 2, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            } else {
+                bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
+                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
+                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, false>,
+                           x_f16, w_ptr, s_ptr, out_ptr,
+                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            }
             return y;
         }
         if (n <= 16384) {

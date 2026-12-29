@@ -110,19 +110,33 @@ def _rowwise_fp8_pdl_flag() -> bool:
 
 
 def _rowwise_fp8_cuda_wins(m: int, n: int, k: int) -> bool:
-    """Strictly Cold-L2 >= 3% winning SM120 cells for `qf_rowwise_fp8_gemv.cu`:
+    """Strictly Cold-L2 winning SM120 cells for `qf_rowwise_fp8_gemv.cu`:
       - GDP `out_proj` (`K == 1536, N <= 4096`):
           * `M == 2`       : +4.7%..+5.7% (zero-SMEM batched FMA 4W RPW=1)
-          * `M in 9..16`   : +11.8%..+15.8% (single-step exact-K WK=12 FULL_N FP16-TC)
+          * `M in 3..4`    : up to +24.8% at M=4 (8.21 vs 10.24 us, Exact-K WK=12 HALF_N TC)
+          * `M in 9..16`   : +8.1%..+15.8% (single-step exact-K WK=12 FULL_N FP16-TC)
+          * `M in 1,5..8`  : opt-in via `QUASAR_MISTRAL5_GDP_OUT_ALL_CUDA=1`
+      - GDP `in_proj` (`K == 3072, 4096 < N <= 32768`, e.g. `[18528, 3072]`):
+          * `M == 2`       : +3.36% (40.99 vs 42.37 us, Exact-K=3072 WK=4 KC=6 RN=2 FULL_N TC)
+          * `M != 2`       : opt-in via `QUASAR_MISTRAL5_GDP_IN_CUDA=1`
       - Huge-N `lm_head` (`N > 32768`, e.g. `[262144, 3072]` FP32/BF16):
+          * `M == 1`       : opt-in via `QUASAR_MISTRAL5_LMHEAD_M1_CUDA=1`
           * `M in 2..4`    : +4.2%..+5.4% (zero-SMEM batched FMA 4W RPW=2, cos=1.000000)
-    All other cells (including `gdp_in [18528, 3072]`, `gdp_out M=1,3..8`, and `lm_head M=1,5..16`)
-    are pruned back to `w8a16_gemv` (`qf_pdl_fp8_gemv` / Triton).
+    All non-winning cells are pruned back to `w8a16_gemv` (`qf_pdl_fp8_gemv` / Triton).
     """
-    if k == 1536 and n <= 4096 and (m == 2 or 9 <= m <= 16):
-        return True
-    if n > 32768 and 2 <= m <= 4 and (k % 128 == 0):
-        return True
+    if k == 1536 and n <= 4096:
+        if 2 <= m <= 4 or 9 <= m <= 16:
+            return True
+        if 1 <= m <= 16 and _env_flag("QUASAR_MISTRAL5_GDP_OUT_ALL_CUDA", "0"):
+            return True
+    if k == 3072 and 4096 < n <= 32768 and 1 <= m <= 16:
+        if m == 2 or _env_flag("QUASAR_MISTRAL5_GDP_IN_CUDA", "0"):
+            return True
+    if n > 32768 and (k % 128 == 0):
+        if 2 <= m <= 4:
+            return True
+        if m == 1 and (k % 1024 == 0) and _env_flag("QUASAR_MISTRAL5_LMHEAD_M1_CUDA", "0"):
+            return True
     return False
 
 

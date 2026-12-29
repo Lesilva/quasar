@@ -1156,7 +1156,7 @@ diff --git a/python/sglang/srt/layers/layer_boundary/residual/gated.py b/python/
 index 7fc314d3..bc5b100e 100644
 --- a/python/sglang/srt/layers/layer_boundary/residual/gated.py
 +++ b/python/sglang/srt/layers/layer_boundary/residual/gated.py
-@@ -90,6 +90,34 @@ class GatedResidualState:
+@@ -90,6 +90,47 @@ class GatedResidualState:
          self.normed = None
          self.gate_partials = None
  
@@ -1180,12 +1180,25 @@ index 7fc314d3..bc5b100e 100644
 +            if self.normed is not None:
 +                self.normed = self.normed.index_select(0, indices)
 +        if self.gate_partials is not None:
-+            if self.gate_partials.is_cuda:
-+                from sglang.srt.layers.attention.qsa.kernel import gather_qsa_rows
++            from sglang.srt.layers.attention.qsa.kernel import gather_qsa_rows
 +
-+                self.gate_partials = gather_qsa_rows(self.gate_partials, indices)
++            gp = self.gate_partials
++            if isinstance(gp, torch.Tensor):
++                self.gate_partials = (
++                    gather_qsa_rows(gp, indices) if gp.is_cuda else gp.index_select(0, indices)
++                )
++            elif hasattr(gp, "dots"):
++                t = gp.dots
++                self.gate_partials = type(gp)(
++                    gather_qsa_rows(t, indices) if t.is_cuda else t.index_select(0, indices)
++                )
++            elif hasattr(gp, "parts"):
++                t = gp.parts
++                self.gate_partials = type(gp)(
++                    gather_qsa_rows(t, indices) if t.is_cuda else t.index_select(0, indices)
++                )
 +            else:
-+                self.gate_partials = self.gate_partials.index_select(0, indices)
++                self.gate_partials = gp.index_select(0, indices)
 +        return residual
 +
      def slice_residual_attn_tp(self, residual):

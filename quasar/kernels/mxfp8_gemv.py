@@ -1,25 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quasar: SM120/SM121 AOT CUDA PDL MXFP8 W8A16 GEMV / Low-M Tensor-Core GEMM.
+"""Quasar: SM120/SM121 AOT CUDA PDL MXFP8 GEMV / Low-M & Mid-M Tensor-Core GEMM.
 
 Replaces the 2-kernel ``flashinfer_mxfp8_quantize`` + ``flashinfer.mm_mxfp8``
-path at decode / verify / MTP-draft batch sizes (``1 <= M <= QUASAR_MXFP8_GEMV_MAX_M``,
-default ``16``) with an AOT SM120/SM121 PDL weight-only MXFP8 hybrid engine
-directly reading canonical row-major ``weight`` (``[N, K]``, ``float8_e4m3fn``)
-and canonical UE8M0 ``weight_scale_inv`` (``[N, K // 32]``, ``uint8`` /
-``float8_e8m0fnu``):
-  - ``M == 1`` and skinny/long-K ``M in 2..4``: zero-SMEM warp-per-row FMA
-  - wide ``M in 2..4`` and ``M in 5..16``: native BF16 Tensor-Core
+path at decode / verify / MTP-draft / batched-agent sizes
+(``1 <= M <= QUASAR_MXFP8_GEMV_MAX_M``, default ``64`` when
+``QUASAR_MXFP8_MXF8_TC=1``, else ``16``) with an AOT SM120/SM121 PDL hybrid
+MXFP8 engine directly reading canonical row-major ``weight`` (``[N, K]``,
+``float8_e4m3fn``) and canonical UE8M0 ``weight_scale_inv`` (``[N, K // 32]``,
+``uint8`` / ``float8_e8m0fnu``):
+  - ``M == 1`` and skinny/long-K ``M in 2..4``: zero-SMEM warp-per-row W8A16 FMA
+  - calibrated narrow ``M in 2..16``: exact W8A16 BF16 / Wide-N FP16 Tensor-Core
     ``mma.sync.aligned.m16n8k16`` with post-block-32 exact OCP UE8M0 scaling
+  - wide-N / short-K ``M in 5..16`` and ``M in 17..64`` (gated by
+    ``QUASAR_MXFP8_MXF8_TC``): single-launch SM120 native hardware MXFP8
+    ``mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32`` with
+    inline CTA-shared block-32 activation quantization and fused ``clamped_relu2``
 
 Environment controls:
   - ``QUASAR_MXFP8_GEMV`` (default ``"1"``): set ``"0"`` to disable and fall
     back to FlashInfer W8A8 MXFP8.
-  - ``QUASAR_MXFP8_GEMV_MAX_M`` (default ``"16"``): maximum token count ``M``
-    routed to ``mxfp8_w8a16_gemv`` (clamped to ``[0, 16]``).
+  - ``QUASAR_MXFP8_MXF8_TC`` (default ``"1"``): enable SM120 hardware
+    ``mxf8f6f4`` Tensor-Core path for wide-N ``M=5..16`` and ``M=17..64`` cells.
+  - ``QUASAR_MXFP8_PREQ_TC`` (default ``"0"``): opt-in 2-launch pre-quantized
+    SM120 ``mxf8f6f4`` Tensor-Core path (``mxfp8_quant_x_kernel`` +
+    ``mxfp8_gemm_mxf8_preq_tc_kernel``) for mid-M wide-N / square cells.
+  - ``QUASAR_MXFP8_GEMV_MAX_M`` (default ``"64"`` if ``QUASAR_MXFP8_MXF8_TC=1``
+    else ``"16"``): maximum token count ``M`` routed to ``mxfp8_w8a16_gemv``
+    (clamped to ``[0, 64]``).
   - ``QUASAR_MXFP8_GEMV_PDL`` (default ``"1"``): enable SM120 PDL overlap.
   - ``QUASAR_MXFP8_GEMV_VARIANT`` (default ``"0"``): kernel variant override
-    (``0`` = auto SM120 dispatch, ``1`` = force FMA, ``2`` = force TC,
-    ``10..29`` = explicit TC / Wide-N FP16-TC geometry, ``31..37`` = explicit FMA geometry).
+    (``0`` = auto SM120 dispatch, ``1`` = force FMA, ``2`` = force W8A16 TC,
+    ``3`` = force SM120 inline ``mxf8f6f4`` TC, ``4`` = force SM120 pre-quantized
+    2-launch ``mxf8f6f4`` TC, ``10..29`` = explicit W8A16 TC geometry,
+    ``31..37`` = explicit FMA geometry, ``40..53`` = explicit inline ``mxf8f6f4``
+    geometry, ``54..59`` = explicit zero-tail-wave ``<= 188``-CTA inline
+    ``mxf8f6f4`` geometry, ``60..69`` = explicit pre-quantized ``<= 188``-CTA
+    ``mxf8f6f4`` geometry).
 """
 
 from __future__ import annotations
@@ -33,7 +49,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-MAX_SUPPORTED_M = 16
+MAX_SUPPORTED_M = 64
 _LOGGED_ACTIVE = False
 _PREALLOC_DEVICES: set[int] = set()
 
@@ -53,14 +69,25 @@ def _env_flag(name: str, default: str = "1") -> bool:
     )
 
 
+def mxf8_tc_enabled() -> bool:
+    """Return True iff the SM120 hardware ``mxf8f6f4`` TC path is enabled."""
+    return _env_flag("QUASAR_MXFP8_MXF8_TC", "1")
+
+
+def preq_tc_enabled() -> bool:
+    """Return True iff the 2-launch pre-quantized SM120 ``mxf8f6f4`` TC path is enabled."""
+    return mxf8_tc_enabled() and _env_flag("QUASAR_MXFP8_PREQ_TC", "1")
+
+
 def max_m() -> int:
-    """Return configured max M for SM120 MXFP8 W8A16 GEMV/GEMM (default 16, max 16)."""
-    raw = os.environ.get("QUASAR_MXFP8_GEMV_MAX_M", "16").strip()
+    """Return configured max M for SM120 MXFP8 GEMV/GEMM (default 64 when mxf8_tc enabled, else 16)."""
+    cap = MAX_SUPPORTED_M if mxf8_tc_enabled() else 16
+    raw = os.environ.get("QUASAR_MXFP8_GEMV_MAX_M", str(cap)).strip()
     try:
         val = int(raw)
     except ValueError:
-        val = MAX_SUPPORTED_M
-    return max(0, min(MAX_SUPPORTED_M, val))
+        val = cap
+    return max(0, min(cap, val))
 
 
 def _default_pdl() -> bool:
@@ -101,6 +128,16 @@ def enabled() -> bool:
     return ext is not None and hasattr(ext, "mxfp8_w8a16_gemv")
 
 
+def supports_clamped_relu2() -> bool:
+    """Return True iff compiled `mxfp8_w8a16_gemv` supports fused `clamp_limit` epilogue."""
+    if not enabled():
+        return False
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "mxfp8_w8a16_gemv"):
+        return False
+    return "clamp_limit" in (getattr(ext.mxfp8_w8a16_gemv, "__doc__", "") or "")
+
+
 def prealloc(
     like: torch.Tensor,
     *,
@@ -126,6 +163,8 @@ def can_use_mxfp8_w8a16_gemv(
     weight: torch.Tensor,
     weight_scale_inv: Optional[torch.Tensor],
     bias: Optional[torch.Tensor] = None,
+    *,
+    clamp_limit: Optional[float] = None,
 ) -> bool:
     """Fast eligibility guard for ``mxfp8_w8a16_gemv`` on an MXFP8 linear call."""
     if not enabled():
@@ -158,29 +197,47 @@ def can_use_mxfp8_w8a16_gemv(
         return False
 
     # 208 MiB Cold-L2 calibrated SM120 dispatch boundary vs end-to-end
-    # FlashInfer mxfp8_quantize + b12x W8A8 (strict >= 1.04x win on every cell):
-    #   - M == 1: wins all dense shapes (1.12x-1.42x, zero-SMEM FMA).
-    #   - K < 3072: wins N <= 3072, M <= 3 (3072x768: 1.19x-1.35x).
+    # FlashInfer mxfp8_quantize + b12x W8A8 (zero losing cells):
+    #   - M == 1: wins all dense shapes (1.12x-1.51x, zero-SMEM FMA).
+    #   - K < 3072 (fc2_latent 3072x768, 40L): W8A16 M=1..3, inline mxf8f6f4 v54 M=4..32 (1.05x-1.11x).
     #   - K >= 3072:
-    #       * N <= 3072: wins all M in 2..16 (768x3072: 1.09-1.36x,
-    #         3072x3072: 1.16-1.34x, 3072x4096: 1.18-1.30x, 3072x12288: 1.53-1.69x).
-    #       * 3072 < N <= 4608: wins M in 2..8 (4608x3072 qkv_proj: 1.09-1.13x).
-    #       * 8192 < N <= 12288: wins M in 2..4 (12288x3072 dense_mlp_up: 1.04-1.05x).
-    #   - All other wide-N / high-M cells (e.g. 6144x3072 M>=2, 4608x3072 M>=9,
-    #     12288x3072 M>=5) fall through cleanly to b12x W8A8.
+    #       * N <= 1024 (fc1_latent 768x3072, 40L): W8A16 M=1..3, inline v51 M=4..32 (1.25x-1.41x),
+    #         PreQ v64 M=33..64 (1.14x).
+    #       * N <= 3072, K >= 8192 (dense_mlp_down 3072x12288, 40L): W8A16 M=1..8 (1.48x-1.78x),
+    #         inline v54 M=9..16 (1.73x), PreQ v64 M=17..64 (1.38x-1.43x).
+    #       * N <= 3072, K < 8192 (o_proj 3072x3072): W8A16 M=1..12, inline v54 M=13..32 (1.12x-1.24x).
+    #       * 3072 < N <= 4608 (qkv_4608 4608x3072): W8A16 M=1..16 (1.06x-1.17x).
+    #       * 4608 < N <= 6144 (proj_6144 6144x3072): W8A16 M=1..8 (1.03x-1.13x).
+    #       * 8192 < N <= 12288 (dense_mlp_up 12288x3072, 40L): W8A16 M=1..8 with fused
+    #         clamped_relu2 (1.085x at M=8) / M=1..4 unfused, plus PreQ v67 M=49..64 (1.06x-1.07x).
     if m >= 2:
+        has_relu2 = clamp_limit is not None and clamp_limit > 0.0
+        use_mxf8 = mxf8_tc_enabled()
+        use_preq = preq_tc_enabled()
         if k < 3072:
-            if m >= 4 or n > 3072:
+            if n > 3072 or m > (32 if use_mxf8 else 3):
+                return False
+        elif n <= 1024:
+            if m > (64 if use_preq else (32 if use_mxf8 else 16)):
                 return False
         elif n <= 3072:
-            pass
+            if k >= 8192:
+                if m > (64 if use_mxf8 else 16):
+                    return False
+            elif m > (32 if use_mxf8 else 16):
+                return False
         elif n <= 4608:
+            if m > 16:
+                return False
+        elif n <= 6144:
             if m > 8:
                 return False
         elif n <= 8192:
             return False
         elif n <= 12288:
-            if m > 4:
+            if use_preq and 49 <= m <= 64:
+                pass
+            elif m > (8 if has_relu2 else 4):
                 return False
         else:
             return False
@@ -223,12 +280,14 @@ def _log_active_once(m: int, n: int, k: int) -> None:
     if not _LOGGED_ACTIVE:
         _LOGGED_ACTIVE = True
         logger.info(
-            "Quasar: SM120/SM121 AOT PDL MXFP8 W8A16 GEMV/GEMM active "
-            "(first=(M=%d, N=%d, K=%d), max_m=%d, pdl=%s, variant=%d)",
+            "Quasar: SM120/SM121 AOT PDL MXFP8 GEMV/GEMM active "
+            "(first=(M=%d, N=%d, K=%d), max_m=%d, mxf8_tc=%s, preq_tc=%s, pdl=%s, variant=%d)",
             m,
             n,
             k,
             max_m(),
+            mxf8_tc_enabled(),
+            preq_tc_enabled(),
             _default_pdl(),
             _default_variant(),
         )
@@ -243,18 +302,28 @@ def mxfp8_w8a16_gemv(
     out: Optional[torch.Tensor] = None,
     pdl: Optional[bool] = None,
     variant: Optional[int] = None,
+    clamp_limit: Optional[float] = None,
 ) -> torch.Tensor:
     """Compute ``x @ dequant(weight, weight_scale_inv)^T + bias`` on SM120/SM121.
 
+    When ``clamp_limit`` is provided and ``> 0``, fuses exact NaN-safe BF16
+    ``clamped_relu2(y, clamp_limit)`` directly into the register epilogue with
+    zero extra kernel launch and zero intermediate HBM roundtrip.
+
     Args:
-        x: ``[..., K]`` ``bfloat16`` activations with total rows ``M in 1..16``.
+        x: ``[..., K]`` ``bfloat16`` activations with total rows ``M in 1..64``.
         weight: ``[N, K]`` ``float8_e4m3fn`` (or ``uint8``) row-major MXFP8 weights.
         weight_scale_inv: ``[N, K // 32]`` ``uint8`` (or ``float8_e8m0fnu``)
             canonical UE8M0 block-32 scales.
         bias: optional ``[N]`` ``bfloat16`` or ``float32`` bias.
         out: optional preallocated 2D ``[M, N]`` ``bfloat16`` or ``float32`` output.
         pdl: enable SM120 Programmatic Dependent Launch (defaults to env flag).
-        variant: kernel dispatch variant override (``0`` = auto, ``1`` = FMA, ``2`` = TC).
+        variant: kernel dispatch variant override (``0`` = auto, ``1`` = FMA,
+            ``2`` = W8A16 TC, ``3`` = SM120 inline ``mxf8f6f4`` TC, ``4`` = SM120
+            pre-quantized 2-launch ``mxf8f6f4`` TC, ``40..53`` = explicit Cycle 3
+            inline ``mxf8f6f4`` geometry, ``54..59`` = zero-tail-wave inline
+            ``mxf8f6f4`` geometry, ``60..69`` = pre-quantized ``mxf8f6f4`` geometry).
+        clamp_limit: optional positive float enabling fused ``clamped_relu2`` epilogue.
     """
     ext = _get_ext()
     if ext is None or not hasattr(ext, "mxfp8_w8a16_gemv"):
@@ -274,15 +343,30 @@ def mxfp8_w8a16_gemv(
 
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
     var = _default_variant() if variant is None else int(variant)
-    y = ext.mxfp8_w8a16_gemv(
-        x_2d,
-        weight,
-        weight_scale_inv,
-        out,
-        bias,
-        use_pdl,
-        var,
-    )
+    if var == 0 and not preq_tc_enabled() and m > 16:
+        var = 3
+    clim = float(clamp_limit) if clamp_limit is not None else 0.0
+    if clim > 0.0:
+        y = ext.mxfp8_w8a16_gemv(
+            x_2d,
+            weight,
+            weight_scale_inv,
+            out,
+            bias,
+            use_pdl,
+            var,
+            clim,
+        )
+    else:
+        y = ext.mxfp8_w8a16_gemv(
+            x_2d,
+            weight,
+            weight_scale_inv,
+            out,
+            bias,
+            use_pdl,
+            var,
+        )
     if len(orig_shape) != 2:
         return y.view(*orig_shape[:-1], n)
     return y

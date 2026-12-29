@@ -4,6 +4,44 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.46.0] - 2026-12-29
+
+### Highlights
+- **SM120 Native Hardware `mxf8f6f4` MXFP8 Tensor-Core GEMM & NemoChonk-Nano Fusion Suite (`qf_mxfp8_gemv.cu`, `mxfp8_gemv.py`, `qf_rowwise_fp8_gemv.cu`, `0039`) — Record `16K` Coding Agent Throughput (`1,225.6 tok/s` `C8 T3`), Sub-20 ms `C16` ITL50 & `+722 MiB` Extra Free VRAM**:
+  - Added native SM120 hardware `mma.sync.aligned.kind::mxf8f6f4.block_scale` MXFP8 Tensor-Core kernels across `M=4..64` plus a CUDA-Graph-safe two-launch pre-quantized path (`mxfp8_quant_x_kernel` + `mxfp8_gemm_mxf8_preq_tc_kernel`, `QUASAR_MXFP8_PREQ_TC=1`) that eliminates the 192-CTA tail wave on 188-SM RTX PRO 6000 GPUs (`dense_mlp_up_relu2 M=64`: `1.07×` vs FlashInfer; `dense_mlp_down M=16/64`: `1.73×/1.38×`; `fc1_latent M=4..64`: `1.14×–1.41×`; `fc2_latent M=4..32`: `1.05×–1.11×`; `o_proj M=13..32`: `1.12×–1.24×`).
+  - Added fused MXFP8 + NaN-safe BF16 `clamped_relu2`, fused MXFP4 MoE + `fc2_norm`, single-CTA `route_mistral5_sm120`, `262K` rowwise-FP8 `lm_head` (`0039`), and Cold-L2 verified GDP rowwise-FP8 GEMV dispatch (`gdp_out M=3..4 +24.8%`, `gdp_in M=2 +3.4%`).
+  - Pushed live **`NemoChonk-Nano-95B` (`6.50M` NVFP4 KV)** to new all-time **`16K` Coding Agent records across all 6/6 turns** (**`C4 T1 917.9 ms` / `T2 701.6` / `T3 799.5 tok/s`** at `4.00 ms` TPOT; **`C8 T1 1,029.7 ms` / `T2 1,004.1` / `T3 1,225.6 tok/s`** at `133.1 ms` TTFT — **`+38.5%` faster with `2.50×` lower TTFT than Basalt `v0.12.0`**!), first sub-20 ms **`C16` ITL50 (`19.94 ms`, `1,685.7 tok/s` = `+20.9%` vs Basalt)**, **`20,365–20,791 tok/s`** long-context prefill (`+9.0%–+9.7%` vs Basalt), **`eval-kl 98.18%` Top-1 (`377/384`, `Mean Sym-KL 0.005479`, `6/6 PASS`)**, and **`3,631 MiB` free VRAM (`+722 MiB` more than `v0.45.0`)**.
+- **SM120 AOT PDL Block-FP8 MTP MoE, Pipelined `MAXT=4` DP4A NVFP4 MoE & Previously Untuned Venus `wide_gemm` Kernels (`qf_moe_block_fp8.cu`, `block_fp8_moe_sm120.py`, `qf_moe.cu`, `wide_gemm.py`, `qf_pdl_gemv.cu`, `0023`, `0040`) — All-Time `Agent-Venus-125B` `C16 T=0.7` (`1,194.4 tok/s`), `16K` Agent (`934.0 tok/s`) & `+486 MiB` Free VRAM**:
+  - Added a dedicated SM120 AOT PDL Block-FP8 SwiGLU MTP MoE kernel (`qf_moe_block_fp8.cu`, `0040`, `1.11×` Cold-L2 win at `M=1`) and upgraded `qf_moe.cu` with `MAXT=4` + 2-stage pipelined `moe_gemm2_kernel` + 16B epilogue (`QUASAR_MOE_DP4A_V56=1`, scoped cleanly to `I=640` where it wins `1.045×–1.076×` and saves `-0.27..-0.36 ms/step` at `T=4..5`, updating `quasar/runtime/moe.py` crossover to `default_max_t=5`).
+  - Added Cold-L2 tuned SM120 `wide_gemm.py` configs for previously untuned `Agent-Venus` shapes — `o_proj (2560, 3072)` (`1.43×–1.58×` × 12L), `in_proj_ba (96, 2560)` (`1.60×–1.94×` × 36L), `index_q_proj (512, 2560)` (`1.45×–1.85×` × 12L), `mtp_fc (2560, 5120)` (`1.72×–2.09×`), plus `out_proj M=64` (`1.11×` × 36L), `sh_gate_up M=64` (`1.07×` × 48L), `sh_down M=32` (`1.07×` × 48L), `qf_pdl_gemv` winners (`in_proj M=16 +5.9%`, `attn_qkv M=8`), and `GatedResidualState.select_rows` hardening (`0023`).
+  - Pushed live **`Agent-Venus-125B` (`512K YaRN`, `--enable-mixed-chunk`)** to new all-time records: **`C16 T=0.7 1,194.4 tok/s`** (**`+4.7%` vs `v0.45.0`**, **`4.77×`** Upstream SGLang!), **`C4 T=0.7 559.1` (`+5.9%`) / `C8 T=0.7 809.0 tok/s` (`+3.0%`)**, **`16K` Agent `C4 T3 607.1` (`+6.2%`, `4.59 ms` TPOT) / `C8 T3 934.0 tok/s` (`+5.2%`, `3.54×` Upstream)**, **`det_c1 struct_json 446.1 tok/s` (`2.24 ms` TPOT, avg `377.2`)**, **`128K / 131K` needle `17,506.2 / 18,506.8 tok/s`**, and **`1,985 MiB` free VRAM (`+486 MiB` more than `v0.45.0`)**.
+- **DFlash2 Low-Latency Optimizations, Upstream `#57362` PDL Backport & `Qwen4-35B` Record `1,104.6 tok/s` `C1` JSON + `1,645.4 tok/s` `C8` Agent (`qf_moe_tc.cu`, `wide_gemm.py`, `0041`, `0042`)**:
+  - Backported upstream SGLang `#57362` PDL fusion alongside DFlash2 single-stream optimizations (`0041`), added `route_meta_o1_tc_kernel<256>` + `2w_le8` in `qf_moe_tc.cu`, tuned `Qwen4 attn_qkv M=32` (`1.11×` × 10L), and included an opt-in SM120 AOT CUDA GDN verify kernel (`qf_gdn_verify_sm120.cu`, `0042`, default off).
+  - Pushed live **`Qwen4-35B-A3B-NVFP4` (`8.0M` NVFP4 + DFlash2)** to its first **`>1,100 tok/s` deterministic `struct_json` (`1,104.6 tok/s`, `0.91 ms` TPOT; 3-prompt avg `733.3`, `+6.8%` vs `v0.45.0` and `2.14×` vs SGLang `main 0bcaed99`)**, new all-time **`16K` Agent records (`C4 T1 610.4 ms` / `T2 1,091.3` / `T3 1,049.3`; `C8 T3 1,645.4 tok/s`, `+10.9%` vs `v0.45.0` and `+34.5%` vs Basalt `v0.12.0`!)**, **`128K` diverse needle `38,248.4 tok/s` (`3.349 s`, `+13.4%` vs Basalt `nvfp4`, `1.67×` vs SGLang `0bcaed99`)**, **`C16 T=0.7 2,433.6 tok/s` (`12.71 ms` ITL95)**, and **`19,265 MiB` free VRAM** (`0` errors, `5/5 PASS`).
+
+### Live `v0.45.0 → v0.46.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.45.0` | **`v0.46.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.5M** `16K` Agent `C4 T2 / T3` · `C8 T3` | `665.4 / 721.5` · `1,204.5` | **`701.6 / 799.5` · `1,225.6 tok/s`** | **`+5.4% / +10.8%` · `+1.8%` (`+38.5%` vs Basalt `v0.12.0`!)** |
+| **`NemoChonk-Nano-95B` 6.5M** `C16` ITL50 / Post-Stress Free VRAM | `20.2 ms` / `2,909 MiB` | **`19.94 ms` (`1,685.7`) / `3,631 MiB`** | **First sub-20 ms ITL50 · `+722 MiB` VRAM!** |
+| **`Agent-Venus-125B` 512K** `C4 / C8 / C16` (`T=0.7`) Agg | `527.8 / 785.1 / 1,140.7` | **`559.1 / 809.0 / 1,194.4 tok/s`** | **`+5.9% / +3.0% / +4.7%` — ALL-TIME RECORD (`4.77×` Upstream!)** |
+| **`Agent-Venus-125B` 512K** `16K` Agent `C4 T3 / C8 T3` · Free VRAM | `571.5 / 888.0` · `1,499 MiB` | **`607.1 / 934.0 tok/s` · `1,985 MiB`** | **`+6.2% / +5.2%` · `+486 MiB` VRAM!** |
+| **`Agent-Venus-125B` 512K** `det_c1` JSON (`TPOT`) / `131K` Prefill | `412` / `18,482.5 tok/s` | **`446.1` (`2.24 ms`) / `18,506.8 tok/s`** | **All-time JSON C1 & `131K` (`7.09 s`) records** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `det_c1` Avg (`struct_json` `TPOT`) | `686.4` (`1,062.9` / `0.94 ms`) | **`733.3` (`1,104.6` / `0.91 ms`)** | **`+6.8%` avg · first `>1,100 tok/s` JSON!** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `16K` Agent `C4 T2/T3` · `C8 T3` | `1,024 / 1,008` · `1,484` | **`1,091.3 / 1,049.3` · `1,645.4 tok/s`** | **`+6.6% / +4.1%` · `+10.9%` (`+34.5%` vs Basalt `v0.12.0`!)** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.46.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.45.0] - 2026-12-28
 
 ### Highlights

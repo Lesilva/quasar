@@ -67,6 +67,17 @@ def v36_enabled() -> bool:
     )
 
 
+def v55_enabled() -> bool:
+    """1-flag killswitch for Quasar v0.55 SM120 wide_gemm wave-aligned upgrades
+    (Agent-Venus C8/C16 M=32/64 & Qwen4 M=32/64 188-SM fill + SPLIT_K==1 EVEN_N)."""
+    return os.environ.get("QUASAR_WIDE_GEMM_V55", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def wide_pdl_enabled() -> bool:
     """Resolve Triton PDL for wide_gemm; QUASAR_WIDE_GEMM_PDL overrides global PDL when set."""
     if not _HAS_GDC:
@@ -384,6 +395,7 @@ def _launch_tile(x, w, s, y, cfg, *, fp16_mma=None, evict_w=None, split_k=None):
     N = w.shape[0]
     use_pdl = wide_pdl_enabled()
     use_v36 = v36_enabled()
+    use_v55 = v55_enabled()
     eff_split_k = min(max(1, req_split_k), max(1, triton.cdiv(K, bk)))
     if eff_split_k > 1 and not _tile_splitk_fits(M, N, eff_split_k):
         eff_split_k = 1
@@ -391,11 +403,14 @@ def _launch_tile(x, w, s, y, cfg, *, fp16_mma=None, evict_w=None, split_k=None):
         grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
         # Empirical SM120 Cold-L2 A/B: keep EARLY_PDL=False on SPLIT_K==1 and multi-wave
         # grids so dependent CTAs never steal SM occupancy from active GEMM waves.
+        # Enable unmasked EVEN_N epilogue when N is an exact multiple of BLOCK_N (removes
+        # n_mask + tl.minimum predication on every aligned Venus/Qwen4 linear).
+        even_n = bool(use_v55 and (N % bn == 0))
         _w8a16_mtile_kernel[grid](
             x, w, s, y, y, M, N, K, x.stride(0), w.stride(0), y.stride(0), 0,
             BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
             USE_PDL=use_pdl, FP16_MMA=use_fp16_mma, EVICT_W=use_evict_w, EVEN_M=M % bm == 0,
-            SPLIT_K=1, EVEN_N=False, EARLY_PDL=False,
+            SPLIT_K=1, EVEN_N=even_n, EARLY_PDL=False,
             launch_pdl=use_pdl, num_warps=warps, num_stages=stages,
         )
     else:
@@ -537,6 +552,28 @@ TUNED = {
     (13312, 2560, 64): ("tile", 32, 64, 128, 4, 3),               # 32.8 us (1.69x bf16)
     (13312, 2560, 96): ("tile", 32, 128, 128, 4, 3, True, False), # 29.9 us vs 31.0 us GraphSpan (1.04x x 12L)
     (13312, 2560, 128): ("fp8tc",),                           #                             37.9 us vs 51.2 us W8A16 (1.35x x 12L!)
+    # Agent-Venus-125B QSA o_proj (2560x3072 x 12L; previously untuned 80-CTA fallback!)
+    (2560, 3072, 32): ("tile", 32, 64, 128, 4, 4, False, True, 4),  # 160 CTAs single-wave early PDL, zero M-split, FP16-MMA
+    (2560, 3072, 48): ("tile", 16, 64, 128, 4, 4, False, True, 3),  # 360 CTAs (1.91 waves), FP16-MMA
+    (2560, 3072, 64): ("tile", 32, 128, 128, 4, 4, False, True, 4), # 160 CTAs single-wave early PDL, FP16-MMA
+    (2560, 3072, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3), # 180 CTAs single-wave early PDL, FP16-MMA
+    (2560, 3072, 128): ("tile", 32, 128, 128, 4, 3, True, True, 4), # 320 CTAs, FP16-MMA
+    # Agent-Venus-125B Cold-L2 swept shapes: GDN in_proj_ba (96x2560 x 36L, 1.60-1.94x), QSA index_q_proj (512x2560 x 12L, 1.45-1.85x), MTP fc (2560x5120 x 1L, 1.72-2.09x)
+    (96, 2560, 32): ("splitk", 16, 256, 10, 4, 3, 32, True),        # in_proj_ba (36L): 6.15 us vs 11.93 us fallback (1.94x!)
+    (96, 2560, 48): ("splitk", 16, 256, 8, 4, 3, 64, False),        # in_proj_ba (36L): 7.50 us vs 12.28 us fallback (1.64x!)
+    (96, 2560, 64): ("splitk", 16, 128, 10, 4, 3, 64, False),       # in_proj_ba (36L): 7.71 us vs 12.31 us fallback (1.60x!)
+    (96, 2560, 96): ("tile", 32, 16, 128, 4, 3, False, True, 8),    # in_proj_ba (36L): 144 CTAs 1-wave early PDL, EVEN_N
+    (96, 2560, 128): ("tile", 32, 32, 128, 4, 3, False, True, 8),   # in_proj_ba (36L): 96 CTAs 1-wave early PDL, EVEN_N
+    (512, 2560, 32): ("splitk", 16, 128, 8, 4, 3, 32, True),        # index_q_proj (12L): 8.11 us vs 13.06 us fallback (1.61x!)
+    (512, 2560, 48): ("splitk", 16, 256, 4, 4, 3, 64, True),        # index_q_proj (12L): 8.61 us vs 13.19 us fallback (1.53x!)
+    (512, 2560, 64): ("splitk", 16, 128, 8, 4, 3, 64, True),        # index_q_proj (12L): 9.45 us vs 13.69 us fallback (1.45x!)
+    (512, 2560, 96): ("tile", 32, 64, 256, 8, 3, False, True, 4),   # index_q_proj (12L): 96 CTAs 1-wave early PDL, EVEN_N
+    (512, 2560, 128): ("tile", 32, 64, 256, 8, 4, False, True, 4),  # index_q_proj (12L): 128 CTAs 1-wave early PDL, EVEN_N
+    (2560, 5120, 32): ("tile", 32, 64, 128, 8, 3, False, True, 4),  # mtp_fc (1L): 16.27 us vs 32.77 us fallback (2.01x!)
+    (2560, 5120, 48): ("tile", 16, 128, 128, 4, 4, False, True, 3), # mtp_fc (1L): 16.28 us vs 34.01 us fallback (2.09x!)
+    (2560, 5120, 64): ("tile", 32, 128, 128, 4, 4, False, True, 4), # mtp_fc (1L): 16.81 us vs 34.43 us fallback (2.05x!)
+    (2560, 5120, 96): ("tile", 32, 128, 128, 4, 4, False, True, 3), # mtp_fc (1L): 180 CTAs 1-wave early PDL, FP16-MMA
+    (2560, 5120, 128): ("tile", 32, 128, 128, 4, 3, True, True, 4), # mtp_fc (1L): 320 CTAs, FP16-MMA
     (10240, 2560, 32): ("tile", 16, 64, 128, 8, 4, False, True),  # Qwen3.8 aux proj 24.6 us vs 26.6 us (1.08x tile_f16)
     (10240, 2560, 48): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us
     (10240, 2560, 64): ("tile", 32, 128, 256, 8, 3),          #                             26.6 us
@@ -941,11 +978,29 @@ TUNED_V36 = {
 }
 
 
+# Quasar v0.55/v0.56 SM120 188-SM wave-aligned upgrades (208 MiB Cold-L2 A/B pruned:
+# keeps ONLY strictly proven >= 1.07x winners; all neutral / < 1.00x entries pruned).
+# Gated by QUASAR_WIDE_GEMM_V55=1 (default on; set 0 for clean A/B).
+TUNED_V55 = {
+    # Agent-Venus-125B (H=2560): out_proj M=64 single-wave SK4 (20.22 -> 18.18 us, 1.11x x 36L).
+    (2560, 6144, 64): ("tile", 32, 128, 128, 4, 4, False, True, 4),
+    # Agent-Venus-125B (H=2560): sh_gate_up M=64 (11.06 -> 10.33 us, 1.07x x 48L) & sh_down M=32 (8.18 -> 7.63 us, 1.07x x 48L).
+    (1280, 2560, 64): ("tile", 16, 128, 128, 4, 4, False, True, 4),
+    (2560, 640, 32): ("tile", 16, 64, 256, 4, 4, False, False, 1),
+    # Qwen4-35B (H=2048): attn_qkv M=32 2x SM fill + FP16-MMA (20.48 -> 18.50 us, 1.11x x 10L).
+    (9216, 2048, 32): ("tile", 32, 64, 128, 4, 3, True, True),
+}
+
+
 @functools.lru_cache(maxsize=512)
-def _plan_cached(M: int, N: int, K: int, use_v36: bool, use_fp8tc: bool):
+def _plan_cached(M: int, N: int, K: int, use_v36: bool, use_v55: bool, use_fp8tc: bool):
     mb = m_bucket(M)
 
     def _lookup(bucket: int):
+        if use_v55:
+            c = TUNED_V55.get((N, K, bucket))
+            if c is not None:
+                return c
         if use_v36:
             c = TUNED_V36.get((N, K, bucket))
             if c is not None:
@@ -973,7 +1028,7 @@ def _plan_cached(M: int, N: int, K: int, use_v36: bool, use_fp8tc: bool):
 
 
 def plan(M: int, N: int, K: int):
-    return _plan_cached(M, N, K, v36_enabled(), fp8tc_enabled())
+    return _plan_cached(M, N, K, v36_enabled(), v55_enabled(), fp8tc_enabled())
 
 
 def supported(x, w, scale) -> bool:
@@ -1057,6 +1112,7 @@ def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str,
     def_fp16_mma = fp16_mma_enabled()
     lim_1pass = fp8tc_1pass_max_k()
     use_v36 = v36_enabled()
+    use_v55 = v55_enabled()
 
     for N, K in nk_pairs:
         even_n_red = (N % 64 == 0)
@@ -1075,7 +1131,7 @@ def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str,
                 gm = (m + bm - 1) // bm
                 gn = (N + bn - 1) // bn
                 early_pdl = bool(use_v36 and eff_sk > 1 and (gm * gn * eff_sk <= 188))
-                even_n = bool(early_pdl and (N % bn == 0))
+                even_n = bool(((eff_sk == 1 and use_v55) or early_pdl) and (N % bn == 0))
                 tile_specs.add(
                     (bm, bn, bk, warps, stages, use_evict_w, use_fp16_mma, eff_sk, even_k, m % bm == 0, m % 16 == 0, even_n, early_pdl)
                 )
@@ -1100,8 +1156,8 @@ def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str,
     if tile_specs or splitk_specs or fp8tc_specs:
         for bm in (16, 32):
             for even_m, m_div16 in ((True, True), (False, False)):
-                tile_specs.add((bm, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, even_m, m_div16, False, False))
-        tile_specs.add((32, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, False, True, False, False))
+                tile_specs.add((bm, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, even_m, m_div16, use_v55, False))
+        tile_specs.add((32, 64, 128, 4, 3, def_evict_w, def_fp16_mma, 1, True, False, True, use_v55, False))
 
     return {
         "tile": tile_specs,
@@ -1153,6 +1209,7 @@ def prewarm_model_shapes(
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     shape_key = frozenset((int(n), int(k)) for n, k in shapes) if shapes is not None else None
     use_v36 = v36_enabled()
+    use_v55 = v55_enabled()
     use_pdl = wide_pdl_enabled()
     dedup_key = (
         dev_idx,
@@ -1164,6 +1221,7 @@ def prewarm_model_shapes(
         fp8tc_1pass_max_k(),
         use_pdl,
         use_v36,
+        use_v55,
     )
     if not force and dedup_key in _PREWARMED_SHAPES:
         return empty

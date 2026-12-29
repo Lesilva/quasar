@@ -2169,26 +2169,54 @@ def prewarm(
     s_up = torch.ones((K,), dtype=torch.float32, device=device)
     inject_w = torch.zeros((hc, K), dtype=torch.bfloat16, device=device)
     try:
-        # Warm M=128 (sub_splits=2) and M=640 (sub_splits=1); M=4096 is warmed by prefill CUDA graph capture.
-        for m_val, label in ((128, "sk2"), (640, "sk1")):
+        # Warm ALL reachable HC Prefill v3 Triton constexpr specializations using tiny
+        # transient tensors (< 4 MiB peak) so neither eager C4/C8 chunks nor 16K Agent
+        # Turn-1 prefills (including M>=1536/3072 fused_raw, non-div-64 EVEN_M=False,
+        # and ZenMoE deferred shared_combine HAS_SHARED=True) incur mid-serving JIT stalls.
+        prewarm_plans = [
+            # (m_val, ref_m_for_cfg, label)
+            (128, 128, "sk2_even"),
+            (65, 128, "sk2_odd"),
+            (128, 640, "sk1_even"),
+            (128, 2048, "raw1536_even"),
+            (65, 2048, "raw1536_odd"),
+            (128, 4096, "raw3072_even"),
+            (65, 4096, "raw3072_odd"),
+        ]
+        for m_val, ref_m, label in prewarm_plans:
             hi = torch.zeros((m_val, K), dtype=torch.bfloat16, device=device)
             blk = torch.zeros((m_val, hs), dtype=torch.bfloat16, device=device)
             gate = torch.zeros((m_val, hc, hc), dtype=torch.float32, device=device)
+            shared_g = torch.ones((m_val,), dtype=torch.float32, device=device)
+            cfg_no_comb = _default_v3_cfg(ref_m, hs, R, has_combine=False)
+            cfg_comb = _default_v3_cfg(ref_m, hs, R, has_combine=True)
             # combine=False, inject=True
             hc_norm_mix_prefill_v3_run(
                 hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
-                hc=hc, hs=hs, inject_w=inject_w, combine=None,
+                hc=hc, hs=hs, inject_w=inject_w, combine=None, cfg=cfg_no_comb,
             )
-            # combine=True, inject=True
+            # combine=True, inject=True, HAS_SHARED=False
+            hc_norm_mix_prefill_v3_run(
+                hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
+                hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate), cfg=cfg_comb,
+            )
+            # combine=True, inject=True, HAS_SHARED=True (ZenMoE deferred shared_g_out)
             hc_norm_mix_prefill_v3_run(
                 hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
                 hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate),
+                shared_combine=(blk, shared_g), cfg=cfg_comb,
             )
             if with_aux and prefill_hc_dflash_aux_enabled():
                 aux = torch.empty((m_val, hs), dtype=torch.bfloat16, device=device)
                 hc_norm_mix_prefill_v3_run(
                     hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
-                    hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate), aux_out=aux,
+                    hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate),
+                    aux_out=aux, cfg=cfg_comb,
+                )
+                hc_norm_mix_prefill_v3_run(
+                    hi, norm_w, 1e-6, w_down, s_down, w_up, s_up,
+                    hc=hc, hs=hs, inject_w=inject_w, combine=(blk, gate),
+                    aux_out=aux, shared_combine=(blk, shared_g), cfg=cfg_comb,
                 )
             warmed.append(label)
         torch.cuda.synchronize(device)

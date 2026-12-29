@@ -64,6 +64,22 @@ def _default_pdl() -> bool:
     return _env_flag("QUASAR_MXFP4_MOE_PDL", "1")
 
 
+def _decode_variant() -> int:
+    raw = os.environ.get("QUASAR_MXFP4_MOE_DECODE_VARIANT", "").strip()
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    if not _env_flag("QUASAR_MXFP4_MOE_DECODE_W4A8", "0"):
+        return 1
+    return 0
+
+
+def _decode_supports_variant(ext) -> bool:
+    return "variant" in (getattr(ext.mxfp4_moe_relu2_decode, "__doc__", "") or "")
+
+
 def _prefill_variant() -> int:
     raw = os.environ.get("QUASAR_MXFP4_MOE_PREFILL_VARIANT", "").strip()
     if raw:
@@ -99,6 +115,95 @@ def enabled() -> bool:
         return False
     ext = _get_ext()
     return ext is not None and hasattr(ext, "mxfp4_moe_relu2_decode")
+
+
+def supports_fused_fc2_norm() -> bool:
+    """Return True iff compiled `mxfp4_moe_relu2_decode` supports fused `fc2_norm_weight`."""
+    if not enabled():
+        return False
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "mxfp4_moe_relu2_decode"):
+        return False
+    return "fc2_norm_weight" in (getattr(ext.mxfp4_moe_relu2_decode, "__doc__", "") or "")
+
+
+def route_mistral5_enabled() -> bool:
+    """Return True iff SM120 AOT PDL `route_mistral5_sm120` is enabled and compiled."""
+    if not _env_flag("QUASAR_MISTRAL5_CUDA_ROUTE", "1"):
+        return False
+    if not _is_sm12x_device():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "route_mistral5_sm120")
+
+
+def can_use_route_mistral5_sm120(
+    gating_output: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    *,
+    max_tokens: int = MAX_SUPPORTED_M,
+) -> bool:
+    """Fast eligibility guard for SM120 PDL `route_mistral5_sm120` (E=512, top_k=10)."""
+    if not route_mistral5_enabled():
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    if topk != SUPPORTED_TOPK:
+        return False
+    if (
+        not gating_output.is_cuda
+        or not bias.is_cuda
+        or gating_output.device != bias.device
+        or gating_output.ndim != 2
+        or gating_output.shape[1] != 512
+        or gating_output.stride(1) != 1
+        or (gating_output.stride(0) & 3) != 0
+        or bias.ndim != 1
+        or bias.shape[0] != 512
+        or not bias.is_contiguous()
+    ):
+        return False
+    m = int(gating_output.shape[0])
+    if m < 1 or m > max_tokens:
+        return False
+    if gating_output.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    if bias.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    l_mask = 7 if gating_output.dtype == torch.bfloat16 else 15
+    b_mask = 7 if bias.dtype == torch.bfloat16 else 15
+    if (gating_output.data_ptr() & l_mask) != 0 or (bias.data_ptr() & b_mask) != 0:
+        return False
+    return True
+
+
+def route_mistral5_sm120(
+    gating_output: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    bias_on_logits: bool,
+    routed_scale: float,
+    *,
+    pdl: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """AOT SM120 PDL top-10 router for E=512 (exact match to `route_mistral5`)."""
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "route_mistral5_sm120"):
+        raise RuntimeError(
+            "qfuse_ext.route_mistral5_sm120 is not compiled in this Quasar build"
+        )
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    return ext.route_mistral5_sm120(
+        gating_output,
+        bias,
+        int(topk),
+        bool(renormalize),
+        bool(bias_on_logits),
+        float(routed_scale),
+        use_pdl,
+    )
 
 
 def prefill_enabled() -> bool:
@@ -248,8 +353,15 @@ def mxfp4_moe_relu2_sm120(
     clamp_limit: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
     pdl: Optional[bool] = None,
+    fc2_norm_weight: Optional[torch.Tensor] = None,
+    fc2_norm_eps: float = 0.0,
 ) -> torch.Tensor:
-    """Fused SM120 PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights."""
+    """Fused SM120 PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights.
+
+    When ``fc2_norm_weight`` (``[768]`` BF16) is provided for decode ``M <= 128``,
+    fuses exact FP32 RMSNorm (``eps = fc2_norm_eps``) directly into the Stage-4
+    top-k reduction kernel with zero extra launch and zero global atomics.
+    """
     ext = _get_ext()
     if ext is None or not hasattr(ext, "mxfp4_moe_relu2_decode"):
         raise RuntimeError(
@@ -260,6 +372,10 @@ def mxfp4_moe_relu2_sm120(
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
     clim = float(clamp_limit) if clamp_limit is not None else 0.0
     if m > max_m():
+        if fc2_norm_weight is not None:
+            raise ValueError(
+                "mxfp4_moe_relu2_sm120: fused fc2_norm_weight is only supported for M <= max_m()"
+            )
         if ext is None or not hasattr(ext, "mxfp4_moe_relu2_prefill"):
             raise RuntimeError(
                 "qfuse_ext.mxfp4_moe_relu2_prefill is not compiled in this Quasar build"
@@ -284,6 +400,58 @@ def mxfp4_moe_relu2_sm120(
     dev_idx = hidden_states.device.index or 0
     if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
         prealloc(hidden_states)
+
+    dec_variant = _decode_variant()
+    has_variant = _decode_supports_variant(ext)
+
+    if fc2_norm_weight is not None:
+        if has_variant:
+            return ext.mxfp4_moe_relu2_decode(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                w1,
+                w1_scale.view(torch.uint8),
+                w2,
+                w2_scale.view(torch.uint8),
+                clim,
+                out,
+                use_pdl,
+                fc2_norm_weight,
+                float(fc2_norm_eps),
+                dec_variant,
+            )
+        return ext.mxfp4_moe_relu2_decode(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale.view(torch.uint8),
+            w2,
+            w2_scale.view(torch.uint8),
+            clim,
+            out,
+            use_pdl,
+            fc2_norm_weight,
+            float(fc2_norm_eps),
+        )
+
+    if has_variant:
+        return ext.mxfp4_moe_relu2_decode(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale.view(torch.uint8),
+            w2,
+            w2_scale.view(torch.uint8),
+            clim,
+            out,
+            use_pdl,
+            None,
+            0.0,
+            dec_variant,
+        )
 
     return ext.mxfp4_moe_relu2_decode(
         hidden_states,

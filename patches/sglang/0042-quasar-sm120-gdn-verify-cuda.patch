@@ -1,0 +1,106 @@
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 0492314f..2c6faf30 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -61,6 +61,12 @@ except ImportError:
+     _quasar_gdn_prefill_enabled = None
+     _quasar_gdn_prefill_min_tokens = None
+     _try_quasar_gdn_prefill_conv_qkv = None
++try:
++    from quasar.kernels.gdn_verify_sm120 import (
++        try_gdn_replayssm_verify_sm120 as _try_quasar_gdn_replayssm_verify,
++    )
++except ImportError:
++    _try_quasar_gdn_replayssm_verify = None
+ 
+ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
+     LinearAttnKernelBase,
+@@ -2677,6 +2683,35 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             )
+         ):
+             return out.reshape(value.shape)
++        if _try_quasar_gdn_replayssm_verify is not None and _try_quasar_gdn_replayssm_verify(
++            q=q,
++            k=k,
++            v=v,
++            a=a,
++            b=b,
++            A_log=layer.A_log,
++            dt_bias=layer.dt_bias,
++            checkpoint_state=layer_cache.temporal,
++            d_cache=d_cache,
++            k_cache=layer_cache.replayssm_k,
++            g_cache=layer_cache.replayssm_g,
++            rawv_cache=layer_cache.replayssm_rawv,
++            rawk_cache=layer_cache.replayssm_rawk,
++            beta_cache=layer_cache.replayssm_beta,
++            out=out,
++            query_start_loc=query_start_loc,
++            ssm_state_indices=cache_indices,
++            replay_indices=replay_indices,
++            write_pos=mamba_pool.replayssm_spec_write_pos,
++            cache_base=mamba_pool.replayssm_cache_base,
++            is_flush=mamba_pool.replayssm_is_flush,
++            max_cache_len=max_cache_len,
++            max_spec_len=draft_token_num,
++            scale=K**-0.5,
++            use_qk_l2norm_in_kernel=True,
++            null_block_id=-1,
++        ):
++            return out.reshape(value.shape)
+         self.replayssm_dispatcher.verify(
+             q=q,
+             k=k,
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 692c3655..92040c44 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -26,6 +26,12 @@ if not is_cpu():
+     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+         fused_sigmoid_gating_delta_rule_update,
+     )
++try:
++    from quasar.kernels.gdn_verify_sm120 import (
++        try_gdn_recurrent_verify_sm120 as _try_quasar_gdn_recurrent_verify,
++    )
++except ImportError:
++    _try_quasar_gdn_recurrent_verify = None
+ 
+ if is_npu():
+     from sgl_kernel_npu.operators.attention.gdn import (
+@@ -410,6 +416,35 @@ class TritonGDNKernel(LinearAttnKernelBase):
+                 "k_states_buffer": k_states_buffer,
+                 "g_states_buffer": g_states_buffer,
+             }
++        if _try_quasar_gdn_recurrent_verify is not None and not (
++            is_cpu() or is_npu() or is_xpu() or is_hip()
++        ):
++            quasar_out = _try_quasar_gdn_recurrent_verify(
++                A_log=A_log,
++                dt_bias=dt_bias,
++                q=q,
++                k=k,
++                v=v,
++                a=a,
++                b=b,
++                initial_state_source=ssm_states,
++                initial_state_indices=cache_indices,
++                cu_seqlens=query_start_loc,
++                use_qk_l2norm_in_kernel=True,
++                softplus_beta=1.0,
++                softplus_threshold=20.0,
++                disable_state_update=True,
++                intermediate_states_buffer=intermediate_states_buffer,
++                intermediate_state_indices=intermediate_state_indices,
++                cache_steps=cache_steps,
++                retrieve_parent_token=retrieve_parent_token,
++                round_beta_to_input_dtype=bool(
++                    self._recurrent_kwargs.get("round_beta_to_input_dtype", False)
++                ),
++                **tuple_args,
++            )
++            if quasar_out is not None:
++                return quasar_out
+         return fused_sigmoid_gating_delta_rule_update(
+             A_log=A_log,
+             dt_bias=dt_bias,

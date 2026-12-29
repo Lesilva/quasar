@@ -36,6 +36,7 @@ def test_csrc_present():
         "qf_moe_tc.cu",
         "qf_moe_zen_prefill.cu",
         "qf_gdn_prefill_conv_qkv.cu",
+        "qf_gdn_verify_sm120.cu",
         "qsa_sm120_fp4_verify.cu",
         "hc_boundary_fp8_sm120.cu",
         "qf_pdl_gemv.cu",
@@ -44,6 +45,7 @@ def test_csrc_present():
         "qf_mxfp8_gemv.cu",
         "qf_moe_mxfp4_relu2.cu",
         "qf_moe_mxfp4_prefill.cu",
+        "qf_moe_block_fp8.cu",
         "qf_gdp_sm120.cu",
         "qf_gdp_prefill_sm120.cu",
         "qf_rowwise_fp8_gemv.cu",
@@ -54,7 +56,7 @@ def test_csrc_present():
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 19 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 21 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -2099,9 +2101,9 @@ def test_v023_wave2_prefill_guard_and_mixed_effort():
         me_srv.server_close()
         me_thr.join(timeout=2)
 
-    # 5. C1 kernel wins: (2560, 640, 10) DP4A threshold T<=2 (Round 4 TC beats DP4A at T>=3) + w8a16_gemv M=8..16
+    # 5. C1 kernel wins: (2560, 640, 10) DP4A threshold T<=5 (dev-v056 DP4A_V56 wins T=1..5) + w8a16_gemv M=8..16
     moe_src = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
-    assert 'elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):\n        default_max_t = 2' in moe_src
+    assert 'elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):\n        default_max_t = 5' in moe_src
     w8_src = open(os.path.join(REPO, "quasar/kernels/w8a16_gemv.py"), encoding="utf-8").read()
     assert "(1, False, 15360, 2560): (32, 256, 1, True, None, 4, 3)" in w8_src
     assert "(1, False, 248320, 2048): (128, 128, 1, True, None, 4, 2)" in w8_src
@@ -3879,12 +3881,12 @@ def test_v044_mxfp4_m64_and_prefill_opts():
 
 
 def test_mxfp8_tc_and_c1_dflash_opts():
-    """Verify SM120 MXFP8 W8A16 BF16 Tensor-Core M=1..16 kernel and DFlash2 C1 / upstream backports (0030)."""
+    """Verify SM120 MXFP8 W8A16 BF16 Tensor-Core + hardware mxf8f6f4 M=1..64 kernel and DFlash2 C1 / upstream backports (0030)."""
     mx_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_gemv.cu"), encoding="utf-8").read()
-    for tok in ("mxfp8_gemv_tc_kernel", "mma_step_mxfp8_blk32", "constexpr int kMaxRows = 16;"):
+    for tok in ("mxfp8_gemv_tc_kernel", "mma_step_mxfp8_blk32", "constexpr int kMaxRows = 64;", "mxfp8_gemm_mxf8_tc_kernel"):
         assert tok in mx_cu, f"qf_mxfp8_gemv.cu missing {tok}"
     mx_py = open(os.path.join(REPO, "quasar/kernels/mxfp8_gemv.py"), encoding="utf-8").read()
-    for tok in ("MAX_SUPPORTED_M = 16", "if n <= 3072:", "_PREALLOC_DEVICES"):
+    for tok in ("MAX_SUPPORTED_M = 64", "if n <= 3072:", "_PREALLOC_DEVICES", "QUASAR_MXFP8_MXF8_TC"):
         assert tok in mx_py, f"mxfp8_gemv.py missing {tok}"
     p30 = open(
         os.path.join(REPO, "patches/sglang/0030-quasar-sm120-c1-dflash-and-upstream-fixes.patch"),
@@ -4087,6 +4089,100 @@ def test_round9_w4a8_mxfp4_prefill_0038_qsa_and_pdl_gemv():
     print("[PASS] Verified Round 9: W4A8 MXFP4 Prefill (1.50x), M=1/0038/Shortcut, QSA COMPACT12 & PDL NormGated")
 
 
+def test_v046_c1_fusions_block_fp8_mtp_and_pdl_57362():
+    """Verify post-v0.45.0 C1 super-fusions (0039), Block-FP8 MTP MoE (0040), HC prewarm, and PR #57362 / Qwen4 C1 tuning (0041)."""
+    mx8_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_gemv.cu"), encoding="utf-8").read()
+    assert "apply_clamped_relu2_if" in mx8_cu and "double clamp_limit" in mx8_cu
+    moe_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    assert "sum_m1_splitk_norm_kernel" in moe_cu and "route_mistral5_512_top10_kernel" in moe_cu
+    rw_cu = open(os.path.join(REPO, "quasar/csrc/qf_rowwise_fp8_gemv.cu"), encoding="utf-8").read()
+    assert "rowwise_fp8_gemv_vec32_fma_kernel" in rw_cu
+    p39 = open(
+        os.path.join(REPO, "patches/sglang/0039-quasar-sm120-mistral5-c1-fusions.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "QUASAR_MISTRAL5_FUSED_SHARED" in p39 and "QUASAR_MISTRAL5_FUSED_FC2_NORM" in p39 and "QUASAR_MISTRAL5_CUDA_ROUTE" in p39
+    bfp8_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_block_fp8.cu"), encoding="utf-8").read()
+    assert (
+        "up_swiglu_m1_kernel" in bfp8_cu
+        and "down_m1_kernel" in bfp8_cu
+        and "up_swiglu_fp8tc_bn128_kernel" in bfp8_cu
+        and "up_swiglu_fp8tc_bn32_kernel" in bfp8_cu
+        and "down_fp8tc_kernel" in bfp8_cu
+        and "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" in bfp8_cu
+    )
+    bfp8_py = open(os.path.join(REPO, "quasar/kernels/block_fp8_moe_sm120.py"), encoding="utf-8").read()
+    assert "QUASAR_BLOCK_FP8_MOE_SM120" in bfp8_py and "can_use_block_fp8_moe_sm120" in bfp8_py
+    p40 = open(
+        os.path.join(REPO, "patches/sglang/0040-quasar-sm120-block-fp8-mtp-moe.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "_try_block_fp8_moe_sm120" in p40 and "block_fp8_moe_sm120" in p40
+    hcp = open(os.path.join(REPO, "quasar/kernels/hc_mix_prefill.py"), encoding="utf-8").read()
+    assert "raw3072_even" in hcp and "shared_combine=(blk, shared_g)" in hcp
+    p41 = open(
+        os.path.join(REPO, "patches/sglang/0041-quasar-sm120-dflash-c1-and-pdl-57362.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in ("_DFLASH_PDL_MAX_TOKENS = 48", "base0 = tl.load(base_ptr + cols", "use_pdl=True", "route_warp_token_impl"):
+        assert tok in p41, f"0041 missing {tok}"
+    qf_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe.cu"), encoding="utf-8").read()
+    assert "load_w32" in qf_cu and "u32x8 wv[2];" in qf_cu
+    tc_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_tc.cu"), encoding="utf-8").read()
+    assert "route_meta_o1_tc_kernel<256>" in tc_cu and "nvfp4_gemm1_swiglu_quant_tc_2w_le8_kernel" in tc_cu
+    hcb_cu = open(os.path.join(REPO, "quasar/csrc/hc_boundary_fp8_sm120.cu"), encoding="utf-8").read()
+    assert "kMaxM16NBlocks = 20 + 1" in hcb_cu and "s_val[(kStreams - 1) * kStreamThreads]" in hcb_cu
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert "QUASAR_BLOCK_FP8_MOE_SM120=1" in dockerfile and "QUASAR_MISTRAL5_FUSED_SHARED=1" in dockerfile
+    print("[PASS] Verified post-v0.45.0 C1 super-fusions (0039), Block-FP8 MTP MoE (0040) & DFlash2/#57362/Qwen4 C1 (0041)")
+
+
+def test_v046_wave2_w4a8_decode_fp8tc_mtp_and_gdn_verify():
+    """Verify W4A8 MXFP4 decode MoE, Exact-K rowwise-FP8, FP8-TC Block-FP8 MTP MoE, and SM120 AOT GDN Target-Verify (0042)."""
+    moe_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    for tok in ("kind::mxf8f6f4", "up_m1_w4a8_kernel", "down_m1_w4a8_splitk_kernel",
+                "up_hybrid_w4a8_kernel", "down_hybrid_w4a8_kernel", "quant_x_mxfp8_decode_kernel"):
+        assert tok in moe_cu, f"qf_moe_mxfp4_relu2.cu missing {tok}"
+    moe_py = open(os.path.join(REPO, "quasar/kernels/mxfp4_moe_sm120.py"), encoding="utf-8").read()
+    assert "QUASAR_MXFP4_MOE_DECODE_W4A8" in moe_py
+    rw_cu = open(os.path.join(REPO, "quasar/csrc/qf_rowwise_fp8_gemv.cu"), encoding="utf-8").read()
+    assert "rowwise_fp8_gemv_exactk_multi_tc_kernel" in rw_cu
+    gdn_cu = open(os.path.join(REPO, "quasar/csrc/qf_gdn_verify_sm120.cu"), encoding="utf-8").read()
+    for tok in ("gdn_replayssm_verify_sm120", "gdn_recurrent_verify_sm120", "griddepcontrol.wait", "st.global.cs"):
+        assert tok in gdn_cu, f"qf_gdn_verify_sm120.cu missing {tok}"
+    gdn_py = open(os.path.join(REPO, "quasar/kernels/gdn_verify_sm120.py"), encoding="utf-8").read()
+    for tok in ("QUASAR_GDN_VERIFY_SM120", "try_gdn_replayssm_verify_sm120", "try_gdn_recurrent_verify_sm120"):
+        assert tok in gdn_py, f"gdn_verify_sm120.py missing {tok}"
+    p42 = open(
+        os.path.join(REPO, "patches/sglang/0042-quasar-sm120-gdn-verify-cuda.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "_try_quasar_gdn_replayssm_verify" in p42 and "_try_quasar_gdn_recurrent_verify" in p42
+    p23 = open(
+        os.path.join(REPO, "patches/sglang/0023-quasar-sm120-qsa-mtp-and-mistral5-opts.patch"),
+        encoding="utf-8",
+    ).read()
+    assert 'hasattr(gp, "dots")' in p23 and 'hasattr(gp, "parts")' in p23
+    dockerfile = open(os.path.join(REPO, "docker/Dockerfile"), encoding="utf-8").read()
+    assert (
+        "QUASAR_MXFP4_MOE_DECODE_W4A8=0" in dockerfile
+        and "QUASAR_GDN_VERIFY_SM120=0" in dockerfile
+        and "QUASAR_GDN_VERIFY_REPLAYSSM_SM120=0" in dockerfile
+    )
+    bfp8_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_block_fp8.cu"), encoding="utf-8").read()
+    for tok in ("route_and_quant_x_kernel", "up_swiglu_fp8tc_bn64_kernel", "sum_routed_bf16_kernel"):
+        assert tok in bfp8_cu, f"qf_moe_block_fp8.cu missing {tok}"
+    wg_py = open(os.path.join(REPO, "quasar/kernels/wide_gemm.py"), encoding="utf-8").read()
+    for tok in ("TUNED_V55", "QUASAR_WIDE_GEMM_V55", "2560, 3072", "(2560, 6144, 64)", "(9216, 2048, 32)", "(96, 2560, 32)", "(512, 2560, 32)", "(2560, 5120, 32)"):
+        assert tok in wg_py, f"wide_gemm.py missing {tok}"
+    moe_dp4a = open(os.path.join(REPO, "quasar/csrc/qf_moe.cu"), encoding="utf-8").read()
+    assert "QUASAR_MOE_DP4A_V56" in moe_dp4a and "launch_moe_impl<4, 2560, 640, 10, true>" in moe_dp4a
+    mx_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_gemv.cu"), encoding="utf-8").read()
+    mx_py = open(os.path.join(REPO, "quasar/kernels/mxfp8_gemv.py"), encoding="utf-8").read()
+    assert "mxfp8_quant_x_kernel" in mx_cu and "mxfp8_gemm_mxf8_preq_tc_kernel" in mx_cu and "QUASAR_MXFP8_PREQ_TC" in mx_py
+    print("[PASS] Verified W4A8 MXFP4 decode MoE, FP8-TC Block-FP8 MTP MoE, SM120 AOT GDN Verify (0042) & Cycle 3/4 SM120 upgrades")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -4117,5 +4213,7 @@ if __name__ == "__main__":
     test_round6_sparse_mqa_hc_boundary_wide_gemm_and_0036()
     test_round8_gdp_prefill_rowwise_fp8_0037_and_cli_fixes()
     test_round9_w4a8_mxfp4_prefill_0038_qsa_and_pdl_gemv()
+    test_v046_c1_fusions_block_fp8_mtp_and_pdl_57362()
+    test_v046_wave2_w4a8_decode_fp8tc_mtp_and_gdn_verify()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

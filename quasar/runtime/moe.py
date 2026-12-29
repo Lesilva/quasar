@@ -301,9 +301,9 @@ def _resolve_thresholds(H: int, I: int, topk: int, tp_size: int) -> tuple[int, i
     """
     dp4a_shape = (tp_size == 1) and ((H, I, topk) in ((2048, 512, 8), (2560, 640, 10)))
     if tp_size == 1 and (H, I, topk) == (2048, 512, 8):
-        default_max_t = 8
+        default_max_t = 5
     elif tp_size == 1 and (H, I, topk) == (2560, 640, 10):
-        default_max_t = 2
+        default_max_t = 5
     else:
         default_max_t = 0
     default_tc_min_t = (default_max_t + 1) if default_max_t > 0 else 1

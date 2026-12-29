@@ -186,7 +186,8 @@ at::Tensor mxfp8_w8a16_gemv(
     const c10::optional<at::Tensor>& out,
     const c10::optional<at::Tensor>& bias,
     bool pdl,
-    int64_t variant);
+    int64_t variant,
+    double clamp_limit);
 
 bool mxfp4_moe_relu2_prealloc(
     const at::Tensor& like,
@@ -203,6 +204,35 @@ at::Tensor mxfp4_moe_relu2_decode(
     const at::Tensor& w2,
     const at::Tensor& w2_scale,
     double clamp_limit,
+    const c10::optional<at::Tensor>& out,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight,
+    double fc2_norm_eps,
+    int64_t variant);
+std::tuple<at::Tensor, at::Tensor> route_mistral5_sm120(
+    const at::Tensor& gating_output,
+    const at::Tensor& bias,
+    int64_t topk,
+    bool renormalize,
+    bool bias_on_logits,
+    double routed_scale,
+    bool pdl);
+
+bool block_fp8_moe_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t hidden,
+    int64_t inter,
+    int64_t top_k);
+at::Tensor block_fp8_moe_decode(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w13,
+    const at::Tensor& w13_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double routed_scaling_factor,
     const c10::optional<at::Tensor>& out,
     bool pdl);
 
@@ -271,6 +301,58 @@ at::Tensor rowwise_fp8_w8a16_gemv(
     const c10::optional<at::Tensor>& bias,
     bool pdl,
     int64_t variant);
+
+at::Tensor gdn_replayssm_verify_sm120(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& checkpoint_state,
+    const at::Tensor& d_cache,
+    const at::Tensor& k_cache,
+    const at::Tensor& g_cache,
+    const c10::optional<at::Tensor>& rawv_cache,
+    const c10::optional<at::Tensor>& rawk_cache,
+    const c10::optional<at::Tensor>& beta_cache,
+    const at::Tensor& out,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& ssm_state_indices,
+    const at::Tensor& replay_indices,
+    const at::Tensor& write_pos,
+    const at::Tensor& cache_base,
+    const at::Tensor& is_flush,
+    double scale,
+    int64_t max_spec_len,
+    bool use_qk_l2norm,
+    int64_t null_block_id,
+    bool pdl);
+
+at::Tensor gdn_recurrent_verify_sm120(
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const c10::optional<at::Tensor>& initial_state_source,
+    const c10::optional<at::Tensor>& initial_state_indices,
+    const c10::optional<at::Tensor>& cu_seqlens,
+    const c10::optional<at::Tensor>& intermediate_states_buffer,
+    const c10::optional<at::Tensor>& intermediate_state_indices,
+    const c10::optional<at::Tensor>& u_states_buffer,
+    const c10::optional<at::Tensor>& k_states_buffer,
+    const c10::optional<at::Tensor>& g_states_buffer,
+    double scale,
+    double softplus_beta,
+    double softplus_threshold,
+    bool use_qk_l2norm,
+    bool disable_state_update,
+    bool round_beta_bf16,
+    bool pdl);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
@@ -394,21 +476,40 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("like"), py::arg("max_m") = 32, py::arg("max_n") = 16384,
           py::arg("max_splits") = 4);
     m.def("mxfp8_w8a16_gemv", &mxfp8_w8a16_gemv,
-          "SM120/SM121 AOT CUDA PDL MXFP8 W8A16 GEMV (M=1..32, any K%128==0, canonical UE8M0 scales)",
+          "SM120/SM121 AOT CUDA PDL MXFP8 W8A16 GEMV (M=1..16, any K%128==0, canonical UE8M0 scales, optional fused clamped_relu2)",
           py::arg("x"), py::arg("weight"), py::arg("weight_scale_inv"),
           py::arg("out") = c10::nullopt,
           py::arg("bias") = c10::nullopt,
           py::arg("pdl") = true,
-          py::arg("variant") = 0);
+          py::arg("variant") = 0,
+          py::arg("clamp_limit") = 0.0);
     m.def("mxfp4_moe_relu2_prealloc", &mxfp4_moe_relu2_prealloc,
           "Preallocate persistent workspace for SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 MoE",
           py::arg("like"), py::arg("max_m") = 16, py::arg("hidden") = 768,
           py::arg("inter") = 4096, py::arg("top_k") = 10);
     m.def("mxfp4_moe_relu2_decode", &mxfp4_moe_relu2_decode,
-          "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights (M=1..128)",
+          "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights (M=1..128, W4A8 mxf8f6f4 + BF16 fallback, optional fused fc2_norm RMSNorm)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
           py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
-          py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+          py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt, py::arg("pdl") = true,
+          py::arg("fc2_norm_weight") = c10::nullopt, py::arg("fc2_norm_eps") = 0.0,
+          py::arg("variant") = 0);
+    m.def("route_mistral5_sm120", &route_mistral5_sm120,
+          "SM120/SM121 AOT CUDA PDL Mistral-5 / NemoChonk TopK-10 router (E=512, pre-wait bias prefetch, 0 SMEM)",
+          py::arg("gating_output"), py::arg("bias"),
+          py::arg("topk") = 10, py::arg("renormalize") = true,
+          py::arg("bias_on_logits") = false, py::arg("routed_scale") = 1.0,
+          py::arg("pdl") = true);
+    m.def("block_fp8_moe_prealloc", &block_fp8_moe_prealloc,
+          "Preallocate persistent workspace for SM120/SM121 AOT PDL Block-FP8 (128x128) SwiGLU MoE",
+          py::arg("like"), py::arg("max_m") = 16, py::arg("hidden") = 2560,
+          py::arg("inter") = 640, py::arg("top_k") = 10);
+    m.def("block_fp8_moe_decode", &block_fp8_moe_decode,
+          "SM120/SM121 AOT PDL Block-FP8 (128x128) SwiGLU MoE (M=1..16, H%128==0, I%128==0, E<=2048, top_k<=16)",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w13"), py::arg("w13_scale"), py::arg("w2"), py::arg("w2_scale"),
+          py::arg("routed_scaling_factor") = 1.0,
+          py::arg("out") = c10::nullopt, py::arg("pdl") = true);
     m.def("mxfp4_moe_relu2_prefill", &mxfp4_moe_relu2_prefill,
           "SM120/SM121 AOT PDL MXFP4 non-gated clamped-ReLU^2 Prefill MoE over Marlin-repacked weights (M>=129, 0 persistent VRAM)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
@@ -445,10 +546,37 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("cache_indices"), py::arg("cu_seqlens"),
           py::arg("pdl") = true);
     m.def("rowwise_fp8_w8a16_gemv", &rowwise_fp8_w8a16_gemv,
-          "SM120/SM121 AOT PDL Rowwise-FP8 W8A16 GEMV (batched FMA M=1..4 + exact-K=1536 FP16-TC, BF16 & direct FP32 out)",
+          "SM120/SM121 AOT PDL Rowwise-FP8 W8A16 GEMV (batched FMA M=1..4 + exact-K=1536/3072 FP16-TC, BF16 & direct FP32 out)",
           py::arg("x"), py::arg("weight"), py::arg("scale"),
           py::arg("out") = c10::nullopt,
           py::arg("bias") = c10::nullopt,
           py::arg("pdl") = true,
           py::arg("variant") = 0);
+    m.def("gdn_replayssm_verify_sm120", &gdn_replayssm_verify_sm120,
+          "SM120/SM121 AOT CUDA PDL Fused GDN ReplaySSM Circular Target-Verify (K=V=128, L<=64, steps<=16, 0 spills)",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("a"), py::arg("b"),
+          py::arg("A_log"), py::arg("dt_bias"), py::arg("checkpoint_state"),
+          py::arg("d_cache"), py::arg("k_cache"), py::arg("g_cache"),
+          py::arg("rawv_cache") = c10::nullopt, py::arg("rawk_cache") = c10::nullopt,
+          py::arg("beta_cache") = c10::nullopt, py::arg("out"),
+          py::arg("query_start_loc"), py::arg("ssm_state_indices"), py::arg("replay_indices"),
+          py::arg("write_pos"), py::arg("cache_base"), py::arg("is_flush"),
+          py::arg("scale") = 0.08838834764831845, py::arg("max_spec_len") = 8,
+          py::arg("use_qk_l2norm") = true, py::arg("null_block_id") = -1, py::arg("pdl") = true);
+    m.def("gdn_recurrent_verify_sm120", &gdn_recurrent_verify_sm120,
+          "SM120/SM121 AOT CUDA PDL Fused GDN Recurrent Target-Verify (in-register S[4][4], dense snapshots & lossless tuples, 0 spills)",
+          py::arg("A_log"), py::arg("dt_bias"), py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("a"), py::arg("b"),
+          py::arg("initial_state_source") = c10::nullopt,
+          py::arg("initial_state_indices") = c10::nullopt,
+          py::arg("cu_seqlens") = c10::nullopt,
+          py::arg("intermediate_states_buffer") = c10::nullopt,
+          py::arg("intermediate_state_indices") = c10::nullopt,
+          py::arg("u_states_buffer") = c10::nullopt,
+          py::arg("k_states_buffer") = c10::nullopt,
+          py::arg("g_states_buffer") = c10::nullopt,
+          py::arg("scale") = 0.08838834764831845,
+          py::arg("softplus_beta") = 1.0, py::arg("softplus_threshold") = 20.0,
+          py::arg("use_qk_l2norm") = true, py::arg("disable_state_update") = true,
+          py::arg("round_beta_bf16") = false, py::arg("pdl") = true);
 }
