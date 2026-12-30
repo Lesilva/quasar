@@ -1469,6 +1469,833 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> encode_nvfp4_16x4_impl(
     return std::make_tuple(payload_u8, group_offsets_i32, meta_cpu);
 }
 
+// ============================================================================
+// Single-Launch Fused Pair Full-Layer 6-Mode CSF Decoder (for Hybrid Prefill)
+// ============================================================================
+template <int kGroupSize>
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_decode_groups_pair_kernel(
+        const uint8_t* __restrict__ w1_payload,
+        const int32_t* __restrict__ w1_offsets,
+        int64_t w1_total_elems,
+        int64_t w1_num_groups,
+        uint8_t* __restrict__ w1_out,
+        const uint8_t* __restrict__ w2_payload,
+        const int32_t* __restrict__ w2_offsets,
+        int64_t w2_total_elems,
+        int64_t w2_num_groups,
+        uint8_t* __restrict__ w2_out,
+        bool pdl) {
+    static_assert(kGroupSize == 32 || kGroupSize == 64, "group_size must be 32 or 64");
+    csf_pdl_wait(pdl);
+
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const int64_t total_groups = w1_num_groups + w2_num_groups;
+
+    const CsfScaleReader r1 = CsfScaleReader::make(w1_payload, w1_offsets);
+    const CsfScaleReader r2 = CsfScaleReader::make(w2_payload, w2_offsets);
+
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         idx < total_groups;
+         idx += total_warps) {
+        const bool is_w1 = (idx < w1_num_groups);
+        const int64_t g = is_w1 ? idx : (idx - w1_num_groups);
+        const int64_t total_elems = is_w1 ? w1_total_elems : w2_total_elems;
+        uint8_t* const out_u8 = is_w1 ? w1_out : w2_out;
+        const int64_t base_idx = g * kGroupSize;
+        const int len = static_cast<int>(
+            min(static_cast<int64_t>(kGroupSize), total_elems - base_idx));
+
+        uint8_t v0 = 0u;
+        uint8_t v1 = 0u;
+        if (is_w1) {
+            r1.decode_group_warp<kGroupSize>(g, v0, v1);
+        } else {
+            r2.decode_group_warp<kGroupSize>(g, v0, v1);
+        }
+
+        if (len == kGroupSize &&
+            ((reinterpret_cast<uintptr_t>(out_u8 + base_idx) & 3u) == 0u)) {
+            const uint32_t packed = CsfScaleReader::pack_warp_u32<kGroupSize>(v0, v1, lane);
+            if (lane < (kGroupSize >> 2)) {
+                reinterpret_cast<uint32_t*>(out_u8 + base_idx)[lane] = packed;
+            }
+        } else {
+            if (lane < len) {
+                out_u8[base_idx + lane] = v0;
+            }
+            if constexpr (kGroupSize == 64) {
+                if (lane + 32 < len) {
+                    out_u8[base_idx + lane + 32] = v1;
+                }
+            }
+        }
+    }
+
+    csf_pdl_trigger(pdl);
+}
+
+// ============================================================================
+// CSF-FW4: Fixed-Width 36-Byte (9 x uint32_t) 0-ULP Lossless Codec (G=64)
+//   - Pass 1: count overflow groups (max - min > 15) per warp.
+//   - CUB ExclusiveSum: deterministic 23-bit overflow indices.
+//   - Pass 2: emit fixed 9-word slots + compact overflow_raw[num_ov, 64].
+// ============================================================================
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_count_overflow_kernel(
+        const uint8_t* __restrict__ scales_u8,
+        int64_t total_elems,
+        int64_t num_groups,
+        int32_t* __restrict__ overflow_flags) {
+    constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const uint64_t cache_policy = csf_l2_evict_first_policy();
+
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         g < num_groups;
+         g += total_warps) {
+        const int64_t base_idx = g * kCsfFw4GroupSize;
+        const int len = static_cast<int>(
+            min(static_cast<int64_t>(kCsfFw4GroupSize), total_elems - base_idx));
+
+        uint8_t v0 =
+            (lane < len) ? csf_ld_nc_evict_u8(scales_u8 + base_idx + lane, cache_policy) : 0u;
+        const uint8_t fallback0 =
+            static_cast<uint8_t>(__shfl_sync(kFullMask, static_cast<uint32_t>(v0), 0));
+        if (lane >= len) v0 = fallback0;
+        const uint8_t v1 = (lane + 32 < len)
+            ? csf_ld_nc_evict_u8(scales_u8 + base_idx + lane + 32, cache_policy)
+            : fallback0;
+
+        const uint32_t gmin = warp_min_u32(
+            min(static_cast<uint32_t>(v0), static_cast<uint32_t>(v1)));
+        const uint32_t gmax = warp_max_u32(
+            max(static_cast<uint32_t>(v0), static_cast<uint32_t>(v1)));
+        if (lane == 0) {
+            overflow_flags[g] = ((gmax - gmin) > 15u) ? 1 : 0;
+        }
+    }
+}
+
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_emit_kernel(
+        const uint8_t* __restrict__ scales_u8,
+        int64_t total_elems,
+        int64_t num_groups,
+        const int32_t* __restrict__ overflow_offsets,
+        uint32_t* __restrict__ fw4_slots,
+        uint8_t* __restrict__ overflow_raw) {
+    constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const uint64_t cache_policy = csf_l2_evict_first_policy();
+
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         g < num_groups;
+         g += total_warps) {
+        const int64_t base_idx = g * kCsfFw4GroupSize;
+        const int len = static_cast<int>(
+            min(static_cast<int64_t>(kCsfFw4GroupSize), total_elems - base_idx));
+
+        uint8_t v0 =
+            (lane < len) ? csf_ld_nc_evict_u8(scales_u8 + base_idx + lane, cache_policy) : 0u;
+        const uint8_t fallback0 =
+            static_cast<uint8_t>(__shfl_sync(kFullMask, static_cast<uint32_t>(v0), 0));
+        const uint8_t v0_m = (lane < len) ? v0 : fallback0;
+        const uint8_t v1 = (lane + 32 < len)
+            ? csf_ld_nc_evict_u8(scales_u8 + base_idx + lane + 32, cache_policy)
+            : 0u;
+        const uint8_t v1_m = (lane + 32 < len) ? v1 : fallback0;
+
+        const uint32_t gmin = warp_min_u32(
+            min(static_cast<uint32_t>(v0_m), static_cast<uint32_t>(v1_m)));
+        const uint32_t gmax = warp_max_u32(
+            max(static_cast<uint32_t>(v0_m), static_cast<uint32_t>(v1_m)));
+        uint32_t* slot = fw4_slots + static_cast<uint64_t>(g) * kCsfFw4SlotWords;
+
+        if ((gmax - gmin) > 15u) {
+            uint32_t ov_idx = 0u;
+            if (lane == 0) {
+                ov_idx = static_cast<uint32_t>(__ldg(overflow_offsets + g));
+                slot[0] = csf_fw4_pack_header(0u, true, ov_idx);
+            } else if (lane < kCsfFw4SlotWords) {
+                slot[lane] = 0u;
+            }
+            ov_idx = __shfl_sync(kFullMask, ov_idx, 0);
+            uint8_t* ov_dst = overflow_raw + (static_cast<uint64_t>(ov_idx) << 6);
+            ov_dst[lane] = (lane < len) ? v0 : 0u;
+            ov_dst[lane + 32] = (lane + 32 < len) ? v1 : 0u;
+        } else {
+            const uint32_t d0 = (lane < len) ? (static_cast<uint32_t>(v0) - gmin) : 0u;
+            const uint32_t d1 = (lane + 32 < len) ? (static_cast<uint32_t>(v1) - gmin) : 0u;
+
+            uint32_t w0 = (d0 & 0xFu) << ((lane & 7) << 2);
+            w0 |= __shfl_xor_sync(kFullMask, w0, 1);
+            w0 |= __shfl_xor_sync(kFullMask, w0, 2);
+            w0 |= __shfl_xor_sync(kFullMask, w0, 4);
+
+            uint32_t w1 = (d1 & 0xFu) << ((lane & 7) << 2);
+            w1 |= __shfl_xor_sync(kFullMask, w1, 1);
+            w1 |= __shfl_xor_sync(kFullMask, w1, 2);
+            w1 |= __shfl_xor_sync(kFullMask, w1, 4);
+
+            if (lane == 0) {
+                slot[0] = csf_fw4_pack_header(static_cast<uint8_t>(gmin), false, 0u);
+            }
+            if ((lane & 7) == 0) {
+                const int wi = lane >> 3;  // 0..3
+                slot[1 + wi] = w0;
+                slot[5 + wi] = w1;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_decode_groups_kernel(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        int64_t total_elems,
+        int64_t num_groups,
+        uint8_t* __restrict__ out_u8,
+        bool pdl) {
+    csf_pdl_wait(pdl);
+
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const CsfFw4ScaleReader reader = CsfFw4ScaleReader::make(fw4_slots, overflow_raw);
+
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         g < num_groups;
+         g += total_warps) {
+        const int64_t base_idx = g * kCsfFw4GroupSize;
+        const int len = static_cast<int>(
+            min(static_cast<int64_t>(kCsfFw4GroupSize), total_elems - base_idx));
+        const uint32_t packed = reader.decode_group_warp_u32(g);
+
+        if (len == kCsfFw4GroupSize &&
+            ((reinterpret_cast<uintptr_t>(out_u8 + base_idx) & 3u) == 0u)) {
+            if (lane < 16) {
+                reinterpret_cast<uint32_t*>(out_u8 + base_idx)[lane] = packed;
+            }
+        } else if (lane < 16) {
+            const int b0 = lane << 2;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                if (b0 + b < len) {
+                    out_u8[base_idx + b0 + b] = static_cast<uint8_t>((packed >> (b << 3)) & 0xFFu);
+                }
+            }
+        }
+    }
+
+    csf_pdl_trigger(pdl);
+}
+
+// ============================================================================
+// CSF-FW4 16x4 MMA-Tile-Aligned NVFP4 GPU Codec (Fused 128x4 <-> 16x4)
+// ============================================================================
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_count_overflow_nvfp4_16x4_kernel(
+        const uint8_t* __restrict__ scales_128x4_u8,
+        int32_t n16_total,
+        int32_t kq,
+        int64_t expert_bytes,
+        int64_t num_groups,
+        int32_t* __restrict__ overflow_flags) {
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const uint64_t cache_policy = csf_l2_evict_first_policy();
+
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         g < num_groups;
+         g += total_warps) {
+        const int64_t tmp = g / kq;
+        const int32_t ks = static_cast<int32_t>(g - tmp * kq);
+        const int64_t eid = tmp / n16_total;
+        const int32_t n16 = static_cast<int32_t>(tmp - eid * n16_total);
+
+        const int32_t r0 = n16 * 16 + (lane >> 2);
+        const int64_t off0 =
+            eid * expert_bytes +
+            CsfScaleReader::nvfp4_128x4_byte_offset(r0, ks, lane & 3, kq);
+        const uint8_t v0 = csf_ld_nc_evict_u8(scales_128x4_u8 + off0, cache_policy);
+        const uint8_t v1 = csf_ld_nc_evict_u8(scales_128x4_u8 + off0 + 128, cache_policy);
+
+        const uint32_t gmin = warp_min_u32(
+            min(static_cast<uint32_t>(v0), static_cast<uint32_t>(v1)));
+        const uint32_t gmax = warp_max_u32(
+            max(static_cast<uint32_t>(v0), static_cast<uint32_t>(v1)));
+        if (lane == 0) {
+            overflow_flags[g] = ((gmax - gmin) > 15u) ? 1 : 0;
+        }
+    }
+}
+
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_emit_nvfp4_16x4_kernel(
+        const uint8_t* __restrict__ scales_128x4_u8,
+        int32_t n16_total,
+        int32_t kq,
+        int64_t expert_bytes,
+        int64_t num_groups,
+        const int32_t* __restrict__ overflow_offsets,
+        uint32_t* __restrict__ fw4_slots,
+        uint8_t* __restrict__ overflow_raw) {
+    constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const uint64_t cache_policy = csf_l2_evict_first_policy();
+
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         g < num_groups;
+         g += total_warps) {
+        const int64_t tmp = g / kq;
+        const int32_t ks = static_cast<int32_t>(g - tmp * kq);
+        const int64_t eid = tmp / n16_total;
+        const int32_t n16 = static_cast<int32_t>(tmp - eid * n16_total);
+
+        const int32_t r0 = n16 * 16 + (lane >> 2);
+        const int64_t off0 =
+            eid * expert_bytes +
+            CsfScaleReader::nvfp4_128x4_byte_offset(r0, ks, lane & 3, kq);
+        const uint8_t v0 = csf_ld_nc_evict_u8(scales_128x4_u8 + off0, cache_policy);
+        const uint8_t v1 = csf_ld_nc_evict_u8(scales_128x4_u8 + off0 + 128, cache_policy);
+
+        const uint32_t gmin = warp_min_u32(
+            min(static_cast<uint32_t>(v0), static_cast<uint32_t>(v1)));
+        const uint32_t gmax = warp_max_u32(
+            max(static_cast<uint32_t>(v0), static_cast<uint32_t>(v1)));
+        uint32_t* slot = fw4_slots + static_cast<uint64_t>(g) * kCsfFw4SlotWords;
+
+        if ((gmax - gmin) > 15u) {
+            uint32_t ov_idx = 0u;
+            if (lane == 0) {
+                ov_idx = static_cast<uint32_t>(__ldg(overflow_offsets + g));
+                slot[0] = csf_fw4_pack_header(0u, true, ov_idx);
+            } else if (lane < kCsfFw4SlotWords) {
+                slot[lane] = 0u;
+            }
+            ov_idx = __shfl_sync(kFullMask, ov_idx, 0);
+            uint8_t* ov_dst = overflow_raw + (static_cast<uint64_t>(ov_idx) << 6);
+            ov_dst[lane] = v0;
+            ov_dst[lane + 32] = v1;
+        } else {
+            const uint32_t d0 = static_cast<uint32_t>(v0) - gmin;
+            const uint32_t d1 = static_cast<uint32_t>(v1) - gmin;
+
+            uint32_t w0 = (d0 & 0xFu) << ((lane & 7) << 2);
+            w0 |= __shfl_xor_sync(kFullMask, w0, 1);
+            w0 |= __shfl_xor_sync(kFullMask, w0, 2);
+            w0 |= __shfl_xor_sync(kFullMask, w0, 4);
+
+            uint32_t w1 = (d1 & 0xFu) << ((lane & 7) << 2);
+            w1 |= __shfl_xor_sync(kFullMask, w1, 1);
+            w1 |= __shfl_xor_sync(kFullMask, w1, 2);
+            w1 |= __shfl_xor_sync(kFullMask, w1, 4);
+
+            if (lane == 0) {
+                slot[0] = csf_fw4_pack_header(static_cast<uint8_t>(gmin), false, 0u);
+            }
+            if ((lane & 7) == 0) {
+                const int wi = lane >> 3;
+                slot[1 + wi] = w0;
+                slot[5 + wi] = w1;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_decode_nvfp4_16x4_to_128x4_kernel(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        int32_t n16_total,
+        int32_t kq,
+        int64_t expert_bytes,
+        int64_t num_groups,
+        uint8_t* __restrict__ out_u8,
+        bool pdl) {
+    csf_pdl_wait(pdl);
+
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(out_u8) & 3u) == 0u);
+
+    const CsfFw4ScaleReader reader = CsfFw4ScaleReader::make(fw4_slots, overflow_raw);
+
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+         g < num_groups;
+         g += total_warps) {
+        const int64_t tmp = g / kq;
+        const int32_t ks = static_cast<int32_t>(g - tmp * kq);
+        const int64_t eid = tmp / n16_total;
+        const int32_t n16 = static_cast<int32_t>(tmp - eid * n16_total);
+
+        const uint32_t packed = reader.decode_group_warp_u32(g);
+        if (lane < 16) {
+            const int32_t r = n16 * 16 + lane;
+            const int64_t dst_off =
+                eid * expert_bytes +
+                CsfScaleReader::nvfp4_128x4_byte_offset(r, ks, 0, kq);
+            if (aligned4) {
+                *reinterpret_cast<uint32_t*>(out_u8 + dst_off) = packed;
+            } else {
+                out_u8[dst_off + 0] = static_cast<uint8_t>(packed & 0xFFu);
+                out_u8[dst_off + 1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+                out_u8[dst_off + 2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+                out_u8[dst_off + 3] = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+            }
+        }
+    }
+
+    csf_pdl_trigger(pdl);
+}
+
+// ============================================================================
+// CSF-FW4 Top-K Direct-Scatter Pair Decoders (Linear & 16x4 -> 128x4)
+// ============================================================================
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_scatter_topk_pair_aligned_kernel(
+        const uint32_t* __restrict__ w13_slots,
+        const uint8_t* __restrict__ w13_ov,
+        int64_t w13_gpe,
+        const uint32_t* __restrict__ w2_slots,
+        const uint8_t* __restrict__ w2_ov,
+        int64_t w2_gpe,
+        const int32_t* __restrict__ topk_ids,
+        int64_t num_experts,
+        uint8_t* __restrict__ w13_out,
+        uint8_t* __restrict__ w2_out,
+        bool pdl) {
+    csf_pdl_wait(pdl);
+
+    const int32_t slot = static_cast<int32_t>(blockIdx.y);
+    const int32_t eid = __ldg(topk_ids + slot);
+    if (eid < 0 || static_cast<int64_t>(eid) >= num_experts) {
+        csf_pdl_trigger(pdl);
+        return;
+    }
+
+    if (slot > 0) {
+        __shared__ int32_t s_dup;
+        if (threadIdx.x == 0) s_dup = 0;
+        __syncthreads();
+        for (int32_t j = static_cast<int32_t>(threadIdx.x); j < slot; j += kThreadsPerCta) {
+            if (__ldg(topk_ids + j) == eid) {
+                s_dup = 1;
+                break;
+            }
+        }
+        __syncthreads();
+        if (s_dup != 0) {
+            csf_pdl_trigger(pdl);
+            return;
+        }
+    }
+
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t warps_per_slot = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const int64_t start_w = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+    const int64_t total_gpe = w13_gpe + w2_gpe;
+
+    const CsfFw4ScaleReader r13 = CsfFw4ScaleReader::make(w13_slots, w13_ov);
+    const CsfFw4ScaleReader r2 = CsfFw4ScaleReader::make(w2_slots, w2_ov);
+    const int64_t w13_src_base = static_cast<int64_t>(eid) * w13_gpe;
+    const int64_t w2_src_base = static_cast<int64_t>(eid) * w2_gpe;
+    uint8_t* const w13_dst_base =
+        (w13_gpe > 0) ? (w13_out + static_cast<int64_t>(eid) * (w13_gpe * kCsfFw4GroupSize)) : nullptr;
+    uint8_t* const w2_dst_base =
+        (w2_gpe > 0) ? (w2_out + static_cast<int64_t>(eid) * (w2_gpe * kCsfFw4GroupSize)) : nullptr;
+
+    for (int64_t g = start_w; g < total_gpe; g += warps_per_slot) {
+        if (g < w13_gpe) {
+            const uint32_t packed = r13.decode_group_warp_u32(w13_src_base + g);
+            if (lane < 16) {
+                reinterpret_cast<uint32_t*>(w13_dst_base + g * kCsfFw4GroupSize)[lane] = packed;
+            }
+        } else {
+            const int64_t g2 = g - w13_gpe;
+            const uint32_t packed = r2.decode_group_warp_u32(w2_src_base + g2);
+            if (lane < 16) {
+                reinterpret_cast<uint32_t*>(w2_dst_base + g2 * kCsfFw4GroupSize)[lane] = packed;
+            }
+        }
+    }
+
+    csf_pdl_trigger(pdl);
+}
+
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_scatter_topk_pair_general_kernel(
+        const uint32_t* __restrict__ w13_slots,
+        const uint8_t* __restrict__ w13_ov,
+        int64_t w13_expert_bytes,
+        int64_t w13_max_gpe,
+        const uint32_t* __restrict__ w2_slots,
+        const uint8_t* __restrict__ w2_ov,
+        int64_t w2_expert_bytes,
+        int64_t w2_max_gpe,
+        const int32_t* __restrict__ topk_ids,
+        int64_t num_experts,
+        uint8_t* __restrict__ w13_out,
+        uint8_t* __restrict__ w2_out,
+        bool pdl) {
+    csf_pdl_wait(pdl);
+
+    const int32_t slot = static_cast<int32_t>(blockIdx.y);
+    const int32_t eid = __ldg(topk_ids + slot);
+    if (eid < 0 || static_cast<int64_t>(eid) >= num_experts) {
+        csf_pdl_trigger(pdl);
+        return;
+    }
+
+    if (slot > 0) {
+        __shared__ int32_t s_dup;
+        if (threadIdx.x == 0) s_dup = 0;
+        __syncthreads();
+        for (int32_t j = static_cast<int32_t>(threadIdx.x); j < slot; j += kThreadsPerCta) {
+            if (__ldg(topk_ids + j) == eid) {
+                s_dup = 1;
+                break;
+            }
+        }
+        __syncthreads();
+        if (s_dup != 0) {
+            csf_pdl_trigger(pdl);
+            return;
+        }
+    }
+
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t warps_per_slot = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const int64_t start_w = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+    const int64_t total_gpe = w13_max_gpe + w2_max_gpe;
+
+    const CsfFw4ScaleReader r13 = CsfFw4ScaleReader::make(w13_slots, w13_ov);
+    const CsfFw4ScaleReader r2 = CsfFw4ScaleReader::make(w2_slots, w2_ov);
+
+    for (int64_t g = start_w; g < total_gpe; g += warps_per_slot) {
+        const bool is_w13 = (g < w13_max_gpe);
+        const int64_t local_g = is_w13 ? g : (g - w13_max_gpe);
+        const int64_t exp_bytes = is_w13 ? w13_expert_bytes : w2_expert_bytes;
+        const int64_t exp_start = static_cast<int64_t>(eid) * exp_bytes;
+        const int64_t exp_end = exp_start + exp_bytes;
+        const int64_t first_g = exp_start / kCsfFw4GroupSize;
+        const int64_t last_g = (exp_end - 1) / kCsfFw4GroupSize;
+        const int64_t src_g = first_g + local_g;
+        if (src_g > last_g) continue;
+
+        const uint32_t packed =
+            is_w13 ? r13.decode_group_warp_u32(src_g) : r2.decode_group_warp_u32(src_g);
+        uint8_t* const dst = (is_w13 ? w13_out : w2_out) + exp_start;
+        if (lane < 16) {
+            const int64_t base_pos = src_g * kCsfFw4GroupSize + (lane << 2);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int64_t pos = base_pos + b;
+                if (pos >= exp_start && pos < exp_end) {
+                    dst[pos - exp_start] = static_cast<uint8_t>((packed >> (b << 3)) & 0xFFu);
+                }
+            }
+        }
+    }
+
+    csf_pdl_trigger(pdl);
+}
+
+__global__ __launch_bounds__(kThreadsPerCta, 8) void csf_fw4_scatter_topk_nvfp4_16x4_pair_kernel(
+        const uint32_t* __restrict__ w13_slots,
+        const uint8_t* __restrict__ w13_ov,
+        int32_t w13_n16,
+        int32_t w13_kq,
+        int64_t w13_expert_bytes,
+        const uint32_t* __restrict__ w2_slots,
+        const uint8_t* __restrict__ w2_ov,
+        int32_t w2_n16,
+        int32_t w2_kq,
+        int64_t w2_expert_bytes,
+        const int32_t* __restrict__ topk_ids,
+        int64_t num_experts,
+        uint8_t* __restrict__ w13_out,
+        uint8_t* __restrict__ w2_out,
+        bool pdl) {
+    csf_pdl_wait(pdl);
+
+    const int32_t slot = static_cast<int32_t>(blockIdx.y);
+    const int32_t eid = __ldg(topk_ids + slot);
+    if (eid < 0 || static_cast<int64_t>(eid) >= num_experts) {
+        csf_pdl_trigger(pdl);
+        return;
+    }
+
+    if (slot > 0) {
+        __shared__ int32_t s_dup;
+        if (threadIdx.x == 0) s_dup = 0;
+        __syncthreads();
+        for (int32_t j = static_cast<int32_t>(threadIdx.x); j < slot; j += kThreadsPerCta) {
+            if (__ldg(topk_ids + j) == eid) {
+                s_dup = 1;
+                break;
+            }
+        }
+        __syncthreads();
+        if (s_dup != 0) {
+            csf_pdl_trigger(pdl);
+            return;
+        }
+    }
+
+    const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int64_t warps_per_slot = static_cast<int64_t>(gridDim.x) * kWarpsPerCta;
+    const int64_t start_w = static_cast<int64_t>(blockIdx.x) * kWarpsPerCta + warp_in_cta;
+    const int64_t w13_gpe = static_cast<int64_t>(w13_n16) * w13_kq;
+    const int64_t w2_gpe = static_cast<int64_t>(w2_n16) * w2_kq;
+    const int64_t total_gpe = w13_gpe + w2_gpe;
+
+    const CsfFw4ScaleReader r13 = CsfFw4ScaleReader::make(w13_slots, w13_ov);
+    const CsfFw4ScaleReader r2 = CsfFw4ScaleReader::make(w2_slots, w2_ov);
+    const int64_t w13_src_base = static_cast<int64_t>(eid) * w13_gpe;
+    const int64_t w2_src_base = static_cast<int64_t>(eid) * w2_gpe;
+    uint8_t* const w13_dst_e = w13_out + static_cast<int64_t>(eid) * w13_expert_bytes;
+    uint8_t* const w2_dst_e = w2_out + static_cast<int64_t>(eid) * w2_expert_bytes;
+    const bool w13_al4 = ((reinterpret_cast<uintptr_t>(w13_dst_e) & 3u) == 0u);
+    const bool w2_al4 = ((reinterpret_cast<uintptr_t>(w2_dst_e) & 3u) == 0u);
+
+    for (int64_t g = start_w; g < total_gpe; g += warps_per_slot) {
+        if (g < w13_gpe) {
+            const int32_t n16 = static_cast<int32_t>(g / w13_kq);
+            const int32_t ks = static_cast<int32_t>(g - static_cast<int64_t>(n16) * w13_kq);
+            const uint32_t packed = r13.decode_group_warp_u32(w13_src_base + g);
+            if (lane < 16) {
+                const int64_t dst_off =
+                    CsfScaleReader::nvfp4_128x4_byte_offset(n16 * 16 + lane, ks, 0, w13_kq);
+                if (w13_al4) {
+                    *reinterpret_cast<uint32_t*>(w13_dst_e + dst_off) = packed;
+                } else {
+                    w13_dst_e[dst_off + 0] = static_cast<uint8_t>(packed & 0xFFu);
+                    w13_dst_e[dst_off + 1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+                    w13_dst_e[dst_off + 2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+                    w13_dst_e[dst_off + 3] = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+                }
+            }
+        } else {
+            const int64_t g2 = g - w13_gpe;
+            const int32_t n16 = static_cast<int32_t>(g2 / w2_kq);
+            const int32_t ks = static_cast<int32_t>(g2 - static_cast<int64_t>(n16) * w2_kq);
+            const uint32_t packed = r2.decode_group_warp_u32(w2_src_base + g2);
+            if (lane < 16) {
+                const int64_t dst_off =
+                    CsfScaleReader::nvfp4_128x4_byte_offset(n16 * 16 + lane, ks, 0, w2_kq);
+                if (w2_al4) {
+                    *reinterpret_cast<uint32_t*>(w2_dst_e + dst_off) = packed;
+                } else {
+                    w2_dst_e[dst_off + 0] = static_cast<uint8_t>(packed & 0xFFu);
+                    w2_dst_e[dst_off + 1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+                    w2_dst_e[dst_off + 2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+                    w2_dst_e[dst_off + 3] = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+                }
+            }
+        }
+    }
+
+    csf_pdl_trigger(pdl);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fw4_encode_impl(
+        const at::Tensor& scales_contig,
+        int64_t num_rows,
+        int64_t num_cols) {
+    const int64_t total_elems = scales_contig.numel();
+    const int64_t num_groups =
+        (total_elems == 0) ? 0 : (total_elems + kCsfFw4GroupSize - 1) / kCsfFw4GroupSize;
+
+    auto opts_u8 = scales_contig.options().dtype(at::kByte);
+    auto opts_i32 = scales_contig.options().dtype(at::kInt);
+
+    at::Tensor meta_cpu = at::empty({kCsfMetaFields}, at::TensorOptions().dtype(at::kLong));
+    int64_t* meta = meta_cpu.data_ptr<int64_t>();
+    meta[0] = kCsfFw4FormatVersion;
+    meta[1] = kCsfFw4GroupSize;
+    meta[2] = total_elems;
+    meta[3] = num_groups;
+    meta[6] = num_rows;
+    meta[7] = num_cols;
+
+    if (total_elems == 0) {
+        at::Tensor slots = at::empty({0, kCsfFw4SlotWords}, opts_i32);
+        at::Tensor ov = at::empty({0, kCsfFw4GroupSize}, opts_u8);
+        meta[4] = 0;
+        meta[5] = 0;
+        return std::make_tuple(slots, ov, meta_cpu);
+    }
+
+    TORCH_CHECK(num_groups < static_cast<int64_t>(INT32_MAX),
+                "qf_csf_fw4_encode_scales: num_groups exceeds int32 scan capacity");
+
+    c10::cuda::CUDAGuard const guard(scales_contig.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 grid = compute_grid(num_groups);
+    const dim3 block(kThreadsPerCta);
+    const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(scales_contig.data_ptr());
+
+    at::Tensor ov_flags = at::empty({num_groups + 1}, opts_i32);
+    at::Tensor ov_offsets = at::empty({num_groups + 1}, opts_i32);
+    C10_CUDA_CHECK(cudaMemsetAsync(
+        ov_flags.data_ptr<int32_t>() + num_groups, 0, sizeof(int32_t), stream));
+
+    csf_fw4_count_overflow_kernel<<<grid, block, 0, stream>>>(
+        src_ptr, total_elems, num_groups, ov_flags.data_ptr<int32_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    size_t temp_bytes = 0;
+    C10_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
+        nullptr,
+        temp_bytes,
+        ov_flags.data_ptr<int32_t>(),
+        ov_offsets.data_ptr<int32_t>(),
+        static_cast<int>(num_groups + 1),
+        stream));
+    at::Tensor temp = at::empty({static_cast<int64_t>(temp_bytes)}, opts_u8);
+    C10_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
+        temp.data_ptr(),
+        temp_bytes,
+        ov_flags.data_ptr<int32_t>(),
+        ov_offsets.data_ptr<int32_t>(),
+        static_cast<int>(num_groups + 1),
+        stream));
+
+    int32_t num_ov_i32 = 0;
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        &num_ov_i32,
+        ov_offsets.data_ptr<int32_t>() + num_groups,
+        sizeof(int32_t),
+        cudaMemcpyDeviceToHost,
+        stream));
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+    const int64_t num_ov = static_cast<int64_t>(num_ov_i32);
+    TORCH_CHECK(num_ov <= static_cast<int64_t>(kCsfFw4MaxOverflowGroups),
+                "qf_csf_fw4_encode_scales: overflow group count (", num_ov,
+                ") exceeds 23-bit capacity (", kCsfFw4MaxOverflowGroups, ")");
+
+    at::Tensor fw4_slots = at::empty({num_groups, kCsfFw4SlotWords}, opts_i32);
+    at::Tensor overflow_raw = at::empty({num_ov, kCsfFw4GroupSize}, opts_u8);
+
+    csf_fw4_emit_kernel<<<grid, block, 0, stream>>>(
+        src_ptr,
+        total_elems,
+        num_groups,
+        ov_offsets.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(fw4_slots.data_ptr<int32_t>()),
+        (num_ov > 0) ? overflow_raw.data_ptr<uint8_t>() : nullptr);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    meta[4] = num_groups * static_cast<int64_t>(kCsfFw4SlotBytes);
+    meta[5] = num_ov * static_cast<int64_t>(kCsfFw4GroupSize);
+    return std::make_tuple(fw4_slots, overflow_raw, meta_cpu);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fw4_encode_nvfp4_16x4_impl(
+        const at::Tensor& scales_contig,
+        int64_t num_experts,
+        int64_t n_rows,
+        int64_t k_sf_cols) {
+    const int64_t total_elems = num_experts * n_rows * k_sf_cols;
+    const int64_t num_groups = total_elems / kCsfFw4GroupSize;
+
+    auto opts_u8 = scales_contig.options().dtype(at::kByte);
+    auto opts_i32 = scales_contig.options().dtype(at::kInt);
+
+    at::Tensor meta_cpu = at::empty({kCsfMetaFields}, at::TensorOptions().dtype(at::kLong));
+    int64_t* meta = meta_cpu.data_ptr<int64_t>();
+    meta[0] = kCsfFw4FormatVersion;
+    meta[1] = kCsfFw4GroupSize;
+    meta[2] = total_elems;
+    meta[3] = num_groups;
+    meta[6] = num_experts * n_rows;
+    meta[7] = k_sf_cols;
+
+    if (total_elems == 0) {
+        at::Tensor slots = at::empty({0, kCsfFw4SlotWords}, opts_i32);
+        at::Tensor ov = at::empty({0, kCsfFw4GroupSize}, opts_u8);
+        meta[4] = 0;
+        meta[5] = 0;
+        return std::make_tuple(slots, ov, meta_cpu);
+    }
+
+    TORCH_CHECK(num_groups < static_cast<int64_t>(INT32_MAX),
+                "qf_csf_fw4_encode_nvfp4_16x4: num_groups exceeds int32 scan capacity");
+
+    c10::cuda::CUDAGuard const guard(scales_contig.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 grid = compute_grid(num_groups);
+    const dim3 block(kThreadsPerCta);
+    const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(scales_contig.data_ptr());
+    const int32_t n16_total = static_cast<int32_t>(n_rows / 16);
+    const int32_t kq = static_cast<int32_t>(k_sf_cols / 4);
+    const int64_t expert_bytes = n_rows * k_sf_cols;
+
+    at::Tensor ov_flags = at::empty({num_groups + 1}, opts_i32);
+    at::Tensor ov_offsets = at::empty({num_groups + 1}, opts_i32);
+    C10_CUDA_CHECK(cudaMemsetAsync(
+        ov_flags.data_ptr<int32_t>() + num_groups, 0, sizeof(int32_t), stream));
+
+    csf_fw4_count_overflow_nvfp4_16x4_kernel<<<grid, block, 0, stream>>>(
+        src_ptr, n16_total, kq, expert_bytes, num_groups, ov_flags.data_ptr<int32_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    size_t temp_bytes = 0;
+    C10_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
+        nullptr,
+        temp_bytes,
+        ov_flags.data_ptr<int32_t>(),
+        ov_offsets.data_ptr<int32_t>(),
+        static_cast<int>(num_groups + 1),
+        stream));
+    at::Tensor temp = at::empty({static_cast<int64_t>(temp_bytes)}, opts_u8);
+    C10_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
+        temp.data_ptr(),
+        temp_bytes,
+        ov_flags.data_ptr<int32_t>(),
+        ov_offsets.data_ptr<int32_t>(),
+        static_cast<int>(num_groups + 1),
+        stream));
+
+    int32_t num_ov_i32 = 0;
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        &num_ov_i32,
+        ov_offsets.data_ptr<int32_t>() + num_groups,
+        sizeof(int32_t),
+        cudaMemcpyDeviceToHost,
+        stream));
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+    const int64_t num_ov = static_cast<int64_t>(num_ov_i32);
+    TORCH_CHECK(num_ov <= static_cast<int64_t>(kCsfFw4MaxOverflowGroups),
+                "qf_csf_fw4_encode_nvfp4_16x4: overflow group count (", num_ov,
+                ") exceeds 23-bit capacity (", kCsfFw4MaxOverflowGroups, ")");
+
+    at::Tensor fw4_slots = at::empty({num_groups, kCsfFw4SlotWords}, opts_i32);
+    at::Tensor overflow_raw = at::empty({num_ov, kCsfFw4GroupSize}, opts_u8);
+
+    csf_fw4_emit_nvfp4_16x4_kernel<<<grid, block, 0, stream>>>(
+        src_ptr,
+        n16_total,
+        kq,
+        expert_bytes,
+        num_groups,
+        ov_offsets.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(fw4_slots.data_ptr<int32_t>()),
+        (num_ov > 0) ? overflow_raw.data_ptr<uint8_t>() : nullptr);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    meta[4] = num_groups * static_cast<int64_t>(kCsfFw4SlotBytes);
+    meta[5] = num_ov * static_cast<int64_t>(kCsfFw4GroupSize);
+    return std::make_tuple(fw4_slots, overflow_raw, meta_cpu);
+}
+
 }  // namespace
 }  // namespace csf
 }  // namespace quasar
@@ -1953,4 +2780,491 @@ at::Tensor qf_csf_decode_nvfp4_16x4_to_128x4(
         reinterpret_cast<uint8_t*>(y.data_ptr()),
         pdl);
     return y;
+}
+
+std::tuple<at::Tensor, at::Tensor> qf_csf_decode_scales_pair(
+        const at::Tensor& w1_payload_u8,
+        const at::Tensor& w1_group_offsets_i32,
+        int64_t w1_total_elems,
+        const at::Tensor& w2_payload_u8,
+        const at::Tensor& w2_group_offsets_i32,
+        int64_t w2_total_elems,
+        int64_t group_size,
+        const c10::optional<at::Tensor>& w1_out,
+        const c10::optional<at::Tensor>& w2_out,
+        bool pdl) {
+    TORCH_CHECK(w1_payload_u8.is_cuda() && w1_group_offsets_i32.is_cuda() &&
+                    w2_payload_u8.is_cuda() && w2_group_offsets_i32.is_cuda(),
+                "qf_csf_decode_scales_pair: CUDA tensors required");
+    const auto dev = w1_payload_u8.device();
+    TORCH_CHECK(w1_group_offsets_i32.device() == dev && w2_payload_u8.device() == dev &&
+                    w2_group_offsets_i32.device() == dev,
+                "qf_csf_decode_scales_pair: device mismatch");
+    TORCH_CHECK(w1_payload_u8.dim() == 1 && w1_payload_u8.scalar_type() == at::kByte &&
+                    w1_payload_u8.is_contiguous() &&
+                    w2_payload_u8.dim() == 1 && w2_payload_u8.scalar_type() == at::kByte &&
+                    w2_payload_u8.is_contiguous(),
+                "qf_csf_decode_scales_pair: payloads must be contiguous 1D uint8");
+    TORCH_CHECK(w1_group_offsets_i32.dim() == 1 && w1_group_offsets_i32.scalar_type() == at::kInt &&
+                    w1_group_offsets_i32.is_contiguous() &&
+                    w2_group_offsets_i32.dim() == 1 && w2_group_offsets_i32.scalar_type() == at::kInt &&
+                    w2_group_offsets_i32.is_contiguous(),
+                "qf_csf_decode_scales_pair: group_offsets must be contiguous 1D int32");
+    TORCH_CHECK(w1_total_elems >= 0 && w2_total_elems >= 0,
+                "qf_csf_decode_scales_pair: total_elems must be non-negative");
+    TORCH_CHECK(group_size == 32 || group_size == 64,
+                "qf_csf_decode_scales_pair: group_size must be 32 or 64, got ", group_size);
+
+    const int64_t w1_groups =
+        (w1_total_elems == 0) ? 0 : (w1_total_elems + group_size - 1) / group_size;
+    const int64_t w2_groups =
+        (w2_total_elems == 0) ? 0 : (w2_total_elems + group_size - 1) / group_size;
+    TORCH_CHECK(w1_group_offsets_i32.size(0) == w1_groups + 1,
+                "qf_csf_decode_scales_pair: w1_group_offsets length mismatch");
+    TORCH_CHECK(w2_group_offsets_i32.size(0) == w2_groups + 1,
+                "qf_csf_decode_scales_pair: w2_group_offsets length mismatch");
+
+    auto opts_u8 = w1_payload_u8.options().dtype(at::kByte);
+    at::Tensor y1;
+    if (w1_out.has_value() && w1_out.value().defined()) {
+        y1 = w1_out.value();
+        TORCH_CHECK(y1.is_cuda() && y1.device() == dev && y1.element_size() == 1 &&
+                        y1.is_contiguous() && y1.numel() >= w1_total_elems,
+                    "qf_csf_decode_scales_pair: invalid w1_out");
+    } else {
+        y1 = at::empty({w1_total_elems}, opts_u8);
+    }
+
+    at::Tensor y2;
+    if (w2_out.has_value() && w2_out.value().defined()) {
+        y2 = w2_out.value();
+        TORCH_CHECK(y2.is_cuda() && y2.device() == dev && y2.element_size() == 1 &&
+                        y2.is_contiguous() && y2.numel() >= w2_total_elems,
+                    "qf_csf_decode_scales_pair: invalid w2_out");
+    } else {
+        y2 = at::empty({w2_total_elems}, opts_u8);
+    }
+
+    const int64_t total_groups = w1_groups + w2_groups;
+    if (total_groups == 0) {
+        return std::make_tuple(y1, y2);
+    }
+
+    c10::cuda::CUDAGuard const guard(dev);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 grid = quasar::csf::compute_grid(total_groups);
+    const dim3 block(quasar::csf::kThreadsPerCta);
+
+    if (group_size == 64) {
+        quasar::csf::launch_pdl(
+            stream, grid, block, pdl,
+            quasar::csf::csf_decode_groups_pair_kernel<64>,
+            w1_payload_u8.data_ptr<uint8_t>(),
+            w1_group_offsets_i32.data_ptr<int32_t>(),
+            w1_total_elems,
+            w1_groups,
+            reinterpret_cast<uint8_t*>(y1.data_ptr()),
+            w2_payload_u8.data_ptr<uint8_t>(),
+            w2_group_offsets_i32.data_ptr<int32_t>(),
+            w2_total_elems,
+            w2_groups,
+            reinterpret_cast<uint8_t*>(y2.data_ptr()),
+            pdl);
+    } else {
+        quasar::csf::launch_pdl(
+            stream, grid, block, pdl,
+            quasar::csf::csf_decode_groups_pair_kernel<32>,
+            w1_payload_u8.data_ptr<uint8_t>(),
+            w1_group_offsets_i32.data_ptr<int32_t>(),
+            w1_total_elems,
+            w1_groups,
+            reinterpret_cast<uint8_t*>(y1.data_ptr()),
+            w2_payload_u8.data_ptr<uint8_t>(),
+            w2_group_offsets_i32.data_ptr<int32_t>(),
+            w2_total_elems,
+            w2_groups,
+            reinterpret_cast<uint8_t*>(y2.data_ptr()),
+            pdl);
+    }
+    return std::make_tuple(y1, y2);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_csf_fw4_encode_scales(
+        const at::Tensor& scales_u8) {
+    TORCH_CHECK(scales_u8.is_cuda(), "qf_csf_fw4_encode_scales: scales_u8 must be a CUDA tensor");
+    TORCH_CHECK(scales_u8.element_size() == 1,
+                "qf_csf_fw4_encode_scales: scales_u8 must be a 1-byte dtype");
+    TORCH_CHECK(scales_u8.dim() >= 1, "qf_csf_fw4_encode_scales: scales_u8 must have dim >= 1");
+
+    at::Tensor contig = scales_u8.is_contiguous() ? scales_u8 : scales_u8.contiguous();
+    const int64_t num_cols = contig.size(-1);
+    const int64_t num_rows = (num_cols > 0) ? (contig.numel() / num_cols) : 0;
+    return quasar::csf::fw4_encode_impl(contig, num_rows, num_cols);
+}
+
+at::Tensor qf_csf_fw4_decode_scales(
+        const at::Tensor& fw4_slots,
+        const at::Tensor& overflow_raw,
+        int64_t num_rows,
+        int64_t num_cols,
+        const c10::optional<at::Tensor>& out,
+        bool pdl) {
+    TORCH_CHECK(fw4_slots.is_cuda() && overflow_raw.is_cuda(),
+                "qf_csf_fw4_decode_scales: CUDA tensors required");
+    TORCH_CHECK(fw4_slots.device() == overflow_raw.device(),
+                "qf_csf_fw4_decode_scales: device mismatch");
+    TORCH_CHECK(fw4_slots.element_size() == 4 && fw4_slots.is_contiguous(),
+                "qf_csf_fw4_decode_scales: fw4_slots must be contiguous 4-byte words");
+    TORCH_CHECK(overflow_raw.element_size() == 1 && overflow_raw.is_contiguous(),
+                "qf_csf_fw4_decode_scales: overflow_raw must be contiguous 1-byte tensor");
+    TORCH_CHECK(num_rows >= 0 && num_cols >= 0,
+                "qf_csf_fw4_decode_scales: num_rows and num_cols must be non-negative");
+
+    const int64_t total_elems = num_rows * num_cols;
+    const int64_t num_groups =
+        (total_elems == 0) ? 0
+                           : (total_elems + quasar::csf::kCsfFw4GroupSize - 1) /
+                                 quasar::csf::kCsfFw4GroupSize;
+    TORCH_CHECK(fw4_slots.numel() == num_groups * quasar::csf::kCsfFw4SlotWords,
+                "qf_csf_fw4_decode_scales: expected fw4_slots numel ",
+                num_groups * quasar::csf::kCsfFw4SlotWords, ", got ", fw4_slots.numel());
+    TORCH_CHECK((overflow_raw.numel() % quasar::csf::kCsfFw4GroupSize) == 0,
+                "qf_csf_fw4_decode_scales: overflow_raw numel must be multiple of 64");
+
+    at::Tensor y;
+    if (out.has_value() && out.value().defined()) {
+        y = out.value();
+        TORCH_CHECK(y.is_cuda() && y.device() == fw4_slots.device(),
+                    "qf_csf_fw4_decode_scales: out device mismatch");
+        TORCH_CHECK(y.element_size() == 1 && y.is_contiguous(),
+                    "qf_csf_fw4_decode_scales: out must be contiguous 1-byte tensor");
+        TORCH_CHECK(y.numel() == total_elems,
+                    "qf_csf_fw4_decode_scales: out numel (", y.numel(),
+                    ") must equal num_rows * num_cols (", total_elems, ")");
+    } else {
+        y = at::empty({num_rows, num_cols}, fw4_slots.options().dtype(at::kByte));
+    }
+
+    if (total_elems == 0) {
+        return y;
+    }
+
+    c10::cuda::CUDAGuard const guard(fw4_slots.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 grid = quasar::csf::compute_grid(num_groups);
+    const dim3 block(quasar::csf::kThreadsPerCta);
+    const uint8_t* ov_ptr =
+        (overflow_raw.numel() > 0) ? reinterpret_cast<const uint8_t*>(overflow_raw.data_ptr())
+                                   : nullptr;
+
+    quasar::csf::launch_pdl(
+        stream, grid, block, pdl,
+        quasar::csf::csf_fw4_decode_groups_kernel,
+        reinterpret_cast<const uint32_t*>(fw4_slots.data_ptr()),
+        ov_ptr,
+        total_elems,
+        num_groups,
+        reinterpret_cast<uint8_t*>(y.data_ptr()),
+        pdl);
+    return y;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_csf_fw4_encode_nvfp4_16x4(
+        const at::Tensor& scales_128x4_u8,
+        int64_t num_experts,
+        int64_t n_rows,
+        int64_t k_sf_cols) {
+    TORCH_CHECK(scales_128x4_u8.is_cuda(),
+                "qf_csf_fw4_encode_nvfp4_16x4: scales_128x4_u8 must be a CUDA tensor");
+    TORCH_CHECK(scales_128x4_u8.element_size() == 1,
+                "qf_csf_fw4_encode_nvfp4_16x4: scales_128x4_u8 must be a 1-byte dtype");
+    TORCH_CHECK(num_experts >= 0 && n_rows > 0 && k_sf_cols > 0,
+                "qf_csf_fw4_encode_nvfp4_16x4: invalid dimensions");
+    TORCH_CHECK((n_rows % 128) == 0 && (k_sf_cols % 4) == 0,
+                "qf_csf_fw4_encode_nvfp4_16x4: n_rows must be multiple of 128 and k_sf_cols multiple of 4");
+    TORCH_CHECK(scales_128x4_u8.numel() == num_experts * n_rows * k_sf_cols,
+                "qf_csf_fw4_encode_nvfp4_16x4: numel mismatch");
+
+    at::Tensor contig =
+        scales_128x4_u8.is_contiguous() ? scales_128x4_u8 : scales_128x4_u8.contiguous();
+    return quasar::csf::fw4_encode_nvfp4_16x4_impl(contig, num_experts, n_rows, k_sf_cols);
+}
+
+at::Tensor qf_csf_fw4_decode_nvfp4_16x4_to_128x4(
+        const at::Tensor& fw4_slots,
+        const at::Tensor& overflow_raw,
+        int64_t num_experts,
+        int64_t n_rows,
+        int64_t k_sf_cols,
+        const c10::optional<at::Tensor>& out,
+        bool pdl) {
+    TORCH_CHECK(fw4_slots.is_cuda() && overflow_raw.is_cuda(),
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: CUDA tensors required");
+    TORCH_CHECK(fw4_slots.device() == overflow_raw.device(),
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: device mismatch");
+    TORCH_CHECK(fw4_slots.element_size() == 4 && fw4_slots.is_contiguous(),
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: fw4_slots must be contiguous 4-byte words");
+    TORCH_CHECK(overflow_raw.element_size() == 1 && overflow_raw.is_contiguous(),
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: overflow_raw must be contiguous 1-byte tensor");
+    TORCH_CHECK(num_experts >= 0 && n_rows > 0 && k_sf_cols > 0,
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: invalid dimensions");
+    TORCH_CHECK((n_rows % 128) == 0 && (k_sf_cols % 4) == 0,
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: n_rows must be multiple of 128 and k_sf_cols multiple of 4");
+
+    const int64_t total_elems = num_experts * n_rows * k_sf_cols;
+    const int64_t num_groups = total_elems / quasar::csf::kCsfFw4GroupSize;
+    TORCH_CHECK(fw4_slots.numel() == num_groups * quasar::csf::kCsfFw4SlotWords,
+                "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: fw4_slots numel mismatch");
+
+    at::Tensor y;
+    if (out.has_value() && out.value().defined()) {
+        y = out.value();
+        TORCH_CHECK(y.is_cuda() && y.device() == fw4_slots.device() &&
+                        y.element_size() == 1 && y.is_contiguous() && y.numel() == total_elems,
+                    "qf_csf_fw4_decode_nvfp4_16x4_to_128x4: invalid out tensor");
+    } else {
+        y = at::empty({num_experts, n_rows, k_sf_cols}, fw4_slots.options().dtype(at::kByte));
+    }
+
+    if (total_elems == 0) {
+        return y;
+    }
+
+    c10::cuda::CUDAGuard const guard(fw4_slots.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 grid = quasar::csf::compute_grid(num_groups);
+    const dim3 block(quasar::csf::kThreadsPerCta);
+    const int32_t n16_total = static_cast<int32_t>(n_rows / 16);
+    const int32_t kq = static_cast<int32_t>(k_sf_cols / 4);
+    const int64_t expert_bytes = n_rows * k_sf_cols;
+    const uint8_t* ov_ptr =
+        (overflow_raw.numel() > 0) ? reinterpret_cast<const uint8_t*>(overflow_raw.data_ptr())
+                                   : nullptr;
+
+    quasar::csf::launch_pdl(
+        stream, grid, block, pdl,
+        quasar::csf::csf_fw4_decode_nvfp4_16x4_to_128x4_kernel,
+        reinterpret_cast<const uint32_t*>(fw4_slots.data_ptr()),
+        ov_ptr,
+        n16_total,
+        kq,
+        expert_bytes,
+        num_groups,
+        reinterpret_cast<uint8_t*>(y.data_ptr()),
+        pdl);
+    return y;
+}
+
+void qf_csf_fw4_scatter_topk_experts_pair(
+        const at::Tensor& w13_slots,
+        const at::Tensor& w13_overflow,
+        int64_t w13_expert_bytes,
+        const at::Tensor& w2_slots,
+        const at::Tensor& w2_overflow,
+        int64_t w2_expert_bytes,
+        const at::Tensor& topk_ids_i32,
+        int64_t num_experts,
+        const at::Tensor& w13_out_u8,
+        const at::Tensor& w2_out_u8,
+        bool pdl) {
+    TORCH_CHECK(topk_ids_i32.is_cuda() && topk_ids_i32.scalar_type() == at::kInt &&
+                    topk_ids_i32.is_contiguous(),
+                "qf_csf_fw4_scatter_topk_experts_pair: topk_ids_i32 must be contiguous CUDA int32");
+    TORCH_CHECK(num_experts > 0 && w13_expert_bytes >= 0 && w2_expert_bytes >= 0,
+                "qf_csf_fw4_scatter_topk_experts_pair: invalid num_experts or expert_bytes");
+
+    const int64_t num_slots = topk_ids_i32.numel();
+    if (num_slots == 0 || (w13_expert_bytes == 0 && w2_expert_bytes == 0)) {
+        return;
+    }
+    TORCH_CHECK(num_slots <= 65535,
+                "qf_csf_fw4_scatter_topk_experts_pair: num_slots exceeds grid.y cap (65535)");
+
+    const auto dev = topk_ids_i32.device();
+    constexpr int64_t kG = quasar::csf::kCsfFw4GroupSize;
+    constexpr int64_t kW = quasar::csf::kCsfFw4SlotWords;
+
+    const uint32_t* w13_s_ptr = nullptr;
+    const uint8_t* w13_ov_ptr = nullptr;
+    uint8_t* w13_y_ptr = nullptr;
+    if (w13_expert_bytes > 0) {
+        const int64_t w13_groups = (num_experts * w13_expert_bytes + kG - 1) / kG;
+        TORCH_CHECK(w13_slots.is_cuda() && w13_slots.device() == dev &&
+                        w13_slots.element_size() == 4 && w13_slots.is_contiguous() &&
+                        w13_slots.numel() == w13_groups * kW,
+                    "qf_csf_fw4_scatter_topk_experts_pair: invalid w13_slots");
+        TORCH_CHECK(w13_overflow.is_cuda() && w13_overflow.device() == dev &&
+                        w13_overflow.element_size() == 1 && w13_overflow.is_contiguous(),
+                    "qf_csf_fw4_scatter_topk_experts_pair: invalid w13_overflow");
+        TORCH_CHECK(w13_out_u8.is_cuda() && w13_out_u8.device() == dev &&
+                        w13_out_u8.element_size() == 1 && w13_out_u8.is_contiguous() &&
+                        w13_out_u8.numel() >= num_experts * w13_expert_bytes,
+                    "qf_csf_fw4_scatter_topk_experts_pair: invalid w13_out_u8");
+        w13_s_ptr = reinterpret_cast<const uint32_t*>(w13_slots.data_ptr());
+        w13_ov_ptr = (w13_overflow.numel() > 0)
+            ? reinterpret_cast<const uint8_t*>(w13_overflow.data_ptr())
+            : nullptr;
+        w13_y_ptr = reinterpret_cast<uint8_t*>(w13_out_u8.data_ptr());
+    }
+
+    const uint32_t* w2_s_ptr = nullptr;
+    const uint8_t* w2_ov_ptr = nullptr;
+    uint8_t* w2_y_ptr = nullptr;
+    if (w2_expert_bytes > 0) {
+        const int64_t w2_groups = (num_experts * w2_expert_bytes + kG - 1) / kG;
+        TORCH_CHECK(w2_slots.is_cuda() && w2_slots.device() == dev &&
+                        w2_slots.element_size() == 4 && w2_slots.is_contiguous() &&
+                        w2_slots.numel() == w2_groups * kW,
+                    "qf_csf_fw4_scatter_topk_experts_pair: invalid w2_slots");
+        TORCH_CHECK(w2_overflow.is_cuda() && w2_overflow.device() == dev &&
+                        w2_overflow.element_size() == 1 && w2_overflow.is_contiguous(),
+                    "qf_csf_fw4_scatter_topk_experts_pair: invalid w2_overflow");
+        TORCH_CHECK(w2_out_u8.is_cuda() && w2_out_u8.device() == dev &&
+                        w2_out_u8.element_size() == 1 && w2_out_u8.is_contiguous() &&
+                        w2_out_u8.numel() >= num_experts * w2_expert_bytes,
+                    "qf_csf_fw4_scatter_topk_experts_pair: invalid w2_out_u8");
+        w2_s_ptr = reinterpret_cast<const uint32_t*>(w2_slots.data_ptr());
+        w2_ov_ptr = (w2_overflow.numel() > 0)
+            ? reinterpret_cast<const uint8_t*>(w2_overflow.data_ptr())
+            : nullptr;
+        w2_y_ptr = reinterpret_cast<uint8_t*>(w2_out_u8.data_ptr());
+    }
+
+    c10::cuda::CUDAGuard const guard(dev);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 block(quasar::csf::kThreadsPerCta);
+
+    const bool aligned =
+        ((w13_expert_bytes % kG) == 0) &&
+        ((w2_expert_bytes % kG) == 0) &&
+        (w13_y_ptr == nullptr || (reinterpret_cast<uintptr_t>(w13_y_ptr) & 3u) == 0u) &&
+        (w2_y_ptr == nullptr || (reinterpret_cast<uintptr_t>(w2_y_ptr) & 3u) == 0u);
+
+    if (aligned) {
+        const int64_t w13_gpe = w13_expert_bytes / kG;
+        const int64_t w2_gpe = w2_expert_bytes / kG;
+        const dim3 grid = quasar::csf::compute_scatter_grid(w13_gpe + w2_gpe, num_slots);
+        quasar::csf::launch_pdl(
+            stream, grid, block, pdl,
+            quasar::csf::csf_fw4_scatter_topk_pair_aligned_kernel,
+            w13_s_ptr, w13_ov_ptr, w13_gpe,
+            w2_s_ptr, w2_ov_ptr, w2_gpe,
+            topk_ids_i32.data_ptr<int32_t>(),
+            num_experts,
+            w13_y_ptr, w2_y_ptr, pdl);
+    } else {
+        const int64_t w13_max_gpe =
+            (w13_expert_bytes > 0) ? ((w13_expert_bytes + kG - 1) / kG + 1) : 0;
+        const int64_t w2_max_gpe =
+            (w2_expert_bytes > 0) ? ((w2_expert_bytes + kG - 1) / kG + 1) : 0;
+        const dim3 grid = quasar::csf::compute_scatter_grid(w13_max_gpe + w2_max_gpe, num_slots);
+        quasar::csf::launch_pdl(
+            stream, grid, block, pdl,
+            quasar::csf::csf_fw4_scatter_topk_pair_general_kernel,
+            w13_s_ptr, w13_ov_ptr, w13_expert_bytes, w13_max_gpe,
+            w2_s_ptr, w2_ov_ptr, w2_expert_bytes, w2_max_gpe,
+            topk_ids_i32.data_ptr<int32_t>(),
+            num_experts,
+            w13_y_ptr, w2_y_ptr, pdl);
+    }
+}
+
+void qf_csf_fw4_scatter_topk_nvfp4_16x4_pair(
+        const at::Tensor& w13_slots,
+        const at::Tensor& w13_overflow,
+        int64_t w13_n_rows,
+        int64_t w13_k_sf_cols,
+        const at::Tensor& w2_slots,
+        const at::Tensor& w2_overflow,
+        int64_t w2_n_rows,
+        int64_t w2_k_sf_cols,
+        const at::Tensor& topk_ids_i32,
+        int64_t num_experts,
+        const at::Tensor& w13_out_u8,
+        const at::Tensor& w2_out_u8,
+        bool pdl) {
+    TORCH_CHECK(topk_ids_i32.is_cuda() && topk_ids_i32.scalar_type() == at::kInt &&
+                    topk_ids_i32.is_contiguous(),
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: topk_ids_i32 must be contiguous CUDA int32");
+    TORCH_CHECK(num_experts > 0 && w13_n_rows > 0 && w13_k_sf_cols > 0 &&
+                    w2_n_rows > 0 && w2_k_sf_cols > 0,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid dimensions");
+    TORCH_CHECK((w13_n_rows % 128) == 0 && (w13_k_sf_cols % 4) == 0 &&
+                    (w2_n_rows % 128) == 0 && (w2_k_sf_cols % 4) == 0,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: n_rows must be %128==0 and k_sf_cols %4==0");
+
+    const int64_t num_slots = topk_ids_i32.numel();
+    if (num_slots == 0) {
+        return;
+    }
+    TORCH_CHECK(num_slots <= 65535,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: num_slots exceeds grid.y cap (65535)");
+
+    const auto dev = topk_ids_i32.device();
+    constexpr int64_t kG = quasar::csf::kCsfFw4GroupSize;
+    constexpr int64_t kW = quasar::csf::kCsfFw4SlotWords;
+    const int64_t w13_expert_bytes = w13_n_rows * w13_k_sf_cols;
+    const int64_t w2_expert_bytes = w2_n_rows * w2_k_sf_cols;
+    const int64_t w13_groups = (num_experts * w13_expert_bytes) / kG;
+    const int64_t w2_groups = (num_experts * w2_expert_bytes) / kG;
+
+    TORCH_CHECK(w13_slots.is_cuda() && w13_slots.device() == dev &&
+                    w13_slots.element_size() == 4 && w13_slots.is_contiguous() &&
+                    w13_slots.numel() == w13_groups * kW,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid w13_slots");
+    TORCH_CHECK(w13_overflow.is_cuda() && w13_overflow.device() == dev &&
+                    w13_overflow.element_size() == 1 && w13_overflow.is_contiguous(),
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid w13_overflow");
+    TORCH_CHECK(w2_slots.is_cuda() && w2_slots.device() == dev &&
+                    w2_slots.element_size() == 4 && w2_slots.is_contiguous() &&
+                    w2_slots.numel() == w2_groups * kW,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid w2_slots");
+    TORCH_CHECK(w2_overflow.is_cuda() && w2_overflow.device() == dev &&
+                    w2_overflow.element_size() == 1 && w2_overflow.is_contiguous(),
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid w2_overflow");
+    TORCH_CHECK(w13_out_u8.is_cuda() && w13_out_u8.device() == dev &&
+                    w13_out_u8.element_size() == 1 && w13_out_u8.is_contiguous() &&
+                    w13_out_u8.numel() >= num_experts * w13_expert_bytes,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid w13_out_u8");
+    TORCH_CHECK(w2_out_u8.is_cuda() && w2_out_u8.device() == dev &&
+                    w2_out_u8.element_size() == 1 && w2_out_u8.is_contiguous() &&
+                    w2_out_u8.numel() >= num_experts * w2_expert_bytes,
+                "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair: invalid w2_out_u8");
+
+    c10::cuda::CUDAGuard const guard(dev);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const dim3 block(quasar::csf::kThreadsPerCta);
+    const int32_t w13_n16 = static_cast<int32_t>(w13_n_rows / 16);
+    const int32_t w13_kq = static_cast<int32_t>(w13_k_sf_cols / 4);
+    const int32_t w2_n16 = static_cast<int32_t>(w2_n_rows / 16);
+    const int32_t w2_kq = static_cast<int32_t>(w2_k_sf_cols / 4);
+    const int64_t gpe_sum =
+        static_cast<int64_t>(w13_n16) * w13_kq + static_cast<int64_t>(w2_n16) * w2_kq;
+    const dim3 grid = quasar::csf::compute_scatter_grid(gpe_sum, num_slots);
+
+    const uint8_t* w13_ov_ptr = (w13_overflow.numel() > 0)
+        ? reinterpret_cast<const uint8_t*>(w13_overflow.data_ptr())
+        : nullptr;
+    const uint8_t* w2_ov_ptr = (w2_overflow.numel() > 0)
+        ? reinterpret_cast<const uint8_t*>(w2_overflow.data_ptr())
+        : nullptr;
+
+    quasar::csf::launch_pdl(
+        stream, grid, block, pdl,
+        quasar::csf::csf_fw4_scatter_topk_nvfp4_16x4_pair_kernel,
+        reinterpret_cast<const uint32_t*>(w13_slots.data_ptr()),
+        w13_ov_ptr,
+        w13_n16,
+        w13_kq,
+        w13_expert_bytes,
+        reinterpret_cast<const uint32_t*>(w2_slots.data_ptr()),
+        w2_ov_ptr,
+        w2_n16,
+        w2_kq,
+        w2_expert_bytes,
+        topk_ids_i32.data_ptr<int32_t>(),
+        num_experts,
+        reinterpret_cast<uint8_t*>(w13_out_u8.data_ptr()),
+        reinterpret_cast<uint8_t*>(w2_out_u8.data_ptr()),
+        pdl);
 }

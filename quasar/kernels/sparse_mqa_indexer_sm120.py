@@ -36,10 +36,20 @@ FUSED_TOPK_MAX = 2048
 
 _LOGGED_ACTIVE = False
 _LOGGED_FUSED_TOPK_ACTIVE = False
+_LOGGED_BF16_TOPK_ACTIVE = False
 
 
 def _env_enabled() -> bool:
     return os.environ.get("QUASAR_SPARSE_MQA_INDEXER_SM120", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _bf16_topk_env_enabled() -> bool:
+    return os.environ.get("QUASAR_BF16_INDEXER_TOPK", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -344,6 +354,181 @@ def sparse_mqa_indexer_paged_topk_sm120(
         int(topk),
         eff_heads,
         row_to_req,
+        out,
+        bool(pdl),
+    )
+
+
+def bf16_indexer_topk_enabled(
+    n_heads: Optional[int] = None,
+    head_dim: int = INDEX_HEAD_DIM,
+    topk: Optional[int] = None,
+) -> bool:
+    """Return True iff the 2-kernel BF16-score + 11+5-bit Radix Top-K indexer is enabled."""
+    if not _env_enabled() or not _bf16_topk_env_enabled():
+        return False
+    if head_dim != INDEX_HEAD_DIM:
+        return False
+    if n_heads is not None and n_heads not in SUPPORTED_HEADS:
+        return False
+    if topk is not None and not (0 < int(topk) <= FUSED_TOPK_MAX):
+        return False
+    if not _is_sm12x_device():
+        return False
+    ext = _get_ext()
+    return (
+        ext is not None
+        and hasattr(ext, "sparse_mqa_indexer_ragged_bf16_topk_slots_sm120")
+        and hasattr(ext, "sparse_mqa_indexer_ragged_bf16_sm120")
+        and hasattr(ext, "sparse_mqa_bf16_radix_topk_slots_sm120")
+    )
+
+
+def _log_bf16_topk_active_once(num_heads: int, topk: int) -> None:
+    global _LOGGED_BF16_TOPK_ACTIVE
+    if not _LOGGED_BF16_TOPK_ACTIVE:
+        _LOGGED_BF16_TOPK_ACTIVE = True
+        logger.info(
+            "Quasar: SM120 2-Kernel BF16-Score Indexer + 11+5-bit Radix Top-K "
+            "with inline page_table gather active (H=%d, D=128, topk=%d)",
+            num_heads,
+            topk,
+        )
+
+
+def sparse_mqa_indexer_ragged_bf16_sm120(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    starts: torch.Tensor,
+    ends: torch.Tensor,
+    *,
+    num_heads: int = 0,
+    out: Optional[torch.Tensor] = None,
+    clean_logits: bool = False,
+    pdl: bool = True,
+) -> torch.Tensor:
+    """Compute ragged FP8 Sparse-MQA indexer logits directly in BF16 (2x lower score BW)."""
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "sparse_mqa_indexer_ragged_bf16_sm120"):
+        raise RuntimeError(
+            "qfuse_ext.sparse_mqa_indexer_ragged_bf16_sm120 is not compiled in this Quasar build"
+        )
+    k_fp8, k_scales = kv
+    eff_heads = int(num_heads) if num_heads > 0 else int(q.shape[1])
+    if starts.dtype != torch.int32:
+        starts = starts.to(torch.int32)
+    if ends.dtype != torch.int32:
+        ends = ends.to(torch.int32)
+    return ext.sparse_mqa_indexer_ragged_bf16_sm120(
+        q,
+        weights,
+        k_fp8,
+        k_scales,
+        starts,
+        ends,
+        eff_heads,
+        out,
+        bool(clean_logits),
+        bool(pdl),
+    )
+
+
+def sparse_mqa_bf16_radix_topk_slots_sm120(
+    scores: torch.Tensor,
+    ends: torch.Tensor,
+    *,
+    starts: Optional[torch.Tensor] = None,
+    page_table: Optional[torch.Tensor] = None,
+    row_to_batch: Optional[torch.Tensor] = None,
+    topk: int = FUSED_TOPK_MAX,
+    page_size: int = INDEX_PAGE_SIZE,
+    out: Optional[torch.Tensor] = None,
+    pdl: bool = True,
+) -> torch.Tensor:
+    """2-pass 11+5-bit Radix Top-K over BF16 scores with inline ``page_table`` gather."""
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "sparse_mqa_bf16_radix_topk_slots_sm120"):
+        raise RuntimeError(
+            "qfuse_ext.sparse_mqa_bf16_radix_topk_slots_sm120 is not compiled in this Quasar build"
+        )
+    if starts is not None and starts.dtype != torch.int32:
+        starts = starts.to(torch.int32)
+    if ends.dtype != torch.int32:
+        ends = ends.to(torch.int32)
+    if page_table is not None:
+        if page_table.dtype != torch.int32:
+            page_table = page_table.to(torch.int32)
+        if page_table.stride(1) != 1:
+            page_table = page_table.contiguous()
+    if row_to_batch is not None and row_to_batch.dtype != torch.int32:
+        row_to_batch = row_to_batch.to(torch.int32)
+    return ext.sparse_mqa_bf16_radix_topk_slots_sm120(
+        scores,
+        starts,
+        ends,
+        page_table,
+        row_to_batch,
+        int(topk),
+        int(page_size),
+        out,
+        bool(pdl),
+    )
+
+
+def sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    starts: torch.Tensor,
+    ends: torch.Tensor,
+    *,
+    page_table: Optional[torch.Tensor] = None,
+    row_to_batch: Optional[torch.Tensor] = None,
+    topk: int = FUSED_TOPK_MAX,
+    num_heads: int = 0,
+    page_size: int = INDEX_PAGE_SIZE,
+    out: Optional[torch.Tensor] = None,
+    pdl: bool = True,
+) -> torch.Tensor:
+    """2-kernel PDL-chained BF16-score Indexer + 11+5-bit Radix Top-K with inline page_table gather.
+
+    Directly emits physical KV slot indices (or logical token positions when
+    ``page_table is None``) in ``[M, topk] int32`` with ``-1`` padding when
+    ``ends[r] - starts[r] < topk``. Eliminates both 2x FP32 score HBM traffic
+    and the 3rd ``packed_topk_to_slots`` kernel launch.
+    """
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "sparse_mqa_indexer_ragged_bf16_topk_slots_sm120"):
+        raise RuntimeError(
+            "qfuse_ext.sparse_mqa_indexer_ragged_bf16_topk_slots_sm120 is not compiled in this Quasar build"
+        )
+    k_fp8, k_scales = kv
+    eff_heads = int(num_heads) if num_heads > 0 else int(q.shape[1])
+    _log_bf16_topk_active_once(eff_heads, int(topk))
+    if starts.dtype != torch.int32:
+        starts = starts.to(torch.int32)
+    if ends.dtype != torch.int32:
+        ends = ends.to(torch.int32)
+    if page_table is not None:
+        if page_table.dtype != torch.int32:
+            page_table = page_table.to(torch.int32)
+        if page_table.stride(1) != 1:
+            page_table = page_table.contiguous()
+    if row_to_batch is not None and row_to_batch.dtype != torch.int32:
+        row_to_batch = row_to_batch.to(torch.int32)
+    return ext.sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
+        q,
+        weights,
+        k_fp8,
+        k_scales,
+        starts,
+        ends,
+        page_table,
+        row_to_batch,
+        int(topk),
+        eff_heads,
+        int(page_size),
         out,
         bool(pdl),
     )

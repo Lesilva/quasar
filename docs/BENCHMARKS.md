@@ -6,6 +6,30 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Multi-Model Head-to-Head (`Quasar v0.48.0` vs `Hyperflare v0.8.0` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-30`)
+
+**Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):
+- **Quasar `v0.48.0`** (`52/52` sequential SGLang patches + `3` FlashInfer SM120 TMA fence patches on `bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`, 31 AOT SM12x CUDA/C++ sources):
+  - `NemoChonk-Nano-95B`: `mistral5-nano` (`6.96M` NVFP4 KV default or `~4.57M` via `--kv-cache-dtype fp8`, 2-Kernel BF16-Score Indexer + 11+5-bit Radix Top-2048 w/ inline `page_table` gather, `682.0 µs` Sparse-MQA NVFP4, 40-layer fused `wide_residual_norm → 128×4` swizzled MXFP8 with `LDG/STG.E.NA.EFL2.256`, `4 CTAs/SM` WY-GDP Prefill, Bernstein-tightened Screened Verify `lm_head`, opt-in 0-ULP Hybrid Marlin CSF `7.47M` KV).
+  - `Agent-Venus-125B`: `agent-venus-125b-512k` (`1.48M` NVFP4 KV default or auto-scaled `850K` via `--kv-cache-dtype fp8`, FlashInfer SM120 TMA fences, Bernstein-tightened Screened Verify `lm_head` w/ dual-variant CUDA graphs, single-launch GB202 persistent NVFP4 MoE + Shared Expert `M=1..16`).
+  - `Qwen4-35B-A3B-NVFP4`: `qwen4-35b-8m` (`8.00M` NVFP4 KV default or auto-scaled `4.50M` via `--kv-cache-dtype fp8`, DFlash2 `4,6,8` + `0.08 GB` FP8 Ring, Bernstein-tightened Screened Verify `lm_head`, FlashInfer SM120 TMA fences).
+
+### A. `NemoChonk-Nano-95B-A7B-Preview` (`Quasar v0.48.0` vs `Hyperflare v0.8.0` vs `Basalt v0.12.0`)
+
+| Metric (`NemoChonk-Nano-95B`, True SSE) | Hyperflare `v0.8.0` (`5.86M` FP8 KV) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.48.0`** (`6.96M` NVFP4 KV) | Quasar `v0.48.0` Highlights |
+|---|---:|---:|---:|---|
+| **GPU KV Pool / Post-Bench Free VRAM** | `5.86M` (`fp8`) / `11 s` boot | `131K` / `2 s` API | **`6.96M` (`nvfp4`, `7.47M` CSF, `4.57M` `fp8`) / `3,243–3,673 MiB` free** | Native HF · **`+18.8%` larger KV pool** (`4,035 MiB` free w/ `fp8`) |
+| **C1 `T=0.0` ITL p95 / Decode** | `201.4` (`20–23 ms` TTFT) | `474.5` (`det_c1`) | **`6.59 ms` ITL95 (`347–369` dec)** | **`-210 µs/step` vs `v0.47.0` (`6/6` exact `content+reasoning`)** |
+| **C4 / C8 / C16 `T=0.0` Agg** | `— / 746.9 / 1,187.2` | `— / 1,095.6 / 1,394.0` | **`811.6 / 1,197.8 / 1,748.4 tok/s`** 🏆 | **`+47.3%` `C16` vs Hyperflare · `+25.4%` vs Basalt!** |
+| **16K Agent `C8` · T3 Agg** | `615.0 tok/s` | `885.0 tok/s` | **`1,249.3 tok/s`** 🏆 | **`2.03×` vs Hyperflare · `+41.2%` vs Basalt!** |
+| **103.5K / 83.1K Cold Prefill (`HIT`)** | **`21,882` / `22,154 tok/s`** | `18,566` / `19,070 tok/s` | **`20,870.2` (`4.957 s`) / `21,056.3 tok/s`** | **First sub-5s `103K` & `>21K` `83K`! (`+12.4%` vs Basalt; gap to Hyperflare narrowed to `4.8%`)** |
+
+### B. `Agent-Venus-125B` (512K) & `Qwen4-35B-A3B` (`8M` DFlash2) — `Quasar v0.48.0` Highlights
+- **`Agent-Venus-125B` (`1.48M` NVFP4 KV)**: **`128K HIT 18,214.9 tok/s` (`TTFT = 7.032 s`, `+576.7 tok/s` vs `v0.47.0`)**, **`C8 T=0.0 860.4`** (new record), **`C16 T=0.0 1,184.8` / `T=0.7 1,155.3`**, **`C1 ITL p95 8.67 ms`** (`-160 µs/step` via Bernstein Screened `lm_head`, `6/6` exact `content+reasoning`), **`1,775 MiB` free VRAM** (`2,097 MiB` with `QUASAR_SCREENED_LM_HEAD=0`); with `--kv-cache-dtype fp8`: auto-scaled **`850K` KV**, **`1,881 MiB` free VRAM**, `5/5 PASS` (`C1 272.0 dec`, `C4 585.0 agg`).
+- **`Qwen4-35B-A3B` (`8.0M` NVFP4 KV + DFlash2)**: **`128K HIT 38,514.4 tok/s` (`3.328 s`, all-time record!)**, **`C1 ITL p95 5.15 ms`** (`-130 µs/step`, **`861.1 dec / 725.0 agg`**, `TPOT 1.16 ms`), **`C4 T=0.0 1,139.1`**, **`C8 1,707.2`**, **`C16 2,555.5–2,610.2`** (`T=0.7 2,403.6`), **`18.9 GiB` free VRAM**; with `--kv-cache-dtype fp8`: auto-scaled **`4.50M` KV**, `5/5 PASS` (`C1 539.6 dec`, `C4 1,054.7 agg`).
+
+---
+
 ## Verified Multi-Model Head-to-Head (`Quasar v0.47.0` vs `Hyperflare v0.8.0` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-30`)
 
 **Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):

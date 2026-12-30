@@ -14,6 +14,8 @@ import time
 import urllib.request
 from typing import Any
 
+from quasar.runtime.hardware import normalize_kv_cache_dtype
+
 SWITCH_PRESETS: dict[str, dict[str, Any]] = {
     "qwen38": {
         "profile": "qwen38-512k",
@@ -200,6 +202,7 @@ def build_switch_docker_cmd(
     gpus: str | None = None,
     hicache_size: int | None = None,
     hicache_nvme: str | None = None,
+    kv_cache_dtype: str | None = None,
     served_model_name: str | None = None,
     api_key: str | None = None,
     adaptive_verify_widths: str | None = None,
@@ -217,7 +220,23 @@ def build_switch_docker_cmd(
     served = served_model_name or str(cfg["served_name"])
     eff_gpus = gpus or ("all" if tp > 1 else "device=0")
     eff_widths = adaptive_verify_widths if adaptive_verify_widths is not None else cfg["adaptive_verify_widths"]
-    eff_mem = mem_fraction_static if mem_fraction_static is not None else cfg["mem_fraction_static"]
+    eff_hicache_size = int(hicache_size or 0)
+    if hicache_nvme and eff_hicache_size <= 0:
+        eff_hicache_size = 20
+    is_dmtp = preset == "qwen4-35b-dmtp" or (bool(draft_dir) and "dmtp" in str(draft_dir).lower())
+    resolved_kv, _ = normalize_kv_cache_dtype(
+        kv_cache_dtype,
+        str(cfg["profile"]),
+        hicache_size=eff_hicache_size,
+        is_dmtp=is_dmtp,
+    )
+    skip_nvfp4_sizing = resolved_kv in ("fp8_e4m3", "fp8_e5m2", "bfloat16") and bool(cfg.get("max_total_tokens"))
+    if mem_fraction_static is not None:
+        eff_mem = mem_fraction_static
+    elif skip_nvfp4_sizing:
+        eff_mem = None
+    else:
+        eff_mem = cfg["mem_fraction_static"]
 
     docker_cmd = [
         "docker", "run", "-d",
@@ -262,9 +281,11 @@ def build_switch_docker_cmd(
         docker_cmd += ["--hicache-size", str(hicache_size)]
     if hicache_nvme:
         docker_cmd += ["--hicache-nvme", "/hicache-nvme"]
+    if kv_cache_dtype is not None and kv_cache_dtype.strip():
+        docker_cmd += ["--kv-cache-dtype", kv_cache_dtype.strip()]
     if cfg.get("dflash_block_size"):
         docker_cmd += ["--dflash-block-size", str(cfg["dflash_block_size"])]
-    if cfg.get("max_total_tokens"):
+    if cfg.get("max_total_tokens") and not skip_nvfp4_sizing:
         docker_cmd += ["--max-total-tokens", str(cfg["max_total_tokens"])]
     if cfg.get("max_mamba_cache_size"):
         docker_cmd += ["--max-mamba-cache-size", str(cfg["max_mamba_cache_size"])]
@@ -302,6 +323,7 @@ def run_switch(
     gpus: str | None = None,
     hicache_size: int | None = None,
     hicache_nvme: str | None = None,
+    kv_cache_dtype: str | None = None,
     served_model_name: str | None = None,
     api_key: str | None = None,
     adaptive_verify_widths: str | None = None,
@@ -327,6 +349,7 @@ def run_switch(
             gpus=gpus,
             hicache_size=hicache_size,
             hicache_nvme=hicache_nvme,
+            kv_cache_dtype=kv_cache_dtype,
             served_model_name=served_model_name,
             api_key=api_key,
             adaptive_verify_widths=adaptive_verify_widths,

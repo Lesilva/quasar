@@ -4,6 +4,50 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.48.0] - 2026-12-30
+
+### Highlights
+- **NemoChonk-Nano-95B First Sub-5s `103K` Cold Prefill (`20,870 tok/s`) & All-Time `83K` (`21,056 tok/s`) / `C16` (`1,748 tok/s`) / `16K` Agent (`1,249 tok/s`) Records (`sparse_mqa_indexer_sm120.cu`, `sparse_mqa_sm120.cu`, `qf_shortcut_sm120.cu`, `qf_gdp_prefill_sm120.cu`, `qf_moe_mxfp4_prefill.cu`, `0050`)**:
+  - Replaced the single-pass FP32 indexer + sort pipeline with an SM120 **2-Kernel BF16-Score Indexer + 11+5-bit `ATOMS.POPC` Radix Top-2048** with inline `page_table` gather (`120 regs / 0 spills`, **`1.31×` @ 65K / `1.26×` @ 103K**, `-612 µs/layer`, recall gap `< 4.3e-6`).
+  - Upgraded **Sparse-MQA NVFP4** (`sparse_mqa_sm120.cu`, `4×` fewer Q loads + split prefetch: **`682.0 µs`** Cold-L2, **`+8.7%`** faster), **WY-GDP Prefill** (`4 CTAs/SM`, `128`-chunk L2 strip-mining: **`363.8 µs`**), **fused `wide_residual_norm → 128×4` swizzled MXFP8** with 256-bit `LDG/STG.E.NA.EFL2.256` active across all 40 layers (**`244.2 µs`**, 100% bit-exact), software-pipelined `clamped_relu2 → MXFP8` (**`123.6 µs`**, `1.62 TB/s` = 90% GDDR7 peak), and **MXFP4 Prefill MoE** (`v18` for `M < 6144`, `v13` for `M >= 6144`).
+  - Pushed live **`NemoChonk-Nano-95B` (`6.96M` NVFP4 KV, `3,673 MiB` free VRAM)** to **`103.5K HIT 20,870.2 tok/s` (`TTFT = 4.957 s`, `+450.4 tok/s` vs `v0.47.0`!)**, **`83.1K HIT 21,056.3 tok/s` (`3.946 s`)**, **`C4 811.6`**, **`C16 1,748.4`**, and **`16K` Agent `C8 T3 1,249.3 tok/s`** (`8.62×` cache speedup, `5/5 PASS`, `0` errors).
+  - Hardened opt-in **0-ULP Hybrid Marlin CSF** (`qf_csf_scales_sm120.cu`, `qf_moe_mxfp4_relu2.cu`) with a `40.9 µs` fused pair-decoder, eliminating multi-turn capture errors and cutting the `103K` CSF prefill delta from `-38.3%` down to `-3.9%` (`19,921.5 tok/s`, `7.47M` KV, `6/6` agent PASS).
+- **Bernstein-Tightened Screened Verify `lm_head` with Dual-Variant CUDA Graphs (`qf_screened_lm_head_sm120.cu`, `screened_lm_head_sm120.py`, `0051`) — Live `-130..210 µs/step` `C1` Speedup Across All 3 Flagships**:
+  - Added a 2-pass L2-resident SM120 Screened Verify `lm_head` (`M=1..8`, `QUASAR_SCREENED_LM_HEAD=auto` with `1,400 MiB` free-VRAM auto-floor and `=0` killswitch) using per-row `[L2, L∞]` Bernstein screening bounds (`sigma=8.0, inf_coeff=1.5`) + streaming `out_logits` stores + dual-variant small-`M` CUDA graphs (`quasar_screened` for greedy `T=0.0`; `quasar_exact` for `T=0.7`, `logprobs`, grammar, and penalties).
+  - Verified **`0.00%` overflow & `100.00%` Top-1 match across `32/32`** Cold-L2 checks including heavy-tail LLM distributions (`||x||_2=130`, `8×` outlier channels: `1.48×–1.58×` vs FP8 `lm_head`, `2.31×–2.92×` vs BF16), and real live `C1` step-time wins across all 3 models: **NemoChonk-Nano-95B** `ITL p95 6.80 → 6.59 ms` (`-210 µs/step`, `6/6` bit-identical `content+reasoning`), **Agent-Venus-125B** `ITL p95 8.83 → 8.67 ms` (`-160 µs/step`, `C1 +4.3%` agg, `6/6` bit-identical `content+reasoning`), and **Qwen4-35B (`8M` DFlash2)** `ITL p95 5.28 → 5.15 ms` (`-130 µs/step`, `C1 861.1 dec / 725.0 agg`).
+- **FlashInfer SM120 TMA Read Fences & Upstream SGLang Cherry-Picks (`patches/flashinfer/0001..0003`, `0049`) — New `Agent-Venus-125B` & `Qwen4-35B` Prefill & Concurrency Records**:
+  - Applied SM120 TMA read fences and raster-order fixes across FlashInfer CuTe/MoE/GEMM templates (removing shadowed prebuilt `cute_sm12x_gemm.so`) alongside upstream SGLang prefill precompile (`#62699`), INT8 `MambaPoolHost` (`#55896`), and speculative decode improvements (`#62795`, `#60458`).
+  - Lifted live **`Agent-Venus-125B` (`512K YaRN`)** to **`128K HIT 18,214.9 tok/s` (`TTFT = 7.032 s`, `+576.7 tok/s` vs `v0.47.0`!)** and **`C8 T=0.0 860.4 tok/s`** (`5/5 PASS`), and **`Qwen4-35B-A3B` (`8M` DFlash2)** to **`128K HIT 38,514.4 tok/s` (`3.328 s`)**, **`C4 T=0.0 1,139.1`**, and **`C16 T=0.0 2,555.5–2,610.2 tok/s`** (`5/5 PASS`).
+- **Unified User-Selectable `FP8` / `NVFP4` / `BF16` KV Cache Across All Entrypoints (`hardware.py`, `cli.py`, `switch.py`, `serve-pro6000.sh`, `docker-compose.yml`)**:
+  - Exposed `--kv-cache-dtype fp8|nvfp4|bf16|auto` (with friendly aliases `fp4`, `fp8_e4m3`, `bfloat16` and `QUASAR_KV_CACHE_DTYPE` env) uniformly across `quasar serve`, `quasar run`, `quasar switch`, `docker-compose.yml`, and `scripts/serve-pro6000.sh`.
+  - Automatically scales NVFP4-sized `max_total_tokens` & `mem_fraction_static` when selecting `fp8`/`bf16` (e.g., `qwen4-35b-8m` `8.0M → 4.5M` @ `mem=0.935`, `agent-venus-125b-512k` `1.48M → 850K` @ `mem=0.955`), matches NEXTN `draft_kv_cache_dtype`, fixes `--kv-cache-dtype nvfp4` on `mistral5-nano`, and fails fast with actionable guidance on unsupported combinations (`gemma4`/`glm5`/`deepseek` + `nvfp4`). Live-verified `5/5 PASS` with `--kv-cache-dtype fp8` on **NemoChonk-Nano-95B** (`4,035 MiB` free), **Agent-Venus-125B** (`850K` KV, `1,881 MiB` free), and **Qwen4-35B (`8M` DFlash2)** (`4.5M` KV, `C1 539.6 dec`, `C4 1,054.7 agg`).
+- **Community Bugfixes & Security Hardening (Fixes [#4](https://github.com/Lesilva/quasar/issues/4) — thanks `@volvo007`!)**:
+  - **HiCache + Qwen4 FP4 KV Guard**: `--hicache-size` / `--hicache-nvme` on Qwen4/Agent-Venus now auto-selects `fp8_e4m3` (with safe auto-scaled KV pool) when `--kv-cache-dtype` is omitted/`auto`, and fails fast with a clear message if `nvfp4`/`fp4_e4m3_block16` is explicitly requested — eliminating the post-load `KeyError: 'float4_e2m1fn_x2'` crash.
+  - **Stray Leading `</think>` Stripping (`0052`)**: Updated `Qwen3Detector` and `Qwen4ReasoningDetector` to strip consecutive leading stray `</think>` tokens across non-streaming, chunked streaming, and `finish()` when thinking is disabled, while preserving mid-prose `</think>`, leading whitespace, and thinking-ON separation.
+  - **API Key Log Redaction (`cli.py`)**: Redacted `--api-key` and `--admin-api-key` (both space-separated and `=` forms) to `<redacted>` before logging `[quasar] Launching:`.
+  - **Unified `/cache` & Hillclimb Persistence (`Dockerfile`, `docker-compose.yml`, `serve-pro6000.sh`)**: Symlinked `/root/.cache → /cache` in the container image and updated `docker-compose.yml` to mount `quasar_cache:/cache` so SGLang's hillclimb cache persists across container recreates; removed stale pre-`v0.47.0` env overrides from `scripts/serve-pro6000.sh`.
+
+### Live `v0.47.0 → v0.48.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.47.0` | **`v0.48.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.96M** `103.5K` / `83.1K` Cold Prefill | `20,419.8` / `20,790.5` | **`20,870.2` (`4.957 s`) / `21,056.3 tok/s`** | **`+450.4 tok/s` · first sub-5s `103K` & `>21K` `83K`!** |
+| **`NemoChonk-Nano-95B` 6.96M** `C1` ITL95 / `C16` / `16K` Agent `C8 T3` | `6.80 ms` / `1,726.8` / `1,233.9` | **`6.59 ms` / `1,748.4` / `1,249.3 tok/s`** | **`-210 µs/step` `C1` · new `C16` & Agent records!** |
+| **`Agent-Venus-125B` 512K** `128K` Prefill / `C8 T=0.0` / `C1` ITL95 | `17,638.2` / `821.3` / `8.83 ms` | **`18,214.9` (`7.03 s`) / `860.4` / `8.67 ms`** | **`+576.7 tok/s` `128K` · `+4.8%` `C8` · `-160 µs` `C1`!** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `128K` Prefill / `C4 T=0.0` / `C1` ITL95 | `38,094.9` / `959.0` / `5.28 ms` | **`38,514.4` (`3.33 s`) / `1,139.1` / `5.15 ms`** | **All-time `128K` & `C4` · `-130 µs/step` `C1` (`861` dec)!** |
+| **User `--kv-cache-dtype fp8`** (`NemoChonk` / `Venus-125B` / `Qwen4-35B`) | Manual sizing / Triton | **`5/5 PASS` auto-scaled (`4.0G` / `1.9G` / `4.5M` KV)** | **Zero-OOM FP8 ↔ NVFP4 switching across all CLIs!** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.48.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.47.0] - 2026-12-30
 
 ### Highlights

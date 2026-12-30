@@ -1,0 +1,1045 @@
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_copy.py b/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_copy.py
+index 0d74aab..bf25099 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_copy.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_copy.py
+@@ -11,15 +11,54 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+-"""Shared token-map activation copies and TMA gather4 descriptors."""
++"""Shared copies and TMA stage synchronization."""
+ 
+ import cutlass
+ import cutlass.cute as cute
++from cutlass._mlir.dialects import llvm
+ from cutlass.cute.nvgpu import cpasync
++from cutlass.cutlass_dsl import dsl_user_op
+ 
+ from .....utils import ceil_div
+ 
+ 
++_HAS_SMEM_READ_RELEASE = (cutlass.CUDA_VERSION.major, cutlass.CUDA_VERSION.minor) >= (
++    13,
++    4,
++)
++
++
++@dsl_user_op
++def fence_smem_read_release(*, loc=None, ip=None):
++    if not _HAS_SMEM_READ_RELEASE:
++        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
++        return
++    llvm.inline_asm(
++        None,
++        [],
++        "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;",
++        "~{memory}",
++        has_side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def fence_smem_refill_acquire(*, loc=None, ip=None):
++    if not _HAS_SMEM_READ_RELEASE:
++        return
++    llvm.inline_asm(
++        None,
++        [],
++        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;",
++        "~{memory}",
++        has_side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
+ def can_use_tma_gather4(tile, token_map, sm_version):
+     return (
+         tuple(tile) == (64, 128, 128)
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act.py
+index 6cab3c7..852c0ed 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act.py
+@@ -27,6 +27,7 @@ from ....tllm_enums import DEFAULT_SITU_LINEAR_BETA as SITU_LINEAR_BETA
+ from ....tllm_enums import ActivationType
+ from ....utils import ceil_div
+ from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import (
+     EPI_CONFIGS,
+     EpiMethod,
+@@ -271,6 +272,7 @@ def copy_a_sfa(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(a_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(a_full + stage, tx_bytes)
+         if cutlass.const_expr(swap):
+@@ -327,6 +329,7 @@ def copy_b_sfb(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(b_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, tx_bytes)
+         if cutlass.const_expr(swap):
+@@ -527,6 +530,7 @@ def copy_a_sfa_gate_swap(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(a_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(a_full + stage, tx_bytes)
+         cute.copy(
+@@ -583,6 +587,7 @@ def copy_b_sfb_gate(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(b_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, tx_bytes)
+         cute.copy(
+@@ -715,6 +720,7 @@ def mma(
+         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
+         if cutlass.const_expr(gated):
+             cute.gemm(tiledmma, acc_g, [tCrA, tCrSFA_frg], [tCrG, tCrSFG_frg], acc_g)
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(a_empty + stage)
+         cute.arch.mbarrier_arrive(b_empty + stage)
+         stage += 1
+@@ -829,6 +835,7 @@ def mma_swap(
+         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
+         if cutlass.const_expr(gated):
+             cute.gemm(tiledmma, acc_g, [tCrG, tCrSFG_frg], [tCrB, tCrSFB_frg], acc_g)
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(a_empty + stage)
+         cute.arch.mbarrier_arrive(b_empty + stage)
+         stage += 1
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
+index 797d4f6..8db2f52 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
+@@ -28,6 +28,7 @@ from ....tllm_enums import ActivationType
+ from ....utils import ceil_div
+ from ....utils import round_up as align
+ from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import (
+     EPI_CONFIGS,
+     EpiMethod,
+@@ -195,6 +196,8 @@ def gather_a_sfa(
+                     )
+                     cute.copy(g2s_sfa, source, target)
+         cute.arch.cp_async_mbarrier_arrive_noinc(a_full + stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         stage += 1
+         if stage == ab_stages:
+             stage = cutlass.Int32(0)
+@@ -318,6 +321,7 @@ def copy_a_sfa(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(a_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(a_full + stage, tx_bytes)
+         cute.copy(
+@@ -359,6 +363,7 @@ def copy_b_sfb(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(b_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, tx_bytes)
+         cute.copy(
+@@ -474,6 +479,7 @@ def copy_b_sfb_gate(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(b_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, tx_bytes)
+         cute.copy(
+@@ -605,6 +611,7 @@ def mma(
+         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
+         if cutlass.const_expr(gated):
+             cute.gemm(tiledmma, acc_up, [tCrA, tCrSFA_frg], [tCrG, tCrSFG_frg], acc_up)
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(a_empty + stage)
+         cute.arch.mbarrier_arrive(b_empty + stage)
+         stage += 1
+@@ -1060,6 +1067,10 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+                             wphase,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if warp_idx == self.load_warp_1:
+                 wstage, wphase = i32(0), i32(1)
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
+index 84a9ee1..14529e9 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
+@@ -24,6 +24,7 @@ from cutlass.cute.runtime import from_dlpack
+ 
+ from ....utils import ceil_div
+ from ._moe_utils import moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import (
+     EPI_CONFIGS,
+     EpiMethod,
+@@ -211,6 +212,7 @@ def copy_a_sfa(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(a_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(a_full + stage, tx_bytes)
+         cute.copy(
+@@ -251,6 +253,7 @@ def copy_b_sfb(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(b_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, tx_bytes)
+         cute.copy(
+@@ -338,6 +341,7 @@ def mma(
+             cute.copy(s2r_sfa, tAsSFA[None, None, k], tCrSFA_v[None, None, k])
+             cute.copy(s2r_sfb, tBsSFB[None, None, k], tCrSFB_v[None, None, k])
+         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(a_empty + stage)
+         cute.arch.mbarrier_arrive(b_empty + stage)
+         stage += 1
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_gemm.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_gemm.py
+index 2b7f93b..6e9f3f0 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_gemm.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_gemm.py
+@@ -24,6 +24,7 @@ from cutlass.cute.runtime import from_dlpack
+ 
+ from ....utils import ceil_div
+ from ._moe_utils import moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import (
+     EPI_CONFIGS,
+     EpiMethod,
+@@ -240,6 +241,7 @@ def copy_a_sfa(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(a_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(a_full + stage, tx_bytes)
+         if cutlass.const_expr(swap):
+@@ -296,6 +298,7 @@ def copy_b_sfb(
+ ):
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(b_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, tx_bytes)
+         if cutlass.const_expr(swap):
+@@ -397,6 +400,7 @@ def mma(
+             cute.copy(s2r_sfa, tAsSFA[None, None, k], tCrSFA_v[None, None, k])
+             cute.copy(s2r_sfb, tBsSFB[None, None, k], tCrSFB_v[None, None, k])
+         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(a_empty + stage)
+         cute.arch.mbarrier_arrive(b_empty + stage)
+         stage += 1
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act.py
+index e5daf92..89ceff4 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act.py
+@@ -30,6 +30,7 @@ from ....tllm_enums import (
+ )
+ from ....utils import ceil_div
+ from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import EPI_CONFIGS, EpiMethod
+ from ._moe_utils.moe_kernel_builder import LoadABConfig, MmaConfig, Sm12xGatedGemmConfig
+ from ._moe_utils.sm12x_blockscaled_layout import (
+@@ -158,6 +159,7 @@ def load_ab(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -248,6 +250,7 @@ def load_sf_tma(
+ 
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(sf_empty + sf_stage, sf_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(sf_full + sf_stage, sfa_bytes)
+         cute.copy(
+@@ -271,6 +274,8 @@ def load_sf_tma(
+                 pred=tBpSFB,
+             )
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -338,6 +343,7 @@ def mma(
+         cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+         copy_scale_s2r(read_stage, tCsSFA, tCsSFU, tCrSFA_u, tCrSFU, tscale_mn)
+         copy_scale_s2r(read_stage, tCsSFA, tCsSFG, tCrSFA_g, tCrSFG, tscale_mn)
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(sf_empty + read_stage)
+         cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
+         tAsA_s = tXsA[None, None, None, read_stage]
+@@ -361,6 +367,7 @@ def mma(
+                 tCrG[None, None, k_block],
+                 tmp_g,
+             )
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(ab_empty + read_stage)
+         rescale(acc_u, tmp_u, tCrSFA_u, tCrSFU, tscale_mn)
+         rescale(acc_g, tmp_g, tCrSFA_g, tCrSFG, tscale_mn)
+@@ -428,6 +435,7 @@ def load_ab_swap(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -548,6 +556,8 @@ def load_sf_swap(
+                 pred=tBpSFB,
+             )
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -615,6 +625,7 @@ def mma_swap(
+         cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+         copy_scale_s2r(read_stage, tCsSFA_u, tCsSFB, tCrSFA_u, tCrSFB_u, tscale_mn)
+         copy_scale_s2r(read_stage, tCsSFA_g, tCsSFB, tCrSFA_g, tCrSFB_g, tscale_mn)
++        cute.arch.fence_proxy("async.shared", space="cta")
+         cute.arch.mbarrier_arrive(sf_empty + read_stage)
+         cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
+         tUsU_s = tXsU[None, None, None, read_stage]
+@@ -638,6 +649,7 @@ def mma_swap(
+                 tCrB[None, None, k_block],
+                 tmp_g,
+             )
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(ab_empty + read_stage)
+         rescale(acc_u, tmp_u, tCrSFA_u, tCrSFB_u, tscale_mn)
+         rescale(acc_g, tmp_g, tCrSFA_g, tCrSFB_g, tscale_mn)
+@@ -977,6 +989,10 @@ class CuteDslSm120MoeFp8Fc1Act:
+                             N,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if warp_idx == cfg.load_warp_1:
+                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
+@@ -1025,6 +1041,10 @@ class CuteDslSm120MoeFp8Fc1Act:
+                             cfg.load_sf.gran_n,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+         else:
+             cute.arch.setmaxregister_increase(cfg.reg_math)
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act_q1.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act_q1.py
+index 5543527..1a0b0af 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act_q1.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc1_act_q1.py
+@@ -25,6 +25,8 @@ from cutlass.cute.runtime import from_dlpack
+ from ....utils import ceil_div
+ from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
+ from ._moe_utils.moe_copy import (
++    fence_smem_read_release,
++    fence_smem_refill_acquire,
+     gmem_to_smem_gather4,
+     gmem_to_smem_tokens,
+     make_gather4_tma_atom,
+@@ -217,6 +219,7 @@ def load_ab_gather(
+         tAsA = token_copy.get_slice(lane).partition_D(sToken)
+     for kt in cutlass.range(0, k_tiles):
+         cute.arch.mbarrier_wait(ab_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + stage, weight_bytes)
+         cute.copy(
+@@ -250,6 +253,8 @@ def load_ab_gather(
+             )
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(ab_full + stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         stage += 1
+         if stage == stages:
+             stage = cutlass.Int32(0)
+@@ -331,6 +336,8 @@ def load_sf_gather(
+             )
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         stage += 1
+         if stage == stages:
+             stage = cutlass.Int32(0)
+@@ -393,6 +400,7 @@ def load_ab(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -483,6 +491,7 @@ def load_sf_tma(
+ 
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(sf_empty + sf_stage, sf_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(sf_full + sf_stage, sfa_bytes)
+         cute.copy(
+@@ -507,6 +516,8 @@ def load_sf_tma(
+             )
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -539,6 +550,7 @@ def mma(
+     ab_stages,
+     read_stage,
+     ab_phase,
++    sf_uses_tma: cutlass.Constexpr = False,
+ ):
+     i32 = cutlass.Int32
+     bm, bn = tile_mn
+@@ -574,6 +586,10 @@ def mma(
+         cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+         copy_scale_s2r(read_stage, tCsSFA, tCsSFU, tCrSFA_u, tCrSFU, tscale_mn)
+         copy_scale_s2r(read_stage, tCsSFA, tCsSFG, tCrSFA_g, tCrSFG, tscale_mn)
++        if cutlass.const_expr(sf_uses_tma):
++            fence_smem_read_release()
++        else:
++            cute.arch.fence_proxy("async.shared", space="cta")
+         cute.arch.mbarrier_arrive(sf_empty + read_stage)
+         cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
+         tAsA_s = tXsA[None, None, None, read_stage]
+@@ -597,6 +613,7 @@ def mma(
+                 tCrG[None, None, k_block],
+                 tmp_g,
+             )
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(ab_empty + read_stage)
+         rescale(acc_u, tmp_u, tCrSFA_u, tCrSFU, tscale_mn)
+         rescale(acc_g, tmp_g, tCrSFA_g, tCrSFG, tscale_mn)
+@@ -664,6 +681,7 @@ def load_ab_swap(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -785,6 +803,8 @@ def load_sf_swap(
+             )
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -852,6 +872,7 @@ def mma_swap(
+         cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+         copy_scale_s2r(read_stage, tCsSFA_u, tCsSFB, tCrSFA_u, tCrSFB_u, tscale_mn)
+         copy_scale_s2r(read_stage, tCsSFA_g, tCsSFB, tCrSFA_g, tCrSFB_g, tscale_mn)
++        cute.arch.fence_proxy("async.shared", space="cta")
+         cute.arch.mbarrier_arrive(sf_empty + read_stage)
+         cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
+         tUsU_s = tXsU[None, None, None, read_stage]
+@@ -875,6 +896,7 @@ def mma_swap(
+                 tCrB[None, None, k_block],
+                 tmp_g,
+             )
++        fence_smem_read_release()
+         cute.arch.mbarrier_arrive(ab_empty + read_stage)
+         rescale(acc_u, tmp_u, tCrSFA_u, tCrSFB_u, tscale_mn)
+         rescale(acc_g, tmp_g, tCrSFA_g, tCrSFB_g, tscale_mn)
+@@ -1332,6 +1354,10 @@ class CuteDslSm120MoeFp8Fc1ActQ1:
+                             N,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if warp_idx == cfg.load_warp_1:
+                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
+@@ -1421,6 +1447,10 @@ class CuteDslSm120MoeFp8Fc1ActQ1:
+                             cfg.load_sf.gran_n,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+         else:
+             cute.arch.setmaxregister_increase(cfg.reg_math)
+@@ -1504,6 +1534,7 @@ class CuteDslSm120MoeFp8Fc1ActQ1:
+                         cfg.ab_stage,
+                         read_stage,
+                         ab_phase,
++                        sf_uses_tma=tma_atom_sfa is not None,
+                     )
+                     if cutlass.const_expr(self.epi_q.quant_at is QuantPoint.BEFORE_R2S):
+                         store_wg_q1_before_r2s(
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc2_finalize.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc2_finalize.py
+index 46cc7c7..8b3036e 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc2_finalize.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_fc2_finalize.py
+@@ -24,6 +24,7 @@ from cutlass.cute.runtime import from_dlpack
+ 
+ from ....utils import ceil_div
+ from ._moe_utils import moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import EPI_CONFIGS, EpiMethod
+ from ._moe_utils.moe_kernel_builder import LoadABConfig, MmaConfig, Sm12xGemmConfig
+ from ._moe_utils.sm12x_blockscaled_layout import (
+@@ -171,6 +172,7 @@ def load_ab_tma(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -245,6 +247,7 @@ def load_sf_tma(
+ 
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(sf_empty + sf_stage, sf_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(sf_full + sf_stage, sfa_bytes)
+         cute.copy(
+@@ -262,6 +265,8 @@ def load_sf_tma(
+                 pred=tBpSFB,
+             )
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -309,6 +314,7 @@ def load_ab(
+     )
+     for kt in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + stage, phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + stage, weight_bytes)
+         cute.copy(
+@@ -320,6 +326,8 @@ def load_ab(
+         gmem_to_smem_rows(atom, gA, tAsA[None, None, 0, stage], begin, rows, kt)
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(ab_full + stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         stage += 1
+         if stage == ab_stages:
+             stage = cutlass.Int32(0)
+@@ -382,6 +390,8 @@ def load_sf(
+             )
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         stage += 1
+         if stage == sf_stages:
+             stage = cutlass.Int32(0)
+@@ -413,6 +423,7 @@ def mma(
+     ab_stages,
+     read_stage,
+     ab_phase,
++    sf_uses_tma: cutlass.Constexpr = False,
+ ):
+     i32 = cutlass.Int32
+     bm, bn = tile_mn
+@@ -435,6 +446,10 @@ def mma(
+ 
+     cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+     copy_scale_s2r(read_stage, tCsSFA, tCsSFB, tCrSFA, tCrSFB, tscale_mn)
++    if cutlass.const_expr(sf_uses_tma):
++        fence_smem_read_release()
++    else:
++        cute.arch.fence_proxy("async.shared", space="cta")
+     cute.arch.mbarrier_arrive(sf_empty + read_stage)
+ 
+     cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
+@@ -453,6 +468,7 @@ def mma(
+                 tiledmma, tmp, tCrA[None, None, k_block], tCrB[None, None, k_block], tmp
+             )
+             if k_block == k_blocks - 1:
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(ab_empty + read_stage)
+                 read_stage += 1
+                 if read_stage == ab_stages:
+@@ -466,6 +482,10 @@ def mma(
+                 rescale(acc, tmp, tCrSFA, tCrSFB, tscale_mn)
+                 cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+                 copy_scale_s2r(read_stage, tCsSFA, tCsSFB, tCrSFA, tCrSFB, tscale_mn)
++                if cutlass.const_expr(sf_uses_tma):
++                    fence_smem_read_release()
++                else:
++                    cute.arch.fence_proxy("async.shared", space="cta")
+                 cute.arch.mbarrier_arrive(sf_empty + read_stage)
+ 
+     for k_block in cutlass.range_constexpr(0, k_blocks):
+@@ -474,6 +494,7 @@ def mma(
+             cute.copy(s2r_a, tAsA_s[None, None, k_next], tCrA_v[None, None, k_next])
+             cute.copy(s2r_b, tBsB_s[None, None, k_next], tCrB_v[None, None, k_next])
+         if k_block == k_blocks - 1:
++            fence_smem_read_release()
+             cute.arch.mbarrier_arrive(ab_empty + read_stage)
+             read_stage += 1
+             if read_stage == ab_stages:
+@@ -791,6 +812,10 @@ class CuteDslSm120MoeFp8Fc2Finalize:
+                             ab_phase,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if warp_idx == cfg.load_warp_1:
+                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
+@@ -832,6 +857,10 @@ class CuteDslSm120MoeFp8Fc2Finalize:
+                             sf_phase,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+         else:
+             cute.arch.setmaxregister_increase(cfg.reg_math)
+@@ -864,6 +893,7 @@ class CuteDslSm120MoeFp8Fc2Finalize:
+                     cfg.ab_stage,
+                     read_stage,
+                     ab_phase,
++                    sf_uses_tma=tma_atom_sfa is not None,
+                 )
+                 moe_epilogue.store_wg_scatter(
+                     acc,
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_gemm.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_gemm.py
+index 92e67e5..fa3cb4a 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_gemm.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp8_gemm.py
+@@ -24,6 +24,7 @@ from cutlass.cute.runtime import from_dlpack
+ 
+ from ....utils import ceil_div
+ from ._moe_utils import moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import EPI_CONFIGS, EpiMethod
+ from ._moe_utils.moe_kernel_builder import LoadABConfig, MmaConfig, Sm12xGemmConfig
+ from ._moe_utils.sm12x_blockscaled_layout import (
+@@ -45,7 +46,7 @@ def is_swapab(tile):
+ 
+ REG_PROD_BY_TACTIC = {
+     (128, 128, EpiMethod.R2G_WG): 40,
+-    (128, 128, EpiMethod.STAGED_R2G): 104,
++    (128, 128, EpiMethod.STAGED_R2G): 96,
+     (64, 128, EpiMethod.R2G_WG): 40,
+     (64, 128, EpiMethod.STAGED_R2G): 88,
+     (32, 128, EpiMethod.R2G_WG): 40,
+@@ -131,6 +132,7 @@ def load_ab(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -194,6 +196,7 @@ def load_ab_swap(
+     )
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(ab_empty + ab_stage, ab_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(ab_full + ab_stage, ab_bytes)
+         cute.copy(
+@@ -268,6 +271,7 @@ def load_sf_tma(
+ 
+     for k_tile_idx in cutlass.range(0, k_tile_count):
+         cute.arch.mbarrier_wait(sf_empty + sf_stage, sf_phase)
++        fence_smem_refill_acquire()
+         with cute.arch.elect_one():
+             cute.arch.mbarrier_arrive_and_expect_tx(sf_full + sf_stage, sfa_bytes)
+         cute.copy(
+@@ -285,6 +289,8 @@ def load_sf_tma(
+                 pred=tBpSFB,
+             )
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -364,6 +370,8 @@ def load_sf_swap(
+                 pred=tBpSFB,
+             )
+         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         sf_stage += 1
+         if sf_stage == sf_stages:
+             sf_stage = i32(0)
+@@ -417,6 +425,10 @@ def mma(
+ 
+     cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+     copy_scale_s2r(read_stage, tCsSFA, tCsSFB, tCrSFA, tCrSFB, tscale_mn)
++    if cutlass.const_expr(not mma_cfg.swap_ab):
++        fence_smem_read_release()
++    else:
++        cute.arch.fence_proxy("async.shared", space="cta")
+     cute.arch.mbarrier_arrive(sf_empty + read_stage)
+ 
+     cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
+@@ -435,6 +447,7 @@ def mma(
+                 tiledmma, tmp, tCrA[None, None, k_block], tCrB[None, None, k_block], tmp
+             )
+             if k_block == k_blocks - 1:
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(ab_empty + read_stage)
+                 read_stage += 1
+                 if read_stage == ab_stages:
+@@ -448,6 +461,10 @@ def mma(
+                 rescale(acc, tmp, tCrSFA, tCrSFB, tscale_mn)
+                 cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
+                 copy_scale_s2r(read_stage, tCsSFA, tCsSFB, tCrSFA, tCrSFB, tscale_mn)
++                if cutlass.const_expr(not mma_cfg.swap_ab):
++                    fence_smem_read_release()
++                else:
++                    cute.arch.fence_proxy("async.shared", space="cta")
+                 cute.arch.mbarrier_arrive(sf_empty + read_stage)
+ 
+     for k_block in cutlass.range_constexpr(0, k_blocks):
+@@ -456,6 +473,7 @@ def mma(
+             cute.copy(s2r_a, tAsA_s[None, None, k_next], tCrA_v[None, None, k_next])
+             cute.copy(s2r_b, tBsB_s[None, None, k_next], tCrB_v[None, None, k_next])
+         if k_block == k_blocks - 1:
++            fence_smem_read_release()
+             cute.arch.mbarrier_arrive(ab_empty + read_stage)
+             read_stage += 1
+             if read_stage == ab_stages:
+@@ -771,6 +789,10 @@ class CuteDslSm120MoeFp8Grouped:
+                         ab_phase,
+                     )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if warp_idx == cfg.load_warp_1:
+                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
+@@ -813,6 +835,10 @@ class CuteDslSm120MoeFp8Grouped:
+                             sf_phase,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if cutlass.const_expr(cfg.epi.HAS_STORE_WARP):
+                 if warp_idx == cfg.store_warp:
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act.py
+index 122ad6e..8b75732 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act.py
+@@ -30,6 +30,7 @@ from ....tllm_enums import (
+ )
+ from ....utils import ceil_div
+ from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import EPI_CONFIGS, EpiMethod
+ from ._moe_utils.moe_kernel_builder import LoadABConfig, MmaConfig, Sm12xGatedGemmConfig
+ from ._moe_utils.sm12x_blockscaled_layout import SF_M_ALIGN, Sm120SfConfigMxfp8Mxfp4
+@@ -160,6 +161,7 @@ def load_a_sfa(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
++                fence_smem_refill_acquire()
+                 tx_bytes = a_bytes
+                 if cutlass.const_expr(k_in_sf == 0):
+                     tx_bytes += sfa_bytes
+@@ -254,6 +256,7 @@ def load_b_sfb(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
++                fence_smem_refill_acquire()
+                 with cute.arch.elect_one():
+                     cute.arch.mbarrier_arrive_and_expect_tx(
+                         b_full + stage, b_bytes + sfb_bytes
+@@ -358,6 +361,7 @@ def load_a_sfa_swap(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
++                fence_smem_refill_acquire()
+                 with cute.arch.elect_one():
+                     cute.arch.mbarrier_arrive_and_expect_tx(
+                         a_full + stage, a_bytes + sfa_bytes
+@@ -441,6 +445,7 @@ def load_b_sfb_swap(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
++                fence_smem_refill_acquire()
+                 tx_bytes = b_bytes
+                 if cutlass.const_expr(k_in_sf == 0):
+                     tx_bytes += sfb_bytes
+@@ -588,6 +593,7 @@ def mma(
+                         [tCrG[None, None, k_block], tCrSFG_frg[None, None, k_block, 0]],
+                         acc_g,
+                     )
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(a_empty + s)
+                 cute.arch.mbarrier_arrive(b_empty + s)
+                 if cutlass.const_expr(s == ab_stages - 1):
+@@ -715,6 +721,7 @@ def mma_swap(
+                         ],
+                         acc_g,
+                     )
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(a_empty + s)
+                 cute.arch.mbarrier_arrive(b_empty + s)
+                 if cutlass.const_expr(s == ab_stages - 1):
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act_q1.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act_q1.py
+index 09b927c..9518b01 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act_q1.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act_q1.py
+@@ -31,6 +31,8 @@ from ....tllm_enums import (
+ from ....utils import ceil_div
+ from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
+ from ._moe_utils.moe_copy import (
++    fence_smem_read_release,
++    fence_smem_refill_acquire,
+     gmem_to_smem_gather4,
+     gmem_to_smem_tokens,
+     make_gather4_tma_atom,
+@@ -207,6 +209,7 @@ def load_tokens(
+         cute.arch.mbarrier_wait(empty + stage, phase)
+         cute.arch.sync_warp()
+         if cutlass.const_expr(tma_atom is not None):
++            fence_smem_refill_acquire()
+             gmem_to_smem_gather4(
+                 tma_atom,
+                 tAgA,
+@@ -229,6 +232,8 @@ def load_tokens(
+             )
+         cute.arch.sync_warp()
+         cute.arch.cp_async_mbarrier_arrive_noinc(full + stage)
++        # One cp.async group per stage, so copies into a reused stage never share a group.
++        cute.arch.cp_async_commit_group()
+         if stage == stages - 1:
+             phase ^= 1
+     return phase
+@@ -284,6 +289,7 @@ def load_a_sfa(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
++                fence_smem_refill_acquire()
+                 tx_bytes = a_bytes
+                 if cutlass.const_expr(k_in_sf == 0):
+                     tx_bytes += sfa_bytes
+@@ -371,13 +377,14 @@ def load_b_sfb(
+         cute.group_modes(sSFG, 0, 2),
+         cute.group_modes(gSFG_nl, 0, 2),
+     )
+-    for sf_cycle in cutlass.range(num_sf_cycles):
++    for sf_cycle in cutlass.range(num_sf_cycles, unroll=1):
+         for sf_stage in cutlass.range_constexpr(sf_stages):
+             for k_in_sf in cutlass.range_constexpr(kt_per_pack):
+                 local_k_tile = sf_stage * kt_per_pack + k_in_sf
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
++                fence_smem_refill_acquire()
+                 with cute.arch.elect_one():
+                     cute.arch.mbarrier_arrive_and_expect_tx(
+                         b_full + stage, b_bytes + sfb_bytes
+@@ -475,13 +482,14 @@ def load_a_sfa_swap(
+         cute.group_modes(sSFG, 0, 2),
+         cute.group_modes(gSFG_ml, 0, 2),
+     )
+-    for sf_cycle in cutlass.range(num_sf_cycles):
++    for sf_cycle in cutlass.range(num_sf_cycles, unroll=1):
+         for sf_stage in cutlass.range_constexpr(sf_stages):
+             for k_in_sf in cutlass.range_constexpr(kt_per_pack):
+                 local_k_tile = sf_stage * kt_per_pack + k_in_sf
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
++                fence_smem_refill_acquire()
+                 with cute.arch.elect_one():
+                     cute.arch.mbarrier_arrive_and_expect_tx(
+                         a_full + stage, a_bytes + sfa_bytes
+@@ -565,6 +573,7 @@ def load_b_sfb_swap(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
++                fence_smem_refill_acquire()
+                 tx_bytes = b_bytes
+                 if cutlass.const_expr(k_in_sf == 0):
+                     tx_bytes += sfb_bytes
+@@ -712,6 +721,7 @@ def mma(
+                         [tCrG[None, None, k_block], tCrSFG_frg[None, None, k_block, 0]],
+                         acc_g,
+                     )
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(a_empty + s)
+                 cute.arch.mbarrier_arrive(b_empty + s)
+                 if cutlass.const_expr(s == ab_stages - 1):
+@@ -839,6 +849,7 @@ def mma_swap(
+                         ],
+                         acc_g,
+                     )
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(a_empty + s)
+                 cute.arch.mbarrier_arrive(b_empty + s)
+                 if cutlass.const_expr(s == ab_stages - 1):
+@@ -1372,6 +1383,10 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1:
+                             a_phase,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+             if warp_idx == cfg.load_warp_1:
+                 if cutlass.const_expr(cfg.enable_pdl and swap):
+@@ -1449,6 +1464,10 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1:
+                             b_phase,
+                         )
+                     tile = cons.get_next_tile(sWork, sfull, sempty)
++                # Retire this warp's own cp.async copies before it exits: they complete only through
++                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
++                cute.arch.cp_async_commit_group()
++                cute.arch.cp_async_wait_group(0)
+ 
+         else:
+             cute.arch.setmaxregister_increase(cfg.reg_math)
+@@ -1739,11 +1758,11 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1SplitK:
+ 
+     @cute.jit
+     def unpack(self, packed):
+-        nibbles = cute.recast_tensor(packed, cutlass.Int4)
+-        expanded = cute.make_rmem_tensor_like(nibbles, cutlass.Uint8)
+-        expanded.store(
+-            (nibbles.load().to(cutlass.Uint8) & cutlass.Uint8(15)) * cutlass.Uint8(4)
+-        )
++        layout = cute.make_layout((cute.size(packed, mode=[0]) << 2, 1), stride=(1, 0))
++        expanded = cute.make_rmem_tensor(layout, cutlass.Uint8)
++        for vi in cutlass.range_constexpr(cute.size(expanded)):
++            code = (packed[vi >> 2, 0] >> ((vi & 3) << 2)) & cutlass.Uint16(15)
++            expanded[vi, 0] = code.to(cutlass.Uint8) * cutlass.Uint8(4)
+         return expanded
+ 
+     @cute.jit
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py
+index bb83c9b..2fc94fd 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py
+@@ -24,6 +24,7 @@ from cutlass.cute.runtime import from_dlpack
+ 
+ from ....utils import ceil_div
+ from ._moe_utils import moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import EPI_CONFIGS, EpiMethod
+ from ._moe_utils.moe_kernel_builder import LoadABConfig, MmaConfig, Sm12xGemmConfig
+ from ._moe_utils.sm12x_blockscaled_layout import SF_M_ALIGN, Sm120SfConfigMxfp8Mxfp4
+@@ -145,6 +146,7 @@ def load_a_sfa(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
++                fence_smem_refill_acquire()
+                 tx_bytes = a_bytes
+                 if cutlass.const_expr(k_in_sf == 0):
+                     tx_bytes += sfa_bytes
+@@ -216,6 +218,7 @@ def load_b_sfb(
+                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
+                 stage = local_k_tile & (ab_stages - 1)
+                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
++                fence_smem_refill_acquire()
+                 with cute.arch.elect_one():
+                     cute.arch.mbarrier_arrive_and_expect_tx(
+                         b_full + stage, b_bytes + sfb_bytes
+@@ -340,6 +343,7 @@ def mma(
+                         ],
+                         acc,
+                     )
++                fence_smem_read_release()
+                 cute.arch.mbarrier_arrive(a_empty + s)
+                 cute.arch.mbarrier_arrive(b_empty + s)
+                 if cutlass.const_expr(s == ab_stages - 1):
+diff --git a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_gemm.py b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_gemm.py
+index 1330fb5..a8f604a 100644
+--- a/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_gemm.py
++++ b/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_gemm.py
+@@ -24,6 +24,7 @@ from cutlass.cute.runtime import from_dlpack
+ 
+ from ....utils import ceil_div
+ from ._moe_utils import moe_epilogue, moe_scheduler
++from ._moe_utils.moe_copy import fence_smem_read_release, fence_smem_refill_acquire
+ from ._moe_utils.moe_epilogue import EPI_CONFIGS, EpiMethod
+ from ._moe_utils.moe_kernel_builder import LoadABConfig, MmaConfig, Sm12xGemmConfig
+ from ._moe_utils.sm12x_blockscaled_layout import SF_M_ALIGN, Sm120SfConfigMxfp8Mxfp4
+@@ -219,6 +220,7 @@ def copy_a_sfa(
+             )
+             stage_idx = local_k_tile_idx & (ab_stages - 1)
+             cute.arch.mbarrier_wait(a_empty + stage_idx, a_phase)
++            fence_smem_refill_acquire()
+             tx_bytes = a_bytes
+             if cutlass.const_expr(swap or k_in_sf == 0):
+                 tx_bytes += sfa_bytes
+@@ -285,6 +287,7 @@ def copy_b_sfb(
+             )
+             stage_idx = local_k_tile_idx & (ab_stages - 1)
+             cute.arch.mbarrier_wait(b_empty + stage_idx, b_phase)
++            fence_smem_refill_acquire()
+             tx_bytes = b_bytes
+             if cutlass.const_expr(not swap or k_in_sf == 0):
+                 tx_bytes += sfb_bytes
+@@ -430,6 +433,7 @@ def mma(
+                     [tCrB[None, None, k_block], tCrSFB_frg[None, None, k_block, kb]],
+                     acc,
+                 )
++            fence_smem_read_release()
+             cute.arch.mbarrier_arrive(a_empty + stage_idx)
+             cute.arch.mbarrier_arrive(b_empty + stage_idx)
+             if cutlass.const_expr(stage_idx == ab_stages - 1):

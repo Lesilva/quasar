@@ -1,0 +1,227 @@
+diff --git a/gemm/gemm_base.py b/gemm/gemm_base.py
+index ebcc8e6..a14e135 100644
+--- a/gemm/gemm_base.py
++++ b/gemm/gemm_base.py
+@@ -7449,8 +7449,8 @@ def mm_fp8(
+           :func:`bmm_fp8` (batch 1) on the unprocessed weight.
+         - "auto": picks by weight layout. The prepared weight runs
+           "trtllm_low_latency". The unprocessed weight runs cuBLAS / CUTLASS / cuDNN,
+-          autotuned over the three when autotuning is on; untuned it runs cuBLAS
+-          first on SM107 and CUTLASS first elsewhere (as ``bmm_fp8(backend="auto")``).
++          autotuned over the three when autotuning is on; untuned it uses the same
++          architecture- and shape-dependent preference order as ``bmm_fp8(backend="auto")``.
+         - "cake": the generated sm_107a FP8 decode programs
+           (``flashinfer.gemm.cake_fp8_e4m3_e5m2_decode_gemm``): ``a`` e4m3 and the
+           unprocessed ``b`` e5m2, both contiguous, ``alpha=None`` (no scale),
+@@ -11315,6 +11315,7 @@ def _b12x_gemm_fp4_runner(
+ 
+     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
+         Sm120B12xBlockScaledDenseGemmKernel,
++        _default_raster_along_m,
+         _select_default_dense_gemm_plan,
+     )
+ 
+@@ -11444,6 +11445,8 @@ def _b12x_gemm_fp4_runner(
+             sf_n = (n + 127) // 128
+             sf_k = (real_k // sf_vec_size + 3) // 4
+ 
++            raster_along_m = _default_raster_along_m(m, n)
++
+             cache_key = (
+                 sf_vec_size,
+                 mma_tiler_mn,
+@@ -11454,6 +11457,7 @@ def _b12x_gemm_fp4_runner(
+                 use_tma_store,
+                 enable_pdl,
+                 out_dtype,
++                raster_along_m,
+             )
+ 
+             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
+@@ -11466,6 +11470,7 @@ def _b12x_gemm_fp4_runner(
+                 enable_pdl=enable_pdl,
+                 swap_ab=swap_ab,
+                 use_tma_store=use_tma_store,
++                raster_along_m=raster_along_m,
+             )
+ 
+             # swap_ab is device-internal (applied in the kernel ctor); public C
+@@ -12278,6 +12283,21 @@ def _heuristic_func_bmm_fp8(
+         else:
+             heuristic_backends.append("cudnn")
+ 
++    # SM12x CUTLASS copies the full weight to pad N to 128. In the
++    # measured M ranges prefer cuBLAS when that copy is needed. With
++    # aligned N the winner varies across devices and cache conditions.
++    # Keep CUTLASS first for unaligned K: cuBLASLt can find no algorithm.
++    if (
++        "cutlass_sm12x" in heuristic_backends
++        and "cublas" in heuristic_backends
++        and n % 128 != 0
++        and n % 16 == 0
++        and k % 16 == 0
++        and (m <= 2 or 33 <= m <= 128)
++    ):
++        heuristic_backends.remove("cutlass_sm12x")
++        heuristic_backends.append("cutlass_sm12x")
++
+     # On SM107 cuBLAS is the faster untuned default; autotuning still tries all.
+     if is_sm107_supported and "cublas" in heuristic_backends:
+         heuristic_backends.remove("cublas")
+diff --git a/gemm/gemm_mm_fp4_cute_dsl.py b/gemm/gemm_mm_fp4_cute_dsl.py
+index fb97ddc..23e95cd 100644
+--- a/gemm/gemm_mm_fp4_cute_dsl.py
++++ b/gemm/gemm_mm_fp4_cute_dsl.py
+@@ -286,6 +286,7 @@ def _mm_mxfp8_sm120_cache_key(
+     use_tma_store,
+     enable_pdl,
+     out_dtype,
++    raster_along_m,
+ ):
+     """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
+     return (
+@@ -298,6 +299,7 @@ def _mm_mxfp8_sm120_cache_key(
+         use_tma_store,
+         enable_pdl,
+         out_dtype,
++        raster_along_m,
+     )
+ 
+ 
+@@ -313,6 +315,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+         use_tma_store,
+         enable_pdl,
+         out_dtype,
++        raster_along_m,
+     ) = cache_key
+     tma = "x" if use_tma_store is None else int(use_tma_store)
+     dtype = str(out_dtype).removeprefix("torch.")
+@@ -321,6 +324,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
+         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
+         f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
++        f"_rm{int(raster_along_m)}"
+         f"_b{batch_size}_mac{max_active_clusters}"
+     )
+ 
+diff --git a/gemm/gemm_mm_mxfp8_cute_dsl.py b/gemm/gemm_mm_mxfp8_cute_dsl.py
+index eab29af..2b3dfc5 100644
+--- a/gemm/gemm_mm_mxfp8_cute_dsl.py
++++ b/gemm/gemm_mm_mxfp8_cute_dsl.py
+@@ -115,6 +115,7 @@ def _b12x_gemm_mxfp8_runner(
+ 
+     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
+         Sm120B12xBlockScaledDenseGemmKernel,
++        _default_raster_along_m,
+         _select_default_dense_gemm_plan,
+     )
+ 
+@@ -246,6 +247,8 @@ def _b12x_gemm_mxfp8_runner(
+             sf_n = (n + 127) // 128
+             sf_k = (real_k // sf_vec_size + 3) // 4
+ 
++            raster_along_m = _default_raster_along_m(m, n)
++
+             cache_key = _mm_mxfp8_sm120_cache_key(
+                 sf_vec_size,
+                 mma_tiler_mn,
+@@ -256,6 +259,7 @@ def _b12x_gemm_mxfp8_runner(
+                 use_tma_store,
+                 enable_pdl,
+                 out_dtype,
++                raster_along_m,
+             )
+ 
+             make_kernel = lambda: Sm120B12xBlockScaledDenseGemmKernel(
+@@ -268,6 +272,7 @@ def _b12x_gemm_mxfp8_runner(
+                 enable_pdl=enable_pdl,
+                 swap_ab=swap_ab,
+                 use_tma_store=use_tma_store,
++                raster_along_m=raster_along_m,
+             )
+ 
+             # swap_ab is applied inside the kernel, so the public C tensor
+@@ -286,7 +291,9 @@ def _b12x_gemm_mxfp8_runner(
+                 sf_n=sf_n,
+                 sf_k=sf_k,
+                 batch_size=batch_size,
+-                cache_module_name="mm_mxfp8_sm120",
++                # A source change invalidates the entire CuTe DSL module. Keep
++                # pre-raster objects available for rollback with JIT disabled.
++                cache_module_name="mm_mxfp8_sm120_raster",
+                 device_index=get_device_index(a.device),
+                 disk_kernel_name_fn=_mxfp8_sm120_kernel_disk_name,
+                 cache_key_files_fn=_blockscaled_mxfp8_sm120_cache_key_files,
+diff --git a/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py b/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py
+index 72531ff..16a846e 100644
+--- a/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py
++++ b/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py
+@@ -258,6 +258,7 @@ class DenseGemmKernel:
+         swap_ab: bool = False,
+         enable_iket: bool = False,
+         use_tma_store: bool = True,
++        raster_along_m: bool = True,
+     ):
+         self.acc_dtype = cutlass.Float32
+         self.sf_vec_size = sf_vec_size
+@@ -288,6 +289,7 @@ class DenseGemmKernel:
+         self.load_path = load_path
+         self.swap_ab = swap_ab
+         self.use_tma_store = use_tma_store
++        self.raster_along_m = raster_along_m
+         if not use_tma_store and split_k_slices != 1:
+             raise ValueError("Non-TMA output stores require split_k_slices=1")
+         # IKET is a compile-time diagnostic. Every marker is guarded with
+@@ -617,6 +619,7 @@ class DenseGemmKernel:
+             max_active_clusters,
+             self.direct_one_m_tile_scheduler,
+             self.split_k_slices,
++            self.raster_along_m,
+         )
+ 
+         @cute.struct
+@@ -2345,6 +2348,7 @@ class DenseGemmKernel:
+ 
+                 for _k_tile in range(0, k_tile_iter_cnt, 1, unroll=2):  # type: ignore[call-overload]
+                     mainloop_pipeline.producer_acquire(mainloop_producer_state)
++                    cute.arch.fence_proxy("async.shared", space="cta")
+ 
+                     k_tile_global = k_tile_start + mainloop_producer_state.count
+                     if cutlass.const_expr(self.load_path == "tma"):
+@@ -2630,6 +2634,7 @@ class DenseGemmKernel:
+                             mainloop_producer_state.index,
+                             mainloop_producer_state.phase,
+                         )
++                        cute.arch.fence_proxy("async.shared", space="cta")
+                         mainloop_pipeline.sync_object_full.arrive_and_expect_tx(
+                             mainloop_producer_state.index,
+                             ab_copy_bytes,
+@@ -2813,13 +2818,14 @@ class DenseGemmKernel:
+         max_active_clusters,
+         direct_one_m_tile_scheduler: bool,
+         split_k_slices: int,
++        raster_along_m: bool = True,
+     ) -> tuple:
+         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
+         gc = cute.zipped_divide(c, tiler=c_shape)
+         num_ctas_mnl = gc[(0, (None, None, None))].shape
+         cluster_shape_mnl = (1, 1, 1)
+         tile_sched_params = utils.PersistentTileSchedulerParams(
+-            num_ctas_mnl, cluster_shape_mnl
++            num_ctas_mnl, cluster_shape_mnl, raster_along_m=raster_along_m
+         )
+         if cutlass.const_expr(split_k_slices > 1):
+             grid = (1, split_k_slices, num_ctas_mnl[1])
+@@ -3138,6 +3144,12 @@ def _select_default_mma_tiler_mn(
+     return coarse_tile
+ 
+ 
++def _default_raster_along_m(m: int, n: int) -> bool:
++    # Walking along M re-reads A for each column of tiles, along N re-reads B
++    # for each row. Use the actual launch shape even for a cached tactic.
++    return m < n
++
++
+ def _select_default_dense_gemm_plan(
+     m: int,
+     n: int,

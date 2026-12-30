@@ -21,6 +21,7 @@ NAME="${NAME:-}"
 MEM_FRACTION="${MEM_FRACTION:-}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-}"
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-${QUASAR_KV_CACHE_DTYPE:-auto}}"
 QSA_INDEXER_DTYPE="${QSA_INDEXER_DTYPE:-fp8_e4m3}"
 PLE_RESIDENT="${PLE_RESIDENT:-}"
 TOKEN_EMBED_OFFLOAD="${TOKEN_EMBED_OFFLOAD:-}"
@@ -36,7 +37,7 @@ usage() {
 Usage: serve-pro6000.sh [OPTIONS] [-- EXTRA_SGLANG_ARGS...]
 
 Select model via --model / --profile (or PROFILE env var):
-  --model, --profile   auto | qwen38 | qwen38-512k | qwen4-35b | qwen4-35b-1m | qwen4-35b-8m  (default: auto)
+  --model, --profile   auto | qwen38 | qwen38-512k | agent-venus-125b | agent-venus-35b | qwen4-35b | qwen4-35b-1m | qwen4-35b-8m | mistral5-nano  (default: auto)
   --gpu-tier TIER      auto | 96g | 84g | 72g | 48g | 32g | uma128g | sm100 | sm90  (default: auto; 84g=PRO 6000D)
   --tp N               Tensor-parallel GPU count (default: 1)
   --gpus SPEC          Docker --gpus argument (default: device=0 for tp=1, all for tp>1)
@@ -55,6 +56,7 @@ Select model via --model / --profile (or PROFILE env var):
   --ple-offload        Force host-RAM offloaded PLE embedding (default on for qwen38)
   --token-embed-offload / --no-token-embed-offload  Control BF16 embed_tokens pinned host offload (default on for qwen38)
   --hicache-size GB    Optional Host-RAM L2 NVFP4 KV HiCache size in GB (e.g. 16 or 48)
+  --kv-cache-dtype DT  KV cache dtype: auto (default), nvfp4 (fp4), fp8 (fp8_e4m3), or bf16 (env: QUASAR_KV_CACHE_DTYPE)
   --draft-kv-dtype DT  Override NEXTN/DFlash draft KV cache dtype (default: fp8_e4m3 / bf16)
   --restart POLICY     Docker restart policy (default: unless-stopped)
   --dry-run            Print resolved docker run command without executing
@@ -84,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --spec-algo) SPEC_ALGO="$2"; shift 2 ;;
     --draft-model-dir) DRAFT_MODEL_DIR="$2"; shift 2 ;;
     --dflash-block-size) DFLASH_BLOCK_SIZE="$2"; shift 2 ;;
+    --kv-cache-dtype) KV_CACHE_DTYPE="$2"; shift 2 ;;
     --qsa-indexer-dtype) QSA_INDEXER_DTYPE="$2"; shift 2 ;;
     --prefill-graph-bs) PREFILL_GRAPH_BS="$2"; shift 2 ;;
     --ple-resident) PLE_RESIDENT="1"; shift ;;
@@ -138,17 +141,22 @@ case "${PROFILE}" in
     NAME="${NAME:-quasar-qwen4-35b}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b}"
     ;;
+  mistral5|mistral5-nano|nemochonk|nemochonk-nano)
+    RESOLVED_PROFILE="mistral5-nano"
+    NAME="${NAME:-quasar-mistral5-nano}"
+    SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-nemochonk-nano}"
+    PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-512,1024,2048,4096}"
+    ;;
   auto)
     RESOLVED_PROFILE="auto"
     NAME="${NAME:-quasar-pro6000}"
     SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-quasar-model}"
     ;;
   *)
-    echo "Unsupported --model/--profile: ${PROFILE} (expected auto | qwen38 | agent-venus-125b | agent-venus-35b | qwen4-35b | qwen4-35b-8m)" >&2
+    echo "Unsupported --model/--profile: ${PROFILE} (expected auto | qwen38 | agent-venus-125b | agent-venus-35b | qwen4-35b | qwen4-35b-8m | mistral5-nano)" >&2
     exit 2
     ;;
 esac
-PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-2048}"
 
 if [[ -z "${GPUS}" ]]; then
   if [[ "${TP_SIZE}" -gt 1 ]]; then
@@ -172,7 +180,7 @@ QUASAR_ARGS=(
   --tp "${TP_SIZE}"
   --model-path /models/nvfp4
   --port "${PORT}"
-  --kv-cache-dtype nvfp4
+  --kv-cache-dtype "${KV_CACHE_DTYPE}"
   --qsa-indexer-dtype "${QSA_INDEXER_DTYPE}"
   --spec-algo "${SPEC_ALGO}"
 )
@@ -234,38 +242,6 @@ DOCKER_CMD=(
   -e TILELANG_CACHE_DIR=/cache/tilelang
   -e HF_HOME=/cache/huggingface
   -e HF_HUB_OFFLINE=1
-  -e QUASAR_MOE=1
-  -e QUASAR_MOE_MAX_T=8
-  -e QUASAR_MOE_TC_MIN_T=9
-  -e QUASAR_MOE_TC_MAX_T=64
-  -e QUASAR_PREFILL_HC_FP8=1
-  -e QUASAR_REASONING_EOS_GUARD=1
-  -e QUASAR_ONLINE_FP8=1
-  -e QUASAR_WIDE_LMHEAD=1
-  -e QUASAR_WIDE_FP8LIN=1
-  -e QUASAR_HC_WIDE=1
-  -e QUASAR_HC_BOUNDARY=1
-  -e QUASAR_MC_TOPK=1
-  -e QUASAR_FUSED_DRAFT_SAMPLE=0
-  -e QUASAR_QSA_NVFP4_KV=1
-  -e QUASAR_QSA_INPLACE_FP4_DECODE=1
-  -e QUASAR_SM120_SPARSE_PREFILL=1
-  -e QUASAR_TINY_ROUTER=1
-  -e SGLANG_QSA_NVFP4_KV=1
-  -e SGLANG_SM120_ONLINE_MXFP8=true
-  -e SGLANG_FP8_W8A16_GEMV=1
-  -e SGLANG_TRITON_PDL=1
-  -e FLASHINFER_GDN_FP16_ACCUM_MMA=1
-  -e FLASHINFER_GDN_WY_STRIDED_QKV=1
-  -e SGLANG_QSA_META_PAGE_PARALLEL=1
-  -e SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION=0
-  -e SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT=1
-  -e SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS=1
-  -e SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD=1
-  -e SGLANG_OPT_GDN_VERIFY_CONV_CUDA=1
-  -e SGLANG_OPT_SPEC_VERIFY_FUSION=1
-  -e SGLANG_OPT_DFLASH_AUX_GRAPH=1
-  -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -v "${MODEL_DIR}:/models/nvfp4:ro"
   -v "${CACHE_DIR}:/cache"

@@ -1,0 +1,384 @@
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -497,6 +497,10 @@
+     # Model forward already pruned hidden_states down to the rows that need
+     # logits / LAST capture (e.g. single-layer QSA MTP KV-only fast path).
+     rows_already_pruned: bool = False
++
++    # Quasar SM120 Screened Verify/Decode lm_head eligibility (strictly greedy or
++    # explicit top-mass band; never enabled for T>0/logprobs/grammar/penalties).
++    screened_lm_head_eligible: bool = False
+ 
+     @classmethod
+     def from_forward_batch(cls, forward_batch: ForwardBatch):
+@@ -534,6 +538,31 @@
+         else:
+             draft_extend_select_index = None
+ 
++        screened_lm_head_eligible = False
++        if forward_mode.is_target_verify() or forward_mode.is_decode():
++            try:
++                from quasar.kernels.screened_lm_head_sm120 import (
++                    QUASAR_SCREENED_VARIANT,
++                    batch_allows_screened_lm_head,
++                    screened_lm_head_enabled,
++                )
++            except ImportError:
++                screened_lm_head_enabled = None
++            if screened_lm_head_enabled is not None and screened_lm_head_enabled():
++                from sglang.srt.model_executor.runner_utils.capture_mode import (
++                    get_capture_logits_variant,
++                    get_is_capture_mode,
++                )
++
++                if get_is_capture_mode():
++                    screened_lm_head_eligible = (
++                        get_capture_logits_variant() == QUASAR_SCREENED_VARIANT
++                    )
++                else:
++                    screened_lm_head_eligible = batch_allows_screened_lm_head(
++                        forward_batch
++                    )
++
+         return cls(
+             forward_mode=forward_mode,
+             capture_hidden_mode=forward_batch.capture_hidden_mode,
+@@ -568,6 +597,7 @@
+             dp_padding_mode=DpPaddingMode.SUM_LEN,
+             mm_input_embeds=forward_batch.mm_input_embeds,
+             draft_extend_select_index=draft_extend_select_index,
++            screened_lm_head_eligible=screened_lm_head_eligible,
+         )
+ 
+     def compute_dp_attention_metadata(self):
+@@ -1667,6 +1697,76 @@
+             and logits_metadata.forward_mode.is_target_verify()
+         ):
+             logits = self.verify_lm_head(hidden_states)
++        if (
++            logits is None
++            and not self.is_draft
++            and embedding_bias is None
++            and not self.do_tensor_parallel_all_gather
++            and not self.final_logit_softcapping
++            and (self.logit_scale is None or self.logit_scale > 0)
++            and getattr(lm_head, "tp_size", 1) == 1
++            and getattr(lm_head, "bias", None) is None
++            and not (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
++            and not should_apply_lm_head_quant_method(
++                lm_head, getattr(lm_head, "quant_method", None)
++            )
++            and (
++                logits_metadata.forward_mode.is_target_verify()
++                or logits_metadata.forward_mode.is_decode()
++            )
++            and logits_metadata.screened_lm_head_eligible
++            and not is_batch_invariant_mode_enabled()
++            and not torch.compiler.is_compiling()
++            and hidden_states.is_cuda
++            and hidden_states.ndim == 2
++            and hidden_states.dtype == torch.bfloat16
++            and getattr(lm_head, "weight", None) is not None
++            and (
++                self.valid_vocab_size is None
++                or self.valid_vocab_size >= int(lm_head.weight.shape[0])
++            )
++        ):
++            try:
++                from quasar.kernels.screened_lm_head_sm120 import (
++                    extract_rowwise_scale,
++                    maybe_get_screened_lm_head,
++                    screened_lm_head_enabled,
++                    screened_lm_head_logits,
++                    screened_lm_head_max_m,
++                )
++            except ImportError:
++                screened_lm_head_enabled = None
++            if (
++                screened_lm_head_enabled is not None
++                and screened_lm_head_enabled()
++                and 1 <= int(hidden_states.shape[0]) <= screened_lm_head_max_m()
++            ):
++                screened_w = maybe_get_screened_lm_head(lm_head)
++                if screened_w is not None:
++                    if keeps_lm_head_dtype:
++                        logits_buffer = self._borrow_logits_buffer_storage(
++                            hidden_states=hidden_states,
++                            lm_head=lm_head,
++                            backing=logits_buffer,
++                        )
++                    w_scale = (
++                        extract_rowwise_scale(lm_head, lm_head.weight)
++                        if screened_w.is_fp8_exact
++                        else None
++                    )
++                    out_dtype = (
++                        torch.float32
++                        if (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
++                        else torch.bfloat16
++                    )
++                    logits = screened_lm_head_logits(
++                        hidden_states,
++                        lm_head.weight,
++                        screened_w,
++                        w_scale=w_scale,
++                        out=logits_buffer,
++                        out_dtype=out_dtype,
++                    )
+         if logits is None:
+             if keeps_lm_head_dtype:
+                 logits_buffer = self._borrow_logits_buffer_storage(
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -293,6 +293,8 @@
+     # The target-verify logits formats, (None,) unless the target shards its verify
+     logits_graph_variants: tuple = (None,)
+     _verify_logits_processor: Optional[LogitsProcessor] = None
++    # Quasar SM120 Screened Verify/Decode dual-graph token cap (0 = disabled).
++    _quasar_screened_max_m: int = 0
+     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
+     _metadata_glue: Optional[MetadataGlueGraph] = None
+     _draft_metadata_glue = False
+@@ -468,6 +470,24 @@
+             if self._verify_logits_processor is not None
+             else (None,)
+         )
++        self._quasar_screened_max_m = 0
++        if (
++            self._verify_logits_processor is None
++            and not model_runner.is_draft_worker
++            and self.capture_forward_mode
++            in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE)
++            and get_parallel().tp_size == 1
++        ):
++            try:
++                from quasar.kernels.screened_lm_head_sm120 import (
++                    prepare_screened_lm_head_for_model,
++                )
++
++                self._quasar_screened_max_m = prepare_screened_lm_head_for_model(
++                    model_runner.model
++                )
++            except ImportError:
++                pass
+ 
+         self.ragged_verify_mode = (
+             ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
+@@ -806,16 +826,38 @@
+         return dataclasses.replace(key, logits_variant=logits_variant)
+ 
+     def _resolve_logits_variant(
+-        self, forward_batch: ForwardBatch, *, padded: bool = False
++        self,
++        forward_batch: ForwardBatch,
++        *,
++        padded: bool = False,
++        num_tokens: Optional[int] = None,
+     ) -> Optional[str]:
+         processor = self._verify_logits_processor
+-        if processor is None:
+-            return None
+-        # The full-logits graph gathers the vocabulary of every padding row too;
+-        # a padded replay keeps shards so the consumer gathers only real rows.
+-        if padded or processor.verify_uses_vocab_shards(forward_batch):
+-            return VERIFY_VOCAB_SHARDS
+-        return VERIFY_FULL_LOGITS
++        if processor is not None:
++            # The full-logits graph gathers the vocabulary of every padding row too;
++            # a padded replay keeps shards so the consumer gathers only real rows.
++            if padded or processor.verify_uses_vocab_shards(forward_batch):
++                return VERIFY_VOCAB_SHARDS
++            return VERIFY_FULL_LOGITS
++        if self._quasar_screened_max_m > 0:
++            eff_tokens = (
++                num_tokens
++                if num_tokens is not None
++                else forward_batch.batch_size * self.captured_req_width
++            )
++            if 1 <= eff_tokens <= self._quasar_screened_max_m:
++                from quasar.kernels.screened_lm_head_sm120 import (
++                    QUASAR_EXACT_VARIANT,
++                    QUASAR_SCREENED_VARIANT,
++                    batch_allows_screened_lm_head,
++                )
++
++                return (
++                    QUASAR_SCREENED_VARIANT
++                    if batch_allows_screened_lm_head(forward_batch)
++                    else QUASAR_EXACT_VARIANT
++                )
++        return None
+ 
+     def _replay_pads_rows(self, *, raw_bs: int, bs: int, is_ragged: bool) -> bool:
+         # Every TP rank sees the same raw_bs and bucket list, hence the same
+@@ -1023,7 +1065,10 @@
+                     else None
+                 ),
+             ),
+-            self._resolve_logits_variant(forward_batch),
++            self._resolve_logits_variant(
++                forward_batch,
++                num_tokens=cuda_graph_bs * self.captured_req_width,
++            ),
+         )
+ 
+         is_bs_supported = (
+@@ -1467,7 +1512,23 @@
+                 with capture_lora_variant(variant_label):
+                     for attention_variant in attention_variants:
+                         _set_capture_attention_variant(attention_variant)
+-                        for logits_variant in self.logits_graph_variants:
++                        num_tokens = bs * self.captured_req_width
++                        if (
++                            self._quasar_screened_max_m > 0
++                            and 1 <= num_tokens <= self._quasar_screened_max_m
++                        ):
++                            from quasar.kernels.screened_lm_head_sm120 import (
++                                QUASAR_EXACT_VARIANT,
++                                QUASAR_SCREENED_VARIANT,
++                            )
++
++                            logits_variants = (
++                                QUASAR_SCREENED_VARIANT,
++                                QUASAR_EXACT_VARIANT,
++                            )
++                        else:
++                            logits_variants = self.logits_graph_variants
++                        for logits_variant in logits_variants:
+                             self._set_profile_trace_tag(
+                                 bs,
+                                 variant_label,
+@@ -1805,6 +1866,11 @@
+                     padded=self._replay_pads_rows(
+                         raw_bs=self.raw_bs, bs=self.bs, is_ragged=is_ragged
+                     ),
++                    num_tokens=(
++                        graph_size_key
++                        if is_ragged
++                        else self.bs * self.captured_req_width
++                    ),
+                 ),
+             )
+             return
+@@ -1921,6 +1987,7 @@
+                 padded=self._replay_pads_rows(
+                     raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
+                 ),
++                num_tokens=padded_num_tokens,
+             ),
+         )
+ 
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -1293,9 +1293,34 @@
+         dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
+         return local
+ 
++    def _try_quasar_persistent_shortcut(
++        self, routed_input: torch.Tensor, shared_input: torch.Tensor
++    ) -> Optional[torch.Tensor]:
++        if (
++            not self._is_mistral5
++            or self.reduce_routed
++            or self.gather_tokens
++            or batch_invariant_or_deterministic()
++            or torch.compiler.is_compiling()
++            or select_experts_hooks_enabled(self.topk.topk_config)
++        ):
++            return None
++        try:
++            from quasar.kernels.persistent_decode_sm120 import (
++                try_persistent_shortcut_moe_with_shared,
++            )
++        except ImportError:
++            return None
++        return try_persistent_shortcut_moe_with_shared(
++            self, routed_input, shared_input
++        )
++
+     def _forward(
+         self, routed_input: torch.Tensor, shared_input: torch.Tensor
+     ) -> torch.Tensor:
++        fused = self._try_quasar_persistent_shortcut(routed_input, shared_input)
++        if fused is not None:
++            return fused
+         local = self.routed_local(routed_input)
+         return self.finish_routed(local) + self.shared_experts(shared_input)
+ 
+@@ -1644,6 +1669,10 @@
+             connection=self.mixer_residual_connection,
+         )
+         if alt is None:
++            if comm is None:
++                fused = self.moe._try_quasar_persistent_shortcut(routed, shared)
++                if fused is not None:
++                    return fused, None
+             extra = self.moe.finish_routed(self.moe.routed_local(routed))
+             return self.moe.shared_experts(
+                 shared, skip_all_reduce=comm is not None
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2737,9 +2737,59 @@
+             captured.capture(hidden_states)
+         return hidden_states
+ 
++    def _try_quasar_fused_hc_boundary_moe(
++        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
++    ) -> Optional[torch.Tensor]:
++        if (
++            self._decode_moe_comm is not None
++            or self._hc_norms is None
++            or not isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
++            or get_forward().sp_active
++            or get_parallel().tp_size != 1
++            or get_parallel().moe_ep_size != 1
++            or get_parallel().attn_dp_size != 1
++            or get_parallel().attn_cp_size != 1
++            or get_attn_tp_context().input_scattered
++            or forward_batch.forward_mode.is_idle()
++            or torch.compiler.is_compiling()
++        ):
++            return None
++        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++
++        if is_batch_invariant_mode_enabled():
++            return None
++        try:
++            from quasar.kernels.persistent_decode_sm120 import (
++                try_persistent_hc_moe_with_shared_boundary,
++            )
++        except ImportError:
++            return None
++        pending = self._hc_norms.ffn_input
++        res = try_persistent_hc_moe_with_shared_boundary(
++            mlp_hc=self.mlp_hyper_connection,
++            mlp_block=self.mlp,
++            hidden_states=hidden_states,
++            pending_combine=pending,
++        )
++        if res is None:
++            return None
++        moe_out, combined_x, gate_out = res
++        self._hc_norms.ffn_input = None
++        residuals = (
++            combined_x,
++            None,
++            _QuasarGate(gate_out) if gate_out is not None else None,
++        )
++        return self._ffn_combine(moe_out, residuals)
++
+     def _run_ffn_stage(
+         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+     ) -> torch.Tensor:
++        fused_hc_moe = self._try_quasar_fused_hc_boundary_moe(
++            hidden_states, forward_batch
++        )
++        if fused_hc_moe is not None:
++            return fused_hc_moe
+         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+         if (
+             self._decode_moe_comm is not None

@@ -4467,18 +4467,22 @@ inline bool dispatch_dsmem(
 
 // ============================================================================
 // KERNEL 2F: SINGLE-LAUNCH (SK=1) IN-CTA / DSMEM `mxf8f6f4` TC FAST PATH
-//            FOR LATENT DECODE SHAPES `(N=768, K=3072)` & `(N=3072, K=768)` (M = 1..16)
+//            FOR LATENT DECODE/VERIFY SHAPES `(N=768, K=3072)` & `(N<=6144, K=768)` (M = 1..64)
 // ============================================================================
 //
 // Eliminates the 2nd `launch_splitk_reduce` launch AND global FP32 partial HBM roundtrip:
 //   - TILE_N = 16 per CTA, WARPS_K warps split K in 128-element stages (0 inter-warp sync
 //     inside K-loop; each warp owns private s_w[warp]/s_x[warp]/s_xsf[warp]).
-//   - For `fc2_latent [3072, 768]` (6 K-stages): WARPS_K=6, CLUSTER_K=1 -> 192 CTAs on 188 SMs,
-//     EXACTLY 1 stage/warp (0 K-loop, 100% pre-wait weight prefetch, 1 __syncthreads() total!).
+//   - Unioned SMEM (`s_part` & `s_ep` overlaid on dead `s_w + s_x + s_xsf`):
+//     <= 38,400 B (37.5 KiB <= 38.4 KiB) across ALL M = 1..64 (NB in {1, 2, 4, 8}) ->
+//     guaranteed 2 CTAs/SM on SM120!
+//   - For `fc2_latent [3072/6144, 768]` (6 K-stages): WARPS_K=6, CLUSTER_K=1 ->
+//     EXACTLY 1 stage/warp (0 K-loop, 100% pre-wait weight prefetch), eliminating the
+//     M=17..64 split-K cliff under NEXTN steps=4!
 //   - For `fc1_latent [768, 3072]` (24 K-stages): WARPS_K=6, CLUSTER_K=4 -> 48*4 = 192 CTAs,
 //     EXACTLY 1 stage/warp + SM120 DSMEM cluster reduction (0 global workspace, 1 launch!).
 template <int WARPS_K, int NB, int CLUSTER_K>
-__global__ void __launch_bounds__(WARPS_K * 32) mxfp8_gemv_mxf8_sk1_kernel(
+__global__ void __launch_bounds__(WARPS_K * 32, 2) mxfp8_gemv_mxf8_sk1_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
         uint8_t const* __restrict__ w_scale,
@@ -4497,16 +4501,27 @@ __global__ void __launch_bounds__(WARPS_K * 32) mxfp8_gemv_mxf8_sk1_kernel(
         float clamp_limit,
         float inv_clamp_limit,
         bool l2_stream) {
-    static_assert(NB == 1 || NB == 2, "mxfp8_gemv_mxf8_sk1_kernel: NB in {1, 2}");
-    static_assert(CLUSTER_K == 1 || CLUSTER_K == 4, "mxfp8_gemv_mxf8_sk1_kernel: CLUSTER_K in {1, 4}");
-    static_assert(WARPS_K >= NB, "mxfp8_gemv_mxf8_sk1_kernel: WARPS_K must cover NB");
+    static_assert(NB == 1 || NB == 2 || NB == 4 || NB == 8,
+                  "mxfp8_gemv_mxf8_sk1_kernel: NB in {1, 2, 4, 8}");
+    static_assert(CLUSTER_K == 1 || CLUSTER_K == 4,
+                  "mxfp8_gemv_mxf8_sk1_kernel: CLUSTER_K in {1, 4}");
+    constexpr int NB_TILE = (WARPS_K <= 6) ? (NB < 4 ? NB : 4) : (NB < 2 ? NB : 2);
+    constexpr int kPassesM = NB / NB_TILE;
+    constexpr int kMaxPerWarp = (NB + WARPS_K - 1) / WARPS_K;
+    constexpr int kPadN = 20;
 
-    __shared__ alignas(16) uint4 s_w[WARPS_K][16][8];
-    __shared__ alignas(16) uint4 s_x[WARPS_K][NB * 8][8];
-    __shared__ alignas(8) uint8_t s_xsf[WARPS_K][4][8][8];
-    __shared__ alignas(16) float4 s_part[NB][WARPS_K][32];
-    static_assert(sizeof(s_w) + sizeof(s_x) + sizeof(s_xsf) + sizeof(s_part) <= 45056,
-                  "mxfp8_gemv_mxf8_sk1_kernel: SMEM exceeds 44 KB budget");
+    union alignas(16) Sk1Smem {
+        struct {
+            alignas(16) uint4 s_w[WARPS_K][16][8];
+            alignas(16) uint4 s_x[WARPS_K][NB_TILE * 8][8];
+            alignas(8) uint8_t s_xsf[WARPS_K][4][8][8];
+        } main;
+        alignas(16) float4 s_part[NB][WARPS_K][32];
+        alignas(16) float s_ep[WARPS_K][8 * kPadN];
+    };
+    __shared__ Sk1Smem smem;
+    static_assert(sizeof(Sk1Smem) <= 39321,
+                  "mxfp8_gemv_mxf8_sk1_kernel: SMEM exceeds 38.4 KiB (2 CTA/SM) budget");
 
     int const tid = static_cast<int>(threadIdx.x);
     int const lane = tid & 31;
@@ -4529,7 +4544,7 @@ __global__ void __launch_bounds__(WARPS_K * 32) mxfp8_gemv_mxf8_sk1_kernel(
 
     // Initialize this warp's private s_xsf to 0x7f (1.0) BEFORE pdl_wait (no CTA sync needed).
     {
-        uint32_t* xsf_u32 = reinterpret_cast<uint32_t*>(&s_xsf[warp][0][0][0]);
+        uint32_t* xsf_u32 = reinterpret_cast<uint32_t*>(&smem.main.s_xsf[warp][0][0][0]);
         xsf_u32[lane] = 0x7f7f7f7fu;
         xsf_u32[lane + 32] = 0x7f7f7f7fu;
         __syncwarp();
@@ -4554,13 +4569,16 @@ __global__ void __launch_bounds__(WARPS_K * 32) mxfp8_gemv_mxf8_sk1_kernel(
 
     pdl_wait(pdl);
 
-    float acc[NB][4];
+    float acc[kPassesM][NB_TILE][4];
 #pragma unroll
-    for (int nb = 0; nb < NB; ++nb) {
-        acc[nb][0] = 0.0f;
-        acc[nb][1] = 0.0f;
-        acc[nb][2] = 0.0f;
-        acc[nb][3] = 0.0f;
+    for (int pm = 0; pm < kPassesM; ++pm) {
+#pragma unroll
+        for (int nb_i = 0; nb_i < NB_TILE; ++nb_i) {
+            acc[pm][nb_i][0] = 0.0f;
+            acc[pm][nb_i][1] = 0.0f;
+            acc[pm][nb_i][2] = 0.0f;
+            acc[pm][nb_i][3] = 0.0f;
+        }
     }
 
 #pragma unroll 1
@@ -4569,148 +4587,184 @@ __global__ void __launch_bounds__(WARPS_K * 32) mxfp8_gemv_mxf8_sk1_kernel(
         int const st_next = st + WARPS_K;
         bool const has_nxt = (st_next < st_end);
 
-        // Stage current warp's 16x128 weight tile into private XOR-swizzled s_w[warp].
-        s_w[warp][g][wr_c0] = make_uint4(w_lo_cur.v[0], w_lo_cur.v[1], w_lo_cur.v[2], w_lo_cur.v[3]);
-        s_w[warp][g][wr_c1] = make_uint4(w_lo_cur.v[4], w_lo_cur.v[5], w_lo_cur.v[6], w_lo_cur.v[7]);
-        s_w[warp][g + 8][wr_c0] = make_uint4(w_hi_cur.v[0], w_hi_cur.v[1], w_hi_cur.v[2], w_hi_cur.v[3]);
-        s_w[warp][g + 8][wr_c1] = make_uint4(w_hi_cur.v[4], w_hi_cur.v[5], w_hi_cur.v[6], w_hi_cur.v[7]);
+        // Stage current warp's 16x128 weight tile ONCE into private XOR-swizzled s_w[warp],
+        // reused across all kPassesM M-halves (0 redundant weight loads!).
+        smem.main.s_w[warp][g][wr_c0] = make_uint4(w_lo_cur.v[0], w_lo_cur.v[1], w_lo_cur.v[2], w_lo_cur.v[3]);
+        smem.main.s_w[warp][g][wr_c1] = make_uint4(w_lo_cur.v[4], w_lo_cur.v[5], w_lo_cur.v[6], w_lo_cur.v[7]);
+        smem.main.s_w[warp][g + 8][wr_c0] = make_uint4(w_hi_cur.v[0], w_hi_cur.v[1], w_hi_cur.v[2], w_hi_cur.v[3]);
+        smem.main.s_w[warp][g + 8][wr_c1] = make_uint4(w_hi_cur.v[4], w_hi_cur.v[5], w_hi_cur.v[6], w_hi_cur.v[7]);
 
-        // Quantize NB*8 rows x 128 K-elements of x into private s_x[warp]/s_xsf[warp] (0 CTA sync!).
+        uint32_t sfa_nxt = 0x7f7f7f7fu;
 #pragma unroll
-        for (int nb_i = 0; nb_i < NB; ++nb_i) {
-            int const m_row = g + 8 * nb_i;
-            bool const m_ok = (m_row < rows);
-            bf16 const* x_row_p = x + static_cast<int64_t>(m_ok ? m_row : 0) * x_stride +
-                                  static_cast<int64_t>(b_base) * 32 + t * 8;
+        for (int pm = 0; pm < kPassesM; ++pm) {
+            int const m_base = pm * NB_TILE * 8;
+            // Quantize NB_TILE*8 rows x 128 K-elements of x into private s_x[warp]/s_xsf[warp] (0 CTA sync!).
 #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                uint4 const raw = m_ok ? load_u32x4(x_row_p + sub * 32) : zero_uint4();
-                uint2 q8;
-                uint8_t sf_u8;
-                bf16x8_to_mxfp8x8_blk32(raw, q8, sf_u8);
-                int const col16 = (sub * 2 + (t >> 1)) ^ g;
-                reinterpret_cast<uint2*>(&s_x[warp][m_row][col16])[t & 1] = q8;
-                if (t == 0) {
-                    s_xsf[warp][sub][g][nb_i] = sf_u8;
+            for (int nb_i = 0; nb_i < NB_TILE; ++nb_i) {
+                int const local_m = g + 8 * nb_i;
+                int const m_row = m_base + local_m;
+                bool const m_ok = (m_row < rows);
+                bf16 const* x_row_p = x + static_cast<int64_t>(m_ok ? m_row : 0) * x_stride +
+                                      static_cast<int64_t>(b_base) * 32 + t * 8;
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    uint4 const raw = m_ok ? load_u32x4(x_row_p + sub * 32) : zero_uint4();
+                    uint2 q8;
+                    uint8_t sf_u8;
+                    bf16x8_to_mxfp8x8_blk32(raw, q8, sf_u8);
+                    int const col16 = (sub * 2 + (t >> 1)) ^ g;
+                    reinterpret_cast<uint2*>(&smem.main.s_x[warp][local_m][col16])[t & 1] = q8;
+                    if (t == 0) {
+                        smem.main.s_xsf[warp][sub][g][nb_i] = sf_u8;
+                    }
                 }
             }
-        }
-        __syncwarp();
+            __syncwarp();
 
-        // Prefetch next K-stage weight tile while Tensor Cores run 4x NB mxf8f6f4 MMAs.
-        uint32_t sfa_nxt = 0x7f7f7f7fu;
-        if (has_nxt) {
-            int const b_nxt = st_next * 4;
-            int64_t const blk_off_n = static_cast<int64_t>(b_nxt + t) * 32;
-            w_lo_cur = (r_lo < n) ? load_u32x8_w_nc(w + static_cast<int64_t>(r_lo) * w_stride + blk_off_n, l2_stream)
-                                  : zero_u32x8();
-            w_hi_cur = (r_hi < n) ? load_u32x8_w_nc(w + static_cast<int64_t>(r_hi) * w_stride + blk_off_n, l2_stream)
-                                  : zero_u32x8();
-            sfa_nxt = (s_row < n) ? load_u32_nc(w_scale + static_cast<int64_t>(s_row) * s_stride + b_nxt)
-                                  : 0x7f7f7f7fu;
-        }
+            // On the final M-pass, overlap next K-stage weight prefetch with Tensor Core MMAs.
+            if (pm == kPassesM - 1 && has_nxt) {
+                int const b_nxt = st_next * 4;
+                int64_t const blk_off_n = static_cast<int64_t>(b_nxt + t) * 32;
+                w_lo_cur = (r_lo < n) ? load_u32x8_w_nc(w + static_cast<int64_t>(r_lo) * w_stride + blk_off_n, l2_stream)
+                                      : zero_u32x8();
+                w_hi_cur = (r_hi < n) ? load_u32x8_w_nc(w + static_cast<int64_t>(r_hi) * w_stride + blk_off_n, l2_stream)
+                                      : zero_u32x8();
+                sfa_nxt = (s_row < n) ? load_u32_nc(w_scale + static_cast<int64_t>(s_row) * s_stride + b_nxt)
+                                      : 0x7f7f7f7fu;
+            }
 
-        mma_mxf8_sub_tile<0, NB>(acc, s_w[warp], s_x[warp], s_xsf[warp], sfa_cur, lane, g);
-        mma_mxf8_sub_tile<1, NB>(acc, s_w[warp], s_x[warp], s_xsf[warp], sfa_cur, lane, g);
-        mma_mxf8_sub_tile<2, NB>(acc, s_w[warp], s_x[warp], s_xsf[warp], sfa_cur, lane, g);
-        mma_mxf8_sub_tile<3, NB>(acc, s_w[warp], s_x[warp], s_xsf[warp], sfa_cur, lane, g);
+            mma_mxf8_sub_tile<0, NB_TILE>(acc[pm], smem.main.s_w[warp], smem.main.s_x[warp], smem.main.s_xsf[warp], sfa_cur, lane, g);
+            mma_mxf8_sub_tile<1, NB_TILE>(acc[pm], smem.main.s_w[warp], smem.main.s_x[warp], smem.main.s_xsf[warp], sfa_cur, lane, g);
+            mma_mxf8_sub_tile<2, NB_TILE>(acc[pm], smem.main.s_w[warp], smem.main.s_x[warp], smem.main.s_xsf[warp], sfa_cur, lane, g);
+            mma_mxf8_sub_tile<3, NB_TILE>(acc[pm], smem.main.s_w[warp], smem.main.s_x[warp], smem.main.s_xsf[warp], sfa_cur, lane, g);
+
+            if (pm + 1 < kPassesM || has_nxt) {
+                __syncwarp();
+            }
+        }
 
         if (has_nxt) {
             sfa_cur = sfa_nxt;
-            __syncwarp();
         }
     }
 
     pdl_trigger(pdl);
 
-    // Stage 1: Single-barrier intra-CTA warp reduction across WARPS_K warps.
+    // Stage 1: Wait for all warps to finish reading smem.main before overlaying smem.s_part.
+    __syncthreads();
 #pragma unroll
-    for (int nb = 0; nb < NB; ++nb) {
-        s_part[nb][warp][lane] = make_float4(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3]);
+    for (int pm = 0; pm < kPassesM; ++pm) {
+#pragma unroll
+        for (int nb_i = 0; nb_i < NB_TILE; ++nb_i) {
+            int const nb = pm * NB_TILE + nb_i;
+            smem.s_part[nb][warp][lane] =
+                make_float4(acc[pm][nb_i][0], acc[pm][nb_i][1], acc[pm][nb_i][2], acc[pm][nb_i][3]);
+        }
     }
     __syncthreads();
 
-    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (warp < NB) {
-        sum = s_part[warp][0][lane];
+    float4 sum[kMaxPerWarp];
 #pragma unroll
-        for (int w_i = 1; w_i < WARPS_K; ++w_i) {
-            float4 const v = s_part[warp][w_i][lane];
-            sum.x = __fadd_rn(sum.x, v.x);
-            sum.y = __fadd_rn(sum.y, v.y);
-            sum.z = __fadd_rn(sum.z, v.z);
-            sum.w = __fadd_rn(sum.w, v.w);
-        }
-        if constexpr (CLUSTER_K > 1) {
-            s_part[warp][0][lane] = sum;
+    for (int it = 0; it < kMaxPerWarp; ++it) {
+        sum[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        int const nb = warp + it * WARPS_K;
+        if (nb < NB) {
+            float4 s = smem.s_part[nb][0][lane];
+#pragma unroll
+            for (int w_i = 1; w_i < WARPS_K; ++w_i) {
+                float4 const v = smem.s_part[nb][w_i][lane];
+                s.x = __fadd_rn(s.x, v.x);
+                s.y = __fadd_rn(s.y, v.y);
+                s.z = __fadd_rn(s.z, v.z);
+                s.w = __fadd_rn(s.w, v.w);
+            }
+            sum[it] = s;
         }
     }
 
     if constexpr (CLUSTER_K > 1) {
         __syncthreads();
-        cluster_arrive();
-        cluster_wait();
-        if (c_rank == 0u && warp < NB) {
-            uint32_t const dsm_addr = smem_u32(&s_part[warp][0][lane]);
 #pragma unroll
-            for (uint32_t peer = 1u; peer < static_cast<uint32_t>(CLUSTER_K); ++peer) {
-                float4 const pv = ld_dsm_v4_f32(dsm_addr, peer);
-                sum.x = __fadd_rn(sum.x, pv.x);
-                sum.y = __fadd_rn(sum.y, pv.y);
-                sum.z = __fadd_rn(sum.z, pv.z);
-                sum.w = __fadd_rn(sum.w, pv.w);
+        for (int it = 0; it < kMaxPerWarp; ++it) {
+            int const nb = warp + it * WARPS_K;
+            if (nb < NB) {
+                smem.s_part[nb][0][lane] = sum[it];
             }
         }
-    }
-
-    // Coalesced epilogue transpose into dead s_w[warp] (0 extra __syncthreads(), 1-pass 32 lanes).
-    if ((CLUSTER_K == 1 || c_rank == 0u) && warp < NB) {
-        constexpr int kPadN = 20;
-        float* s_ep = reinterpret_cast<float*>(&s_w[warp][0][0]);
-        __syncwarp();
-        int const col = t * 2;
-        s_ep[col * kPadN + g] = sum.x;
-        s_ep[(col + 1) * kPadN + g] = sum.y;
-        s_ep[col * kPadN + g + 8] = sum.z;
-        s_ep[(col + 1) * kPadN + g + 8] = sum.w;
-        __syncwarp();
-
-        int const lb = lane >> 2;        // 0..7
-        int const rr = (lane & 3) * 4;   // 0, 4, 8, 12
-        int const batch = warp * 8 + lb;
-        int const n_idx = n0 + rr;
-        bool const aligned_n = ((n & 3) == 0) && ((out_stride & 3) == 0);
-        if (batch < rows && n_idx < n) {
-            float const* src = &s_ep[lb * kPadN + rr];
-            if (!out_fp32 && aligned_n && (n_idx + 3 < n)) {
-                float const v0 = apply_clamped_relu2_if(
-                    src[0] + load_bias_f32(bias, n_idx, bias_fp32), clamp_limit, inv_clamp_limit);
-                float const v1 = apply_clamped_relu2_if(
-                    src[1] + load_bias_f32(bias, n_idx + 1, bias_fp32), clamp_limit, inv_clamp_limit);
-                float const v2 = apply_clamped_relu2_if(
-                    src[2] + load_bias_f32(bias, n_idx + 2, bias_fp32), clamp_limit, inv_clamp_limit);
-                float const v3 = apply_clamped_relu2_if(
-                    src[3] + load_bias_f32(bias, n_idx + 3, bias_fp32), clamp_limit, inv_clamp_limit);
-                __nv_bfloat162 const b0 = __floats2bfloat162_rn(v0, v1);
-                __nv_bfloat162 const b1 = __floats2bfloat162_rn(v2, v3);
-                *reinterpret_cast<uint2*>(
-                    reinterpret_cast<bf16*>(out) + static_cast<int64_t>(batch) * out_stride + n_idx) =
-                    make_uint2(*reinterpret_cast<uint32_t const*>(&b0),
-                               *reinterpret_cast<uint32_t const*>(&b1));
-            } else {
-                for (int j = 0; j < 4 && (n_idx + j) < n; ++j) {
-                    float const v = apply_clamped_relu2_if(
-                        src[j] + load_bias_f32(bias, n_idx + j, bias_fp32),
-                        clamp_limit, inv_clamp_limit);
-                    store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx + j, v, out_fp32);
+        __syncthreads();
+        cluster_arrive();
+        cluster_wait();
+        if (c_rank == 0u) {
+#pragma unroll
+            for (int it = 0; it < kMaxPerWarp; ++it) {
+                int const nb = warp + it * WARPS_K;
+                if (nb < NB) {
+                    uint32_t const dsm_addr = smem_u32(&smem.s_part[nb][0][lane]);
+#pragma unroll
+                    for (uint32_t peer = 1u; peer < static_cast<uint32_t>(CLUSTER_K); ++peer) {
+                        float4 const pv = ld_dsm_v4_f32(dsm_addr, peer);
+                        sum[it].x = __fadd_rn(sum[it].x, pv.x);
+                        sum[it].y = __fadd_rn(sum[it].y, pv.y);
+                        sum[it].z = __fadd_rn(sum[it].z, pv.z);
+                        sum[it].w = __fadd_rn(sum[it].w, pv.w);
+                    }
                 }
             }
         }
-    }
-
-    if constexpr (CLUSTER_K > 1) {
         cluster_arrive();
         cluster_wait();
+    }
+
+    // Wait for all warps to finish reading smem.s_part before overlaying smem.s_ep.
+    __syncthreads();
+
+    if (CLUSTER_K == 1 || c_rank == 0u) {
+        float* s_ep = smem.s_ep[warp];
+        int const col = t * 2;
+        int const lb = lane >> 2;        // 0..7
+        int const rr = (lane & 3) * 4;   // 0, 4, 8, 12
+        int const n_idx = n0 + rr;
+        bool const aligned_n = ((n & 3) == 0) && ((out_stride & 3) == 0);
+#pragma unroll
+        for (int it = 0; it < kMaxPerWarp; ++it) {
+            int const nb = warp + it * WARPS_K;
+            if (nb < NB) {
+                s_ep[col * kPadN + g] = sum[it].x;
+                s_ep[(col + 1) * kPadN + g] = sum[it].y;
+                s_ep[col * kPadN + g + 8] = sum[it].z;
+                s_ep[(col + 1) * kPadN + g + 8] = sum[it].w;
+                __syncwarp();
+
+                int const batch = nb * 8 + lb;
+                if (batch < rows && n_idx < n) {
+                    float const* src = &s_ep[lb * kPadN + rr];
+                    if (!out_fp32 && aligned_n && (n_idx + 3 < n)) {
+                        float const v0 = apply_clamped_relu2_if(
+                            src[0] + load_bias_f32(bias, n_idx, bias_fp32), clamp_limit, inv_clamp_limit);
+                        float const v1 = apply_clamped_relu2_if(
+                            src[1] + load_bias_f32(bias, n_idx + 1, bias_fp32), clamp_limit, inv_clamp_limit);
+                        float const v2 = apply_clamped_relu2_if(
+                            src[2] + load_bias_f32(bias, n_idx + 2, bias_fp32), clamp_limit, inv_clamp_limit);
+                        float const v3 = apply_clamped_relu2_if(
+                            src[3] + load_bias_f32(bias, n_idx + 3, bias_fp32), clamp_limit, inv_clamp_limit);
+                        __nv_bfloat162 const b0 = __floats2bfloat162_rn(v0, v1);
+                        __nv_bfloat162 const b1 = __floats2bfloat162_rn(v2, v3);
+                        *reinterpret_cast<uint2*>(
+                            reinterpret_cast<bf16*>(out) + static_cast<int64_t>(batch) * out_stride + n_idx) =
+                            make_uint2(*reinterpret_cast<uint32_t const*>(&b0),
+                                       *reinterpret_cast<uint32_t const*>(&b1));
+                    } else {
+                        for (int j = 0; j < 4 && (n_idx + j) < n; ++j) {
+                            float const v = apply_clamped_relu2_if(
+                                src[j] + load_bias_f32(bias, n_idx + j, bias_fp32),
+                                clamp_limit, inv_clamp_limit);
+                            store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx + j, v, out_fp32);
+                        }
+                    }
+                }
+                if (it + 1 < kMaxPerWarp) __syncwarp();
+            }
+        }
     }
 }
 
@@ -4737,39 +4791,29 @@ inline bool launch_mxf8_sk1(
     dim3 const grid((n + 15) / 16, CLUSTER_K, 1);
     dim3 const block(WARPS_K * 32);
     bool const l2_stream = l2_stream_enabled();
-    if constexpr (CLUSTER_K == 1) {
-        if (m <= 8) {
+    auto dispatch_nb = [&](auto nb_tag) -> bool {
+        constexpr int kNB = decltype(nb_tag)::value;
+        if constexpr (CLUSTER_K == 1) {
             launch_pdl(
                 stream, grid, block, pdl,
-                mxfp8_gemv_mxf8_sk1_kernel<WARPS_K, 1, 1>,
+                mxfp8_gemv_mxf8_sk1_kernel<WARPS_K, kNB, 1>,
                 x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
                 xs, ws, ss, os, m, n, num_blocks,
                 bias_fp32, pdl, out_fp32, clamp_limit, inv_clamp_limit, l2_stream);
+            return true;
         } else {
-            launch_pdl(
-                stream, grid, block, pdl,
-                mxfp8_gemv_mxf8_sk1_kernel<WARPS_K, 2, 1>,
-                x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
-                xs, ws, ss, os, m, n, num_blocks,
-                bias_fp32, pdl, out_fp32, clamp_limit, inv_clamp_limit, l2_stream);
-        }
-        return true;
-    } else {
-        if (m <= 8) {
             return launch_pdl_cluster<CLUSTER_K>(
                 stream, grid, block, pdl,
-                mxfp8_gemv_mxf8_sk1_kernel<WARPS_K, 1, CLUSTER_K>,
+                mxfp8_gemv_mxf8_sk1_kernel<WARPS_K, kNB, CLUSTER_K>,
                 x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
                 xs, ws, ss, os, m, n, num_blocks,
                 bias_fp32, pdl, out_fp32, clamp_limit, inv_clamp_limit, l2_stream);
         }
-        return launch_pdl_cluster<CLUSTER_K>(
-            stream, grid, block, pdl,
-            mxfp8_gemv_mxf8_sk1_kernel<WARPS_K, 2, CLUSTER_K>,
-            x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
-            xs, ws, ss, os, m, n, num_blocks,
-            bias_fp32, pdl, out_fp32, clamp_limit, inv_clamp_limit, l2_stream);
-    }
+    };
+    if (m <= 8) return dispatch_nb(std::integral_constant<int, 1>{});
+    if (m <= 16) return dispatch_nb(std::integral_constant<int, 2>{});
+    if (m <= 32) return dispatch_nb(std::integral_constant<int, 4>{});
+    return dispatch_nb(std::integral_constant<int, 8>{});
 }
 
 // ============================================================================
@@ -5735,29 +5779,22 @@ at::Tensor mxfp8_w8a16_gemv(
         return y;
     }
     if (variant >= 77 && variant <= 79) {
-        for (int m0 = 0; m0 < m; m0 += 16) {
-            int const chunk = std::min(16, m - m0);
-            mxfp8_gemv::bf16 const* x_sl = x_ptr + static_cast<int64_t>(m0) * xs;
-            void* out_sl = out_fp32
-                               ? static_cast<void*>(reinterpret_cast<float*>(out_ptr) + static_cast<int64_t>(m0) * os)
-                               : static_cast<void*>(reinterpret_cast<mxfp8_gemv::bf16*>(out_ptr) + static_cast<int64_t>(m0) * os);
-            if (variant == 77) {
-                mxfp8_gemv::launch_mxf8_sk1<6, 1>(
-                    stream, x_sl, w_ptr, s_ptr, bias_ptr, out_sl,
-                    xs, ws, ss, os, chunk, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);
-            } else if (variant == 78) {
-                if (!mxfp8_gemv::launch_mxf8_sk1<6, 4>(
-                        stream, x_sl, w_ptr, s_ptr, bias_ptr, out_sl,
-                        xs, ws, ss, os, chunk, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim)) {
-                    mxfp8_gemv::launch_mxf8_sk1<8, 1>(
-                        stream, x_sl, w_ptr, s_ptr, bias_ptr, out_sl,
-                        xs, ws, ss, os, chunk, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);
-                }
-            } else {
+        if (variant == 77) {
+            mxfp8_gemv::launch_mxf8_sk1<6, 1>(
+                stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
+                xs, ws, ss, os, m, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);
+        } else if (variant == 78) {
+            if (!mxfp8_gemv::launch_mxf8_sk1<6, 4>(
+                    stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
+                    xs, ws, ss, os, m, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim)) {
                 mxfp8_gemv::launch_mxf8_sk1<8, 1>(
-                    stream, x_sl, w_ptr, s_ptr, bias_ptr, out_sl,
-                    xs, ws, ss, os, chunk, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);
+                    stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
+                    xs, ws, ss, os, m, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);
             }
+        } else {
+            mxfp8_gemv::launch_mxf8_sk1<8, 1>(
+                stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
+                xs, ws, ss, os, m, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);
         }
         return y;
     }
@@ -5772,14 +5809,15 @@ at::Tensor mxfp8_w8a16_gemv(
         }
     }
 
-    // Single-launch (SK=1, 0 split-K reduce launch, 0 FP32 workspace roundtrip) fast paths
-    // for NemoChonk latent projections `(N=768, K=3072)` and `(N=3072, K=768)` at M = 2..16:
-    //   - `fc2_latent` (N <= 3072, K < 2048, M = 4..16): 1-launch WARPS_K=6 mxf8f6f4 TC (192 CTAs, 0 K-loop)
+    // Single-launch (SK=1, 0 split-K reduce launch, 0 FP32 workspace roundtrip, <=38.4 KiB SMEM = 2 CTA/SM)
+    // fast paths for NemoChonk latent projections:
+    //   - `fc2_latent` (N <= 6144, K < 2048, M = 4..64): 1-launch WARPS_K=6 mxf8f6f4 TC (0 K-loop at K=768!),
+    //     eliminating the M=17..64 split-K cliff under NEXTN steps=4.
     //   - `fc1_latent` (N <= 1024, K >= 3072):
     //       * M = 2..4: 1-launch zero-SMEM FMA WARPS=2 SK=1 (384 CTAs, 0 SMEM, 0 sync)
     //       * M = 5..16: 1-launch DSMEM CK=4 WARPS_K=6 mxf8f6f4 TC (192 CTAs, 0 K-loop),
     //                    falling back to 1-launch FMA (M<=8) or CK=1 WARPS_K=8 mxf8f6f4 TC
-    if (m >= 4 && m <= 16 && n <= 3072 && num_blocks < 64) {
+    if (m >= 4 && m <= 64 && n <= 6144 && num_blocks < 64) {
         mxfp8_gemv::launch_mxf8_sk1<6, 1>(
             stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr,
             xs, ws, ss, os, m, n, num_blocks, bias_fp32, pdl, out_fp32, clim, inv_clim);

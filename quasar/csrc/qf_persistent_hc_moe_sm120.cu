@@ -56,6 +56,8 @@ using namespace qf_persistent;
 constexpr int32_t kMaxSupportedH = 2560;
 constexpr int32_t kMaxSupportedI = 640;
 constexpr int32_t kMaxSupportedE = 512;
+constexpr int32_t kHcStreams = 4;
+constexpr int32_t kMaxHcRank = kMaxSupportedH / 8;  // 320 (Qwen4=256, Venus=320)
 constexpr int32_t kSmallMThreshold = 4;
 constexpr int32_t kSmallMaxRoutes = kSmallMThreshold * kMaxTopK;  // 40
 constexpr int32_t kMaxRouterNBlocks = kMaxSupportedE / 16;        // 32
@@ -63,7 +65,7 @@ constexpr int32_t kMaxRouterSplits = (kMaxSupportedH / 64) / kPersistentWarps;  
 constexpr int32_t kMaxFc1SplitKTiles = 256;  // M=1 Qwen4: 8 * 32 = 256
 
 // ============================================================================
-// L2-Pinned Contiguous Work Scratch (~2.62 MiB << 32 MiB L2 persist window)
+// L2-Pinned Contiguous Work Scratch (~3.05 MiB << 32 MiB L2 persist window)
 // ============================================================================
 struct alignas(256) HcMoeWorkScratch {
     RouteTable route_tbl;
@@ -72,6 +74,12 @@ struct alignas(256) HcMoeWorkScratch {
     int32_t topk_ids[kMaxM * kMaxTopK];
     float topk_weights[kMaxM * kMaxTopK];
     float shared_gate_out[kMaxM];
+
+    // Phase -1 Fused HC_boundary_2 L2-pinned intermediates (ZERO global HBM alloc!)
+    alignas(256) bf16 hc_normed[kMaxM * kHcStreams * kMaxSupportedH];   // 320 KiB
+    alignas(256) __half hc_t_buf[kMaxM * kMaxHcRank];                   //  10 KiB
+    alignas(256) float hc_down_partials[2 * kMaxM * kMaxHcRank];        //  40 KiB
+    alignas(256) bf16 hc_x_hidden[kMaxM * kMaxSupportedH];              //  80 KiB
 
     // Transposed m16n8k64 TC path (M = 5..16)
     alignas(256) uint8_t a_fp4[kMaxRoutes * (kMaxSupportedH / 2)];
@@ -114,6 +122,11 @@ struct alignas(16) HcMoeSmem {
             float dot[32][kSmallMThreshold];                //   512 B
             uint32_t csf_sf[2][2][4][24];                   // 1,536 B (double-buffered 16x4 CSF staging, 0 bank conflicts)
         } dp4a;
+        struct {
+            float norm_ss[kPersistentWarps];                //    16 B
+            float red[kPersistentWarps][kMaxM];             //   256 B
+            float mix[kHcStreams][kMaxM][8];                // 2,048 B
+        } hc_b;                                             // 2,320 B (<= 5,408 B -> 0 SMEM growth!)
     } stage;
 };
 static_assert(sizeof(HcMoeSmem) <= kPersistentSmemCapBytes,
@@ -249,7 +262,7 @@ __device__ __forceinline__ void bf16_mma_chunk64_2mt(
 }
 
 // Quantize a single BF16 row x[src_tok, 0..H-1] into NVFP4 a_fp4 / a_sf (TC path, M=5..16).
-template <int32_t H>
+template <int32_t H, bool kCoherentX = false>
 __device__ __forceinline__ void quant_bf16_row_to_nvfp4(
         bf16 const* __restrict__ x_row,
         float gs,
@@ -258,7 +271,8 @@ __device__ __forceinline__ void quant_bf16_row_to_nvfp4(
     constexpr int32_t kNumB = H / 16;  // 128 (Qwen4) or 160 (Venus)
     int32_t const tid = static_cast<int32_t>(threadIdx.x);
     for (int32_t b = tid; b < kNumB; b += kPersistentThreads) {
-        u32x8 const raw = ld_global_nc_v8(x_row + b * 16);
+        u32x8 const raw = kCoherentX ? ld_global_coherent_v8(x_row + b * 16)
+                                     : ld_global_nc_v8(x_row + b * 16);
         __nv_bfloat162 const* h2 = reinterpret_cast<__nv_bfloat162 const*>(raw.v);
         float v[16];
 #pragma unroll
@@ -285,7 +299,7 @@ __device__ __forceinline__ void quant_bf16_row_to_nvfp4(
 
 // Quantize a single BF16 row x[src_tok, 0..H-1] directly into pre-unpacked DP4A int8 + float32 sf
 // (bit-exact to NVFP4 E2M1 + UE4M3 block-16 quant, ZERO unpack ALU in FC1!).
-template <int32_t H>
+template <int32_t H, bool kCoherentX = false>
 __device__ __forceinline__ void quant_bf16_row_to_dp4a_i8(
         bf16 const* __restrict__ x_row,
         float gs,
@@ -294,7 +308,8 @@ __device__ __forceinline__ void quant_bf16_row_to_dp4a_i8(
     constexpr int32_t kNumB = H / 16;  // 128 (Qwen4) or 160 (Venus)
     int32_t const tid = static_cast<int32_t>(threadIdx.x);
     for (int32_t b = tid; b < kNumB; b += kPersistentThreads) {
-        u32x8 const raw = ld_global_nc_v8(x_row + b * 16);
+        u32x8 const raw = kCoherentX ? ld_global_coherent_v8(x_row + b * 16)
+                                     : ld_global_nc_v8(x_row + b * 16);
         __nv_bfloat162 const* h2 = reinterpret_cast<__nv_bfloat162 const*>(raw.v);
         float v[16];
 #pragma unroll
@@ -467,7 +482,7 @@ __device__ __forceinline__ void hc_topk_parallel(
 // ============================================================================
 // Computes 4 paired (gate[j], up[j]) channels per CTA (1 warp/channel), fuses
 // SwiGLU in registers, and writes BF16 shared_mid[m, j] directly to L2 scratch.
-template <int32_t H, int32_t I, bool kSmallM, bool kSharedFp8>
+template <int32_t H, int32_t I, bool kSmallM, bool kSharedFp8, bool kCoherentX = false>
 __device__ __forceinline__ void hc_shared_gate_up_task(
         bf16 const* __restrict__ x,
         void const* __restrict__ sh_gu_w,
@@ -508,7 +523,8 @@ __device__ __forceinline__ void hc_shared_gate_up_task(
 #pragma unroll
             for (int32_t m = 0; m < kMCap; ++m) {
                 if (m >= M) break;
-                u32x8 const xv = ld_global_nc_v8(x + static_cast<int64_t>(m) * H + col);
+                u32x8 const xv = kCoherentX ? ld_global_coherent_v8(x + static_cast<int64_t>(m) * H + col)
+                                            : ld_global_nc_v8(x + static_cast<int64_t>(m) * H + col);
                 float sg = acc_g[m];
                 float su = acc_u[m];
 #pragma unroll
@@ -550,7 +566,8 @@ __device__ __forceinline__ void hc_shared_gate_up_task(
 #pragma unroll
             for (int32_t m = 0; m < kMCap; ++m) {
                 if (m >= M) break;
-                u32x8 const xv = ld_global_nc_v8(x + static_cast<int64_t>(m) * H + col);
+                u32x8 const xv = kCoherentX ? ld_global_coherent_v8(x + static_cast<int64_t>(m) * H + col)
+                                            : ld_global_nc_v8(x + static_cast<int64_t>(m) * H + col);
                 float sg = acc_g[m];
                 float su = acc_u[m];
 #pragma unroll
@@ -688,9 +705,451 @@ __device__ __forceinline__ void hc_shared_down_task(
 }
 
 // ============================================================================
+// Phase -1 Fused HC_boundary_2 Helpers (Exact Parity with hc_boundary_fp8_sm120.cu)
+// Eliminates 80 (Qwen4) / 96 (Venus) boundary launches/step at M=1 and 120-144 at M=16!
+// ============================================================================
+struct HcBoundaryParams {
+    bf16 const* hc_x;           // [M, 4*H] BF16 (4-stream residual before combine)
+    bf16 const* hc_y;           // optional [M, H] BF16 (attention output when combine=true)
+    float const* hc_gate_in;    // optional [M, 4] or [M, 4, 4] FP32
+    bf16* hc_x_out;             // optional [M, 4*H] BF16 (updated 4-stream residual)
+    bf16 const* hc_norm_w;      // [4*H] BF16 (Gemma RMSNorm weight)
+    uint8_t const* hc_down_fp8; // [R, 4*H] FP8 E4M3
+    float const* hc_s_down;     // [R] FP32
+    uint8_t const* hc_up_fp8;   // [4*H, R] FP8 E4M3
+    float const* hc_s_up;       // [4*H] FP32
+    bf16 const* hc_inject_bf16; // optional [4, 4*H] BF16
+    float* hc_gate_out;         // optional [M, 4] FP32
+    float hc_eps;
+    bool hc_combine;
+    bool hc_gate_partial;
+    bool hc_has_inject;
+};
+
+__device__ __forceinline__ float hc_fast_sigmoid(float x) {
+    float e, inv;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(1.0f + e));
+    return inv;
+}
+
+__device__ __forceinline__ uint32_t hc_pack_bf16x2(float lo, float hi) {
+    __nv_bfloat162 const r = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<uint32_t const*>(&r);
+}
+
+__device__ __forceinline__ void hc_store32(void* ptr, u32x8 const& r) {
+    asm volatile(
+        "st.global.v4.u32 [%0], {%1, %2, %3, %4};\n\t"
+        "st.global.v4.u32 [%0+16], {%5, %6, %7, %8};"
+        :
+        : "l"(ptr), "r"(r.v[0]), "r"(r.v[1]), "r"(r.v[2]), "r"(r.v[3]),
+          "r"(r.v[4]), "r"(r.v[5]), "r"(r.v[6]), "r"(r.v[7])
+        : "memory");
+}
+
+__device__ __forceinline__ float hc_read_gate_dot(
+        float const* __restrict__ gate_in, int32_t m, int32_t s, bool gate_partial) {
+    if (gate_partial) {
+        int32_t const base = m * 16 + s;
+        return __fadd_rn(
+            __fadd_rn(gate_in[base], gate_in[base + 4]),
+            __fadd_rn(gate_in[base + 8], gate_in[base + 12]));
+    }
+    return gate_in[m * 4 + s];
+}
+
+template <int32_t H, bool kSmallM>
+__device__ __forceinline__ void run_fused_hc_boundary_phase_neg1(
+        HcBoundaryParams const& hb,
+        PersistentSyncHeader* __restrict__ hdr,
+        HcMoeWorkScratch* __restrict__ ws,
+        HcMoeSmem& smem,
+        int32_t cta,
+        int32_t num_ctas,
+        int32_t s_tag,
+        int32_t M) {
+    constexpr int32_t kW = kHcStreams * H;  // 8192 (Qwen4) or 10240 (Venus)
+    constexpr int32_t kRank = H / 8;        // 256 (Qwen4) or 320 (Venus)
+    constexpr float kInvH = 1.0f / static_cast<float>(H);
+    constexpr float kInvStreams = 0.25f;
+    constexpr int32_t kMCap = kSmallM ? kSmallMThreshold : kMaxM;
+
+    int32_t const tid = static_cast<int32_t>(threadIdx.x);
+    int32_t const warp = tid >> 5;
+    int32_t const lane = tid & 31;
+
+    // ------------------------------------------------------------------------
+    // Phase -1A: Combine + Per-Stream Gemma RMSNorm (M * 4 CTAs)
+    //   Produces updated 4-stream residual hc_x_out & L2-hot ws->hc_normed[M, 4*H]
+    // ------------------------------------------------------------------------
+    int32_t const norm_tasks = M * kHcStreams;
+    for (int32_t task = cta; task < norm_tasks; task += num_ctas) {
+        int32_t const m = task >> 2;
+        int32_t const s = task & 3;
+        int64_t const row_off = static_cast<int64_t>(m) * kW + static_cast<int64_t>(s) * H;
+        float const a_gate = hb.hc_combine
+            ? (2.0f * hc_fast_sigmoid(hc_read_gate_dot(hb.hc_gate_in, m, s, hb.hc_gate_partial) * kInvStreams))
+            : 0.0f;
+
+        // Primary 2048-elem chunk (all 128 threads x 16 BF16 = 2048 exact)
+        int32_t const col0 = tid * 16;
+        u32x8 v0 = ld_global_coherent_v8(hb.hc_x + row_off + col0);
+        if (hb.hc_combine) {
+            u32x8 const y0 = ld_global_coherent_v8(hb.hc_y + static_cast<int64_t>(m) * H + col0);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v0.v[i] = hc_pack_bf16x2(
+                    fmaf(a_gate, low_bf16(y0.v[i]), low_bf16(v0.v[i])),
+                    fmaf(a_gate, high_bf16(y0.v[i]), high_bf16(v0.v[i])));
+            }
+            hc_store32(hb.hc_x_out + row_off + col0, v0);
+        }
+
+        float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const lo = low_bf16(v0.v[i]);
+            float const hi = high_bf16(v0.v[i]);
+            sum0 = fmaf(lo, lo, sum0);
+            sum1 = fmaf(hi, hi, sum1);
+        }
+
+        // Venus tail (cols 2048..2559): warp 0 (32 threads x 16 BF16 = 512 exact)
+        u32x8 v1 = zero_u32x8();
+        bool const has_tail = (H > 2048) && (tid < 32);
+        int32_t const col1 = 2048 + tid * 16;
+        if constexpr (H > 2048) {
+            if (has_tail) {
+                v1 = ld_global_coherent_v8(hb.hc_x + row_off + col1);
+                if (hb.hc_combine) {
+                    u32x8 const y1 = ld_global_coherent_v8(hb.hc_y + static_cast<int64_t>(m) * H + col1);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        v1.v[i] = hc_pack_bf16x2(
+                            fmaf(a_gate, low_bf16(y1.v[i]), low_bf16(v1.v[i])),
+                            fmaf(a_gate, high_bf16(y1.v[i]), high_bf16(v1.v[i])));
+                    }
+                    hc_store32(hb.hc_x_out + row_off + col1, v1);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float const lo = low_bf16(v1.v[i]);
+                    float const hi = high_bf16(v1.v[i]);
+                    sum0 = fmaf(lo, lo, sum0);
+                    sum1 = fmaf(hi, hi, sum1);
+                }
+            }
+        }
+
+        float w_sum = warp_reduce_sum_f32(__fadd_rn(sum0, sum1));
+        if (lane == 0) smem.stage.hc_b.norm_ss[warp] = w_sum;
+        __syncthreads();
+
+        float const total_ss = __fadd_rn(
+            __fadd_rn(smem.stage.hc_b.norm_ss[0], smem.stage.hc_b.norm_ss[2]),
+            __fadd_rn(smem.stage.hc_b.norm_ss[1], smem.stage.hc_b.norm_ss[3]));
+        float const factor = rsqrtf(fmaf(total_ss, kInvH, hb.hc_eps));
+
+        u32x8 const sc0 = ld_global_nc_v8(hb.hc_norm_w + static_cast<int64_t>(s) * H + col0);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float const sf0 = fmaf(low_bf16(sc0.v[i]), factor, factor);
+            float const sf1 = fmaf(high_bf16(sc0.v[i]), factor, factor);
+            v0.v[i] = hc_pack_bf16x2(
+                __fmul_rn(low_bf16(v0.v[i]), sf0),
+                __fmul_rn(high_bf16(v0.v[i]), sf1));
+        }
+        hc_store32(ws->hc_normed + row_off + col0, v0);
+
+        if constexpr (H > 2048) {
+            if (has_tail) {
+                u32x8 const sc1 = ld_global_nc_v8(hb.hc_norm_w + static_cast<int64_t>(s) * H + col1);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float const sf0 = fmaf(low_bf16(sc1.v[i]), factor, factor);
+                    float const sf1 = fmaf(high_bf16(sc1.v[i]), factor, factor);
+                    v1.v[i] = hc_pack_bf16x2(
+                        __fmul_rn(low_bf16(v1.v[i]), sf0),
+                        __fmul_rn(high_bf16(v1.v[i]), sf1));
+                }
+                hc_store32(ws->hc_normed + row_off + col1, v1);
+            }
+        }
+        (void)producer_barrier_arrive(
+            &hdr->phase_cnt[6].val, &hdr->phase_sense[6].val, norm_tasks, s_tag);
+        __syncthreads();
+    }
+
+    consumer_barrier_wait(&hdr->phase_sense[6].val, s_tag);
+
+    // ------------------------------------------------------------------------
+    // Phase -1B: Low-Rank Down Projection (FP8) + SiLU || Inject Gate Dot (BF16)
+    //   - Qwen4 (H=2048, R=256): 2-way split-K -> 512 down + 4 inject = 516 <= 564 CTAs!
+    //   - Venus (H=2560, R=320): 1-way split-K -> 320 down + 4 inject = 324 <= 564 CTAs!
+    // ------------------------------------------------------------------------
+    constexpr int32_t kDownSplits = (H == 2048) ? 2 : 1;
+    constexpr int32_t kDownTasks = kRank * kDownSplits;
+    int32_t const b1_tasks = kDownTasks + (hb.hc_has_inject ? kHcStreams : 0);
+
+    for (int32_t task = cta; task < b1_tasks; task += num_ctas) {
+        if (task < kDownTasks) {
+            int32_t const r = (kDownSplits == 2) ? (task >> 1) : task;
+            int32_t const sp = (kDownSplits == 2) ? (task & 1) : 0;
+            constexpr int32_t kColsPerSplit = kW / kDownSplits;  // 4096 (Qwen4) or 10240 (Venus)
+            int32_t const col_begin = sp * kColsPerSplit;
+            int32_t const col_end = col_begin + kColsPerSplit;
+
+            float acc[kMCap];
+#pragma unroll
+            for (int32_t m = 0; m < kMCap; ++m) acc[m] = 0.0f;
+
+            uint8_t const* w_row = hb.hc_down_fp8 + static_cast<int64_t>(r) * kW;
+            for (int32_t col = col_begin + tid * 32; col < col_end; col += kPersistentThreads * 32) {
+                u32x8 const wb = ld_global_evict_v8(w_row + col);
+                // Process 32 FP8 weights in two low-register 16-elem halves
+                float wf_lo[8], wf_hi[8];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t h0, h1;
+                        e4m3x4_to_f16x4(wb.v[h * 4 + i], h0, h1);
+                        float2 const f0 = __half22float2(*reinterpret_cast<__half2 const*>(&h0));
+                        float2 const f1 = __half22float2(*reinterpret_cast<__half2 const*>(&h1));
+                        wf_lo[2 * i] = f0.x;     wf_hi[2 * i] = f0.y;
+                        wf_lo[2 * i + 1] = f1.x; wf_hi[2 * i + 1] = f1.y;
+                    }
+#pragma unroll
+                    for (int32_t m = 0; m < kMCap; ++m) {
+                        if (m >= M) break;
+                        u32x8 const xv = ld_global_coherent_v8(
+                            ws->hc_normed + static_cast<int64_t>(m) * kW + col + h * 16);
+                        float s = acc[m];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            s = fmaf(wf_lo[i], low_bf16(xv.v[i]), s);
+                            s = fmaf(wf_hi[i], high_bf16(xv.v[i]), s);
+                        }
+                        acc[m] = s;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int32_t m = 0; m < kMCap; ++m) {
+                if (m >= M) break;
+                float const v = warp_reduce_sum_f32(acc[m]);
+                if (lane == 0) smem.stage.hc_b.red[warp][m] = v;
+            }
+            __syncthreads();
+
+            if constexpr (kDownSplits == 2) {
+                if (tid < M) {
+                    float const psum =
+                        smem.stage.hc_b.red[0][tid] + smem.stage.hc_b.red[1][tid] +
+                        smem.stage.hc_b.red[2][tid] + smem.stage.hc_b.red[3][tid];
+                    ws->hc_down_partials[(sp * kMaxM + tid) * kMaxHcRank + r] = psum;
+                }
+                bool const last_sp = producer_barrier_arrive(
+                    &hdr->splitk_cnt[256 + r].val, nullptr, 2, s_tag);
+                if (tid == 0) smem.ctrl.flag = last_sp ? 1 : 0;
+                __syncthreads();
+                if (smem.ctrl.flag) {
+                    float const sd = __ldg(hb.hc_s_down + r) * kInvStreams;
+                    if (tid < M) {
+                        float const p0 = ld_cg_f32(&ws->hc_down_partials[(0 * kMaxM + tid) * kMaxHcRank + r]);
+                        float const p1 = ld_cg_f32(&ws->hc_down_partials[(1 * kMaxM + tid) * kMaxHcRank + r]);
+                        float const a = __fmul_rn(__fadd_rn(p0, p1), sd);
+                        float const silu_a = fminf(fmaxf(__fmul_rn(a, hc_fast_sigmoid(a)), -65504.0f), 65504.0f);
+                        ws->hc_t_buf[tid * kRank + r] = __float2half_rn(silu_a);
+                    }
+                    (void)producer_barrier_arrive(
+                        &hdr->phase_cnt[7].val, &hdr->phase_sense[7].val, kRank, s_tag);
+                }
+            } else {
+                float const sd = __ldg(hb.hc_s_down + r) * kInvStreams;
+                if (tid < M) {
+                    float const psum =
+                        smem.stage.hc_b.red[0][tid] + smem.stage.hc_b.red[1][tid] +
+                        smem.stage.hc_b.red[2][tid] + smem.stage.hc_b.red[3][tid];
+                    float const a = __fmul_rn(psum, sd);
+                    float const silu_a = fminf(fmaxf(__fmul_rn(a, hc_fast_sigmoid(a)), -65504.0f), 65504.0f);
+                    ws->hc_t_buf[tid * kRank + r] = __float2half_rn(silu_a);
+                }
+                (void)producer_barrier_arrive(
+                    &hdr->phase_cnt[7].val, &hdr->phase_sense[7].val, kRank, s_tag);
+            }
+        } else {
+            // Inject gate dot (4 CTAs total, 1 CTA per stream 0..3; zero barrier impact on Phase -1C!)
+            int32_t const inj_s = task - kDownTasks;
+            bf16 const* iw_row = hb.hc_inject_bf16 + static_cast<int64_t>(inj_s) * kW;
+            float acc[kMCap];
+#pragma unroll
+            for (int32_t m = 0; m < kMCap; ++m) acc[m] = 0.0f;
+
+            for (int32_t col = tid * 16; col < kW; col += kPersistentThreads * 16) {
+                u32x8 const wv = ld_global_evict_v8(iw_row + col);
+                float wf_lo[8], wf_hi[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    wf_lo[i] = low_bf16(wv.v[i]);
+                    wf_hi[i] = high_bf16(wv.v[i]);
+                }
+#pragma unroll
+                for (int32_t m = 0; m < kMCap; ++m) {
+                    if (m >= M) break;
+                    u32x8 const xv = ld_global_coherent_v8(ws->hc_normed + static_cast<int64_t>(m) * kW + col);
+                    float s = acc[m];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        s = fmaf(wf_lo[i], low_bf16(xv.v[i]), s);
+                        s = fmaf(wf_hi[i], high_bf16(xv.v[i]), s);
+                    }
+                    acc[m] = s;
+                }
+            }
+#pragma unroll
+            for (int32_t m = 0; m < kMCap; ++m) {
+                if (m >= M) break;
+                float const v = warp_reduce_sum_f32(acc[m]);
+                if (lane == 0) smem.stage.hc_b.red[warp][m] = v;
+            }
+            __syncthreads();
+            if (tid < M) {
+                hb.hc_gate_out[tid * kHcStreams + inj_s] =
+                    smem.stage.hc_b.red[0][tid] + smem.stage.hc_b.red[1][tid] +
+                    smem.stage.hc_b.red[2][tid] + smem.stage.hc_b.red[3][tid];
+            }
+        }
+        __syncthreads();
+    }
+
+    consumer_barrier_wait(&hdr->phase_sense[7].val, s_tag);
+
+    // ------------------------------------------------------------------------
+    // Phase -1C: Low-Rank Up Projection (FP8) + Sigmoid + 4-Stream Gated Mix
+    //   1 warp per stream (4 warps = 4 HC streams!), producing L2-hot ws->hc_x_hidden[M, H]!
+    //   - Qwen4 (H=2048): 4 cols/CTA -> 512 <= 564 CTAs (1 single wave!)
+    //   - Venus (H=2560): 8 cols/CTA -> 320 <= 564 CTAs (1 single wave!)
+    // ------------------------------------------------------------------------
+    constexpr int32_t kUpColsPerCta = (H == 2048) ? 4 : 8;
+    constexpr int32_t kUpTasks = H / kUpColsPerCta;  // 512 (Qwen4) or 320 (Venus)
+
+    for (int32_t task = cta; task < kUpTasks; task += num_ctas) {
+        int32_t const h_base = task * kUpColsPerCta;
+        int32_t const s = warp;  // 0..3
+
+#pragma unroll 1
+        for (int32_t ci = 0; ci < kUpColsPerCta; ++ci) {
+            int32_t const h = h_base + ci;
+            int32_t const up_row = s * H + h;
+            uint8_t const* uw = hb.hc_up_fp8 + static_cast<int64_t>(up_row) * kRank;
+
+            float acc[kMCap];
+#pragma unroll
+            for (int32_t m = 0; m < kMCap; ++m) acc[m] = 0.0f;
+
+            // Primary 256-elem chunk: 32 lanes x 8 FP8 = 256 exact (1 uint2 load/lane!)
+            {
+                int32_t const r_col = lane * 8;
+                uint2 const w8 = ld_global_evict_v2(uw + r_col);
+                uint32_t h0, h1, h2, h3;
+                e4m3x4_to_f16x4(w8.x, h0, h1);
+                e4m3x4_to_f16x4(w8.y, h2, h3);
+                float2 const f0 = __half22float2(*reinterpret_cast<__half2 const*>(&h0));
+                float2 const f1 = __half22float2(*reinterpret_cast<__half2 const*>(&h1));
+                float2 const f2 = __half22float2(*reinterpret_cast<__half2 const*>(&h2));
+                float2 const f3 = __half22float2(*reinterpret_cast<__half2 const*>(&h3));
+#pragma unroll
+                for (int32_t m = 0; m < kMCap; ++m) {
+                    if (m >= M) break;
+                    int4 const tv = ld_global_coherent_i4(ws->hc_t_buf + static_cast<int64_t>(m) * kRank + r_col);
+                    float2 const t0 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.x));
+                    float2 const t1 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.y));
+                    float2 const t2 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.z));
+                    float2 const t3 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.w));
+                    float sm = acc[m];
+                    sm = fmaf(f0.x, t0.x, sm); sm = fmaf(f0.y, t0.y, sm);
+                    sm = fmaf(f1.x, t1.x, sm); sm = fmaf(f1.y, t1.y, sm);
+                    sm = fmaf(f2.x, t2.x, sm); sm = fmaf(f2.y, t2.y, sm);
+                    sm = fmaf(f3.x, t3.x, sm); sm = fmaf(f3.y, t3.y, sm);
+                    acc[m] = sm;
+                }
+            }
+
+            // Venus tail (r = 256..319): lanes 0..7 x 8 FP8 = 64 exact!
+            if constexpr (kRank > 256) {
+                if (lane < 8) {
+                    int32_t const r_col = 256 + lane * 8;
+                    uint2 const w8 = ld_global_evict_v2(uw + r_col);
+                    uint32_t h0, h1, h2, h3;
+                    e4m3x4_to_f16x4(w8.x, h0, h1);
+                    e4m3x4_to_f16x4(w8.y, h2, h3);
+                    float2 const f0 = __half22float2(*reinterpret_cast<__half2 const*>(&h0));
+                    float2 const f1 = __half22float2(*reinterpret_cast<__half2 const*>(&h1));
+                    float2 const f2 = __half22float2(*reinterpret_cast<__half2 const*>(&h2));
+                    float2 const f3 = __half22float2(*reinterpret_cast<__half2 const*>(&h3));
+#pragma unroll
+                    for (int32_t m = 0; m < kMCap; ++m) {
+                        if (m >= M) break;
+                        int4 const tv = ld_global_coherent_i4(ws->hc_t_buf + static_cast<int64_t>(m) * kRank + r_col);
+                        float2 const t0 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.x));
+                        float2 const t1 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.y));
+                        float2 const t2 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.z));
+                        float2 const t3 = __half22float2(*reinterpret_cast<__half2 const*>(&tv.w));
+                        float sm = acc[m];
+                        sm = fmaf(f0.x, t0.x, sm); sm = fmaf(f0.y, t0.y, sm);
+                        sm = fmaf(f1.x, t1.x, sm); sm = fmaf(f1.y, t1.y, sm);
+                        sm = fmaf(f2.x, t2.x, sm); sm = fmaf(f2.y, t2.y, sm);
+                        sm = fmaf(f3.x, t3.x, sm); sm = fmaf(f3.y, t3.y, sm);
+                        acc[m] = sm;
+                    }
+                }
+            }
+
+            float const su = (lane == 0) ? __ldg(hb.hc_s_up + up_row) : 0.0f;
+#pragma unroll
+            for (int32_t m = 0; m < kMCap; ++m) {
+                if (m >= M) break;
+                float const dot = warp_reduce_sum_f32(acc[m]);
+                if (lane == 0) {
+                    float const g = hc_fast_sigmoid(__fmul_rn(dot, su));
+                    uint16_t n_u16;
+                    asm volatile("ld.global.u16 %0, [%1];"
+                                 : "=h"(n_u16)
+                                 : "l"(ws->hc_normed + static_cast<int64_t>(m) * kW + up_row)
+                                 : "memory");
+                    float const nv = __uint_as_float(static_cast<uint32_t>(n_u16) << 16);
+                    smem.stage.hc_b.mix[s][m][ci] = __fmul_rn(g, nv);
+                }
+            }
+        }
+        __syncthreads();
+
+        int32_t const total_out = M * kUpColsPerCta;
+        for (int32_t idx = tid; idx < total_out; idx += kPersistentThreads) {
+            int32_t const m = idx / kUpColsPerCta;
+            int32_t const ci = idx % kUpColsPerCta;
+            float const sum =
+                __fadd_rn(
+                    __fadd_rn(smem.stage.hc_b.mix[0][m][ci], smem.stage.hc_b.mix[1][m][ci]),
+                    __fadd_rn(smem.stage.hc_b.mix[2][m][ci], smem.stage.hc_b.mix[3][m][ci]));
+            ws->hc_x_hidden[static_cast<int64_t>(m) * H + h_base + ci] =
+                __float2bfloat16_rn(__fmul_rn(sum, kInvStreams));
+        }
+        (void)producer_barrier_arrive(
+            &hdr->phase_cnt[3].val, &hdr->phase_sense[3].val, kUpTasks, s_tag);
+        __syncthreads();
+    }
+
+    consumer_barrier_wait(&hdr->phase_sense[3].val, s_tag);
+}
+
+// ============================================================================
 // Single-Launch GB202 Persistent Post-Attn NVFP4 MoE Kernel (`3 CTAs/SM x 128 thr`)
 // ============================================================================
-template <int32_t H, int32_t I, int32_t E, int32_t TOPK, bool kSmallM, bool kFuseShared, bool kSharedFp8, bool kUseCsf>
+template <int32_t H, int32_t I, int32_t E, int32_t TOPK, bool kSmallM, bool kFuseShared, bool kSharedFp8, int kCsfMode, bool kFusedHcBoundary = false>
 __global__ void __launch_bounds__(kPersistentThreads, kPersistentCtasPerSm)
 qf_persistent_hc_moe_kernel(
         bf16 const* __restrict__ x,
@@ -725,7 +1184,8 @@ qf_persistent_hc_moe_kernel(
         bool bias_is_bf16,
         bool renormalize,
         float routed_scaling_factor,
-        bool use_pdl) {
+        bool use_pdl,
+        HcBoundaryParams hb) {
     static_assert(H % 256 == 0, "H must be a multiple of 256");
     static_assert(I % 64 == 0, "I must be a multiple of 64");
     static_assert(E % 256 == 0 && E <= kMaxSupportedE, "E must be 256 or 512");
@@ -744,6 +1204,13 @@ qf_persistent_hc_moe_kernel(
     pdl_wait(use_pdl);
     int32_t const s_tag = entry_latch_epoch(hdr, num_ctas, smem.ctrl.epoch_tag);
 
+    // Optional Phase -1: Fused HC_boundary_2 (Combine + Gemma RMSNorm + FP8 Low-Rank Mix)
+    if constexpr (kFusedHcBoundary) {
+        run_fused_hc_boundary_phase_neg1<H, kSmallM>(
+            hb, hdr, ws, smem, cta, num_ctas, s_tag, M);
+    }
+    bf16 const* const eff_x = kFusedHcBoundary ? ws->hc_x_hidden : x;
+
     // ========================================================================
     // PHASE 0: Concurrent Router || Quant X + SharedGate || Optional Shared gate_up+SwiGLU
     //   - kSmallM (M=1..4): 256 zero-split-K Router CTAs (1 exp/CTA Qwen4, 2 exp/CTA Venus)
@@ -759,7 +1226,7 @@ qf_persistent_hc_moe_kernel(
     int32_t const aux_end = kRouterTasks + M;
     int32_t const phase0_tasks = aux_end + kShGateUpTasks;
 
-    uint8_t const* const x_bytes = reinterpret_cast<uint8_t const*>(x);
+    uint8_t const* const x_bytes = reinterpret_cast<uint8_t const*>(eff_x);
     uint8_t const* const gw_bytes = reinterpret_cast<uint8_t const*>(gate_w);
     constexpr int64_t kHRowBytes = static_cast<int64_t>(H) * 2;
     constexpr int32_t kHHalf = H / 2;
@@ -783,8 +1250,10 @@ qf_persistent_hc_moe_kernel(
                 u32x8 x0[kSmallMThreshold];
 #pragma unroll
                 for (int32_t m = 0; m < kSmallMThreshold; ++m) {
-                    x0[m] = (m < M) ? ld_global_nc_v8(x + static_cast<int64_t>(m) * H + col0)
-                                    : zero_u32x8();
+                    x0[m] = (m < M)
+                        ? (kFusedHcBoundary ? ld_global_coherent_v8(eff_x + static_cast<int64_t>(m) * H + col0)
+                                            : ld_global_nc_v8(eff_x + static_cast<int64_t>(m) * H + col0))
+                        : zero_u32x8();
                 }
 #pragma unroll
                 for (int32_t er = 0; er < kExpPerCta; ++er) {
@@ -816,8 +1285,10 @@ qf_persistent_hc_moe_kernel(
                         u32x8 x1[kSmallMThreshold];
 #pragma unroll
                         for (int32_t m = 0; m < kSmallMThreshold; ++m) {
-                            x1[m] = (m < M) ? ld_global_nc_v8(x + static_cast<int64_t>(m) * H + col1)
-                                            : zero_u32x8();
+                            x1[m] = (m < M)
+                                ? (kFusedHcBoundary ? ld_global_coherent_v8(eff_x + static_cast<int64_t>(m) * H + col1)
+                                                    : ld_global_nc_v8(eff_x + static_cast<int64_t>(m) * H + col1))
+                                : zero_u32x8();
                         }
 #pragma unroll
                         for (int32_t er = 0; er < kExpPerCta; ++er) {
@@ -980,12 +1451,13 @@ qf_persistent_hc_moe_kernel(
         } else if (task < aux_end) {
             // Aux token task m: parallel Quant X (scalar a1_gscale) + Shared Expert Gate dot
             int32_t const m = task - kRouterTasks;
-            bf16 const* x_row = x + static_cast<int64_t>(m) * H;
+            bf16 const* x_row = eff_x + static_cast<int64_t>(m) * H;
 
             if (shared_gate_w != nullptr) {
                 float gdot = 0.0f;
                 for (int32_t col = tid * 16; col < H; col += kPersistentThreads * 16) {
-                    u32x8 const xr = ld_global_nc_v8(x_row + col);
+                    u32x8 const xr = kFusedHcBoundary ? ld_global_coherent_v8(x_row + col)
+                                                      : ld_global_nc_v8(x_row + col);
                     u32x8 const wr = ld_global_nc_v8(shared_gate_w + col);
                     __nv_bfloat162 const* xh = reinterpret_cast<__nv_bfloat162 const*>(xr.v);
                     __nv_bfloat162 const* wh = reinterpret_cast<__nv_bfloat162 const*>(wr.v);
@@ -1010,13 +1482,13 @@ qf_persistent_hc_moe_kernel(
             if (a1_stride == 0) {
                 float const gs = __ldg(a1_gscale);
                 if constexpr (kSmallM) {
-                    quant_bf16_row_to_dp4a_i8<H>(
+                    quant_bf16_row_to_dp4a_i8<H, kFusedHcBoundary>(
                         x_row,
                         gs,
                         ws->a_i8 + static_cast<int64_t>(m) * H,
                         ws->a_sf_f32 + static_cast<int64_t>(m) * kHSfK);
                 } else {
-                    quant_bf16_row_to_nvfp4<H>(
+                    quant_bf16_row_to_nvfp4<H, kFusedHcBoundary>(
                         x_row,
                         gs,
                         ws->a_fp4 + static_cast<int64_t>(m) * kHHalf,
@@ -1029,8 +1501,8 @@ qf_persistent_hc_moe_kernel(
         } else if constexpr (kFuseShared) {
             // Fused Shared Expert gate_up_proj + SwiGLU (100% concurrent in Phase 0 Wave 0!)
             int32_t const sh_t = task - aux_end;
-            hc_shared_gate_up_task<H, I, kSmallM, kSharedFp8>(
-                x, sh_gu_w, sh_gu_scale, sh_gu_scale_stride, ws->shared_mid, sh_t, M);
+            hc_shared_gate_up_task<H, I, kSmallM, kSharedFp8, kFusedHcBoundary>(
+                eff_x, sh_gu_w, sh_gu_scale, sh_gu_scale_stride, ws->shared_mid, sh_t, M);
             (void)producer_barrier_arrive(
                 &hdr->phase_cnt[4].val, &hdr->phase_sense[4].val, kShGateUpTasks, s_tag);
         }
@@ -1064,14 +1536,14 @@ qf_persistent_hc_moe_kernel(
                 int32_t const tok = ws->route_tbl.g_toks[u * kChunkCap + j];
                 int32_t const rt = ws->route_tbl.g_routes[u * kChunkCap + j];
                 if constexpr (kSmallM) {
-                    quant_bf16_row_to_dp4a_i8<H>(
-                        x + static_cast<int64_t>(tok) * H,
+                    quant_bf16_row_to_dp4a_i8<H, kFusedHcBoundary>(
+                        eff_x + static_cast<int64_t>(tok) * H,
                         gs,
                         ws->a_i8 + static_cast<int64_t>(rt) * H,
                         ws->a_sf_f32 + static_cast<int64_t>(rt) * kHSfK);
                 } else {
-                    quant_bf16_row_to_nvfp4<H>(
-                        x + static_cast<int64_t>(tok) * H,
+                    quant_bf16_row_to_nvfp4<H, kFusedHcBoundary>(
+                        eff_x + static_cast<int64_t>(tok) * H,
                         gs,
                         ws->a_fp4 + static_cast<int64_t>(rt) * kHHalf,
                         ws->a_sf + static_cast<int64_t>(rt) * kHSfK);
@@ -1138,6 +1610,9 @@ qf_persistent_hc_moe_kernel(
             int32_t const r = warp * 8 + q;  // 0..31 (0..15 = up, 16..31 = gate)
             int32_t const grow = (r < 16 ? 0 : I) + n_tile * 16 + (r & 15);
             uint8_t const* wrow = w13 + (static_cast<int64_t>(eid) * kNW13 + grow) * kHHalf;
+            constexpr bool kUseCsf = (kCsfMode != 0);
+            constexpr bool kUseCsfV1 = (kCsfMode == 1);
+            constexpr bool kUseCsfFw4 = (kCsfMode == 2);
             uint8_t const* sfe = kUseCsf
                 ? nullptr
                 : (w13_sf + static_cast<int64_t>(eid) * (static_cast<int64_t>(kW13SfN) * kHSfK));
@@ -1154,6 +1629,10 @@ qf_persistent_hc_moe_kernel(
                 ? (g_up_base + static_cast<int64_t>(kFc1NTiles) * kHQ)
                 : 0;
             auto const w13_csf = quasar::csf::CsfScaleReader::make(w13_sf, w13_sf_offsets);
+            auto const w13_fw4 = quasar::csf::CsfFw4ScaleReader::make(
+                reinterpret_cast<uint32_t const*>(w13_sf),
+                reinterpret_cast<uint8_t const*>(w13_sf_offsets));
+            int64_t const g_row_base = (r < 16) ? g_up_base : g_gt_base;
 
             int64_t a_row_idx[kSmallMThreshold];
 #pragma unroll
@@ -1179,6 +1658,9 @@ qf_persistent_hc_moe_kernel(
             if constexpr (!kUseCsf) {
                 sv[0] = ld_u32_nc(sfe + sf_quad_offset(grow, q_init0, kHQ));
                 sv[1] = ld_u32_nc(sfe + sf_quad_offset(grow, q_init1, kHQ));
+            } else if constexpr (kUseCsfFw4) {
+                sv[0] = w13_fw4.decode_4bytes(g_row_base + q_init0, static_cast<uint32_t>(r & 15));
+                sv[1] = w13_fw4.decode_4bytes(g_row_base + q_init1, static_cast<uint32_t>(r & 15));
             }
 
             float acc[kSmallMThreshold];
@@ -1190,7 +1672,7 @@ qf_persistent_hc_moe_kernel(
                 int32_t const slot = (it - i_start) & 1;
 
                 uint32_t sv_cur;
-                if constexpr (kUseCsf) {
+                if constexpr (kUseCsfV1) {
                     int32_t const q_base = 4 * it;
                     uint32_t const p_up = w13_csf.decode_group_warp_u32<64>(g_up_base + q_base + warp);
                     uint32_t const p_gt = w13_csf.decode_group_warp_u32<64>(g_gt_base + q_base + warp);
@@ -1216,6 +1698,8 @@ qf_persistent_hc_moe_kernel(
                     wv[slot] = ld_global_evict_v8(wrow + static_cast<int64_t>(qn) * 32);
                     if constexpr (!kUseCsf) {
                         sv[slot] = ld_u32_nc(sfe + sf_quad_offset(grow, qn, kHQ));
+                    } else if constexpr (kUseCsfFw4) {
+                        sv[slot] = w13_fw4.decode_4bytes(g_row_base + qn, static_cast<uint32_t>(r & 15));
                     }
                 }
 
@@ -1363,6 +1847,9 @@ qf_persistent_hc_moe_kernel(
             int32_t const eid = ws->route_tbl.g_expert[u];
             int32_t const cnt = ws->route_tbl.g_count[u];
 
+            constexpr bool kUseCsf = (kCsfMode != 0);
+            constexpr bool kUseCsfV1 = (kCsfMode == 1);
+            constexpr bool kUseCsfFw4 = (kCsfMode == 2);
             uint8_t const* w_e = w13 + static_cast<int64_t>(eid) * (static_cast<int64_t>(kNW13) * kHHalf);
             uint8_t const* sfw_e = kUseCsf
                 ? nullptr
@@ -1376,6 +1863,9 @@ qf_persistent_hc_moe_kernel(
                 ? (g_up_base + static_cast<int64_t>(kFc1NTiles) * kK64Total)
                 : 0;
             auto const w13_csf = quasar::csf::CsfScaleReader::make(w13_sf, w13_sf_offsets);
+            auto const w13_fw4 = quasar::csf::CsfFw4ScaleReader::make(
+                reinterpret_cast<uint32_t const*>(w13_sf),
+                reinterpret_cast<uint8_t const*>(w13_sf_offsets));
 
             int32_t const ch_base = n_tile * 16;
             int32_t const up_r0 = ch_base + q;
@@ -1431,7 +1921,10 @@ qf_persistent_hc_moe_kernel(
                 for (int32_t s = 0; s < 4; ++s) {
                     int32_t const ks = k64_base + s;
                     uint32_t sfa_u, sfa_g;
-                    if constexpr (kUseCsf) {
+                    if constexpr (kUseCsfFw4) {
+                        sfa_u = w13_fw4.decode_nvfp4_16x4_mma_sfa(g_up_base + ks);
+                        sfa_g = w13_fw4.decode_nvfp4_16x4_mma_sfa(g_gt_base + ks);
+                    } else if constexpr (kUseCsfV1) {
                         sfa_u = w13_csf.decode_nvfp4_16x4_mma_sfa(g_up_base + ks);
                         sfa_g = w13_csf.decode_nvfp4_16x4_mma_sfa(g_gt_base + ks);
                     } else {
@@ -1474,7 +1967,10 @@ qf_persistent_hc_moe_kernel(
                 for (int32_t s = 0; s < 2; ++s) {
                     int32_t const ks = ks_cur + s;
                     uint32_t sfa_u, sfa_g;
-                    if constexpr (kUseCsf) {
+                    if constexpr (kUseCsfFw4) {
+                        sfa_u = w13_fw4.decode_nvfp4_16x4_mma_sfa(g_up_base + ks);
+                        sfa_g = w13_fw4.decode_nvfp4_16x4_mma_sfa(g_gt_base + ks);
+                    } else if constexpr (kUseCsfV1) {
                         sfa_u = w13_csf.decode_nvfp4_16x4_mma_sfa(g_up_base + ks);
                         sfa_g = w13_csf.decode_nvfp4_16x4_mma_sfa(g_gt_base + ks);
                     } else {
@@ -1604,12 +2100,18 @@ qf_persistent_hc_moe_kernel(
         int32_t const eid = ws->route_tbl.g_expert[u];
         int32_t const cnt = ws->route_tbl.g_count[u];
 
+        constexpr bool kUseCsf = (kCsfMode != 0);
+        constexpr bool kUseCsfV1 = (kCsfMode == 1);
+        constexpr bool kUseCsfFw4 = (kCsfMode == 2);
         uint8_t const* w2_e = w2 + static_cast<int64_t>(eid) * (static_cast<int64_t>(H) * kIHalf);
         uint8_t const* sf2_e = kUseCsf
             ? nullptr
             : (w2_sf + static_cast<int64_t>(eid) * (static_cast<int64_t>(kW2SfN) * kISfK));
         constexpr int32_t kW2N16 = H / 16;
         auto const w2_csf = quasar::csf::CsfScaleReader::make(w2_sf, w2_sf_offsets);
+        auto const w2_fw4 = quasar::csf::CsfFw4ScaleReader::make(
+            reinterpret_cast<uint32_t const*>(w2_sf),
+            reinterpret_cast<uint8_t const*>(w2_sf_offsets));
 
         if constexpr (kSmallM) {
             // Fast DP4A NVFP4 FC2 (2-stage pipelined 256-bit L2::evict_first, 0 transpose_4x4!)
@@ -1641,6 +2143,7 @@ qf_persistent_hc_moe_kernel(
                         ? ((static_cast<int64_t>(eid) * kW2N16 + h_tile * 2) * kI64)
                         : 0;
                     int64_t const g_w2_1 = kUseCsf ? (g_w2_0 + kI64) : 0;
+                    int64_t const g_w2_row = (r < 16) ? g_w2_0 : g_w2_1;
 
                     u32x8 wv[2];
                     uint32_t sv[2] = {0u, 0u};
@@ -1648,11 +2151,15 @@ qf_persistent_hc_moe_kernel(
                     wv[0] = ld_global_evict_v8(wrow + static_cast<int64_t>(c) * 32);
                     if constexpr (!kUseCsf) {
                         sv[0] = ld_u32_nc(sf2_e + sf_quad_offset(grow, c, kI64));
+                    } else if constexpr (kUseCsfFw4) {
+                        sv[0] = w2_fw4.decode_4bytes(g_w2_row + c, static_cast<uint32_t>(r & 15));
                     }
                     if constexpr (kIters4 >= 2) {
                         wv[1] = ld_global_evict_v8(wrow + static_cast<int64_t>(c + 4) * 32);
                         if constexpr (!kUseCsf) {
                             sv[1] = ld_u32_nc(sf2_e + sf_quad_offset(grow, c + 4, kI64));
+                        } else if constexpr (kUseCsfFw4) {
+                            sv[1] = w2_fw4.decode_4bytes(g_w2_row + (c + 4), static_cast<uint32_t>(r & 15));
                         }
                     }
 
@@ -1666,7 +2173,7 @@ qf_persistent_hc_moe_kernel(
                         int32_t const slot = it & 1;
 
                         uint32_t sv_cur;
-                        if constexpr (kUseCsf) {
+                        if constexpr (kUseCsfV1) {
                             int32_t const q_base = 4 * it;
                             uint32_t const p0 = w2_csf.decode_group_warp_u32<64>(g_w2_0 + q_base + warp);
                             uint32_t const p1 = w2_csf.decode_group_warp_u32<64>(g_w2_1 + q_base + warp);
@@ -1691,6 +2198,8 @@ qf_persistent_hc_moe_kernel(
                             wv[slot] = ld_global_evict_v8(wrow + static_cast<int64_t>(qn) * 32);
                             if constexpr (!kUseCsf) {
                                 sv[slot] = ld_u32_nc(sf2_e + sf_quad_offset(grow, qn, kI64));
+                            } else if constexpr (kUseCsfFw4) {
+                                sv[slot] = w2_fw4.decode_4bytes(g_w2_row + qn, static_cast<uint32_t>(r & 15));
                             }
                         }
 #pragma unroll
@@ -1745,6 +2254,9 @@ qf_persistent_hc_moe_kernel(
                 if constexpr (!kUseCsf) {
                     sv[0] = ld_u32_nc(sf2_e + sf_quad_offset(grow, q0, kI64));
                     sv[1] = ld_u32_nc(sf2_e + sf_quad_offset(grow, q0 + 2, kI64));
+                } else if constexpr (kUseCsfFw4) {
+                    sv[0] = w2_fw4.decode_4bytes(g_w2_base + q0, static_cast<uint32_t>(local_row));
+                    sv[1] = w2_fw4.decode_4bytes(g_w2_base + (q0 + 2), static_cast<uint32_t>(local_row));
                 }
 
                 float part[kSmallMThreshold];
@@ -1757,7 +2269,7 @@ qf_persistent_hc_moe_kernel(
                     int32_t const slot = it & 1;
 
                     uint32_t sv_cur;
-                    if constexpr (kUseCsf) {
+                    if constexpr (kUseCsfV1) {
                         uint32_t const q_even = w2_csf.decode_group_warp_u32<64>(g_w2_base + 2 * it + 0);
                         uint32_t const q_odd  = w2_csf.decode_group_warp_u32<64>(g_w2_base + 2 * it + 1);
                         uint32_t const sv_even = __shfl_sync(0xFFFFFFFFu, q_even, local_row);
@@ -1778,6 +2290,8 @@ qf_persistent_hc_moe_kernel(
                         wv[slot] = ld_global_evict_v8(wrow + static_cast<int64_t>(qn) * 32);
                         if constexpr (!kUseCsf) {
                             sv[slot] = ld_u32_nc(sf2_e + sf_quad_offset(grow, qn, kI64));
+                        } else if constexpr (kUseCsfFw4) {
+                            sv[slot] = w2_fw4.decode_4bytes(g_w2_base + qn, static_cast<uint32_t>(local_row));
                         }
                     }
 #pragma unroll
@@ -1853,7 +2367,9 @@ qf_persistent_hc_moe_kernel(
                 for (int32_t s = 0; s < 4; ++s) {
                     int32_t const ks = k64_base + s;
                     uint32_t sfa;
-                    if constexpr (kUseCsf) {
+                    if constexpr (kUseCsfFw4) {
+                        sfa = w2_fw4.decode_nvfp4_16x4_mma_sfa(g_w2_base + ks);
+                    } else if constexpr (kUseCsfV1) {
                         sfa = w2_csf.decode_nvfp4_16x4_mma_sfa(g_w2_base + ks);
                     } else {
                         uint32_t const sfa_r = load_sfa ? ld_u32_nc(sf2_row + static_cast<int64_t>(ks) * 512) : 0u;
@@ -1883,7 +2399,9 @@ qf_persistent_hc_moe_kernel(
                 for (int32_t s = 0; s < 2; ++s) {
                     int32_t const ks = ks_cur + s;
                     uint32_t sfa;
-                    if constexpr (kUseCsf) {
+                    if constexpr (kUseCsfFw4) {
+                        sfa = w2_fw4.decode_nvfp4_16x4_mma_sfa(g_w2_base + ks);
+                    } else if constexpr (kUseCsfV1) {
                         sfa = w2_csf.decode_nvfp4_16x4_mma_sfa(g_w2_base + ks);
                     } else {
                         uint32_t const sfa_r = load_sfa ? ld_u32_nc(sf2_row + static_cast<int64_t>(ks) * 512) : 0u;
@@ -2021,8 +2539,10 @@ struct HcMoePersistentState {
     int32_t device = -1;
     at::Tensor sync_buf;  // Pre-zeroed ONCE, NEVER aliased
     at::Tensor work_buf;  // Single contiguous L2-pinned arena
-    // Indexed by [shape_idx (0=qwen4, 1=venus)][smallM (0=mid, 1=small)][shared_mode (0=none, 1=bf16, 2=fp8)][use_csf (0=raw, 1=csf)]
-    int32_t grid_ctas[2][2][3][2] = {};
+    // Indexed by [shape_idx (0=qwen4, 1=venus)][smallM (0=mid, 1=small)][shared_mode (0=none, 1=bf16, 2=fp8)][csf_mode (0=raw, 1=v1, 2=fw4)]
+    int32_t grid_ctas[2][2][3][3] = {};
+    // Fused HC_boundary_2 Phase -1 variants: [shape_idx][smallM][shared_fp8 (0=bf16, 1=fp8)][csf_mode (0=raw, 1=v1, 2=fw4)]
+    int32_t grid_ctas_hb[2][2][2][3] = {};
 
     bool ensure(at::Tensor const& like) {
         int32_t const dev = like.device().index();
@@ -2041,59 +2561,46 @@ struct HcMoePersistentState {
         work_buf = at::empty({static_cast<int64_t>(sizeof(HcMoeWorkScratch))}, opts);
         device = dev;
 
-        // Qwen4-35B (2048, 512, 256, 8) — raw & inline 16x4 CSF
-        grid_ctas[0][0][0][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, false, false, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[0][1][0][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, true, false, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[0][0][1][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, false, true, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[0][1][1][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, true, true, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[0][0][2][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, false, true, true, false>, kPersistentThreads, 0, dev);
-        grid_ctas[0][1][2][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, true, true, true, false>, kPersistentThreads, 0, dev);
+#define QUERY_STD_CSF(SHP_, H_, I_, E_, K_, CM_)                                                                  \
+    grid_ctas[SHP_][0][0][CM_] = query_persistent_ctas(                                                           \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, false, false, false, CM_>, kPersistentThreads, 0, dev);       \
+    grid_ctas[SHP_][1][0][CM_] = query_persistent_ctas(                                                           \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, true, false, false, CM_>, kPersistentThreads, 0, dev);        \
+    grid_ctas[SHP_][0][1][CM_] = query_persistent_ctas(                                                           \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, false, true, false, CM_>, kPersistentThreads, 0, dev);        \
+    grid_ctas[SHP_][1][1][CM_] = query_persistent_ctas(                                                           \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, true, true, false, CM_>, kPersistentThreads, 0, dev);         \
+    grid_ctas[SHP_][0][2][CM_] = query_persistent_ctas(                                                           \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, false, true, true, CM_>, kPersistentThreads, 0, dev);         \
+    grid_ctas[SHP_][1][2][CM_] = query_persistent_ctas(                                                           \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, true, true, true, CM_>, kPersistentThreads, 0, dev)
 
-        grid_ctas[0][0][0][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, false, false, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[0][1][0][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, true, false, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[0][0][1][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, false, true, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[0][1][1][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, true, true, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[0][0][2][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, false, true, true, true>, kPersistentThreads, 0, dev);
-        grid_ctas[0][1][2][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2048, 512, 256, 8, true, true, true, true>, kPersistentThreads, 0, dev);
+        QUERY_STD_CSF(0, 2048, 512, 256, 8, 0);
+        QUERY_STD_CSF(0, 2048, 512, 256, 8, 1);
+        QUERY_STD_CSF(0, 2048, 512, 256, 8, 2);
+        QUERY_STD_CSF(1, 2560, 640, 512, 10, 0);
+        QUERY_STD_CSF(1, 2560, 640, 512, 10, 1);
+        QUERY_STD_CSF(1, 2560, 640, 512, 10, 2);
+#undef QUERY_STD_CSF
 
-        // Agent-Venus-125B (2560, 640, 512, 10) — raw & inline 16x4 CSF
-        grid_ctas[1][0][0][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, false, false, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[1][1][0][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, true, false, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[1][0][1][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, false, true, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[1][1][1][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, true, true, false, false>, kPersistentThreads, 0, dev);
-        grid_ctas[1][0][2][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, false, true, true, false>, kPersistentThreads, 0, dev);
-        grid_ctas[1][1][2][0] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, true, true, true, false>, kPersistentThreads, 0, dev);
+        // Phase -1 Fused HC_boundary_2 + Shared Expert variants (Qwen4 & Venus, raw, v1 CSF, & CSF-FW4)
+#define QUERY_HB_CSF(SHP_, H_, I_, E_, K_, CM_)                                                                   \
+    grid_ctas_hb[SHP_][0][0][CM_] = query_persistent_ctas(                                                        \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, false, true, false, CM_, true>, kPersistentThreads, 0, dev);  \
+    grid_ctas_hb[SHP_][1][0][CM_] = query_persistent_ctas(                                                        \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, true, true, false, CM_, true>, kPersistentThreads, 0, dev);   \
+    grid_ctas_hb[SHP_][0][1][CM_] = query_persistent_ctas(                                                        \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, false, true, true, CM_, true>, kPersistentThreads, 0, dev);   \
+    grid_ctas_hb[SHP_][1][1][CM_] = query_persistent_ctas(                                                        \
+        qf_persistent_hc_moe_kernel<H_, I_, E_, K_, true, true, true, CM_, true>, kPersistentThreads, 0, dev)
 
-        grid_ctas[1][0][0][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, false, false, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[1][1][0][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, true, false, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[1][0][1][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, false, true, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[1][1][1][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, true, true, false, true>, kPersistentThreads, 0, dev);
-        grid_ctas[1][0][2][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, false, true, true, true>, kPersistentThreads, 0, dev);
-        grid_ctas[1][1][2][1] = query_persistent_ctas(
-            qf_persistent_hc_moe_kernel<2560, 640, 512, 10, true, true, true, true>, kPersistentThreads, 0, dev);
+        QUERY_HB_CSF(0, 2048, 512, 256, 8, 0);
+        QUERY_HB_CSF(0, 2048, 512, 256, 8, 1);
+        QUERY_HB_CSF(0, 2048, 512, 256, 8, 2);
+        QUERY_HB_CSF(1, 2560, 640, 512, 10, 0);
+        QUERY_HB_CSF(1, 2560, 640, 512, 10, 1);
+        QUERY_HB_CSF(1, 2560, 640, 512, 10, 2);
+#undef QUERY_HB_CSF
 
         (void)configure_persistent_l2_window(
             stream, dev, work_buf.data_ptr(), sizeof(HcMoeWorkScratch));
@@ -2103,7 +2610,7 @@ struct HcMoePersistentState {
 
 static HcMoePersistentState g_hc_state;
 
-template <int32_t H, int32_t I, int32_t E, int32_t TOPK, bool kSmallM, bool kFuseShared, bool kSharedFp8, bool kUseCsf>
+template <int32_t H, int32_t I, int32_t E, int32_t TOPK, bool kSmallM, bool kFuseShared, bool kSharedFp8, int kCsfMode, bool kFusedHcBoundary = false>
 inline void launch_hc_persistent(
         int32_t num_ctas,
         cudaStream_t stream,
@@ -2139,7 +2646,8 @@ inline void launch_hc_persistent(
         bool has_bias,
         bool bias_is_bf16,
         bool renormalize,
-        float routed_scaling_factor) {
+        float routed_scaling_factor,
+        HcBoundaryParams hb = {}) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(static_cast<unsigned>(num_ctas));
     cfg.blockDim = dim3(static_cast<unsigned>(kPersistentThreads));
@@ -2154,7 +2662,7 @@ inline void launch_hc_persistent(
     }
     C10_CUDA_CHECK(cudaLaunchKernelEx(
         &cfg,
-        qf_persistent_hc_moe_kernel<H, I, E, TOPK, kSmallM, kFuseShared, kSharedFp8, kUseCsf>,
+        qf_persistent_hc_moe_kernel<H, I, E, TOPK, kSmallM, kFuseShared, kSharedFp8, kCsfMode, kFusedHcBoundary>,
         x_ptr, gw_ptr, bias_ptr,
         w13_ptr, w13_sf_ptr, w13_sf_off_ptr, g1_alpha_ptr, a1_gs_ptr,
         w2_ptr, w2_sf_ptr, w2_sf_off_ptr, g2_alpha_ptr, a2_gs_ptr,
@@ -2163,10 +2671,10 @@ inline void launch_hc_persistent(
         sh_dn_w_ptr, sh_dn_s_ptr, sh_dn_s_stride,
         out_ptr, hdr_ptr, ws_ptr, M, a1_stride, a2_stride,
         score_func, has_bias, bias_is_bf16, renormalize,
-        routed_scaling_factor, pdl));
+        routed_scaling_factor, pdl, hb));
 }
 
-template <bool kUseCsf>
+template <int kCsfMode>
 inline at::Tensor dispatch_hc_moe_impl(
         const at::Tensor& x,
         const at::Tensor& gate_w,
@@ -2226,7 +2734,7 @@ inline at::Tensor dispatch_hc_moe_impl(
 
     int32_t const* w13_sf_off_ptr = nullptr;
     int32_t const* w2_sf_off_ptr = nullptr;
-    if constexpr (kUseCsf) {
+    if constexpr (kCsfMode == 1) {
         int64_t const w13_groups = (static_cast<int64_t>(E) * (2 * I) * (H / 16)) / 64;
         int64_t const w2_groups = (static_cast<int64_t>(E) * H * (I / 16)) / 64;
         TORCH_CHECK(w13_sf.is_cuda() && w13_sf.device() == x.device() && w13_sf.is_contiguous() &&
@@ -2250,6 +2758,28 @@ inline at::Tensor dispatch_hc_moe_impl(
                     "qf_persistent_hc_moe_csf: w2_sf_offsets length mismatch");
         w13_sf_off_ptr = off13.data_ptr<int32_t>();
         w2_sf_off_ptr = off2.data_ptr<int32_t>();
+    } else if constexpr (kCsfMode == 2) {
+        int64_t const w13_groups = (static_cast<int64_t>(E) * (2 * I) * (H / 16)) / 64;
+        int64_t const w2_groups = (static_cast<int64_t>(E) * H * (I / 16)) / 64;
+        TORCH_CHECK(w13_sf.is_cuda() && w13_sf.device() == x.device() && w13_sf.is_contiguous() &&
+                        w13_sf.scalar_type() == at::kInt && w13_sf.numel() == w13_groups * 9,
+                    "qf_persistent_hc_moe_csf_fw4: w13_fw4_slots shape/dtype mismatch");
+        TORCH_CHECK(w2_sf.is_cuda() && w2_sf.device() == x.device() && w2_sf.is_contiguous() &&
+                        w2_sf.scalar_type() == at::kInt && w2_sf.numel() == w2_groups * 9,
+                    "qf_persistent_hc_moe_csf_fw4: w2_fw4_slots shape/dtype mismatch");
+        TORCH_CHECK(w13_sf_offsets.has_value() && w13_sf_offsets.value().defined() &&
+                        w2_sf_offsets.has_value() && w2_sf_offsets.value().defined(),
+                    "qf_persistent_hc_moe_csf_fw4: overflow tables are required");
+        const auto& ov13 = w13_sf_offsets.value();
+        const auto& ov2 = w2_sf_offsets.value();
+        TORCH_CHECK(ov13.is_cuda() && ov13.device() == x.device() && ov13.is_contiguous() &&
+                        ov13.scalar_type() == at::kByte && (ov13.numel() % 64 == 0),
+                    "qf_persistent_hc_moe_csf_fw4: w13_overflow_raw invalid");
+        TORCH_CHECK(ov2.is_cuda() && ov2.device() == x.device() && ov2.is_contiguous() &&
+                        ov2.scalar_type() == at::kByte && (ov2.numel() % 64 == 0),
+                    "qf_persistent_hc_moe_csf_fw4: w2_overflow_raw invalid");
+        w13_sf_off_ptr = reinterpret_cast<int32_t const*>(ov13.data_ptr<uint8_t>());
+        w2_sf_off_ptr = reinterpret_cast<int32_t const*>(ov2.data_ptr<uint8_t>());
     } else {
         TORCH_CHECK(w13_sf.is_cuda() && w13_sf.device() == x.device() && w13_sf.is_contiguous() &&
                         w13_sf.element_size() == 1 &&
@@ -2362,7 +2892,7 @@ inline at::Tensor dispatch_hc_moe_impl(
     int32_t const shape_idx = is_qwen4 ? 0 : 1;
     int32_t const small_idx = small_m ? 1 : 0;
     int32_t const sh_idx = fuse_shared ? (shared_fp8 ? 2 : 1) : 0;
-    int32_t const csf_idx = kUseCsf ? 1 : 0;
+    int32_t const csf_idx = kCsfMode;
     int32_t const num_ctas = g_hc_state.grid_ctas[shape_idx][small_idx][sh_idx][csf_idx];
     TORCH_CHECK(num_ctas >= 1,
                 "qf_persistent_hc_moe: persistent occupancy residency guard failed (0 CTAs)");
@@ -2403,7 +2933,7 @@ inline at::Tensor dispatch_hc_moe_impl(
     auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
 
 #define LAUNCH_HC_VARIANT(H_, I_, E_, K_, SM_, FS_, FP8_)                             \
-    launch_hc_persistent<H_, I_, E_, K_, SM_, FS_, FP8_, kUseCsf>(                    \
+    launch_hc_persistent<H_, I_, E_, K_, SM_, FS_, FP8_, kCsfMode>(                   \
         num_ctas, stream, pdl, x_ptr, gw_ptr, bias_ptr,                               \
         w13_ptr, w13_sf_ptr, w13_sf_off_ptr, g1_alpha_ptr, a1_gs_ptr,                 \
         w2_ptr, w2_sf_ptr, w2_sf_off_ptr, g2_alpha_ptr, a2_gs_ptr,                    \
@@ -2461,6 +2991,276 @@ inline at::Tensor dispatch_hc_moe_impl(
     return out;
 }
 
+template <int kCsfMode>
+inline at::Tensor dispatch_hc_moe_boundary_impl(
+        const at::Tensor& hc_x,
+        const c10::optional<at::Tensor>& hc_y,
+        const c10::optional<at::Tensor>& hc_gate_in,
+        const c10::optional<at::Tensor>& hc_x_out,
+        const at::Tensor& hc_norm_w,
+        const at::Tensor& hc_down_fp8,
+        const at::Tensor& hc_s_down,
+        const at::Tensor& hc_up_fp8,
+        const at::Tensor& hc_s_up,
+        const c10::optional<at::Tensor>& hc_inject_bf16,
+        const c10::optional<at::Tensor>& hc_gate_out,
+        double hc_eps,
+        const at::Tensor& gate_w,
+        const c10::optional<at::Tensor>& correction_bias,
+        const at::Tensor& w13,
+        const at::Tensor& w13_sf,
+        const c10::optional<at::Tensor>& w13_sf_offsets,
+        const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gscale,
+        const at::Tensor& w2,
+        const at::Tensor& w2_sf,
+        const c10::optional<at::Tensor>& w2_sf_offsets,
+        const at::Tensor& g2_alpha,
+        const at::Tensor& a2_gscale,
+        const at::Tensor& shared_gate_up_w,
+        const c10::optional<at::Tensor>& shared_gate_up_scale,
+        const at::Tensor& shared_down_w,
+        const c10::optional<at::Tensor>& shared_down_scale,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        const c10::optional<at::Tensor>& out_opt,
+        int64_t top_k,
+        int64_t score_func,
+        bool renormalize,
+        double routed_scaling_factor,
+        bool pdl) {
+    TORCH_CHECK(hc_x.is_cuda() && hc_x.is_contiguous() && hc_x.dtype() == torch::kBFloat16 && hc_x.dim() == 2,
+                "qf_persistent_hc_moe_with_shared_boundary: hc_x must be contiguous CUDA BF16 [M, 4*H]");
+    int32_t const M = static_cast<int32_t>(hc_x.size(0));
+    int32_t const W = static_cast<int32_t>(hc_x.size(1));
+    int32_t const H = W / kHcStreams;
+    int32_t const R = H / 8;
+    int32_t const E = static_cast<int32_t>(w13.size(0));
+    int32_t const I = static_cast<int32_t>(w2.size(2)) * 2;
+    int32_t const K = static_cast<int32_t>(top_k);
+
+    bool const is_qwen4 = (W == kHcStreams * H && H == 2048 && I == 512 && E == 256 && K == 8);
+    bool const is_venus = (W == kHcStreams * H && H == 2560 && I == 640 && E == 512 && K == 10);
+    TORCH_CHECK(is_qwen4 || is_venus,
+                "qf_persistent_hc_moe_with_shared_boundary: unsupported shape");
+    TORCH_CHECK(M >= 1 && M <= kMaxM, "qf_persistent_hc_moe_with_shared_boundary: M must be in 1..16");
+    TORCH_CHECK(score_func == 0 || score_func == 1,
+                "qf_persistent_hc_moe_with_shared_boundary: score_func must be 0 or 1");
+
+    // Validate HC_boundary_2 weights & optional combine / inject tensors
+    TORCH_CHECK(hc_norm_w.is_cuda() && hc_norm_w.device() == hc_x.device() && hc_norm_w.is_contiguous() &&
+                    hc_norm_w.dtype() == torch::kBFloat16 && hc_norm_w.numel() == W,
+                "qf_persistent_hc_moe_with_shared_boundary: hc_norm_w must be BF16 [4*H]");
+    TORCH_CHECK(hc_down_fp8.is_cuda() && hc_down_fp8.device() == hc_x.device() && hc_down_fp8.is_contiguous() &&
+                    hc_down_fp8.element_size() == 1 && hc_down_fp8.dim() == 2 &&
+                    hc_down_fp8.size(0) == R && hc_down_fp8.size(1) == W,
+                "qf_persistent_hc_moe_with_shared_boundary: hc_down_fp8 must be FP8 [R, 4*H]");
+    TORCH_CHECK(hc_s_down.is_cuda() && hc_s_down.device() == hc_x.device() && hc_s_down.is_contiguous() &&
+                    hc_s_down.dtype() == torch::kFloat32 && hc_s_down.numel() == R,
+                "qf_persistent_hc_moe_with_shared_boundary: hc_s_down must be FP32 [R]");
+    TORCH_CHECK(hc_up_fp8.is_cuda() && hc_up_fp8.device() == hc_x.device() && hc_up_fp8.is_contiguous() &&
+                    hc_up_fp8.element_size() == 1 && hc_up_fp8.dim() == 2 &&
+                    hc_up_fp8.size(0) == W && hc_up_fp8.size(1) == R,
+                "qf_persistent_hc_moe_with_shared_boundary: hc_up_fp8 must be FP8 [4*H, R]");
+    TORCH_CHECK(hc_s_up.is_cuda() && hc_s_up.device() == hc_x.device() && hc_s_up.is_contiguous() &&
+                    hc_s_up.dtype() == torch::kFloat32 && hc_s_up.numel() == W,
+                "qf_persistent_hc_moe_with_shared_boundary: hc_s_up must be FP32 [4*H]");
+
+    HcBoundaryParams hb = {};
+    hb.hc_x = reinterpret_cast<bf16 const*>(hc_x.data_ptr());
+    hb.hc_norm_w = reinterpret_cast<bf16 const*>(hc_norm_w.data_ptr());
+    hb.hc_down_fp8 = reinterpret_cast<uint8_t const*>(hc_down_fp8.data_ptr());
+    hb.hc_s_down = hc_s_down.data_ptr<float>();
+    hb.hc_up_fp8 = reinterpret_cast<uint8_t const*>(hc_up_fp8.data_ptr());
+    hb.hc_s_up = hc_s_up.data_ptr<float>();
+    hb.hc_eps = static_cast<float>(hc_eps);
+
+    if (hc_y.has_value() && hc_y.value().defined()) {
+        const auto& y_t = hc_y.value();
+        TORCH_CHECK(hc_gate_in.has_value() && hc_gate_in.value().defined() &&
+                        hc_x_out.has_value() && hc_x_out.value().defined(),
+                    "qf_persistent_hc_moe_with_shared_boundary: combine requires hc_gate_in and hc_x_out");
+        const auto& g_t = hc_gate_in.value();
+        const auto& xo_t = hc_x_out.value();
+        TORCH_CHECK(y_t.is_cuda() && y_t.is_contiguous() && y_t.dtype() == torch::kBFloat16 &&
+                        y_t.dim() == 2 && y_t.size(0) == M && y_t.size(1) == H,
+                    "qf_persistent_hc_moe_with_shared_boundary: hc_y must be BF16 [M, H]");
+        TORCH_CHECK(xo_t.is_cuda() && xo_t.is_contiguous() && xo_t.dtype() == torch::kBFloat16 &&
+                        xo_t.dim() == 2 && xo_t.size(0) == M && xo_t.size(1) == W,
+                    "qf_persistent_hc_moe_with_shared_boundary: hc_x_out must be BF16 [M, 4*H]");
+        TORCH_CHECK(g_t.is_cuda() && g_t.is_contiguous() && g_t.dtype() == torch::kFloat32 &&
+                        (g_t.numel() == static_cast<int64_t>(M) * 4 || g_t.numel() == static_cast<int64_t>(M) * 16),
+                    "qf_persistent_hc_moe_with_shared_boundary: hc_gate_in must be FP32 [M, 4] or [M, 4, 4]");
+        hb.hc_y = reinterpret_cast<bf16 const*>(y_t.data_ptr());
+        hb.hc_gate_in = g_t.data_ptr<float>();
+        hb.hc_x_out = reinterpret_cast<bf16*>(xo_t.data_ptr());
+        hb.hc_combine = true;
+        hb.hc_gate_partial = (g_t.numel() == static_cast<int64_t>(M) * 16);
+    }
+
+    if (hc_inject_bf16.has_value() && hc_inject_bf16.value().defined()) {
+        TORCH_CHECK(hc_gate_out.has_value() && hc_gate_out.value().defined(),
+                    "qf_persistent_hc_moe_with_shared_boundary: inject requires hc_gate_out");
+        const auto& inj_t = hc_inject_bf16.value();
+        const auto& go_t = hc_gate_out.value();
+        TORCH_CHECK(inj_t.is_cuda() && inj_t.is_contiguous() && inj_t.dtype() == torch::kBFloat16 &&
+                        inj_t.dim() == 2 && inj_t.size(0) == kHcStreams && inj_t.size(1) == W,
+                    "qf_persistent_hc_moe_with_shared_boundary: hc_inject_bf16 must be BF16 [4, 4*H]");
+        TORCH_CHECK(go_t.is_cuda() && go_t.is_contiguous() && go_t.dtype() == torch::kFloat32 &&
+                        go_t.numel() >= static_cast<int64_t>(M) * kHcStreams,
+                    "qf_persistent_hc_moe_with_shared_boundary: hc_gate_out must be FP32 [M, 4]");
+        hb.hc_inject_bf16 = reinterpret_cast<bf16 const*>(inj_t.data_ptr());
+        hb.hc_gate_out = go_t.data_ptr<float>();
+        hb.hc_has_inject = true;
+    }
+
+    // Validate MoE + Shared Expert tensors (exact same checks as dispatch_hc_moe_impl)
+    TORCH_CHECK(gate_w.is_cuda() && gate_w.device() == hc_x.device() && gate_w.is_contiguous() &&
+                    gate_w.dtype() == torch::kBFloat16 && gate_w.dim() == 2 &&
+                    gate_w.size(0) == E && gate_w.size(1) == H,
+                "qf_persistent_hc_moe_with_shared_boundary: invalid gate_w");
+    TORCH_CHECK(w13.is_cuda() && w13.device() == hc_x.device() && w13.is_contiguous() &&
+                    w13.dtype() == torch::kByte && w13.dim() == 3 &&
+                    w13.size(1) == 2 * I && w13.size(2) == H / 2,
+                "qf_persistent_hc_moe_with_shared_boundary: invalid w13");
+    TORCH_CHECK(w2.is_cuda() && w2.device() == hc_x.device() && w2.is_contiguous() &&
+                    w2.dtype() == torch::kByte && w2.dim() == 3 &&
+                    w2.size(0) == E && w2.size(1) == H && w2.size(2) == I / 2,
+                "qf_persistent_hc_moe_with_shared_boundary: invalid w2");
+
+    int32_t const* w13_sf_off_ptr = nullptr;
+    int32_t const* w2_sf_off_ptr = nullptr;
+    if constexpr (kCsfMode == 1) {
+        int64_t const w13_groups = (static_cast<int64_t>(E) * (2 * I) * (H / 16)) / 64;
+        int64_t const w2_groups = (static_cast<int64_t>(E) * H * (I / 16)) / 64;
+        TORCH_CHECK(w13_sf.is_cuda() && w13_sf.is_contiguous() && w13_sf.dim() == 1 && w13_sf.scalar_type() == at::kByte &&
+                        w2_sf.is_cuda() && w2_sf.is_contiguous() && w2_sf.dim() == 1 && w2_sf.scalar_type() == at::kByte &&
+                        w13_sf_offsets.has_value() && w13_sf_offsets.value().defined() &&
+                        w2_sf_offsets.has_value() && w2_sf_offsets.value().defined() &&
+                        w13_sf_offsets.value().size(0) == w13_groups + 1 &&
+                        w2_sf_offsets.value().size(0) == w2_groups + 1,
+                    "qf_persistent_hc_moe_with_shared_boundary_csf: invalid CSF scales/offsets");
+        w13_sf_off_ptr = w13_sf_offsets.value().data_ptr<int32_t>();
+        w2_sf_off_ptr = w2_sf_offsets.value().data_ptr<int32_t>();
+    } else if constexpr (kCsfMode == 2) {
+        int64_t const w13_groups = (static_cast<int64_t>(E) * (2 * I) * (H / 16)) / 64;
+        int64_t const w2_groups = (static_cast<int64_t>(E) * H * (I / 16)) / 64;
+        TORCH_CHECK(w13_sf.is_cuda() && w13_sf.is_contiguous() && w13_sf.scalar_type() == at::kInt &&
+                        w13_sf.numel() == w13_groups * 9 &&
+                        w2_sf.is_cuda() && w2_sf.is_contiguous() && w2_sf.scalar_type() == at::kInt &&
+                        w2_sf.numel() == w2_groups * 9 &&
+                        w13_sf_offsets.has_value() && w13_sf_offsets.value().defined() &&
+                        w2_sf_offsets.has_value() && w2_sf_offsets.value().defined() &&
+                        w13_sf_offsets.value().is_cuda() && w13_sf_offsets.value().is_contiguous() &&
+                        w13_sf_offsets.value().scalar_type() == at::kByte &&
+                        w2_sf_offsets.value().is_cuda() && w2_sf_offsets.value().is_contiguous() &&
+                        w2_sf_offsets.value().scalar_type() == at::kByte,
+                    "qf_persistent_hc_moe_with_shared_boundary_csf_fw4: invalid CSF-FW4 slots/overflow");
+        w13_sf_off_ptr = reinterpret_cast<int32_t const*>(w13_sf_offsets.value().data_ptr<uint8_t>());
+        w2_sf_off_ptr = reinterpret_cast<int32_t const*>(w2_sf_offsets.value().data_ptr<uint8_t>());
+    } else {
+        TORCH_CHECK(w13_sf.is_cuda() && w13_sf.is_contiguous() && w13_sf.element_size() == 1 &&
+                        w13_sf.numel() == static_cast<int64_t>(E) * (2 * I) * (H / 16) &&
+                        w2_sf.is_cuda() && w2_sf.is_contiguous() && w2_sf.element_size() == 1 &&
+                        w2_sf.numel() == static_cast<int64_t>(E) * H * (I / 16),
+                    "qf_persistent_hc_moe_with_shared_boundary: invalid w13_sf/w2_sf");
+    }
+
+    void const* bias_ptr = nullptr;
+    bool has_bias = false;
+    bool bias_is_bf16 = false;
+    if (correction_bias.has_value() && correction_bias.value().defined()) {
+        const auto& b = correction_bias.value();
+        TORCH_CHECK(b.is_cuda() && b.is_contiguous() && b.numel() == E &&
+                        (b.dtype() == torch::kFloat32 || b.dtype() == torch::kBFloat16),
+                    "qf_persistent_hc_moe_with_shared_boundary: invalid correction_bias");
+        bias_ptr = b.data_ptr();
+        has_bias = true;
+        bias_is_bf16 = (b.dtype() == torch::kBFloat16);
+    }
+
+    bool const gu_fp8 = shared_gate_up_scale.has_value() && shared_gate_up_scale.value().defined();
+    bool const dn_fp8 = shared_down_scale.has_value() && shared_down_scale.value().defined();
+    TORCH_CHECK(gu_fp8 == dn_fp8, "qf_persistent_hc_moe_with_shared_boundary: shared weights dtype mismatch");
+    bool const shared_fp8 = gu_fp8;
+    float const* sh_gu_s_ptr = shared_fp8 ? shared_gate_up_scale.value().data_ptr<float>() : nullptr;
+    int32_t const sh_gu_s_stride = (shared_fp8 && shared_gate_up_scale.value().numel() > 1) ? 1 : 0;
+    float const* sh_dn_s_ptr = shared_fp8 ? shared_down_scale.value().data_ptr<float>() : nullptr;
+    int32_t const sh_dn_s_stride = (shared_fp8 && shared_down_scale.value().numel() > 1) ? 1 : 0;
+    bf16 const* shared_gw_ptr = (shared_gate_w.has_value() && shared_gate_w.value().defined())
+        ? reinterpret_cast<bf16 const*>(shared_gate_w.value().data_ptr())
+        : nullptr;
+
+    c10::cuda::CUDAGuard guard(hc_x.device());
+    TORCH_CHECK(g_hc_state.ensure(hc_x),
+                "qf_persistent_hc_moe_with_shared_boundary: prealloc() must be called before CUDA graph capture");
+
+    bool const small_m = (M <= kSmallMThreshold);
+    int32_t const shape_idx = is_qwen4 ? 0 : 1;
+    int32_t const small_idx = small_m ? 1 : 0;
+    int32_t const fp8_idx = shared_fp8 ? 1 : 0;
+    int32_t const csf_idx = kCsfMode;
+    int32_t const num_ctas = g_hc_state.grid_ctas_hb[shape_idx][small_idx][fp8_idx][csf_idx];
+    TORCH_CHECK(num_ctas >= 1,
+                "qf_persistent_hc_moe_with_shared_boundary: persistent occupancy residency guard failed");
+
+    at::Tensor out;
+    if (out_opt.has_value() && out_opt.value().defined()) {
+        out = out_opt.value();
+        TORCH_CHECK(out.is_cuda() && out.device() == hc_x.device() && out.is_contiguous() &&
+                        out.dtype() == torch::kBFloat16 && out.dim() == 2 &&
+                        out.size(0) == M && out.size(1) == H,
+                    "qf_persistent_hc_moe_with_shared_boundary: invalid out tensor");
+    } else {
+        out = at::empty({M, H}, hc_x.options());
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(hc_x.device().index()).stream();
+    auto* hdr_ptr = reinterpret_cast<PersistentSyncHeader*>(g_hc_state.sync_buf.data_ptr());
+    auto* ws_ptr = reinterpret_cast<HcMoeWorkScratch*>(g_hc_state.work_buf.data_ptr());
+
+    int32_t const a1_stride = (a1_gscale.numel() == 1) ? 0 : 1;
+    int32_t const a2_stride = (a2_gscale.numel() == 1) ? 0 : 1;
+    float const rscale_f = static_cast<float>(routed_scaling_factor);
+
+#define LAUNCH_HB_VARIANT(H_, I_, E_, K_, SM_, FP8_)                                  \
+    launch_hc_persistent<H_, I_, E_, K_, SM_, true, FP8_, kCsfMode, true>(            \
+        num_ctas, stream, pdl, nullptr,                                               \
+        reinterpret_cast<bf16 const*>(gate_w.data_ptr()), bias_ptr,                   \
+        reinterpret_cast<uint8_t const*>(w13.data_ptr()),                             \
+        reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()), w13_sf_off_ptr,          \
+        g1_alpha.data_ptr<float>(), a1_gscale.data_ptr<float>(),                      \
+        reinterpret_cast<uint8_t const*>(w2.data_ptr()),                              \
+        reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()), w2_sf_off_ptr,            \
+        g2_alpha.data_ptr<float>(), a2_gscale.data_ptr<float>(),                      \
+        nullptr, shared_gw_ptr,                                                       \
+        shared_gate_up_w.data_ptr(), sh_gu_s_ptr, sh_gu_s_stride,                     \
+        shared_down_w.data_ptr(), sh_dn_s_ptr, sh_dn_s_stride,                        \
+        reinterpret_cast<bf16*>(out.data_ptr()), hdr_ptr, ws_ptr, M,                  \
+        a1_stride, a2_stride, static_cast<int32_t>(score_func), has_bias,             \
+        bias_is_bf16, renormalize, rscale_f, hb)
+
+    if (is_qwen4) {
+        if (!shared_fp8) {
+            if (small_m) { LAUNCH_HB_VARIANT(2048, 512, 256, 8, true, false); }
+            else         { LAUNCH_HB_VARIANT(2048, 512, 256, 8, false, false); }
+        } else {
+            if (small_m) { LAUNCH_HB_VARIANT(2048, 512, 256, 8, true, true); }
+            else         { LAUNCH_HB_VARIANT(2048, 512, 256, 8, false, true); }
+        }
+    } else {
+        if (!shared_fp8) {
+            if (small_m) { LAUNCH_HB_VARIANT(2560, 640, 512, 10, true, false); }
+            else         { LAUNCH_HB_VARIANT(2560, 640, 512, 10, false, false); }
+        } else {
+            if (small_m) { LAUNCH_HB_VARIANT(2560, 640, 512, 10, true, true); }
+            else         { LAUNCH_HB_VARIANT(2560, 640, 512, 10, false, true); }
+        }
+    }
+#undef LAUNCH_HB_VARIANT
+
+    return out;
+}
+
 }  // namespace qf_persistent_hc_moe_impl
 
 // ============================================================================
@@ -2500,7 +3300,7 @@ at::Tensor qf_persistent_hc_moe(
         double routed_scaling_factor,
         bool pdl,
         int64_t shared_event_handle) {
-    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<false>(
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<0>(
         x, gate_w, correction_bias,
         w13, w13_sf, c10::nullopt, g1_alpha, a1_gscale,
         w2, w2_sf, c10::nullopt, g2_alpha, a2_gscale,
@@ -2536,7 +3336,7 @@ at::Tensor qf_persistent_hc_moe_with_shared(
         bool renormalize,
         double routed_scaling_factor,
         bool pdl) {
-    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<false>(
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<0>(
         x, gate_w, correction_bias,
         w13, w13_sf, c10::nullopt, g1_alpha, a1_gscale,
         w2, w2_sf, c10::nullopt, g2_alpha, a2_gscale,
@@ -2570,7 +3370,7 @@ at::Tensor qf_persistent_hc_moe_csf(
         double routed_scaling_factor,
         bool pdl,
         int64_t shared_event_handle) {
-    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<true>(
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<1>(
         x, gate_w, correction_bias,
         w13, w13_sf_payload, w13_sf_offsets, g1_alpha, a1_gscale,
         w2, w2_sf_payload, w2_sf_offsets, g2_alpha, a2_gscale,
@@ -2605,7 +3405,7 @@ at::Tensor qf_persistent_hc_moe_with_shared_csf(
         bool renormalize,
         double routed_scaling_factor,
         bool pdl) {
-    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<true>(
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<1>(
         x, gate_w, correction_bias,
         w13, w13_sf_payload, w13_sf_offsets, g1_alpha, a1_gscale,
         w2, w2_sf_payload, w2_sf_offsets, g2_alpha, a2_gscale,
@@ -2613,4 +3413,214 @@ at::Tensor qf_persistent_hc_moe_with_shared_csf(
         shared_gate_up_w, shared_gate_up_scale, shared_down_w, shared_down_scale,
         out_opt, top_k, score_func, renormalize, routed_scaling_factor,
         pdl, 0);
+}
+
+// Inline 16x4 Fixed-36B 0-ULP CSF-FW4 Scale Decompression entrypoints (0 SMEM, 0 DP4A __syncthreads()!)
+at::Tensor qf_persistent_hc_moe_csf_fw4(
+        const at::Tensor& x,
+        const at::Tensor& gate_w,
+        const c10::optional<at::Tensor>& correction_bias,
+        const at::Tensor& w13,
+        const at::Tensor& w13_fw4_slots,
+        const at::Tensor& w13_overflow_raw,
+        const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gscale,
+        const at::Tensor& w2,
+        const at::Tensor& w2_fw4_slots,
+        const at::Tensor& w2_overflow_raw,
+        const at::Tensor& g2_alpha,
+        const at::Tensor& a2_gscale,
+        const c10::optional<at::Tensor>& shared_out,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        const c10::optional<at::Tensor>& out_opt,
+        int64_t top_k,
+        int64_t score_func,
+        bool renormalize,
+        double routed_scaling_factor,
+        bool pdl,
+        int64_t shared_event_handle) {
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<2>(
+        x, gate_w, correction_bias,
+        w13, w13_fw4_slots, w13_overflow_raw, g1_alpha, a1_gscale,
+        w2, w2_fw4_slots, w2_overflow_raw, g2_alpha, a2_gscale,
+        shared_out, shared_gate_w,
+        c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt,
+        out_opt, top_k, score_func, renormalize, routed_scaling_factor,
+        pdl, shared_event_handle);
+}
+
+at::Tensor qf_persistent_hc_moe_with_shared_csf_fw4(
+        const at::Tensor& x,
+        const at::Tensor& gate_w,
+        const c10::optional<at::Tensor>& correction_bias,
+        const at::Tensor& w13,
+        const at::Tensor& w13_fw4_slots,
+        const at::Tensor& w13_overflow_raw,
+        const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gscale,
+        const at::Tensor& w2,
+        const at::Tensor& w2_fw4_slots,
+        const at::Tensor& w2_overflow_raw,
+        const at::Tensor& g2_alpha,
+        const at::Tensor& a2_gscale,
+        const at::Tensor& shared_gate_up_w,
+        const c10::optional<at::Tensor>& shared_gate_up_scale,
+        const at::Tensor& shared_down_w,
+        const c10::optional<at::Tensor>& shared_down_scale,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        const c10::optional<at::Tensor>& out_opt,
+        int64_t top_k,
+        int64_t score_func,
+        bool renormalize,
+        double routed_scaling_factor,
+        bool pdl) {
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_impl<2>(
+        x, gate_w, correction_bias,
+        w13, w13_fw4_slots, w13_overflow_raw, g1_alpha, a1_gscale,
+        w2, w2_fw4_slots, w2_overflow_raw, g2_alpha, a2_gscale,
+        c10::nullopt, shared_gate_w,
+        shared_gate_up_w, shared_gate_up_scale, shared_down_w, shared_down_scale,
+        out_opt, top_k, score_func, renormalize, routed_scaling_factor,
+        pdl, 0);
+}
+
+// Phase -1 Fused HC_boundary_2 + Persistent Post-Attn NVFP4 MoE + Shared Expert entrypoints:
+// Eliminates 80 (Qwen4) / 96 (Venus) boundary launches/step at M=1 and 120-144 at M=16!
+at::Tensor qf_persistent_hc_moe_with_shared_boundary(
+        const at::Tensor& hc_x,
+        const c10::optional<at::Tensor>& hc_y,
+        const c10::optional<at::Tensor>& hc_gate_in,
+        const c10::optional<at::Tensor>& hc_x_out,
+        const at::Tensor& hc_norm_w,
+        const at::Tensor& hc_down_fp8,
+        const at::Tensor& hc_s_down,
+        const at::Tensor& hc_up_fp8,
+        const at::Tensor& hc_s_up,
+        const c10::optional<at::Tensor>& hc_inject_bf16,
+        const c10::optional<at::Tensor>& hc_gate_out,
+        double hc_eps,
+        const at::Tensor& gate_w,
+        const c10::optional<at::Tensor>& correction_bias,
+        const at::Tensor& w13,
+        const at::Tensor& w13_sf,
+        const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gscale,
+        const at::Tensor& w2,
+        const at::Tensor& w2_sf,
+        const at::Tensor& g2_alpha,
+        const at::Tensor& a2_gscale,
+        const at::Tensor& shared_gate_up_w,
+        const c10::optional<at::Tensor>& shared_gate_up_scale,
+        const at::Tensor& shared_down_w,
+        const c10::optional<at::Tensor>& shared_down_scale,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        const c10::optional<at::Tensor>& out_opt,
+        int64_t top_k,
+        int64_t score_func,
+        bool renormalize,
+        double routed_scaling_factor,
+        bool pdl) {
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_boundary_impl<0>(
+        hc_x, hc_y, hc_gate_in, hc_x_out,
+        hc_norm_w, hc_down_fp8, hc_s_down, hc_up_fp8, hc_s_up,
+        hc_inject_bf16, hc_gate_out, hc_eps,
+        gate_w, correction_bias,
+        w13, w13_sf, c10::nullopt, g1_alpha, a1_gscale,
+        w2, w2_sf, c10::nullopt, g2_alpha, a2_gscale,
+        shared_gate_up_w, shared_gate_up_scale, shared_down_w, shared_down_scale,
+        shared_gate_w, out_opt, top_k, score_func, renormalize, routed_scaling_factor, pdl);
+}
+
+at::Tensor qf_persistent_hc_moe_with_shared_boundary_csf(
+        const at::Tensor& hc_x,
+        const c10::optional<at::Tensor>& hc_y,
+        const c10::optional<at::Tensor>& hc_gate_in,
+        const c10::optional<at::Tensor>& hc_x_out,
+        const at::Tensor& hc_norm_w,
+        const at::Tensor& hc_down_fp8,
+        const at::Tensor& hc_s_down,
+        const at::Tensor& hc_up_fp8,
+        const at::Tensor& hc_s_up,
+        const c10::optional<at::Tensor>& hc_inject_bf16,
+        const c10::optional<at::Tensor>& hc_gate_out,
+        double hc_eps,
+        const at::Tensor& gate_w,
+        const c10::optional<at::Tensor>& correction_bias,
+        const at::Tensor& w13,
+        const at::Tensor& w13_sf_payload,
+        const at::Tensor& w13_sf_offsets,
+        const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gscale,
+        const at::Tensor& w2,
+        const at::Tensor& w2_sf_payload,
+        const at::Tensor& w2_sf_offsets,
+        const at::Tensor& g2_alpha,
+        const at::Tensor& a2_gscale,
+        const at::Tensor& shared_gate_up_w,
+        const c10::optional<at::Tensor>& shared_gate_up_scale,
+        const at::Tensor& shared_down_w,
+        const c10::optional<at::Tensor>& shared_down_scale,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        const c10::optional<at::Tensor>& out_opt,
+        int64_t top_k,
+        int64_t score_func,
+        bool renormalize,
+        double routed_scaling_factor,
+        bool pdl) {
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_boundary_impl<1>(
+        hc_x, hc_y, hc_gate_in, hc_x_out,
+        hc_norm_w, hc_down_fp8, hc_s_down, hc_up_fp8, hc_s_up,
+        hc_inject_bf16, hc_gate_out, hc_eps,
+        gate_w, correction_bias,
+        w13, w13_sf_payload, w13_sf_offsets, g1_alpha, a1_gscale,
+        w2, w2_sf_payload, w2_sf_offsets, g2_alpha, a2_gscale,
+        shared_gate_up_w, shared_gate_up_scale, shared_down_w, shared_down_scale,
+        shared_gate_w, out_opt, top_k, score_func, renormalize, routed_scaling_factor, pdl);
+}
+
+at::Tensor qf_persistent_hc_moe_with_shared_boundary_csf_fw4(
+        const at::Tensor& hc_x,
+        const c10::optional<at::Tensor>& hc_y,
+        const c10::optional<at::Tensor>& hc_gate_in,
+        const c10::optional<at::Tensor>& hc_x_out,
+        const at::Tensor& hc_norm_w,
+        const at::Tensor& hc_down_fp8,
+        const at::Tensor& hc_s_down,
+        const at::Tensor& hc_up_fp8,
+        const at::Tensor& hc_s_up,
+        const c10::optional<at::Tensor>& hc_inject_bf16,
+        const c10::optional<at::Tensor>& hc_gate_out,
+        double hc_eps,
+        const at::Tensor& gate_w,
+        const c10::optional<at::Tensor>& correction_bias,
+        const at::Tensor& w13,
+        const at::Tensor& w13_fw4_slots,
+        const at::Tensor& w13_overflow_raw,
+        const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gscale,
+        const at::Tensor& w2,
+        const at::Tensor& w2_fw4_slots,
+        const at::Tensor& w2_overflow_raw,
+        const at::Tensor& g2_alpha,
+        const at::Tensor& a2_gscale,
+        const at::Tensor& shared_gate_up_w,
+        const c10::optional<at::Tensor>& shared_gate_up_scale,
+        const at::Tensor& shared_down_w,
+        const c10::optional<at::Tensor>& shared_down_scale,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        const c10::optional<at::Tensor>& out_opt,
+        int64_t top_k,
+        int64_t score_func,
+        bool renormalize,
+        double routed_scaling_factor,
+        bool pdl) {
+    return qf_persistent_hc_moe_impl::dispatch_hc_moe_boundary_impl<2>(
+        hc_x, hc_y, hc_gate_in, hc_x_out,
+        hc_norm_w, hc_down_fp8, hc_s_down, hc_up_fp8, hc_s_up,
+        hc_inject_bf16, hc_gate_out, hc_eps,
+        gate_w, correction_bias,
+        w13, w13_fw4_slots, w13_overflow_raw, g1_alpha, a1_gscale,
+        w2, w2_fw4_slots, w2_overflow_raw, g2_alpha, a2_gscale,
+        shared_gate_up_w, shared_gate_up_scale, shared_down_w, shared_down_scale,
+        shared_gate_w, out_opt, top_k, score_func, renormalize, routed_scaling_factor, pdl);
 }

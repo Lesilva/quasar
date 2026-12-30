@@ -3586,8 +3586,7 @@ inline at::Tensor mxfp4_moe_relu2_decode_impl(
     }
 
     c10::cuda::CUDAGuard guard(x.device());
-    TORCH_CHECK(g_ws.ensure(x, tokens),
-                "mxfp4_moe_relu2_decode: workspace not preallocated before CUDA graph capture");
+    const bool use_global_ws = g_ws.ensure(x, tokens);
 
     at::Tensor out;
     if (out_opt.has_value() && out_opt.value().defined()) {
@@ -3600,13 +3599,43 @@ inline at::Tensor mxfp4_moe_relu2_decode_impl(
     }
 
     const int routes = tokens * kTopK;
-    const int max_r = g_ws.max_m * kTopK;
+    int max_m_eff = 0;
+    int max_r_eff = 0;
+    at::Tensor tmp_meta;
+    at::Tensor tmp_act;
+    at::Tensor tmp_routed;
+    int* meta_base = nullptr;
+    void* act_void = nullptr;
+    bf16* routed_ptr = nullptr;
+    if (use_global_ws) {
+        max_m_eff = g_ws.max_m;
+        max_r_eff = max_m_eff * kTopK;
+        meta_base = g_ws.meta.data_ptr<int>();
+        act_void = g_ws.act.data_ptr();
+        routed_ptr = reinterpret_cast<bf16*>(g_ws.routed.data_ptr());
+    } else {
+        // Capture-safe transient fallback (PyTorch CUDA-graph private memory pool, never
+        // stored into static `g_ws`): ensures M <= 128 decode never crashes even if a
+        // caller begins CUDA-graph capture before calling mxfp4_moe_relu2_prealloc().
+        // For M == 1, down_m1_splitk aliases `routed` as FP32 [4 * kTopK, kHidden]
+        // (= 8 * kTopK BF16 rows), so floor routed rows at max(routes, 8 * kTopK).
+        max_m_eff = tokens;
+        max_r_eff = routes;
+        auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(x.device());
+        auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(x.device());
+        tmp_meta = torch::empty({1 + 4 * max_r_eff}, opts_i32);
+        tmp_act = torch::empty({max_r_eff, kInter}, opts_bf16);
+        tmp_routed = torch::empty({std::max(max_r_eff, 8 * kTopK), kHidden}, opts_bf16);
+        meta_base = tmp_meta.data_ptr<int>();
+        act_void = tmp_act.data_ptr();
+        routed_ptr = reinterpret_cast<bf16*>(tmp_routed.data_ptr());
+    }
 
-    int* d_slots = g_ws.meta.data_ptr<int>();
+    int* d_slots = meta_base;
     int* d_expert = d_slots + 1;
-    int* d_count = d_expert + max_r;
-    int* d_offset = d_count + max_r;
-    int* d_flat_routes = d_offset + max_r;
+    int* d_count = d_expert + max_r_eff;
+    int* d_offset = d_count + max_r_eff;
+    int* d_flat_routes = d_offset + max_r_eff;
 
     const auto* x_ptr = reinterpret_cast<const bf16*>(x.data_ptr());
     const auto* ids_ptr = topk_ids.data_ptr<int>();
@@ -3615,8 +3644,7 @@ inline at::Tensor mxfp4_moe_relu2_decode_impl(
     const auto* s1_ptr = reinterpret_cast<const uint8_t*>(w1_scale.data_ptr());
     const auto* w2_ptr = reinterpret_cast<const uint32_t*>(w2.data_ptr());
     const auto* s2_ptr = reinterpret_cast<const uint8_t*>(w2_scale.data_ptr());
-    auto* act_ptr = reinterpret_cast<bf16*>(g_ws.act.data_ptr());
-    auto* routed_ptr = reinterpret_cast<bf16*>(g_ws.routed.data_ptr());
+    auto* act_ptr = reinterpret_cast<bf16*>(act_void);
     auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
 
     const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
@@ -3626,17 +3654,17 @@ inline at::Tensor mxfp4_moe_relu2_decode_impl(
     // variant == 0: auto (native SM120 W4A8 mxf8f6f4); variant == 1: BF16 fallback; variant == 2: W4A8.
     const bool use_w4a8 = (variant != 1);
     if (use_w4a8) {
-        auto* ws_act_bytes = reinterpret_cast<uint8_t*>(g_ws.act.data_ptr());
+        auto* ws_act_bytes = reinterpret_cast<uint8_t*>(act_void);
         if (pdl) {
             dispatch_mxfp4_moe_w4a8<true, kUseCsf>(
-                tokens, routes, num_experts, g_ws.max_m, max_r,
+                tokens, routes, num_experts, max_m_eff, max_r_eff,
                 x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 ws_act_bytes, routed_ptr, out_ptr,
                 d_slots, d_expert, d_count, d_offset, d_flat_routes,
                 fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim, stream);
         } else {
             dispatch_mxfp4_moe_w4a8<false, kUseCsf>(
-                tokens, routes, num_experts, g_ws.max_m, max_r,
+                tokens, routes, num_experts, max_m_eff, max_r_eff,
                 x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 ws_act_bytes, routed_ptr, out_ptr,
                 d_slots, d_expert, d_count, d_offset, d_flat_routes,

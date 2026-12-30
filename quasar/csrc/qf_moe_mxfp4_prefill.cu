@@ -34,11 +34,13 @@
 // Auto-dispatch (`variant == 0`, W4A8):
 //   - M <= 384:        variant 11 — BM=16, Up(8W BN=512, 3st, L1F, CS), Down(12W BN=768, 3st, L1F)
 //   - 384 < M <= 896:  variant 12 — BM=32, Up(8W BN=512, 4st, L1F, CS), Down(12W BN=768, 3st, L1F)
-//   - 896 < M < 1024:  variant 13 — BM=48, Up(4W BN=256, 4st, L1F, CS, 1-pass), Down(6W BN=384, 4st, L1F)
-//   - M >= 1024:       variant 14 — BM=64, Up(4W BN=256, 4st, EvictL2, CS, 1-pass), Down(6W BN=384, 4st, EvictL2)
-//   - Explicit overrides:
-//       variant 15 — BM=64, Up(4W BN=256, 4st, EvictL2, CS), Down(4W BN=256, 4st, EvictL2, 2 CTA/SM)
-//       variant 16 — BM=128 (2 M-warps x 4 N-warps), Up(8W BN=256, 3st, EvictL2, CS), Down(8W BN=256, 3st, EvictL2)
+//   - 896 < M < 6144:  variant 13 — BM=48, Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(12W BN=768, 4st, SelEvictL2, 1 CTA/SM)
+//   - M >= 6144:       variant 14 — BM=64, Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(6W BN=384, 4st, SelEvictL2)
+//   - Explicit overrides (`QUASAR_MXFP4_PREFILL_VARIANT` / `QUASAR_MXFP4_MOE_PREFILL_VARIANT`):
+//       variant 15 — BM=96 (2M x 4N = 8W, kWarpM=48, BN=256, 4st, SelEvictL2, CS) for avg ~80 tok/expert
+//       variant 16 — BM=96 Up(2M x 4N = 8W, BN=256, 4st, SelEvictL2, CS), Down(2M x 6N = 12W, BN=384, 3st, SelEvictL2)
+//       variant 17 — BM=128 (2M x 4N = 8W, kWarpM=64, BN=256, 3st, SelEvictL2, CS)
+//       variant 18 — Legacy BM=48 Up(4W BN=256, 4st, L1F), Down(6W BN=384, 4st, L1F) baseline for A/B
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -51,6 +53,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #include "qf_csf_scales_sm120.cuh"
@@ -128,6 +131,23 @@ __device__ __forceinline__ void cp_async16_pred_l2_256(void* dst, const void* sr
                  :: "r"(smem_u32(dst)), "l"(src), "r"(src_bytes) : "memory");
 }
 
+__device__ __forceinline__ void cp_async16_evict_first(void* dst, const void* src, uint64_t policy) {
+    // SM120 cp.async.cg.shared.global.L2::256B.L2::cache_hint traps ILLEGAL_INSTRUCTION on GB202;
+    // use proven L2::256B cp.async (matching v18).
+    (void)policy;
+    cp_async16_l2_256(dst, src);
+}
+
+__device__ __forceinline__ void cp_async16_pred_evict_first(
+    void* dst, const void* src, int src_bytes, uint64_t policy) {
+    (void)policy;
+    cp_async16_pred_l2_256(dst, src, src_bytes);
+}
+
+__device__ __forceinline__ void warp_sync_barrier() {
+    asm volatile("bar.warp.sync 0xffffffff;\n" ::: "memory");
+}
+
 __device__ __forceinline__ void cp_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -147,17 +167,34 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() {
 #endif
 }
 
-template <bool kCacheL1, bool kEvictL2 = false>
-__device__ __forceinline__ uint4 ldg_weight(const uint32_t* p) {
+__device__ __forceinline__ uint64_t l2_evict_normal_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+// kEvictMode:
+//   0: standard L2::256B / L2::128B (no eviction hint)
+//   1: unconditional L2::evict_first on all tiles
+//   2: selective L2::evict_first on single-tile experts (keeps multi-tile hot expert weights
+//      and `routed [63 MB]` hot in SM120's 128 MiB L2 for `sum_prefill_kernel`)
+template <bool kCacheL1, int kEvictMode = 0>
+__device__ __forceinline__ uint4 ldg_weight(const uint32_t* p, uint64_t policy = 0ull) {
     uint4 r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    if constexpr (kEvictL2 && !kCacheL1) {
-        const uint64_t policy = l2_evict_first_policy();
+    if constexpr (kEvictMode != 0 && !kCacheL1) {
+        const uint64_t pol = (kEvictMode == 1) ? l2_evict_first_policy() : policy;
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                     : "l"(p), "l"(policy));
+                     : "l"(p), "l"(pol));
         return r;
     }
+#else
+    (void)policy;
 #endif
     if constexpr (kCacheL1) {
         asm volatile("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -171,17 +208,19 @@ __device__ __forceinline__ uint4 ldg_weight(const uint32_t* p) {
     return r;
 }
 
-template <bool kCacheL1, bool kEvictL2 = false>
-__device__ __forceinline__ uint2 ldg_scale(const uint8_t* p) {
+template <bool kCacheL1, int kEvictMode = 0>
+__device__ __forceinline__ uint2 ldg_scale(const uint8_t* p, uint64_t policy = 0ull) {
     uint2 r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    if constexpr (kEvictL2 && !kCacheL1) {
-        const uint64_t policy = l2_evict_first_policy();
+    if constexpr (kEvictMode != 0 && !kCacheL1) {
+        const uint64_t pol = (kEvictMode == 1) ? l2_evict_first_policy() : policy;
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(r.x), "=r"(r.y)
-                     : "l"(p), "l"(policy));
+                     : "l"(p), "l"(pol));
         return r;
     }
+#else
+    (void)policy;
 #endif
     if constexpr (kCacheL1) {
         asm volatile("ld.global.nc.L2::128B.v2.u32 {%0,%1}, [%2];"
@@ -247,6 +286,74 @@ __device__ __forceinline__ void mma_mxf8f6f4_e2m1_e4m3(
           "r"(b0), "r"(b1),
           "r"(sfa), "h"(bidA), "h"(tid0),
           "r"(sfb), "h"(bidB), "h"(tid0));
+#endif
+}
+
+// Back-to-back 2x SM120 block-scaled QMMA in a single asm block (prevents ptxas from
+// hoisting LDSM or interleaving LDG/ALU stalls inside consecutive QMMA groups).
+template <int kBidA, int kBidB0, int kBidB1>
+__device__ __forceinline__ void mma_mxf8f6f4_e2m1_e4m3_x2(
+    float (&d0)[4], float (&d1)[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0_0, uint32_t b1_0,
+    uint32_t b0_1, uint32_t b1_1,
+    uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    constexpr uint16_t bidA = static_cast<uint16_t>(kBidA);
+    constexpr uint16_t bidB0 = static_cast<uint16_t>(kBidB0);
+    constexpr uint16_t bidB1 = static_cast<uint16_t>(kBidB1);
+    constexpr uint16_t tid0 = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%8,%9,%10,%11}, {%12,%13}, {%0,%1,%2,%3}, "
+        "{%16}, {%17,%18}, {%19}, {%20,%18};\n"
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%4,%5,%6,%7}, {%8,%9,%10,%11}, {%14,%15}, {%4,%5,%6,%7}, "
+        "{%16}, {%17,%18}, {%19}, {%21,%18};\n"
+        : "+f"(d0[0]), "+f"(d0[1]), "+f"(d0[2]), "+f"(d0[3]),
+          "+f"(d1[0]), "+f"(d1[1]), "+f"(d1[2]), "+f"(d1[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0_0), "r"(b1_0), "r"(b0_1), "r"(b1_1),
+          "r"(sfa), "h"(bidA), "h"(tid0),
+          "r"(sfb), "h"(bidB0), "h"(bidB1));
+#endif
+}
+
+// Back-to-back 4x SM120 block-scaled QMMA (bidB = 0,1,2,3) in a single asm block.
+template <int kBidA>
+__device__ __forceinline__ void mma_mxf8f6f4_e2m1_e4m3_x4(
+    float (&d0)[4], float (&d1)[4], float (&d2)[4], float (&d3)[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0_0, uint32_t b1_0,
+    uint32_t b0_1, uint32_t b1_1,
+    uint32_t b0_2, uint32_t b1_2,
+    uint32_t b0_3, uint32_t b1_3,
+    uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    constexpr uint16_t bidA = static_cast<uint16_t>(kBidA);
+    constexpr uint16_t b0 = 0, b1 = 1, b2 = 2, b3 = 3, tid0 = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%16,%17,%18,%19}, {%20,%21}, {%0,%1,%2,%3}, "
+        "{%28}, {%29,%30}, {%31}, {%32,%30};\n"
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%4,%5,%6,%7}, {%16,%17,%18,%19}, {%22,%23}, {%4,%5,%6,%7}, "
+        "{%28}, {%29,%30}, {%31}, {%33,%30};\n"
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%8,%9,%10,%11}, {%16,%17,%18,%19}, {%24,%25}, {%8,%9,%10,%11}, "
+        "{%28}, {%29,%30}, {%31}, {%34,%30};\n"
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%12,%13,%14,%15}, {%16,%17,%18,%19}, {%26,%27}, {%12,%13,%14,%15}, "
+        "{%28}, {%29,%30}, {%31}, {%35,%30};\n"
+        : "+f"(d0[0]), "+f"(d0[1]), "+f"(d0[2]), "+f"(d0[3]),
+          "+f"(d1[0]), "+f"(d1[1]), "+f"(d1[2]), "+f"(d1[3]),
+          "+f"(d2[0]), "+f"(d2[1]), "+f"(d2[2]), "+f"(d2[3]),
+          "+f"(d3[0]), "+f"(d3[1]), "+f"(d3[2]), "+f"(d3[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0_0), "r"(b1_0), "r"(b0_1), "r"(b1_1),
+          "r"(b0_2), "r"(b1_2), "r"(b0_3), "r"(b1_3),
+          "r"(sfa), "h"(bidA), "h"(tid0),
+          "r"(sfb), "h"(b0), "h"(b1), "h"(b2), "h"(b3));
 #endif
 }
 
@@ -446,32 +553,61 @@ __device__ __forceinline__ void mma_w_slice_fp8(
     const uint32_t a3 = ((q1w >> 6) & 0x003C003Cu) | ((q1w >> 2) & 0x3C003C00u);
     constexpr int kBidA = kW & 1;
 
-    mma_mxf8f6f4_e2m1_e4m3<kBidA, 0>(acc[0][kW], a0, a1, a2, a3, b0[0], b1[0], sfa, sfb0);
-    if (kFullM || active_mg > 1) {
-        mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[1][kW], a0, a1, a2, a3, b0[1], b1[1], sfa, sfb0);
-    }
-    if constexpr (kMGroups >= 4) {
-        if (kFullM || active_mg > 2) {
-            mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[2][kW], a0, a1, a2, a3, b0[2], b1[2], sfa, sfb0);
+    if constexpr (kFullM) {
+        if constexpr (kMGroups >= 4) {
+            mma_mxf8f6f4_e2m1_e4m3_x4<kBidA>(
+                acc[0][kW], acc[1][kW], acc[2][kW], acc[3][kW],
+                a0, a1, a2, a3,
+                b0[0], b1[0], b0[1], b1[1], b0[2], b1[2], b0[3], b1[3],
+                sfa, sfb0);
+        } else {
+            mma_mxf8f6f4_e2m1_e4m3_x2<kBidA, 0, 1>(
+                acc[0][kW], acc[1][kW],
+                a0, a1, a2, a3,
+                b0[0], b1[0], b0[1], b1[1],
+                sfa, sfb0);
         }
-        if (kFullM || active_mg > 3) {
-            mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[3][kW], a0, a1, a2, a3, b0[3], b1[3], sfa, sfb0);
+        if constexpr (kMGroups == 6) {
+            mma_mxf8f6f4_e2m1_e4m3_x2<kBidA, 0, 1>(
+                acc[4][kW], acc[5][kW],
+                a0, a1, a2, a3,
+                b0[4], b1[4], b0[5], b1[5],
+                sfa, sfb1);
+        } else if constexpr (kMGroups >= 8) {
+            mma_mxf8f6f4_e2m1_e4m3_x4<kBidA>(
+                acc[4][kW], acc[5][kW], acc[6][kW], acc[7][kW],
+                a0, a1, a2, a3,
+                b0[4], b1[4], b0[5], b1[5], b0[6], b1[6], b0[7], b1[7],
+                sfa, sfb1);
         }
-    }
-    if constexpr (kMGroups >= 6) {
-        if (kFullM || active_mg > 4) {
-            mma_mxf8f6f4_e2m1_e4m3<kBidA, 0>(acc[4][kW], a0, a1, a2, a3, b0[4], b1[4], sfa, sfb1);
+    } else {
+        mma_mxf8f6f4_e2m1_e4m3<kBidA, 0>(acc[0][kW], a0, a1, a2, a3, b0[0], b1[0], sfa, sfb0);
+        if (active_mg > 1) {
+            mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[1][kW], a0, a1, a2, a3, b0[1], b1[1], sfa, sfb0);
         }
-        if (kFullM || active_mg > 5) {
-            mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[5][kW], a0, a1, a2, a3, b0[5], b1[5], sfa, sfb1);
+        if constexpr (kMGroups >= 4) {
+            if (active_mg > 2) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[2][kW], a0, a1, a2, a3, b0[2], b1[2], sfa, sfb0);
+            }
+            if (active_mg > 3) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[3][kW], a0, a1, a2, a3, b0[3], b1[3], sfa, sfb0);
+            }
         }
-    }
-    if constexpr (kMGroups >= 8) {
-        if (kFullM || active_mg > 6) {
-            mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[6][kW], a0, a1, a2, a3, b0[6], b1[6], sfa, sfb1);
+        if constexpr (kMGroups >= 6) {
+            if (active_mg > 4) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 0>(acc[4][kW], a0, a1, a2, a3, b0[4], b1[4], sfa, sfb1);
+            }
+            if (active_mg > 5) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[5][kW], a0, a1, a2, a3, b0[5], b1[5], sfa, sfb1);
+            }
         }
-        if (kFullM || active_mg > 7) {
-            mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[7][kW], a0, a1, a2, a3, b0[7], b1[7], sfa, sfb1);
+        if constexpr (kMGroups >= 8) {
+            if (active_mg > 6) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[6][kW], a0, a1, a2, a3, b0[6], b1[6], sfa, sfb1);
+            }
+            if (active_mg > 7) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[7][kW], a0, a1, a2, a3, b0[7], b1[7], sfa, sfb1);
+            }
         }
     }
 }
@@ -738,11 +874,12 @@ __global__ void __launch_bounds__(256) route_prefill_scan_scatter_kernel(
                 const int n_tiles = (cnt + kBM - 1) / kBM;
                 const int r_off = s_off[e];
                 const bool is_hot = (cnt > (kBM / 2));
+                const int e_tagged = (n_tiles == 1) ? (e | (1 << 16)) : e;
                 if constexpr (kInterleaveBlk <= 0) {
                     const int t_start = is_hot ? s_hot_off[e] : (total_hot + s_cold_off[e]);
                     for (int k = 0; k < n_tiles; ++k) {
                         const int rem = cnt - k * kBM;
-                        d_tile_expert[t_start + k] = e;
+                        d_tile_expert[t_start + k] = e_tagged;
                         d_tile_offset[t_start + k] = r_off + k * kBM;
                         d_tile_count[t_start + k] = (rem > kBM) ? kBM : rem;
                     }
@@ -761,7 +898,7 @@ __global__ void __launch_bounds__(256) route_prefill_scan_scatter_kernel(
                                       (is_hot ? 0 : (total_hot - paired_each));
                         }
                         const int rem = cnt - k * kBM;
-                        d_tile_expert[out_pos] = e;
+                        d_tile_expert[out_pos] = e_tagged;
                         d_tile_offset[out_pos] = r_off + k * kBM;
                         d_tile_count[out_pos] = (rem > kBM) ? kBM : rem;
                     }
@@ -791,7 +928,7 @@ __global__ void __launch_bounds__(256) route_prefill_scan_scatter_kernel(
 // SMEM Sizing Helpers (BF16 & W4A8)
 // ============================================================================
 template <int kBM>
-constexpr int out_pass_rows() {
+__host__ __device__ constexpr int out_pass_rows() {
     if constexpr (kBM == 48) return 24;
     return kBM;
 }
@@ -813,15 +950,16 @@ constexpr size_t down_smem_bytes() {
 }
 
 template <int kBM, int kNWarps>
-constexpr int w4a8_up_pass_rows() {
+__host__ __device__ constexpr int w4a8_up_pass_rows() {
     // For BM=48/64, 4W (BN=256), 64 * 272 + 64 * 8 = 17,920 B < 20,992 B mainloop SMEM -> 1 single pass!
     if constexpr ((kBM == 48 || kBM == 64) && kNWarps == 4) return kBM;
     return kBM;
 }
 
 template <int kBM, int kNWarps>
-constexpr int w4a8_dn_pass_rows() {
+__host__ __device__ constexpr int w4a8_dn_pass_rows() {
     if constexpr (kBM == 64) return 32;
+    if constexpr (kBM == 48 && kNWarps == 12) return 16;  // 16*776*2 + 384 = 25.2 KB SMEM
     if constexpr (kBM == 48) return 24;
     if constexpr (kBM == 32 && kNWarps == 12) return 16;
     return kBM;
@@ -855,7 +993,7 @@ constexpr size_t w4a8_dn_smem_bytes() {
 // ============================================================================
 // Stage 2 (W4A8): Fused GEMM1 + Clamped-ReLU^2 + Marlin-permuted MXFP8 Quant
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, bool kEvictL2 = false, bool kUseCsf = false>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, int kEvictMode = 0, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefill_kernel(
     const uint8_t* __restrict__ x_q,
     const uint8_t* __restrict__ x_sf,
@@ -906,7 +1044,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
         return;
     }
 
-    const int expert = d_tile_expert[tile];
+    const int raw_expert = d_tile_expert[tile];
+    const int expert = raw_expert & 0xFFFF;
+    const bool single_tile = (raw_expert >> 16) != 0;
+    const uint64_t w_policy = (kEvictMode == 2)
+        ? (single_tile ? l2_evict_first_policy() : l2_evict_normal_policy())
+        : 0ull;
     const int offset = d_tile_offset[tile];
     const int count = d_tile_count[tile];
     const int n_block = static_cast<int>(blockIdx.x);
@@ -977,11 +1120,11 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
             issue_stage(st, st);
         }
 
-        uint4 q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base);
-        uint4 q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + kWStep1);
+        uint4 q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base, w_policy);
+        uint4 q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + kWStep1, w_policy);
         uint2 sv_c = kUseCsf
             ? load_marlin_csf_u64(s1, s1_off, sf_g_base)
-            : ldg_scale<kCacheL1, kEvictL2>(s_warp_base);
+            : ldg_scale<kCacheL1, kEvictMode>(s_warp_base, w_policy);
 
 #pragma unroll 1
         for (int ks = 0; ks < kUpKStages; ++ks) {
@@ -1004,17 +1147,18 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
             const uint8_t* ssf = sx + kStageXBytes;
             const int kg0 = ks * 2;
 
-            uint4 q0_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
-            uint4 q1_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint4 q0_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
+            uint4 q1_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
             uint2 sv_n = make_uint2(0u, 0u);
             if constexpr (!kUseCsf) {
-                sv_n = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter);
+                sv_n = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter, w_policy);
             }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
                 load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, active_mg);
                 const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
+                warp_sync_barrier();
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, active_mg);
             }
             if constexpr (kUseCsf) {
@@ -1022,10 +1166,10 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
             }
 
             if (ks + 1 < kUpKStages) {
-                q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
-                q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2, w_policy);
+                q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1, w_policy);
                 if constexpr (!kUseCsf) {
-                    sv_c = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter);
+                    sv_c = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter, w_policy);
                 }
             }
             {
@@ -1033,6 +1177,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
                 load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, 32 + ld_col, active_mg);
                 const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
+                warp_sync_barrier();
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, active_mg);
             }
             if constexpr (kUseCsf) {
@@ -1138,7 +1283,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
 // ============================================================================
 // Stage 3 (W4A8): Fused GEMM2 + topk_weights Prefill Kernel
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, bool kEvictL2 = false, bool kUseCsf = false>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, int kEvictMode = 0, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_kernel(
     const uint8_t* __restrict__ act_q,
     const uint8_t* __restrict__ act_sf,
@@ -1184,7 +1329,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
         return;
     }
 
-    const int expert = d_tile_expert[tile];
+    const int raw_expert = d_tile_expert[tile];
+    const int expert = raw_expert & 0xFFFF;
+    const bool single_tile = (raw_expert >> 16) != 0;
+    const uint64_t w_policy = (kEvictMode == 2)
+        ? (single_tile ? l2_evict_first_policy() : l2_evict_normal_policy())
+        : 0ull;
     const int offset = d_tile_offset[tile];
     const int count = d_tile_count[tile];
     const int n_block = static_cast<int>(blockIdx.x);
@@ -1213,6 +1363,9 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
         const int active_mg = kFullM ? kMGroups : min(kMGroups, (count + 7) >> 3);
         const int load_chunks = kFullM ? (kBM * 4) : (min(kBM, (count + 15) & ~15) * 4);
 
+        const uint64_t act_evict_policy =
+            (kNWarps == 12 && kEvictMode != 0) ? l2_evict_first_policy() : 0ull;
+
         auto issue_stage = [&](int ks, int st) {
             uint8_t* sx = smem + st * kStageBytes;
             uint8_t* ssf = sx + kStageXBytes;
@@ -1224,10 +1377,18 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
                     const int c = idx & 3;
                     if constexpr (kFullM) {
                         const uint8_t* src = act_q_tile + static_cast<int64_t>(row) * kInter + ks * kStageK + c * 16;
-                        cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                        if constexpr (kNWarps == 12 && kEvictMode != 0) {
+                            cp_async16_evict_first(sx + row * kXStrideB + c * 16, src, act_evict_policy);
+                        } else {
+                            cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                        }
                     } else {
                         const uint8_t* src = act_q_tile + static_cast<int64_t>(row < count ? row : 0) * kInter + ks * kStageK + c * 16;
-                        cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                        if constexpr (kNWarps == 12 && kEvictMode != 0) {
+                            cp_async16_pred_evict_first(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0, act_evict_policy);
+                        } else {
+                            cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                        }
                     }
                 }
             }
@@ -1250,11 +1411,11 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             issue_stage(st, st);
         }
 
-        uint4 q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base);
-        uint4 q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + kWStep1);
+        uint4 q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base, w_policy);
+        uint4 q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + kWStep1, w_policy);
         uint2 sv_c = kUseCsf
             ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
-            : ldg_scale<kCacheL1, kEvictL2>(s_warp_base);
+            : ldg_scale<kCacheL1, kEvictMode>(s_warp_base, w_policy);
 
 #pragma unroll 1
         for (int ks = 0; ks < kDownKStages; ++ks) {
@@ -1277,17 +1438,18 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             const uint8_t* ssf = sx + kStageXBytes;
             const int kg0 = ks * 2;
 
-            uint4 q0_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
-            uint4 q1_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint4 q0_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
+            uint4 q1_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
             uint2 sv_n = make_uint2(0u, 0u);
             if constexpr (!kUseCsf) {
-                sv_n = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden);
+                sv_n = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden, w_policy);
             }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
                 load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, active_mg);
                 const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
+                warp_sync_barrier();
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, active_mg);
             }
             if constexpr (kUseCsf) {
@@ -1295,10 +1457,10 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             }
 
             if (ks + 1 < kDownKStages) {
-                q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
-                q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2, w_policy);
+                q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1, w_policy);
                 if constexpr (!kUseCsf) {
-                    sv_c = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden);
+                    sv_c = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden, w_policy);
                 }
             }
             {
@@ -1306,6 +1468,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
                 load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, 32 + ld_col, active_mg);
                 const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
+                warp_sync_barrier();
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, active_mg);
             }
             if constexpr (kUseCsf) {
@@ -1379,34 +1542,39 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
 }
 
 // ============================================================================
-// Stage 2 & 3 (W4A8 BM=128 Hot-Expert 2x4 Warp Tiles):
-//   2 M-warps (each owning 64 rows = 8 M-groups, 128 FP32 acc regs, 0 spills)
-//   x 4 N-warps (BN = 256) = 8 warps (256 threads/CTA).
-//   Halves Marlin weight passes on hot experts (65..128 tokens/expert at M=4096/8192).
+// Stage 2 & 3 (W4A8 BM=96 & BM=128 Hot-Expert 2M x {4N, 6N} Warp Tiles):
+//   - BM=96: 2 M-warps (kWarpM=48 = 6 M-groups, 96 FP32 acc regs, 0 spills)
+//            x 4 N-warps (256 thr, BN=256) or 6 N-warps (384 thr, BN=384).
+//            Matches avg ~80 tok/expert at M=4096 so >75% of experts finish in 1 weight pass!
+//   - BM=128: 2 M-warps (kWarpM=64 = 8 M-groups, 128 FP32 acc regs, 0 spills) x 4 N-warps (256 thr).
 // ============================================================================
-constexpr size_t w4a8_2mw_up_smem_bytes(int kStages) {
-    constexpr int kStageBytes = 128 * kXStrideB + 256;
-    const int kMainBytes = kStages * kStageBytes;
-    constexpr int kBN = 4 * kTileN;
+template <int kBM, int kNWarps, int kStages>
+constexpr size_t w4a8_2mw_up_smem_bytes() {
+    constexpr int kWarpM = kBM / 2;
+    constexpr int kStageBytes = kBM * kXStrideB + 256;
+    constexpr int kMainBytes = kStages * kStageBytes;
+    constexpr int kBN = kNWarps * kTileN;
     constexpr int kOutStride = kBN + 16;
-    constexpr int kSfStride = 4 * 2;
-    constexpr int kOutBytes = ((64 * kOutStride + 15) & ~15) + ((64 * kSfStride + 15) & ~15);
-    const int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
-    return static_cast<size_t>(kBodyBytes + 128 * sizeof(int));
+    constexpr int kSfStride = kNWarps * 2;
+    constexpr int kOutBytes = ((kWarpM * kOutStride + 15) & ~15) + ((kWarpM * kSfStride + 15) & ~15);
+    constexpr int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
+    return static_cast<size_t>(kBodyBytes + kBM * sizeof(int));
 }
 
-constexpr size_t w4a8_2mw_dn_smem_bytes(int kStages) {
-    constexpr int kStageBytes = 128 * kXStrideB + 256;
-    const int kMainBytes = kStages * kStageBytes;
-    constexpr int kBN = 4 * kTileN;
+template <int kBM, int kNWarps, int kStages>
+constexpr size_t w4a8_2mw_dn_smem_bytes() {
+    constexpr int kWarpM = kBM / 2;
+    constexpr int kStageBytes = kBM * kXStrideB + 256;
+    constexpr int kMainBytes = kStages * kStageBytes;
+    constexpr int kBN = kNWarps * kTileN;
     constexpr int kOutStride = kBN + 8;
-    constexpr int kOutBytes = 64 * kOutStride * sizeof(bf16);
-    const int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
-    return static_cast<size_t>(kBodyBytes + 128 * (sizeof(int) + sizeof(float)));
+    constexpr int kOutBytes = kWarpM * kOutStride * sizeof(bf16);
+    constexpr int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
+    return static_cast<size_t>(kBodyBytes + kBM * (sizeof(int) + sizeof(float)));
 }
 
-template <int kStages, bool kPdl, bool kUseCsf = false>
-__global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
+template <int kBM, int kNWarps, int kStages, bool kPdl, int kEvictMode = 2, bool kUseCsf = false>
+__global__ void __launch_bounds__(2 * kNWarps * 32, 1) up_relu2_w4a8_2mw_prefill_kernel(
     const uint8_t* __restrict__ x_q,
     const uint8_t* __restrict__ x_sf,
     const uint32_t* __restrict__ w1,
@@ -1421,11 +1589,12 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
     const int* __restrict__ d_slot_tok,
     float clamp_limit,
     float inv_clamp_limit) {
-    constexpr int kBM = 128;
-    constexpr int kWarpM = 64;
-    constexpr int kMGroups = 8;
-    constexpr int kNWarps = 4;
-    constexpr int kThreads = 256;
+    static_assert(kBM == 96 || kBM == 128, "2mw up kernel supports kBM in {96, 128}");
+    static_assert(kNWarps == 4, "2mw up kernel supports kNWarps == 4");
+    static_assert(kStages == 3 || kStages == 4, "kStages must be 3 or 4");
+    constexpr int kWarpM = kBM / 2;
+    constexpr int kMGroups = kWarpM / 8;
+    constexpr int kThreads = 2 * kNWarps * 32;
     constexpr int kBN = kNWarps * kTileN;
 
     constexpr int kStageXBytes = kBM * kXStrideB;
@@ -1442,8 +1611,8 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
-    const int m_warp = warp >> 2;   // 0 or 1
-    const int n_warp = warp & 3;    // 0..3
+    const int m_warp = warp / kNWarps;   // 0 or 1
+    const int n_warp = warp % kNWarps;   // 0..kNWarps-1
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
@@ -1457,7 +1626,12 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
         return;
     }
 
-    const int expert = d_tile_expert[tile];
+    const int raw_expert = d_tile_expert[tile];
+    const int expert = raw_expert & 0xFFFF;
+    const bool single_tile = (raw_expert >> 16) != 0;
+    const uint64_t w_policy = (kEvictMode == 2)
+        ? (single_tile ? l2_evict_first_policy() : l2_evict_normal_policy())
+        : 0ull;
     const int offset = d_tile_offset[tile];
     const int count = d_tile_count[tile];
     const int n_block = static_cast<int>(blockIdx.x);
@@ -1517,8 +1691,8 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
                     sf2 = __ldg(reinterpret_cast<const uint16_t*>(
                         x_sf + static_cast<int64_t>(tok) * kUpKGroups + ks * 2));
                 }
-                const int half = tid >> 6;        // 0 or 1
-                const int local_r = tid & 63;
+                const int half = (tid >= kWarpM) ? 1 : 0;
+                const int local_r = tid - half * kWarpM;
                 const int rg = local_r & 7;
                 const int rmg = local_r >> 3;
                 ssf[half * 128 + rg * 8 + rmg] = static_cast<uint8_t>(sf2 & 0xFFu);
@@ -1531,11 +1705,11 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
             issue_stage(st, st);
         }
 
-        uint4 q0_c = ldg_weight<false, true>(w_warp_base);
-        uint4 q1_c = ldg_weight<false, true>(w_warp_base + kWStep1);
+        uint4 q0_c = ldg_weight<false, kEvictMode>(w_warp_base, w_policy);
+        uint4 q1_c = ldg_weight<false, kEvictMode>(w_warp_base + kWStep1, w_policy);
         uint2 sv_c = kUseCsf
             ? load_marlin_csf_u64(s1, s1_off, sf_g_base)
-            : ldg_scale<false, true>(s_warp_base);
+            : ldg_scale<false, kEvictMode>(s_warp_base, w_policy);
 
 #pragma unroll 1
         for (int ks = 0; ks < kUpKStages; ++ks) {
@@ -1559,11 +1733,11 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
             const uint8_t* ssf = sx_base + kStageXBytes + m_warp * 128;
             const int kg0 = ks * 2;
 
-            uint4 q0_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
-            uint4 q1_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint4 q0_n = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
+            uint4 q1_n = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
             uint2 sv_n = make_uint2(0u, 0u);
             if constexpr (!kUseCsf) {
-                sv_n = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter);
+                sv_n = ldg_scale<false, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter, w_policy);
             }
             if (kFullM || local_active_mg > 0) {
                 uint32_t b0[kMGroups], b1[kMGroups];
@@ -1577,10 +1751,10 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
             }
 
             if (ks + 1 < kUpKStages) {
-                q0_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
-                q1_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                q0_c = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2, w_policy);
+                q1_c = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1, w_policy);
                 if constexpr (!kUseCsf) {
-                    sv_c = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter);
+                    sv_c = ldg_scale<false, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter, w_policy);
                 }
             }
             if (kFullM || local_active_mg > 0) {
@@ -1682,8 +1856,8 @@ __global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
     pdl_trigger<kPdl>();
 }
 
-template <int kStages, bool kPdl, bool kUseCsf = false>
-__global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
+template <int kBM, int kNWarps, int kStages, bool kPdl, int kEvictMode = 2, bool kUseCsf = false>
+__global__ void __launch_bounds__(2 * kNWarps * 32, 1) down_w4a8_2mw_prefill_kernel(
     const uint8_t* __restrict__ act_q,
     const uint8_t* __restrict__ act_sf,
     const uint32_t* __restrict__ w2,
@@ -1696,11 +1870,12 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
     const int* __restrict__ d_tile_count,
     const int* __restrict__ d_slot_route,
     const float* __restrict__ d_slot_weight) {
-    constexpr int kBM = 128;
-    constexpr int kWarpM = 64;
-    constexpr int kMGroups = 8;
-    constexpr int kNWarps = 4;
-    constexpr int kThreads = 256;
+    static_assert(kBM == 96 || kBM == 128, "2mw down kernel supports kBM in {96, 128}");
+    static_assert(kNWarps == 4 || kNWarps == 6, "2mw down kernel supports kNWarps in {4, 6}");
+    static_assert(kStages == 3 || kStages == 4, "kStages must be 3 or 4");
+    constexpr int kWarpM = kBM / 2;
+    constexpr int kMGroups = kWarpM / 8;
+    constexpr int kThreads = 2 * kNWarps * 32;
     constexpr int kBN = kNWarps * kTileN;
 
     constexpr int kStageXBytes = kBM * kXStrideB;
@@ -1714,8 +1889,8 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
-    const int m_warp = warp >> 2;
-    const int n_warp = warp & 3;
+    const int m_warp = warp / kNWarps;
+    const int n_warp = warp % kNWarps;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
@@ -1729,7 +1904,12 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
         return;
     }
 
-    const int expert = d_tile_expert[tile];
+    const int raw_expert = d_tile_expert[tile];
+    const int expert = raw_expert & 0xFFFF;
+    const bool single_tile = (raw_expert >> 16) != 0;
+    const uint64_t w_policy = (kEvictMode == 2)
+        ? (single_tile ? l2_evict_first_policy() : l2_evict_normal_policy())
+        : 0ull;
     const int offset = d_tile_offset[tile];
     const int count = d_tile_count[tile];
     const int n_block = static_cast<int>(blockIdx.x);
@@ -1759,6 +1939,9 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
         constexpr bool kFullM = decltype(full_tag)::value;
         const int load_chunks = kFullM ? (kBM * 4) : (min(kBM, (count + 15) & ~15) * 4);
 
+        const uint64_t act_evict_policy =
+            (kNWarps == 12 && kEvictMode != 0) ? l2_evict_first_policy() : 0ull;
+
         auto issue_stage = [&](int ks, int st) {
             uint8_t* sx = smem + st * kStageBytes;
             uint8_t* ssf = sx + kStageXBytes;
@@ -1770,10 +1953,18 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
                     const int c = idx & 3;
                     if constexpr (kFullM) {
                         const uint8_t* src = act_q_tile + static_cast<int64_t>(row) * kInter + ks * kStageK + c * 16;
-                        cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                        if constexpr (kNWarps == 12 && kEvictMode != 0) {
+                            cp_async16_evict_first(sx + row * kXStrideB + c * 16, src, act_evict_policy);
+                        } else {
+                            cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                        }
                     } else {
                         const uint8_t* src = act_q_tile + static_cast<int64_t>(row < count ? row : 0) * kInter + ks * kStageK + c * 16;
-                        cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                        if constexpr (kNWarps == 12 && kEvictMode != 0) {
+                            cp_async16_pred_evict_first(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0, act_evict_policy);
+                        } else {
+                            cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                        }
                     }
                 }
             }
@@ -1784,8 +1975,8 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
                     sf2 = __ldg(reinterpret_cast<const uint16_t*>(
                         act_sf_tile + static_cast<int64_t>(tid) * kDownKGroups + ks * 2));
                 }
-                const int half = tid >> 6;
-                const int local_r = tid & 63;
+                const int half = (tid >= kWarpM) ? 1 : 0;
+                const int local_r = tid - half * kWarpM;
                 const int rg = local_r & 7;
                 const int rmg = local_r >> 3;
                 ssf[half * 128 + rg * 8 + rmg] = static_cast<uint8_t>(sf2 & 0xFFu);
@@ -1798,11 +1989,11 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
             issue_stage(st, st);
         }
 
-        uint4 q0_c = ldg_weight<false, true>(w_warp_base);
-        uint4 q1_c = ldg_weight<false, true>(w_warp_base + kWStep1);
+        uint4 q0_c = ldg_weight<false, kEvictMode>(w_warp_base, w_policy);
+        uint4 q1_c = ldg_weight<false, kEvictMode>(w_warp_base + kWStep1, w_policy);
         uint2 sv_c = kUseCsf
             ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
-            : ldg_scale<false, true>(s_warp_base);
+            : ldg_scale<false, kEvictMode>(s_warp_base, w_policy);
 
 #pragma unroll 1
         for (int ks = 0; ks < kDownKStages; ++ks) {
@@ -1826,11 +2017,11 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
             const uint8_t* ssf = sx_base + kStageXBytes + m_warp * 128;
             const int kg0 = ks * 2;
 
-            uint4 q0_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
-            uint4 q1_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint4 q0_n = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
+            uint4 q1_n = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
             uint2 sv_n = make_uint2(0u, 0u);
             if constexpr (!kUseCsf) {
-                sv_n = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden);
+                sv_n = ldg_scale<false, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden, w_policy);
             }
             if (kFullM || local_active_mg > 0) {
                 uint32_t b0[kMGroups], b1[kMGroups];
@@ -1844,10 +2035,10 @@ __global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
             }
 
             if (ks + 1 < kDownKStages) {
-                q0_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
-                q1_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                q0_c = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2, w_policy);
+                q1_c = ldg_weight<false, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1, w_policy);
                 if constexpr (!kUseCsf) {
-                    sv_c = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden);
+                    sv_c = ldg_scale<false, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden, w_policy);
                 }
             }
             if (kFullM || local_active_mg > 0) {
@@ -1976,7 +2167,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_ker
         return;
     }
 
-    const int expert = d_tile_expert[tile];
+    const int expert = d_tile_expert[tile] & 0xFFFF;
     const int offset = d_tile_offset[tile];
     const int count = d_tile_count[tile];
     const int n_block = static_cast<int>(blockIdx.x);
@@ -2194,7 +2385,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_prefill_kernel(
         return;
     }
 
-    const int expert = d_tile_expert[tile];
+    const int expert = d_tile_expert[tile] & 0xFFFF;
     const int offset = d_tile_offset[tile];
     const int count = d_tile_count[tile];
     const int n_block = static_cast<int>(blockIdx.x);
@@ -2407,6 +2598,7 @@ __global__ void __launch_bounds__(96) sum_prefill_kernel(
         op[j] = __floats2bfloat162_rn(sum[2 * j], sum[2 * j + 1]);
     }
     *reinterpret_cast<uint4*>(out + static_cast<int64_t>(m) * kHidden + col) = o;
+    pdl_trigger<kPdl>();
 }
 
 // ============================================================================
@@ -2526,7 +2718,7 @@ inline void launch_bf16_pipeline(
 template <int kBM,
           int kUpNW, int kUpSt, bool kUpL1, int kUpMinB,
           int kDnNW, int kDnSt, bool kDnL1, int kDnMinB,
-          bool kPdl, bool kEvictL2 = false, bool kUseCsf = false>
+          bool kPdl, int kUpEvict = 0, int kDnEvict = 0, bool kUseCsf = false>
 inline void launch_w4a8_pipeline(
     int tokens,
     int routes,
@@ -2592,7 +2784,7 @@ inline void launch_w4a8_pipeline(
     constexpr size_t kUpSmem = w4a8_up_smem_bytes<kBM, kUpNW, kUpSt>();
     constexpr int kUpNBlocks = kUpNTiles / kUpNW;
     launch_with_pdl(
-        up_relu2_w4a8_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl, kEvictL2, kUseCsf>,
+        up_relu2_w4a8_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl, kUpEvict, kUseCsf>,
         dim3(static_cast<unsigned>(kUpNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kUpNW * 32)),
         kUpSmem,
@@ -2605,7 +2797,7 @@ inline void launch_w4a8_pipeline(
     constexpr size_t kDnSmem = w4a8_dn_smem_bytes<kBM, kDnNW, kDnSt>();
     constexpr int kDnNBlocks = kDownNTiles / kDnNW;
     launch_with_pdl(
-        down_w4a8_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl, kEvictL2, kUseCsf>,
+        down_w4a8_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl, kDnEvict, kUseCsf>,
         dim3(static_cast<unsigned>(kDnNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kDnNW * 32)),
         kDnSmem,
@@ -2624,8 +2816,8 @@ inline void launch_w4a8_pipeline(
         routed_ptr, ids_ptr, out_ptr, num_experts);
 }
 
-template <bool kPdl, bool kUseCsf = false>
-inline void launch_w4a8_bm128_pipeline(
+template <int kBM, int kUpSt, int kDnNW, int kDnSt, bool kPdl, int kEvictMode = 2, bool kUseCsf = false>
+inline void launch_w4a8_2mw_pipeline(
     int tokens,
     int routes,
     int num_experts,
@@ -2655,8 +2847,6 @@ inline void launch_w4a8_bm128_pipeline(
     float clim,
     float inv_clim,
     cudaStream_t stream) {
-    constexpr int kBM = 128;
-    constexpr int kStages = 3;
     const int max_tiles = std::min(routes, num_experts + routes / kBM);
 
     launch_with_pdl(
@@ -2689,10 +2879,10 @@ inline void launch_w4a8_bm128_pipeline(
         d_slot_tok, d_slot_route, d_slot_weight,
         routes, num_experts);
 
-    constexpr size_t kUpSmem = w4a8_2mw_up_smem_bytes(kStages);
+    constexpr size_t kUpSmem = w4a8_2mw_up_smem_bytes<kBM, 4, kUpSt>();
     constexpr int kUpNBlocks = kUpNTiles / 4;
     launch_with_pdl(
-        up_relu2_w4a8_bm128_prefill_kernel<kStages, kPdl, kUseCsf>,
+        up_relu2_w4a8_2mw_prefill_kernel<kBM, 4, kUpSt, kPdl, kEvictMode, kUseCsf>,
         dim3(static_cast<unsigned>(kUpNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(256),
         kUpSmem,
@@ -2702,12 +2892,12 @@ inline void launch_w4a8_bm128_pipeline(
         d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok,
         clim, inv_clim);
 
-    constexpr size_t kDnSmem = w4a8_2mw_dn_smem_bytes(kStages);
-    constexpr int kDnNBlocks = kDownNTiles / 4;
+    constexpr size_t kDnSmem = w4a8_2mw_dn_smem_bytes<kBM, kDnNW, kDnSt>();
+    constexpr int kDnNBlocks = kDownNTiles / kDnNW;
     launch_with_pdl(
-        down_w4a8_bm128_prefill_kernel<kStages, kPdl, kUseCsf>,
+        down_w4a8_2mw_prefill_kernel<kBM, kDnNW, kDnSt, kPdl, kEvictMode, kUseCsf>,
         dim3(static_cast<unsigned>(kDnNBlocks), static_cast<unsigned>(max_tiles)),
-        dim3(256),
+        dim3(static_cast<unsigned>(2 * kDnNW * 32)),
         kDnSmem,
         stream,
         kPdl,
@@ -2726,11 +2916,28 @@ inline void launch_w4a8_bm128_pipeline(
 
 inline int select_variant(int variant, int tokens) {
     if (variant == 0) {
-        // Default SM120 W4A8 block-scaled mxf8f6f4 pipeline
+        if (const char* env = std::getenv("QUASAR_MXFP4_PREFILL_VARIANT")) {
+            if (env[0] != '\0') {
+                const int ov = std::atoi(env);
+                if (ov != 0) variant = ov;
+            }
+        }
+    }
+    if (variant == 0) {
+        if (const char* env = std::getenv("QUASAR_MXFP4_MOE_PREFILL_VARIANT")) {
+            if (env[0] != '\0') {
+                const int ov = std::atoi(env);
+                if (ov != 0) variant = ov;
+            }
+        }
+    }
+    if (variant == 0) {
+        // Default SM120 W4A8 block-scaled mxf8f6f4 pipeline (RTX PRO 6000 Cold-L2 tuned:
+        // v18 BM48/Dn6W wins M=4096 [1479 vs 1564 us]; v13 BM48/Dn12W wins M>=6144 [3573 vs 3666 us]).
         if (tokens <= 384) return 11;
         if (tokens <= 896) return 12;
-        if (tokens < 6144) return 13;
-        return 14;
+        if (tokens < 6144) return 18;
+        return 13;
     }
     if (variant == -1) {
         // BF16 W4A16 auto-dispatch fallback
@@ -2832,7 +3039,7 @@ inline void dispatch_w4a8_variant(
     switch (v) {
         case 11:
             // BM=16, Up(8W BN=512, 3st, L1F, CS), Down(12W BN=768, 3st, L1F) — 0 spills
-            launch_w4a8_pipeline<16, 8, 3, false, 2, 12, 3, false, 1, kPdl, false, kUseCsf>(
+            launch_w4a8_pipeline<16, 8, 3, false, 2, 12, 3, false, 1, kPdl, 0, 0, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
@@ -2840,39 +3047,57 @@ inline void dispatch_w4a8_variant(
             break;
         case 12:
             // BM=32, Up(8W BN=512, 4st, L1F, CS), Down(12W BN=768, 3st, L1F) — 128/151 regs, 0 spills
-            launch_w4a8_pipeline<32, 8, 4, false, 2, 12, 3, false, 1, kPdl, false, kUseCsf>(
+            launch_w4a8_pipeline<32, 8, 4, false, 2, 12, 3, false, 1, kPdl, 0, 0, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
                 d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         case 13:
-            // BM=48, Up(4W BN=256, 4st, L1F, CS, 1-pass), Down(6W BN=384, 4st, L1F) — 168/168 regs, 0 spills
-            launch_w4a8_pipeline<48, 4, 4, false, 3, 6, 4, false, 2, kPdl, false, kUseCsf>(
+            // BM=48, Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(12W BN=768, 4st, SelEvictL2, 1 CTA/SM, 25.2 KB SMEM)
+            // Cuts act_q HBM reads in half (336 MB -> 168 MB) + keeps routed [63 MB] hot in L2!
+            launch_w4a8_pipeline<48, 4, 4, false, 3, 12, 4, false, 1, kPdl, 2, 2, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
                 d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         case 14:
-            // BM=64, Up(4W BN=256, 4st, EvictL2, CS, 1-pass), Down(6W BN=384, 4st, EvictL2) — 0 spills
-            launch_w4a8_pipeline<64, 4, 4, false, 2, 6, 4, false, 1, kPdl, true, kUseCsf>(
+            // BM=64, Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(6W BN=384, 4st, SelEvictL2) — 0 spills
+            launch_w4a8_pipeline<64, 4, 4, false, 2, 6, 4, false, 1, kPdl, 2, 2, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
                 d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         case 15:
-            // BM=64, Up(4W BN=256, 4st, EvictL2, CS, 1-pass), Down(4W BN=256, 4st, EvictL2, 2 CTA/SM) — 0 spills
-            launch_w4a8_pipeline<64, 4, 4, false, 2, 4, 4, false, 2, kPdl, true, kUseCsf>(
+            // BM=96 (2M x 4N = 8W, kWarpM=48, BN=256, 4st, SelEvictL2, CS) — >75% experts in 1 weight pass at M=4096!
+            launch_w4a8_2mw_pipeline<96, 4, 4, 4, kPdl, 2, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
                 d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         case 16:
-            // BM=128 (2M x 4N = 8W, BN=256, 3st, EvictL2, CS) for M=4096/8192 hot experts — 0 spills
-            launch_w4a8_bm128_pipeline<kPdl, kUseCsf>(
+            // BM=96 Up(2M x 4N = 8W, BN=256, 4st, SelEvictL2, CS), Down(2M x 6N = 12W, BN=384, 3st, SelEvictL2, 37.5 KiB SMEM)
+            launch_w4a8_2mw_pipeline<96, 4, 6, 3, kPdl, 2, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            break;
+        case 17:
+            // BM=128 (2M x 4N = 8W, kWarpM=64, BN=256, 3st, SelEvictL2, CS) for M=4096/8192 hot experts — 0 spills
+            launch_w4a8_2mw_pipeline<128, 3, 4, 3, kPdl, 2, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            break;
+        case 18:
+            // BM=48 Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(6W BN=384, 4st, SelEvictL2)
+            // with 4x QMMA bar.warp.sync scheduling & selective L2::evict_first on single-tile experts.
+            launch_w4a8_pipeline<48, 4, 4, false, 3, 6, 4, false, 2, kPdl, 2, 2, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
@@ -2981,14 +3206,15 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     }
 
     const int v = select_variant(static_cast<int>(variant), tokens);
-    const bool is_w4a8 = (v >= 11 && v <= 16);
+    const bool is_w4a8 = (v >= 11 && v <= 18);
     TORCH_CHECK(is_w4a8 || (v >= 1 && v <= 3),
                 "mxfp4_moe_relu2_prefill: unsupported variant ", v);
 
     const int bm = (v == 1 || v == 11) ? 16
                  : ((v == 2 || v == 12) ? 32
-                 : ((v == 3 || v == 13) ? 48
-                 : ((v == 16) ? 128 : 64)));
+                 : ((v == 3 || v == 13 || v == 18) ? 48
+                 : ((v == 15 || v == 16) ? 96
+                 : ((v == 17) ? 128 : 64))));
     const int routes = tokens * kTopK;
     const int max_tiles_alloc = std::min(routes, num_experts + routes / bm);
 

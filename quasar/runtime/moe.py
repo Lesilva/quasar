@@ -366,6 +366,122 @@ def maybe_prealloc_persistent_hc_moe(
     return ok
 
 
+def _extract_nvfp4_experts_csf_tensors(
+    experts, device: torch.device
+) -> Optional[
+    tuple[
+        torch.Tensor,
+        object,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        object,
+        torch.Tensor,
+        torch.Tensor,
+        str,
+    ]
+]:
+    """Validate and extract resident NVFP4 weights + 16x4 CSF-FW4/v1 compressed scales."""
+    csf_w13 = getattr(experts, "_quasar_csf_w13_sf", None)
+    csf_w2 = getattr(experts, "_quasar_csf_w2_sf", None)
+    if csf_w13 is None or csf_w2 is None:
+        return None
+    if getattr(csf_w13, "layout", None) != "nvfp4_16x4" or getattr(csf_w2, "layout", None) != "nvfp4_16x4":
+        return None
+    if getattr(experts, "is_draft", False):
+        return None
+    if getattr(experts, "moe_tp_size", 1) != 1 or getattr(experts, "moe_ep_size", 1) != 1:
+        return None
+
+    cfg = getattr(experts, "moe_runner_config", None)
+    if (
+        cfg is None
+        or cfg.activation != "silu"
+        or not cfg.is_gated
+        or cfg.no_combine
+        or cfg.apply_router_weight_on_input
+        or cfg.gemm1_clamp_limit is not None
+        or cfg.swiglu_limit is not None
+    ):
+        return None
+
+    slot = getattr(experts, "_nvfp4_layout_slot", None)
+    if slot is not None and slot[0].is_pair:
+        return None
+
+    w13 = getattr(experts, "w13_weight", None)
+    w2 = getattr(experts, "w2_weight", None)
+    g1_alpha = getattr(experts, "g1_alphas", None)
+    g2_alpha = getattr(experts, "g2_alphas", None)
+    a1_gscale = getattr(experts, "w13_input_scale_quant", None)
+    a2_gscale = getattr(experts, "w2_input_scale_quant", None)
+    if (
+        w13 is None
+        or w2 is None
+        or g1_alpha is None
+        or g2_alpha is None
+        or a1_gscale is None
+        or a2_gscale is None
+        or not w13.is_cuda
+        or not w2.is_cuda
+        or not g1_alpha.is_cuda
+        or not g2_alpha.is_cuda
+        or not a1_gscale.is_cuda
+        or not a2_gscale.is_cuda
+        or w13.device != device
+        or w2.device != device
+        or g1_alpha.device != device
+        or g2_alpha.device != device
+        or a1_gscale.device != device
+        or a2_gscale.device != device
+        or w13.dtype != torch.uint8
+        or w2.dtype != torch.uint8
+        or w13.ndim != 3
+        or w2.ndim != 3
+        or not w13.is_contiguous()
+        or not w2.is_contiguous()
+        or g1_alpha.dtype != torch.float32
+        or g2_alpha.dtype != torch.float32
+        or a1_gscale.dtype != torch.float32
+        or a2_gscale.dtype != torch.float32
+        or not g1_alpha.is_contiguous()
+        or not g2_alpha.is_contiguous()
+        or not a1_gscale.is_contiguous()
+        or not a2_gscale.is_contiguous()
+    ):
+        return None
+    E = int(w13.shape[0])
+    if (
+        g1_alpha.numel() != E
+        or g2_alpha.numel() != E
+        or a1_gscale.numel() not in (1, E)
+        or a2_gscale.numel() not in (1, E)
+    ):
+        return None
+
+    if hasattr(csf_w13, "slots") and hasattr(csf_w2, "slots"):
+        codec = "fw4"
+        if (
+            not csf_w13.slots.is_cuda
+            or not csf_w2.slots.is_cuda
+            or csf_w13.slots.device != device
+            or csf_w2.slots.device != device
+        ):
+            return None
+    elif hasattr(csf_w13, "payload") and hasattr(csf_w2, "payload"):
+        codec = "v1"
+        if (
+            not csf_w13.payload.is_cuda
+            or not csf_w2.payload.is_cuda
+            or csf_w13.payload.device != device
+            or csf_w2.payload.device != device
+        ):
+            return None
+    else:
+        return None
+    return w13, csf_w13, g1_alpha, a1_gscale, w2, csf_w2, g2_alpha, a2_gscale, codec
+
+
 def _extract_nvfp4_experts_tensors(
     experts, device: torch.device
 ) -> Optional[
@@ -600,10 +716,31 @@ def try_quasar_persistent_hc_moe_with_shared(
     if gu_proj is None or dn_proj is None:
         return None
 
+    csf_mode: Optional[str] = None
+    csf_w13 = None
+    csf_w2 = None
     ext_tensors = _extract_nvfp4_experts_tensors(experts, x.device)
-    if ext_tensors is None:
-        return None
-    w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+    if ext_tensors is not None:
+        w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+    else:
+        csf_tensors = _extract_nvfp4_experts_csf_tensors(experts, x.device)
+        if csf_tensors is None:
+            return None
+        w13, csf_w13, g1_alpha, a1_gscale, w2, csf_w2, g2_alpha, a2_gscale, csf_mode = csf_tensors
+        ext = _load_ext()
+        if csf_mode == "fw4":
+            if ext is None or not hasattr(ext, "qf_persistent_hc_moe_with_shared_csf_fw4"):
+                return None
+        else:
+            if (
+                os.environ.get("QUASAR_PERSISTENT_HC_MOE_INLINE_CSF_V1", "0").strip().lower()
+                not in ("1", "true", "yes", "on")
+                or ext is None
+                or not hasattr(ext, "qf_persistent_hc_moe_with_shared_csf")
+            ):
+                return None
+        w13_sf = None
+        w2_sf = None
 
     M, H = int(x.shape[0]), int(x.shape[1])
     E = int(w13.shape[0])
@@ -628,10 +765,20 @@ def try_quasar_persistent_hc_moe_with_shared(
         or int(w13.shape[2]) != H // 2
         or int(w2.shape[0]) != E
         or int(w2.shape[1]) != H
-        or w13_sf.numel() != E * (2 * I) * (H // 16)
-        or w2_sf.numel() != E * H * (I // 16)
     ):
         return None
+    if csf_mode is None:
+        if (
+            w13_sf.numel() != E * (2 * I) * (H // 16)
+            or w2_sf.numel() != E * H * (I // 16)
+        ):
+            return None
+    else:
+        if (
+            csf_w13.raw_bytes != E * (2 * I) * (H // 16)
+            or csf_w2.raw_bytes != E * H * (I // 16)
+        ):
+            return None
 
     gu_res = _extract_shared_linear_weight(gu_proj, 2 * I, H, x.device)
     if gu_res is None:
@@ -672,6 +819,91 @@ def try_quasar_persistent_hc_moe_with_shared(
         return None
 
     x_c = x if x.is_contiguous() else x.contiguous()
+    if csf_mode is not None:
+        if score_func not in ("softmax", "sigmoid"):
+            return None
+        if (
+            not gate_w.is_cuda
+            or gate_w.device != x_c.device
+            or not gate_w.is_contiguous()
+            or gate_w.dtype != torch.bfloat16
+            or tuple(gate_w.shape) != (E, H)
+        ):
+            return None
+        if not _PERSISTENT_HC_SHARED_LOGGED:
+            _PERSISTENT_HC_SHARED_LOGGED = True
+            sh_kind = "rowwise-FP8" if sh_gu_s is not None else "BF16"
+            logger.info(
+                "Quasar: GB202 persistent HC NVFP4 MoE + fused %s shared expert (inline CSF-%s) active "
+                "(first=(M=%d, H=%d, I=%d, E=%d, K=%d), M=%d..%d, pdl=%s)",
+                sh_kind,
+                csf_mode.upper(),
+                M,
+                H,
+                I,
+                E,
+                K,
+                min_m,
+                max_m,
+                mod._default_pdl(),
+            )
+        ext = _load_ext()
+        score_id = 0 if score_func == "softmax" else 1
+        use_pdl = mod._default_pdl()
+        if csf_mode == "fw4":
+            return ext.qf_persistent_hc_moe_with_shared_csf_fw4(
+                x_c,
+                gate_w,
+                correction_bias.contiguous() if correction_bias is not None else None,
+                w13,
+                csf_w13.slots,
+                csf_w13.overflow_raw,
+                g1_alpha,
+                a1_gscale,
+                w2,
+                csf_w2.slots,
+                csf_w2.overflow_raw,
+                g2_alpha,
+                a2_gscale,
+                sh_gu_w,
+                sh_gu_s.reshape(-1).contiguous() if sh_gu_s is not None else None,
+                sh_dn_w,
+                sh_dn_s.reshape(-1).contiguous() if sh_dn_s is not None else None,
+                sgw,
+                None,
+                K,
+                score_id,
+                bool(renormalize),
+                float(routed_scaling_factor),
+                use_pdl,
+            )
+        return ext.qf_persistent_hc_moe_with_shared_csf(
+            x_c,
+            gate_w,
+            correction_bias.contiguous() if correction_bias is not None else None,
+            w13,
+            csf_w13.payload,
+            csf_w13.group_offsets,
+            g1_alpha,
+            a1_gscale,
+            w2,
+            csf_w2.payload,
+            csf_w2.group_offsets,
+            g2_alpha,
+            a2_gscale,
+            sh_gu_w,
+            sh_gu_s.reshape(-1).contiguous() if sh_gu_s is not None else None,
+            sh_dn_w,
+            sh_dn_s.reshape(-1).contiguous() if sh_dn_s is not None else None,
+            sgw,
+            None,
+            K,
+            score_id,
+            bool(renormalize),
+            float(routed_scaling_factor),
+            use_pdl,
+        )
+
     if not mod.can_use_persistent_hc_moe_with_shared(
         x_c,
         gate_w,
@@ -758,10 +990,31 @@ def try_quasar_persistent_hc_moe(
     ):
         return None
 
+    csf_mode: Optional[str] = None
+    csf_w13 = None
+    csf_w2 = None
     ext_tensors = _extract_nvfp4_experts_tensors(experts, x.device)
-    if ext_tensors is None:
-        return None
-    w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+    if ext_tensors is not None:
+        w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+    else:
+        csf_tensors = _extract_nvfp4_experts_csf_tensors(experts, x.device)
+        if csf_tensors is None:
+            return None
+        w13, csf_w13, g1_alpha, a1_gscale, w2, csf_w2, g2_alpha, a2_gscale, csf_mode = csf_tensors
+        ext = _load_ext()
+        if csf_mode == "fw4":
+            if ext is None or not hasattr(ext, "qf_persistent_hc_moe_csf_fw4"):
+                return None
+        else:
+            if (
+                os.environ.get("QUASAR_PERSISTENT_HC_MOE_INLINE_CSF_V1", "0").strip().lower()
+                not in ("1", "true", "yes", "on")
+                or ext is None
+                or not hasattr(ext, "qf_persistent_hc_moe_csf")
+            ):
+                return None
+        w13_sf = None
+        w2_sf = None
 
     M, H = int(x.shape[0]), int(x.shape[1])
     E = int(w13.shape[0])
@@ -785,20 +1038,42 @@ def try_quasar_persistent_hc_moe(
         or int(w13.shape[2]) != H // 2
         or int(w2.shape[0]) != E
         or int(w2.shape[1]) != H
-        or w13_sf.numel() != E * (2 * I) * (H // 16)
-        or w2_sf.numel() != E * H * (I // 16)
     ):
         return None
+    if csf_mode is None:
+        if (
+            w13_sf.numel() != E * (2 * I) * (H // 16)
+            or w2_sf.numel() != E * H * (I // 16)
+        ):
+            return None
+    else:
+        if (
+            csf_w13.raw_bytes != E * (2 * I) * (H // 16)
+            or csf_w2.raw_bytes != E * H * (I // 16)
+        ):
+            return None
 
     mod = _load_persistent_hc_mod()
     if mod is None:
         return None
 
     x_c = x if x.is_contiguous() else x.contiguous()
-    if not mod.can_use_persistent_hc_moe(
-        x_c, gate_w, w13, w13_sf, w2, w2_sf, K, score_func=score_func
-    ):
-        return None
+    if csf_mode is None:
+        if not mod.can_use_persistent_hc_moe(
+            x_c, gate_w, w13, w13_sf, w2, w2_sf, K, score_func=score_func
+        ):
+            return None
+    else:
+        if score_func not in ("softmax", "sigmoid"):
+            return None
+        if (
+            not gate_w.is_cuda
+            or gate_w.device != x_c.device
+            or not gate_w.is_contiguous()
+            or gate_w.dtype != torch.bfloat16
+            or tuple(gate_w.shape) != (E, H)
+        ):
+            return None
 
     # Consume optional staged shared-expert gate-add ONLY when already on the same stream
     # (sev is None). In dual-stream mode (sev is not None), qf_persistent_hc_moe would have
@@ -828,6 +1103,65 @@ def try_quasar_persistent_hc_moe(
         ):
             so_arg = so.contiguous()
             sgw_arg = sgw.contiguous()
+
+    if csf_mode is not None:
+        ext = _load_ext()
+        score_id = 0 if score_func == "softmax" else 1
+        use_pdl = mod._default_pdl()
+        if csf_mode == "fw4":
+            out_t = ext.qf_persistent_hc_moe_csf_fw4(
+                x_c,
+                gate_w,
+                correction_bias.contiguous() if correction_bias is not None else None,
+                w13,
+                csf_w13.slots,
+                csf_w13.overflow_raw,
+                g1_alpha,
+                a1_gscale,
+                w2,
+                csf_w2.slots,
+                csf_w2.overflow_raw,
+                g2_alpha,
+                a2_gscale,
+                so_arg,
+                sgw_arg,
+                None,
+                K,
+                score_id,
+                bool(renormalize),
+                float(routed_scaling_factor),
+                use_pdl,
+                0,
+            )
+        else:
+            out_t = ext.qf_persistent_hc_moe_csf(
+                x_c,
+                gate_w,
+                correction_bias.contiguous() if correction_bias is not None else None,
+                w13,
+                csf_w13.payload,
+                csf_w13.group_offsets,
+                g1_alpha,
+                a1_gscale,
+                w2,
+                csf_w2.payload,
+                csf_w2.group_offsets,
+                g2_alpha,
+                a2_gscale,
+                so_arg,
+                sgw_arg,
+                None,
+                K,
+                score_id,
+                bool(renormalize),
+                float(routed_scaling_factor),
+                use_pdl,
+                0,
+            )
+        if so_arg is not None:
+            _STAGED_SHARED_CONSUMED = True
+            _STAGED_SHARED_GATE = None
+        return out_t
 
     out_t = mod.persistent_hc_moe_sm120(
         x_c,

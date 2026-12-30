@@ -5,7 +5,8 @@
 #
 # Optional overrides (.env or inline):
 #   QUASAR_IMAGE=ghcr.io/lesilva/quasar:latest
-#   QUASAR_PROFILE=auto            # auto | qwen4-35b-1m | qwen4-35b-8m | qwen38-512k
+#   QUASAR_PROFILE=auto            # auto | qwen4-35b-1m | qwen4-35b-8m | agent-venus-125b-512k | mistral5-nano
+#   QUASAR_KV_CACHE_DTYPE=auto     # auto | nvfp4 | fp8 | bf16
 #   QUASAR_SERVED_NAME=qwen4-35b-a3b
 #   QUASAR_GPU_TIER=auto           # auto | 96g | 84g | 72g | 48g | 32g | uma128g
 #   QUASAR_API_KEY=sk-quasar-local
@@ -20,15 +21,18 @@ services:
       - "${QUASAR_PORT:-30000}:30000"
     volumes:
       - "${QUASAR_MODEL_DIR:-./models/nvfp4}:/models/nvfp4:ro"
-      - quasar_cache:/root/.cache
+      - quasar_cache:/cache
     environment:
       - QUASAR_PROFILE=${QUASAR_PROFILE:-auto}
+      - XDG_CACHE_HOME=/cache
     command:
       - serve
       - --profile
       - "${QUASAR_PROFILE:-auto}"
       - --gpu-tier
       - "${QUASAR_GPU_TIER:-auto}"
+      - --kv-cache-dtype
+      - "${QUASAR_KV_CACHE_DTYPE:-auto}"
       - --model-path
       - /models/nvfp4
       - --served-model-name

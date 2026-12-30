@@ -23,8 +23,10 @@ accuracy + CUDA-Graph replay stability + Cold-L2 speedup benchmark suite for:
 
 Environment controls:
   - ``QUASAR_PERSISTENT_SHORTCUT_MOE`` (default ``"1"``): toggle Shortcut persistent kernel.
+  - ``QUASAR_PERSISTENT_SHORTCUT_V2`` (default ``"0"``): opt-in 4-CTA/SM (752-CTA) Shortcut v2 megakernel.
   - ``QUASAR_PERSISTENT_HC_MOE`` (default ``"1"``): toggle Qwen4/Venus persistent kernel.
   - ``QUASAR_PERSISTENT_HC_MOE_WITH_SHARED`` (default ``"1"``): toggle fused Shared Expert variant.
+  - ``QUASAR_PERSISTENT_HC_BOUNDARY_FUSE`` (default ``"0"``): opt-in Phase -1 HC_boundary_2 fusion.
   - ``QUASAR_PERSISTENT_DECODE_PDL`` (default ``"1"``): toggle SM120 PDL chaining.
 """
 
@@ -107,6 +109,10 @@ def _get_ext():
 # ============================================================================
 # 1. NemoChonk-Nano-95B Persistent Shortcut MoE Wrappers
 # ============================================================================
+def persistent_shortcut_v2_enabled() -> bool:
+    return _env_flag("QUASAR_PERSISTENT_SHORTCUT_V2", "0")
+
+
 def persistent_shortcut_moe_enabled() -> bool:
     if not _env_flag("QUASAR_PERSISTENT_SHORTCUT_MOE", "1"):
         return False
@@ -296,7 +302,8 @@ def persistent_shortcut_moe_sm120(
     if not _LOGGED_SHORTCUT:
         _LOGGED_SHORTCUT = True
         logger.info(
-            "Quasar: GB202 Persistent Shortcut MoE active (M=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, pdl=%s)",
+            "Quasar: GB202 Persistent Shortcut MoE active (v2=%s, M=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, pdl=%s)",
+            persistent_shortcut_v2_enabled(),
             int(x_c.shape[0]),
             fc1_latent_scale is not None,
             fc2_latent_scale is not None,
@@ -400,6 +407,134 @@ def persistent_shortcut_moe_with_shared_sm120(
     )
 
 
+def try_persistent_shortcut_moe_with_shared(
+    moe,
+    routed_input: torch.Tensor,
+    shared_input: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """High-level SGLang helper for NemoChonk-Nano Persistent Shortcut MoE v2 (752 CTAs)."""
+    if (
+        not persistent_shortcut_moe_with_shared_enabled()
+        or torch.compiler.is_compiling()
+        or getattr(moe, "reduce_routed", False)
+        or getattr(moe, "gather_tokens", False)
+        or not routed_input.is_cuda
+        or routed_input.ndim != 2
+        or routed_input.dtype != torch.bfloat16
+    ):
+        return None
+
+    m = int(routed_input.shape[0])
+    if m > MAX_PERSISTENT_M:
+        dev_idx = routed_input.device.index or 0
+        if dev_idx not in _SHORTCUT_PREALLOC_DEVS and not torch.cuda.is_current_stream_capturing():
+            persistent_shortcut_moe_prealloc(routed_input)
+        return None
+    if m < 1:
+        return None
+
+    experts = getattr(moe, "experts", None)
+    shared = getattr(moe, "shared_experts", None)
+    gate = getattr(moe, "gate", None)
+    fc1_proj = getattr(moe, "fc1_latent_proj", None)
+    fc2_proj = getattr(moe, "fc2_latent_proj", None)
+    fc2_norm = getattr(moe, "fc2_norm", None)
+    if (
+        experts is None
+        or shared is None
+        or gate is None
+        or fc1_proj is None
+        or fc2_proj is None
+        or getattr(gate, "bias", None) is not None
+        or getattr(fc1_proj, "bias", None) is not None
+        or getattr(fc2_proj, "bias", None) is not None
+        or getattr(experts, "_quasar_inline_csf_w1_payload", None) is not None
+        or getattr(experts, "_quasar_csf_w13_sf", None) is not None
+    ):
+        return None
+
+    w1 = getattr(experts, "w13_weight", None)
+    w1_s = getattr(experts, "w13_weight_scale", None)
+    w2 = getattr(experts, "w2_weight", None)
+    w2_s = getattr(experts, "w2_weight_scale", None)
+    sh_up = getattr(shared, "up_proj", None)
+    sh_dn = getattr(shared, "down_proj", None)
+    if (
+        w1 is None
+        or w1_s is None
+        or w2 is None
+        or w2_s is None
+        or sh_up is None
+        or sh_dn is None
+        or getattr(sh_up, "bias", None) is not None
+        or getattr(sh_dn, "bias", None) is not None
+    ):
+        return None
+
+    fc1_w = getattr(fc1_proj, "weight", None)
+    fc1_s = getattr(fc1_proj, "weight_scale_inv", None)
+    fc2_w = getattr(fc2_proj, "weight", None)
+    fc2_s = getattr(fc2_proj, "weight_scale_inv", None)
+    sh_up_w = getattr(sh_up, "weight", None)
+    sh_up_s = getattr(sh_up, "weight_scale_inv", None)
+    sh_dn_w = getattr(sh_dn, "weight", None)
+    sh_dn_s = getattr(sh_dn, "weight_scale_inv", None)
+    if any(w is None or getattr(w, "is_shuffled", False) for w in (fc1_w, fc2_w, sh_up_w, sh_dn_w)):
+        return None
+
+    if not can_use_persistent_shortcut_moe_with_shared(
+        routed_input,
+        gate.weight,
+        fc1_w,
+        w1,
+        w1_s,
+        w2,
+        w2_s,
+        fc2_w,
+        sh_up_w,
+        sh_dn_w,
+        fc1_latent_scale=fc1_s,
+        fc2_latent_scale=fc2_s,
+        shared_x=shared_input,
+        shared_up_scale=sh_up_s,
+        shared_down_scale=sh_dn_s,
+    ):
+        return None
+
+    cfg = getattr(experts, "moe_runner_config", None)
+    clamp_limit = float(getattr(cfg, "gemm1_clamp_limit", 16.0) or 16.0)
+    shared_clamp = float(getattr(shared, "clamp_value", clamp_limit) or clamp_limit)
+    fc2_norm_w = getattr(fc2_norm, "weight", None) if fc2_norm is not None else None
+    fc2_norm_eps = float(getattr(fc2_norm, "variance_epsilon", 1e-6)) if fc2_norm is not None else 1e-6
+    bias_on_logits = getattr(moe, "_router_bias_space", "score") == "logit"
+
+    return persistent_shortcut_moe_with_shared_sm120(
+        routed_input,
+        gate.weight,
+        fc1_w,
+        w1,
+        w1_s,
+        w2,
+        w2_s,
+        fc2_w,
+        sh_up_w,
+        sh_dn_w,
+        correction_bias=getattr(gate, "e_score_correction_bias", None),
+        fc1_latent_scale=fc1_s,
+        fc2_norm_w=fc2_norm_w,
+        fc2_latent_scale=fc2_s,
+        shared_x=shared_input,
+        shared_up_scale=sh_up_s,
+        shared_down_scale=sh_dn_s,
+        clamp_limit=clamp_limit,
+        shared_clamp_limit=shared_clamp,
+        fc2_norm_eps=fc2_norm_eps,
+        renormalize=bool(getattr(moe, "_router_renormalize", True)),
+        bias_on_logits=bias_on_logits,
+        routed_scale=float(getattr(moe, "_router_routed_scale", 1.0)),
+    )
+
+
 # ============================================================================
 # 2. Qwen4-35B & Agent-Venus-125B Persistent Post-Attn NVFP4 MoE Wrappers
 # ============================================================================
@@ -419,6 +554,15 @@ def persistent_hc_moe_with_shared_enabled() -> bool:
         return False
     ext = _get_ext()
     return ext is not None and hasattr(ext, "qf_persistent_hc_moe_with_shared")
+
+
+def persistent_hc_boundary_fuse_enabled() -> bool:
+    if not persistent_hc_moe_with_shared_enabled():
+        return False
+    if not _env_flag("QUASAR_PERSISTENT_HC_BOUNDARY_FUSE", "0"):
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "qf_persistent_hc_moe_with_shared_boundary")
 
 
 def persistent_hc_moe_prealloc(
@@ -727,6 +871,599 @@ def persistent_hc_moe_with_shared_sm120(
         bool(renormalize),
         float(routed_scaling_factor),
         use_pdl,
+    )
+
+
+def can_use_persistent_hc_moe_with_shared_boundary(
+    hc_x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    hc_down_fp8: torch.Tensor,
+    hc_s_down: torch.Tensor,
+    hc_up_fp8: torch.Tensor,
+    hc_s_up: torch.Tensor,
+    gate_w: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    shared_gate_up_w: torch.Tensor,
+    shared_down_w: torch.Tensor,
+    top_k: int,
+    *,
+    w13_sf: Optional[torch.Tensor] = None,
+    w2_sf: Optional[torch.Tensor] = None,
+    w13_sf_payload: Optional[torch.Tensor] = None,
+    w13_sf_offsets: Optional[torch.Tensor] = None,
+    w2_sf_payload: Optional[torch.Tensor] = None,
+    w2_sf_offsets: Optional[torch.Tensor] = None,
+    csf_mode: Optional[str] = None,
+    shared_gate_up_scale: Optional[torch.Tensor] = None,
+    shared_down_scale: Optional[torch.Tensor] = None,
+    shared_gate_w: Optional[torch.Tensor] = None,
+    hc_y: Optional[torch.Tensor] = None,
+    hc_gate_in: Optional[torch.Tensor] = None,
+    hc_inject_bf16: Optional[torch.Tensor] = None,
+    score_func: str = "softmax",
+) -> bool:
+    if not persistent_hc_boundary_fuse_enabled() or torch.compiler.is_compiling():
+        return False
+    if score_func not in _SCORE_FUNC_MAP:
+        return False
+    if (
+        not hc_x.is_cuda
+        or not hc_x.is_contiguous()
+        or hc_x.dtype != torch.bfloat16
+        or hc_x.ndim != 2
+    ):
+        return False
+    m, width = int(hc_x.shape[0]), int(hc_x.shape[1])
+    if m < 1 or m > MAX_PERSISTENT_M or (width % 4) != 0:
+        return False
+    hidden = width // 4
+    rank = hidden // 8
+    if (
+        w13.ndim != 3
+        or w2.ndim != 3
+        or not w13.is_cuda
+        or not w2.is_cuda
+        or w13.device != hc_x.device
+        or w2.device != hc_x.device
+        or w13.dtype != torch.uint8
+        or w2.dtype != torch.uint8
+        or not w13.is_contiguous()
+        or not w2.is_contiguous()
+    ):
+        return False
+    e = int(w13.shape[0])
+    inter = int(w2.shape[2]) * 2
+    if (hidden, inter, e, int(top_k)) not in _HC_SUPPORTED_SHAPES:
+        return False
+    if (
+        not hc_norm_w.is_cuda
+        or not hc_norm_w.is_contiguous()
+        or hc_norm_w.dtype != torch.bfloat16
+        or hc_norm_w.numel() != width
+        or not hc_down_fp8.is_cuda
+        or not hc_down_fp8.is_contiguous()
+        or hc_down_fp8.element_size() != 1
+        or tuple(hc_down_fp8.shape) != (rank, width)
+        or not hc_s_down.is_cuda
+        or not hc_s_down.is_contiguous()
+        or hc_s_down.dtype != torch.float32
+        or hc_s_down.numel() != rank
+        or not hc_up_fp8.is_cuda
+        or not hc_up_fp8.is_contiguous()
+        or hc_up_fp8.element_size() != 1
+        or tuple(hc_up_fp8.shape) != (width, rank)
+        or not hc_s_up.is_cuda
+        or not hc_s_up.is_contiguous()
+        or hc_s_up.dtype != torch.float32
+        or hc_s_up.numel() != width
+    ):
+        return False
+    if hc_y is not None:
+        if (
+            hc_gate_in is None
+            or not hc_y.is_cuda
+            or not hc_y.is_contiguous()
+            or hc_y.dtype != torch.bfloat16
+            or tuple(hc_y.shape) != (m, hidden)
+            or not hc_gate_in.is_cuda
+            or not hc_gate_in.is_contiguous()
+            or hc_gate_in.dtype != torch.float32
+            or hc_gate_in.numel() not in (m * 4, m * 16)
+        ):
+            return False
+    if hc_inject_bf16 is not None and (
+        not hc_inject_bf16.is_cuda
+        or not hc_inject_bf16.is_contiguous()
+        or hc_inject_bf16.dtype != torch.bfloat16
+        or tuple(hc_inject_bf16.shape) != (4, width)
+    ):
+        return False
+    use_csf = w13_sf_payload is not None
+    if use_csf:
+        ext = _get_ext()
+        req_fn = (
+            "qf_persistent_hc_moe_with_shared_boundary_csf_fw4"
+            if csf_mode == "fw4"
+            else "qf_persistent_hc_moe_with_shared_boundary_csf"
+        )
+        if ext is None or not hasattr(ext, req_fn):
+            return False
+        if (
+            w13_sf_offsets is None
+            or w2_sf_payload is None
+            or w2_sf_offsets is None
+            or not w13_sf_payload.is_cuda
+            or not w2_sf_payload.is_cuda
+            or not w13_sf_offsets.is_cuda
+            or not w2_sf_offsets.is_cuda
+        ):
+            return False
+    else:
+        if (
+            w13_sf is None
+            or w2_sf is None
+            or not w13_sf.is_cuda
+            or not w2_sf.is_cuda
+            or not w13_sf.is_contiguous()
+            or not w2_sf.is_contiguous()
+            or w13_sf.element_size() != 1
+            or w2_sf.element_size() != 1
+        ):
+            return False
+    if (
+        not gate_w.is_cuda
+        or not gate_w.is_contiguous()
+        or gate_w.dtype != torch.bfloat16
+        or tuple(gate_w.shape) != (e, hidden)
+        or not shared_gate_up_w.is_cuda
+        or not shared_down_w.is_cuda
+        or not shared_gate_up_w.is_contiguous()
+        or not shared_down_w.is_contiguous()
+    ):
+        return False
+    is_fp8 = shared_gate_up_scale is not None
+    if (shared_down_scale is not None) != is_fp8:
+        return False
+    if is_fp8:
+        if (
+            shared_gate_up_w.dtype not in _FP8_DTYPES
+            or shared_down_w.dtype not in _FP8_DTYPES
+            or tuple(shared_gate_up_w.shape) != (2 * inter, hidden)
+            or tuple(shared_down_w.shape) != (hidden, inter)
+            or shared_gate_up_scale.dtype != torch.float32
+            or shared_down_scale.dtype != torch.float32
+        ):
+            return False
+    else:
+        if (
+            shared_gate_up_w.dtype != torch.bfloat16
+            or shared_down_w.dtype != torch.bfloat16
+            or tuple(shared_gate_up_w.shape) != (2 * inter, hidden)
+            or tuple(shared_down_w.shape) != (hidden, inter)
+        ):
+            return False
+    if shared_gate_w is not None and (
+        not shared_gate_w.is_cuda
+        or not shared_gate_w.is_contiguous()
+        or shared_gate_w.dtype != torch.bfloat16
+        or shared_gate_w.numel() != hidden
+    ):
+        return False
+    return True
+
+
+def persistent_hc_moe_with_shared_boundary_sm120(
+    hc_x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    hc_down_fp8: torch.Tensor,
+    hc_s_down: torch.Tensor,
+    hc_up_fp8: torch.Tensor,
+    hc_s_up: torch.Tensor,
+    hc_eps: float,
+    gate_w: torch.Tensor,
+    w13: torch.Tensor,
+    g1_alpha: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w2: torch.Tensor,
+    g2_alpha: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    shared_gate_up_w: torch.Tensor,
+    shared_down_w: torch.Tensor,
+    *,
+    top_k: int,
+    hc_y: Optional[torch.Tensor] = None,
+    hc_gate_in: Optional[torch.Tensor] = None,
+    hc_x_out: Optional[torch.Tensor] = None,
+    hc_inject_bf16: Optional[torch.Tensor] = None,
+    hc_gate_out: Optional[torch.Tensor] = None,
+    w13_sf: Optional[torch.Tensor] = None,
+    w2_sf: Optional[torch.Tensor] = None,
+    w13_sf_payload: Optional[torch.Tensor] = None,
+    w13_sf_offsets: Optional[torch.Tensor] = None,
+    w2_sf_payload: Optional[torch.Tensor] = None,
+    w2_sf_offsets: Optional[torch.Tensor] = None,
+    csf_mode: Optional[str] = None,
+    correction_bias: Optional[torch.Tensor] = None,
+    shared_gate_up_scale: Optional[torch.Tensor] = None,
+    shared_down_scale: Optional[torch.Tensor] = None,
+    shared_gate_w: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    score_func: str = "softmax",
+    renormalize: bool = True,
+    routed_scaling_factor: float = 1.0,
+    pdl: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Execute single-launch GB202 Phase -1 HC_boundary_2 + Persistent NVFP4 MoE + Shared Expert.
+
+    Returns ``(moe_out [M, H], combined_x [M, 4*H], gate_out [M, 4] or None)``.
+    """
+    ext = _get_ext()
+    use_csf = w13_sf_payload is not None
+    use_fw4 = use_csf and csf_mode == "fw4"
+    fn_name = (
+        "qf_persistent_hc_moe_with_shared_boundary_csf_fw4"
+        if use_fw4
+        else (
+            "qf_persistent_hc_moe_with_shared_boundary_csf"
+            if use_csf
+            else "qf_persistent_hc_moe_with_shared_boundary"
+        )
+    )
+    if ext is None or not hasattr(ext, fn_name):
+        raise RuntimeError(f"qfuse_ext.{fn_name} is not compiled in this Quasar build")
+    if score_func not in _SCORE_FUNC_MAP:
+        raise ValueError(f"Unsupported score_func={score_func!r}")
+
+    hc_x_c = hc_x.contiguous()
+    m = int(hc_x_c.shape[0])
+    hidden = int(hc_x_c.shape[1]) // 4
+    dev_idx = hc_x_c.device.index or 0
+    if dev_idx not in _HC_PREALLOC_DEVS and not torch.cuda.is_current_stream_capturing():
+        persistent_hc_moe_prealloc(
+            hc_x_c,
+            max_m=MAX_PERSISTENT_M,
+            max_h=hidden,
+            max_i=int(w2.shape[2]) * 2,
+            max_e=int(w13.shape[0]),
+            max_topk=int(top_k),
+        )
+
+    if hc_y is not None:
+        combined_x = (
+            hc_x_out.contiguous()
+            if (hc_x_out is not None and hc_x_out.is_contiguous())
+            else torch.empty_like(hc_x_c)
+        )
+    else:
+        combined_x = hc_x_c
+
+    gate_out_t = None
+    if hc_inject_bf16 is not None:
+        gate_out_t = (
+            hc_gate_out.contiguous()
+            if (hc_gate_out is not None and hc_gate_out.is_contiguous())
+            else torch.empty((m, 4), dtype=torch.float32, device=hc_x_c.device)
+        )
+
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    if use_csf:
+        fn = getattr(ext, fn_name)
+        moe_out = fn(
+            hc_x_c,
+            hc_y.contiguous() if hc_y is not None else None,
+            hc_gate_in.contiguous() if hc_gate_in is not None else None,
+            combined_x if hc_y is not None else None,
+            hc_norm_w.contiguous(),
+            hc_down_fp8.view(torch.uint8).contiguous(),
+            hc_s_down.contiguous(),
+            hc_up_fp8.view(torch.uint8).contiguous(),
+            hc_s_up.contiguous(),
+            hc_inject_bf16.contiguous() if hc_inject_bf16 is not None else None,
+            gate_out_t,
+            float(hc_eps),
+            gate_w.contiguous(),
+            correction_bias.contiguous() if correction_bias is not None else None,
+            w13.contiguous(),
+            w13_sf_payload.contiguous(),
+            w13_sf_offsets.contiguous(),
+            g1_alpha.contiguous(),
+            a1_gscale.contiguous(),
+            w2.contiguous(),
+            w2_sf_payload.contiguous(),
+            w2_sf_offsets.contiguous(),
+            g2_alpha.contiguous(),
+            a2_gscale.contiguous(),
+            shared_gate_up_w.contiguous(),
+            shared_gate_up_scale.reshape(-1).contiguous() if shared_gate_up_scale is not None else None,
+            shared_down_w.contiguous(),
+            shared_down_scale.reshape(-1).contiguous() if shared_down_scale is not None else None,
+            shared_gate_w.contiguous() if shared_gate_w is not None else None,
+            out,
+            int(top_k),
+            _SCORE_FUNC_MAP[score_func],
+            bool(renormalize),
+            float(routed_scaling_factor),
+            use_pdl,
+        )
+    else:
+        moe_out = ext.qf_persistent_hc_moe_with_shared_boundary(
+            hc_x_c,
+            hc_y.contiguous() if hc_y is not None else None,
+            hc_gate_in.contiguous() if hc_gate_in is not None else None,
+            combined_x if hc_y is not None else None,
+            hc_norm_w.contiguous(),
+            hc_down_fp8.view(torch.uint8).contiguous(),
+            hc_s_down.contiguous(),
+            hc_up_fp8.view(torch.uint8).contiguous(),
+            hc_s_up.contiguous(),
+            hc_inject_bf16.contiguous() if hc_inject_bf16 is not None else None,
+            gate_out_t,
+            float(hc_eps),
+            gate_w.contiguous(),
+            correction_bias.contiguous() if correction_bias is not None else None,
+            w13.contiguous(),
+            w13_sf.view(torch.uint8).contiguous(),
+            g1_alpha.contiguous(),
+            a1_gscale.contiguous(),
+            w2.contiguous(),
+            w2_sf.view(torch.uint8).contiguous(),
+            g2_alpha.contiguous(),
+            a2_gscale.contiguous(),
+            shared_gate_up_w.contiguous(),
+            shared_gate_up_scale.reshape(-1).contiguous() if shared_gate_up_scale is not None else None,
+            shared_down_w.contiguous(),
+            shared_down_scale.reshape(-1).contiguous() if shared_down_scale is not None else None,
+            shared_gate_w.contiguous() if shared_gate_w is not None else None,
+            out,
+            int(top_k),
+            _SCORE_FUNC_MAP[score_func],
+            bool(renormalize),
+            float(routed_scaling_factor),
+            use_pdl,
+        )
+    return moe_out, combined_x, gate_out_t
+
+
+def try_persistent_hc_moe_with_shared_boundary(
+    *,
+    mlp_hc,
+    mlp_block,
+    hidden_states: torch.Tensor,
+    pending_combine=None,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
+    """High-level SGLang helper fusing Phase -1 ``HC_boundary_2`` + Persistent NVFP4 MoE + Shared.
+
+    Returns ``(moe_out [M, H], combined_x [M, 4*H], gate_out [M, 4] or None)`` or ``None`` to
+    fall back cleanly to the separate boundary + MoE path.
+    """
+    if (
+        not persistent_hc_boundary_fuse_enabled()
+        or torch.compiler.is_compiling()
+        or mlp_hc is None
+        or mlp_block is None
+        or getattr(mlp_block, "shared_expert", None) is None
+        or getattr(mlp_block, "enable_shared_expert_fusion", False)
+        or getattr(mlp_block, "is_nextn", False)
+        or not hidden_states.is_cuda
+        or hidden_states.ndim != 2
+        or hidden_states.dtype != torch.bfloat16
+    ):
+        return None
+
+    m = int(hidden_states.shape[0])
+    if m < 1 or m > MAX_PERSISTENT_M:
+        return None
+
+    if not getattr(getattr(mlp_hc, "config", None), "hc_per_branch_norm", False):
+        return None
+    hc_count = int(getattr(mlp_hc, "hc_count", 0))
+    hidden = int(getattr(mlp_hc, "hidden_size", 0))
+    if hc_count != 4 or int(hidden_states.shape[1]) != 4 * hidden:
+        return None
+
+    # Extract HC_boundary_2 FP8 mix weights and optional pending combine / inject tensors.
+    w_down = getattr(getattr(mlp_hc, "input_mix_weight_down", None), "weight", None)
+    w_up = getattr(getattr(mlp_hc, "input_mix_weight_up", None), "weight", None)
+    norm_mod = getattr(mlp_hc, "hc_norm", None)
+    norm_w = getattr(norm_mod, "weight", None)
+    eps = getattr(norm_mod, "variance_epsilon", None)
+    if (
+        w_down is None
+        or w_up is None
+        or norm_w is None
+        or eps is None
+        or w_down.dtype != torch.float8_e4m3fn
+        or w_up.dtype != torch.float8_e4m3fn
+    ):
+        return None
+
+    try:
+        from quasar.kernels.sm120_online_fp8 import rowwise_scale_of
+        from quasar.runtime import moe as rt_moe
+    except ImportError:
+        return None
+
+    s_down = rowwise_scale_of(w_down)
+    s_up = rowwise_scale_of(w_up)
+    if s_down is None or s_up is None:
+        return None
+
+    hc_x = hidden_states
+    hc_y = None
+    hc_gate_in = None
+    hc_x_out = None
+    if pending_combine is not None:
+        if getattr(pending_combine, "aux_mean_out", None) is not None:
+            return None
+        hc_x = getattr(pending_combine, "residual", None)
+        hc_y = getattr(pending_combine, "block_output", None)
+        gate_obj = getattr(pending_combine, "gate", None)
+        hc_gate_in = getattr(gate_obj, "parts", None)
+        if hc_gate_in is None:
+            hc_gate_in = getattr(gate_obj, "dots", None)
+        if hc_x is None or hc_y is None or hc_gate_in is None:
+            return None
+        hc_x_out = hidden_states
+
+    hc_inject_bf16 = None
+    inj_mod = getattr(mlp_hc, "block_inject_weight", None)
+    if inj_mod is not None:
+        iw = getattr(inj_mod, "weight", None)
+        if (
+            isinstance(iw, torch.Tensor)
+            and iw.dtype == torch.bfloat16
+            and iw.is_contiguous()
+            and tuple(iw.shape) == (4, 4 * hidden)
+        ):
+            hc_inject_bf16 = iw
+
+    # Extract MoE + Shared Expert tensors via Quasar runtime/moe helpers.
+    experts = getattr(mlp_block, "experts", None)
+    shared_expert = getattr(mlp_block, "shared_expert", None)
+    shared_gate = getattr(mlp_block, "shared_expert_gate", None)
+    gate_w = getattr(getattr(mlp_block, "gate", None), "weight", None)
+    topk_cfg = getattr(getattr(mlp_block, "topk", None), "topk_config", None)
+    if experts is None or gate_w is None or topk_cfg is None or type(gate_w.data) is not torch.Tensor:
+        return None
+    if getattr(shared_expert, "_enable_silu_fp4_quant_fusion", False):
+        return None
+    act_fn = getattr(shared_expert, "act_fn", None)
+    if act_fn is None or type(act_fn).__name__ != "SiluAndMul":
+        return None
+    gu_proj = getattr(shared_expert, "gate_up_proj", None)
+    dn_proj = getattr(shared_expert, "down_proj", None)
+    if gu_proj is None or dn_proj is None:
+        return None
+
+    csf_w13 = csf_w2 = None
+    csf_mode = None
+    ext_tensors = rt_moe._extract_nvfp4_experts_tensors(experts, hc_x.device)
+    if ext_tensors is not None:
+        w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+    else:
+        csf_tensors = rt_moe._extract_nvfp4_experts_csf_tensors(experts, hc_x.device)
+        if csf_tensors is None:
+            return None
+        w13, csf_w13, g1_alpha, a1_gscale, w2, csf_w2, g2_alpha, a2_gscale, csf_mode = csf_tensors
+        w13_sf = w2_sf = None
+
+    e = int(w13.shape[0])
+    inter = int(w2.shape[2]) * 2
+    top_k = int(topk_cfg.top_k)
+    if (hidden, inter, e, top_k) not in _HC_SUPPORTED_SHAPES:
+        return None
+
+    gu_res = rt_moe._extract_shared_linear_weight(gu_proj, 2 * inter, hidden, hc_x.device)
+    dn_res = rt_moe._extract_shared_linear_weight(dn_proj, hidden, inter, hc_x.device)
+    if gu_res is None or dn_res is None:
+        return None
+    sh_gu_w, sh_gu_s = gu_res
+    sh_dn_w, sh_dn_s = dn_res
+    if (sh_gu_s is not None) != (sh_dn_s is not None):
+        return None
+
+    sgw = None
+    if shared_gate is not None:
+        sgw_raw = getattr(shared_gate, "weight", None)
+        if (
+            getattr(shared_gate, "bias", None) is not None
+            or hasattr(shared_gate, "apply_lora")
+            or not isinstance(sgw_raw, torch.Tensor)
+            or sgw_raw.dtype != torch.bfloat16
+            or sgw_raw.numel() != hidden
+            or not sgw_raw.is_contiguous()
+        ):
+            return None
+        sgw = sgw_raw.reshape(hidden)
+
+    experts_cfg = getattr(experts, "moe_runner_config", None)
+    if topk_cfg.apply_routed_scaling_factor_on_output and topk_cfg.routed_scaling_factor is not None:
+        eff_scale = float(topk_cfg.routed_scaling_factor)
+    elif experts_cfg is not None and getattr(experts_cfg, "routed_scaling_factor", None) is not None:
+        eff_scale = float(experts_cfg.routed_scaling_factor)
+    elif topk_cfg.routed_scaling_factor is not None and float(topk_cfg.routed_scaling_factor) != 1.0:
+        return None
+    else:
+        eff_scale = 1.0
+
+    if csf_w13 is not None and csf_mode == "fw4":
+        w13_sf_p = csf_w13.slots
+        w13_sf_o = csf_w13.overflow_raw
+        w2_sf_p = csf_w2.slots
+        w2_sf_o = csf_w2.overflow_raw
+    else:
+        w13_sf_p = csf_w13.payload if csf_w13 is not None else None
+        w13_sf_o = csf_w13.group_offsets if csf_w13 is not None else None
+        w2_sf_p = csf_w2.payload if csf_w2 is not None else None
+        w2_sf_o = csf_w2.group_offsets if csf_w2 is not None else None
+
+    if not can_use_persistent_hc_moe_with_shared_boundary(
+        hc_x,
+        norm_w,
+        w_down,
+        s_down,
+        w_up,
+        s_up,
+        gate_w,
+        w13,
+        w2,
+        sh_gu_w,
+        sh_dn_w,
+        top_k,
+        w13_sf=w13_sf,
+        w2_sf=w2_sf,
+        w13_sf_payload=w13_sf_p,
+        w13_sf_offsets=w13_sf_o,
+        w2_sf_payload=w2_sf_p,
+        w2_sf_offsets=w2_sf_o,
+        csf_mode=csf_mode,
+        shared_gate_up_scale=sh_gu_s,
+        shared_down_scale=sh_dn_s,
+        shared_gate_w=sgw,
+        hc_y=hc_y,
+        hc_gate_in=hc_gate_in,
+        hc_inject_bf16=hc_inject_bf16,
+        score_func=topk_cfg.scoring_func,
+    ):
+        return None
+
+    return persistent_hc_moe_with_shared_boundary_sm120(
+        hc_x,
+        norm_w,
+        w_down,
+        s_down,
+        w_up,
+        s_up,
+        float(eps),
+        gate_w,
+        w13,
+        g1_alpha,
+        a1_gscale,
+        w2,
+        g2_alpha,
+        a2_gscale,
+        sh_gu_w,
+        sh_dn_w,
+        top_k=top_k,
+        hc_y=hc_y,
+        hc_gate_in=hc_gate_in,
+        hc_x_out=hc_x_out,
+        hc_inject_bf16=hc_inject_bf16,
+        w13_sf=w13_sf,
+        w2_sf=w2_sf,
+        w13_sf_payload=w13_sf_p,
+        w13_sf_offsets=w13_sf_o,
+        w2_sf_payload=w2_sf_p,
+        w2_sf_offsets=w2_sf_o,
+        csf_mode=csf_mode,
+        correction_bias=topk_cfg.correction_bias,
+        shared_gate_up_scale=sh_gu_s,
+        shared_down_scale=sh_dn_s,
+        shared_gate_w=sgw,
+        score_func=topk_cfg.scoring_func,
+        renormalize=bool(topk_cfg.renormalize),
+        routed_scaling_factor=eff_scale,
     )
 
 

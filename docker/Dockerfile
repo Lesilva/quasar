@@ -86,7 +86,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY quasar/csrc/ /opt/quasar/quasar/csrc/
 RUN QUASAR_CUDA_ARCHS="${QUASAR_CUDA_ARCHS}" MAX_JOBS=4 python /opt/quasar/quasar/csrc/build.py
 
-# 4. Copy Quasar source, apply minimal upstream SGLang patches, and install Quasar.
+# 4. Copy Quasar source, apply minimal upstream SGLang & FlashInfer patches, and install Quasar.
 COPY pyproject.toml LICENSE NOTICE README.md /opt/quasar/
 COPY quasar/ /opt/quasar/quasar/
 COPY patches/ /opt/quasar/patches/
@@ -99,7 +99,19 @@ RUN for p in /opt/quasar/patches/sglang/*.patch; do \
       git -C /opt/quasar/sglang apply --check "$p"; \
       git -C /opt/quasar/sglang apply "$p"; \
     done && \
-    uv pip install --no-deps -e /opt/quasar
+    FI_DIR="$(python3 -c 'import flashinfer, os; print(os.path.dirname(flashinfer.__file__))')" && \
+    for p in /opt/quasar/patches/flashinfer/*.patch; do \
+      [ -f "$p" ] || continue; \
+      echo "[quasar] Applying $p"; \
+      (cd "$FI_DIR" && git apply --check "$p" && git apply "$p"); \
+    done && \
+    FI_JC_DIR="$(python3 -c 'import flashinfer_jit_cache, os; print(os.path.dirname(flashinfer_jit_cache.__file__))' 2>/dev/null || true)" && \
+    if [ -n "$FI_JC_DIR" ] && [ -d "$FI_JC_DIR/providers/sm120f/jit_cache/cute_sm12x_gemm" ]; then \
+      echo "[quasar] Removing shadowed prebuilt cute_sm12x_gemm.so so patched SM120 TMA fences take effect"; \
+      rm -rf "$FI_JC_DIR/providers/sm120f/jit_cache/cute_sm12x_gemm"; \
+    fi && \
+    uv pip install --no-deps -e /opt/quasar && \
+    mkdir -p /cache && rm -rf /root/.cache && ln -sfn /cache /root/.cache
 
 # Default Quasar SM12x production feature flags (SM120-only kernels default to auto/capability-gated
 # so SM121/DGX Spark, SM100/B200, and SM90/H100 never crash on startup; all individually overridable).
@@ -152,6 +164,7 @@ ENV QUASAR_MOE=1 \
     QUASAR_CLAMPED_RELU2_SM120=1 \
     QUASAR_MISTRAL5_PREWARM=1 \
     QUASAR_TINY_ROUTER=1 \
+    QUASAR_SCREENED_LM_HEAD=auto \
     TRITON_DEFAULT_FP_FUSION=1 \
     SGLANG_QSA_NVFP4_KV=1 \
     SGLANG_FP8_W8A16_GEMV=1 \

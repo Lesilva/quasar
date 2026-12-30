@@ -229,7 +229,9 @@ def can_use_mxfp8_w8a16_gemv(
     # 208 MiB Cold-L2 calibrated SM120 dispatch boundary vs end-to-end
     # FlashInfer mxfp8_quantize + b12x W8A8 (zero losing cells):
     #   - M == 1: wins all dense shapes (1.12x-1.51x, zero-SMEM FMA).
-    #   - K < 3072 (fc2_latent 3072x768, 40L): W8A16 M=1..3, inline mxf8f6f4 v54 M=4..32 (1.05x-1.11x).
+    #   - K < 2048 (fc2_latent 3072/6144x768): W8A16 FMA M=1..3, single-launch SK=1 WARPS_K=6 mxf8f6f4
+    #     M=4..64 (unioned <=38.4 KiB SMEM = 2 CTAs/SM, 0 K-loop at K=768, 0 split-K cliff).
+    #   - 2048 <= K < 3072: W8A16 M=1..3, inline mxf8f6f4 v54 M=4..32 (N <= 3072).
     #   - K >= 3072:
     #       * N <= 1024 (fc1_latent 768x3072, 40L): W8A16 M=1..3, inline v51 M=4..32 (1.25x-1.41x),
     #         PreQ v64 M=33..64 (1.14x).
@@ -244,7 +246,10 @@ def can_use_mxfp8_w8a16_gemv(
         has_relu2 = clamp_limit is not None and clamp_limit > 0.0
         use_mxf8 = mxf8_tc_enabled()
         use_preq = preq_tc_enabled()
-        if k < 3072:
+        if k < 2048:
+            if n > 6144 or m > (64 if use_mxf8 else 3):
+                return False
+        elif k < 3072:
             if n > 3072 or m > (32 if use_mxf8 else 3):
                 return False
         elif n <= 1024:

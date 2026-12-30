@@ -38,6 +38,7 @@ def test_csrc_present():
         "qf_moe_nvfp4_transposed.cu",
         "qf_fused_router_sm120.cu",
         "qf_bf12_csr_gemv.cu",
+        "qf_screened_lm_head_sm120.cu",
         "qf_persistent_sync_sm120.cuh",
         "qf_persistent_shortcut_moe_sm120.cu",
         "qf_persistent_hc_moe_sm120.cu",
@@ -65,7 +66,7 @@ def test_csrc_present():
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 30 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 31 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -158,13 +159,23 @@ def test_cli_dry_run():
         ],
         env=env, text=True,
     )
-    assert "--served-model-name qwen4-35b-a3b" in out_native and "--api-key sk-quasar-test" in out_native, out_native
+    assert (
+        "--served-model-name qwen4-35b-a3b" in out_native
+        and "--api-key <redacted>" in out_native
+        and "sk-quasar-test" not in out_native
+    ), out_native
     out_q4_8m = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp4_e4m3_block16" in out_q4_8m and "--max-total-tokens 8000000" in out_q4_8m and "--mem-fraction-static 0.95" in out_q4_8m and "--context-length 1048576" in out_q4_8m, out_q4_8m
+    assert "--ple-offload-token-embedding" not in out_q4_8m, out_q4_8m
+    out_q4_8m_hc = subprocess.check_output(
         [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--hicache-size", "32", "--dry-run"],
         env=env, text=True,
     )
-    assert "--max-total-tokens 8000000" in out_q4_8m and "--mem-fraction-static 0.95" in out_q4_8m and "--context-length 1048576" in out_q4_8m, out_q4_8m
-    assert "--enable-hierarchical-cache" in out_q4_8m and "--hicache-size 32" in out_q4_8m and "--ple-offload-token-embedding" not in out_q4_8m, out_q4_8m
+    assert "--kv-cache-dtype fp8_e4m3" in out_q4_8m_hc and "--max-total-tokens 4500000" in out_q4_8m_hc and "--mem-fraction-static 0.935" in out_q4_8m_hc and "--context-length 1048576" in out_q4_8m_hc, out_q4_8m_hc
+    assert "--enable-hierarchical-cache" in out_q4_8m_hc and "--hicache-size 32" in out_q4_8m_hc and "--ple-offload-token-embedding" not in out_q4_8m_hc, out_q4_8m_hc
     out_sh_8m = subprocess.check_output(
         ["bash", os.path.join(REPO, "scripts", "serve-pro6000.sh"), "--dry-run", "--model", "qwen4-35b-8m", "--model-dir", "/models/q4"],
         text=True,
@@ -4272,7 +4283,10 @@ def test_p2_persistent_csf_bq64_and_mxfp8_prefill():
     assert "mxfp4_moe_relu2_decode_csf" in mxfp4_cu and "decode_group_warp_marlin_u64" in mxfp4_cu
 
     prefill_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
-    assert "up_relu2_w4a8_bm128_prefill_kernel" in prefill_cu and "mxfp4_moe_relu2_prefill_csf" in prefill_cu
+    assert (
+        ("up_relu2_w4a8_2mw_prefill_kernel" in prefill_cu or "up_relu2_w4a8_bm128_prefill_kernel" in prefill_cu)
+        and "mxfp4_moe_relu2_prefill_csf" in prefill_cu
+    )
 
     sc_pack_cu = open(os.path.join(REPO, "quasar/csrc/qf_shortcut_sm120.cu"), encoding="utf-8").read()
     assert "qf_pack_sparse_mqa_nvfp4_kv_sm120" in sc_pack_cu and "cvt.rn.satfinite.e2m1x2.f32" in sc_pack_cu
@@ -4281,6 +4295,355 @@ def test_p2_persistent_csf_bq64_and_mxfp8_prefill():
     mqa_cu = open(os.path.join(REPO, "quasar/csrc/sparse_mqa_sm120.cu"), encoding="utf-8").read()
     assert "sm120_l2_stream_for_rows" in mqa_cu
     print("[PASS] Verified P2-B persistent MoE+shared+inline-CSF, P2-C Marlin decode+prefill inline CSF, fc2_latent MXFP8, fused ReLU2->MXFP8 & Sparse-MQA L2 reuse (0043..0048)")
+
+
+def test_v048_full_front_integration():
+    fi_dir = os.path.join(REPO, "patches", "flashinfer")
+    fi_patches = sorted(f for f in os.listdir(fi_dir) if f.endswith(".patch"))
+    assert len(fi_patches) >= 3, f"Expected >= 3 FlashInfer SM120 patches, got {fi_patches}"
+    df = open(os.path.join(REPO, "docker", "Dockerfile"), encoding="utf-8").read()
+    assert "patches/flashinfer/*.patch" in df and "cute_sm12x_gemm" in df
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    for sym in (
+        "sparse_mqa_indexer_ragged_bf16_topk_slots_sm120",
+        "qf_wide_residual_norm_mxfp8_swizzled_sm120",
+        "qf_persistent_hc_moe_csf_fw4",
+        "qf_persistent_hc_moe_with_shared_csf_fw4",
+        "qf_persistent_hc_moe_with_shared_boundary",
+        "qf_persistent_hc_moe_with_shared_boundary_csf_fw4",
+        "qf_screened_lm_head_greedy",
+        "qf_screened_lm_head_logits",
+        "qf_csf_fw4_encode_nvfp4_16x4",
+        "qf_csf_decode_scales_pair",
+    ):
+        assert sym in bind_cpp, f"Missing bind.cpp symbol: {sym}"
+    assert os.path.isfile(os.path.join(REPO, "quasar/runtime/suffix_proposer.py"))
+    assert os.path.isfile(os.path.join(REPO, "quasar/kernels/screened_lm_head_sm120.py"))
+    print(f"[PASS] Verified v0.48.0 full-front integration ({len(fi_patches)} FlashInfer patches, 0049..0051, CSF-FW4, Screened lm_head, Prefill v2)")
+
+
+def test_kv_cache_dtype_selection_and_scaling():
+    """Verify FP8 vs NVFP4 vs BF16 KV cache normalization, fail-fast validation, auto-scaling, CLI, switch & serve-pro6000.sh."""
+    sys.path.insert(0, REPO)
+    try:
+        from quasar.runtime.hardware import (
+            detect_hardware,
+            normalize_kv_cache_dtype,
+            recommend_profile_plan,
+        )
+
+        # 1. Exhaustive normalize_kv_cache_dtype matrix across all flagship + generic profiles
+        matrix_expected = {
+            "qwen4-35b-8m": {
+                "nvfp4": "fp4_e4m3_block16",
+                "NVFP4": "fp4_e4m3_block16",
+                "fp4": "fp4_e4m3_block16",
+                "fp4_e4m3_block16": "fp4_e4m3_block16",
+                "fp8": "fp8_e4m3",
+                "FP8_E4M3": "fp8_e4m3",
+                "fp8_e5m2": "fp8_e5m2",
+                "bf16": "bfloat16",
+                "bfloat16": "bfloat16",
+                "auto": "fp4_e4m3_block16",
+                None: "fp4_e4m3_block16",
+            },
+            "agent-venus-125b-512k": {
+                "nvfp4": "fp4_e4m3_block16",
+                "fp4": "fp4_e4m3_block16",
+                "fp8": "fp8_e4m3",
+                "fp8_e4m3": "fp8_e4m3",
+                "bf16": "bfloat16",
+                "auto": "fp4_e4m3_block16",
+                None: "fp4_e4m3_block16",
+            },
+            "mistral5-nano": {
+                "nvfp4": "fp4_e4m3_block16",
+                "fp4": "fp4_e4m3_block16",
+                "fp4_e4m3_block16": "fp4_e4m3_block16",
+                "fp8": "fp8_e4m3",
+                "fp8_e4m3": "fp8_e4m3",
+                "bf16": "bfloat16",
+                "auto": "fp4_e4m3_block16",
+                None: "fp4_e4m3_block16",
+            },
+            "gemma4-26b": {
+                "fp8": "fp8_e4m3",
+                "fp8_e4m3": "fp8_e4m3",
+                "bf16": "bfloat16",
+                "auto": "auto",
+                None: "auto",
+            },
+            "glm5-flash": {
+                "fp8": "fp8_e4m3",
+                "fp8_e4m3": "fp8_e4m3",
+                "bf16": "bfloat16",
+                "auto": "auto",
+                None: "auto",
+            },
+            "deepseek-flash": {
+                "fp8": "fp8_e4m3",
+                "fp8_e4m3": "fp8_e4m3",
+                "bf16": "bfloat16",
+                "auto": "auto",
+                None: "auto",
+            },
+            "generic": {
+                "nvfp4": "nvfp4",
+                "fp4": "nvfp4",
+                "fp8": "fp8_e4m3",
+                "fp8_e4m3": "fp8_e4m3",
+                "bf16": "bfloat16",
+                "auto": "auto",
+                None: "auto",
+            },
+        }
+        for prof, cases in matrix_expected.items():
+            for raw, expected in cases.items():
+                got, note = normalize_kv_cache_dtype(raw, prof)
+                assert got == expected, f"normalize({raw!r}, {prof!r}) -> {got!r}, expected {expected!r}"
+                assert note is None, f"Unexpected note for ({raw!r}, {prof!r}): {note!r}"
+
+        # 2. Fail-fast ValueError for unsupported NVFP4 combos
+        for bad_prof in ("gemma4-26b", "glm5-flash", "deepseek-flash"):
+            for raw in ("nvfp4", "fp4", "fp4_e4m3_block16"):
+                try:
+                    normalize_kv_cache_dtype(raw, bad_prof)
+                    raise AssertionError(f"Expected ValueError for ({raw!r}, {bad_prof!r})")
+                except ValueError as exc:
+                    assert "--kv-cache-dtype fp8" in str(exc), str(exc)
+
+        for raw in ("nvfp4", "fp4", "fp4_e4m3_block16"):
+            for kw in ({"hicache_size": 32}, {"is_dmtp": True}):
+                try:
+                    normalize_kv_cache_dtype(raw, "qwen4-35b-8m", **kw)
+                    raise AssertionError(f"Expected ValueError for ({raw!r}, qwen4-35b-8m, {kw})")
+                except ValueError as exc:
+                    assert "--kv-cache-dtype fp8" in str(exc), str(exc)
+
+        # Auto/None with HiCache or DMTP auto-selects fp8_e4m3 with a clear warning note
+        for raw in (None, "auto"):
+            got_hc, note_hc = normalize_kv_cache_dtype(raw, "qwen4-35b-8m", hicache_size=32)
+            assert got_hc == "fp8_e4m3" and note_hc and "HiCache" in note_hc, (got_hc, note_hc)
+            got_dm, note_dm = normalize_kv_cache_dtype(raw, "qwen4-35b-1m", is_dmtp=True)
+            assert got_dm == "fp8_e4m3" and note_dm and "DMTP" in note_dm, (got_dm, note_dm)
+
+        # 3. Automatic max_total_tokens & mem_fraction_static scaling on 96g and smaller GPU tiers
+        hw96 = detect_hardware("96g")
+        hw84 = detect_hardware("84g")
+        hw48 = detect_hardware("48g")
+        hw32 = detect_hardware("32g")
+
+        p_1m_fp8 = recommend_profile_plan("qwen4-35b-1m", hw96, kv_cache_dtype="fp8")
+        assert p_1m_fp8.kv_cache_dtype == "fp8_e4m3"
+        assert p_1m_fp8.max_total_tokens == 2500000 and p_1m_fp8.mem_fraction_static <= 0.93, p_1m_fp8
+        assert any("8-bit KV fidelity" in w for w in p_1m_fp8.warnings), p_1m_fp8.warnings
+
+        p_8m_fp8 = recommend_profile_plan("qwen4-35b-8m", hw96, kv_cache_dtype="fp8")
+        assert p_8m_fp8.kv_cache_dtype == "fp8_e4m3"
+        assert p_8m_fp8.max_total_tokens == 4500000 and p_8m_fp8.mem_fraction_static <= 0.935, p_8m_fp8
+
+        p_12m_fp8 = recommend_profile_plan("qwen4-35b-12m", hw96, kv_cache_dtype="fp8")
+        assert p_12m_fp8.kv_cache_dtype == "fp8_e4m3"
+        assert p_12m_fp8.max_total_tokens == 5000000 and p_12m_fp8.mem_fraction_static <= 0.945, p_12m_fp8
+
+        p_v125_fp8 = recommend_profile_plan("agent-venus-125b-512k", hw96, kv_cache_dtype="fp8")
+        assert p_v125_fp8.kv_cache_dtype == "fp8_e4m3"
+        assert p_v125_fp8.max_total_tokens == 850000 and p_v125_fp8.mem_fraction_static <= 0.955, p_v125_fp8
+
+        p_q38_fp8 = recommend_profile_plan("qwen38-512k", hw96, kv_cache_dtype="fp8")
+        assert p_q38_fp8.kv_cache_dtype == "fp8_e4m3"
+        assert p_q38_fp8.max_total_tokens == 1100000 and p_q38_fp8.mem_fraction_static <= 0.950, p_q38_fp8
+
+        # Smaller GPU tiers proportional scaling (~0.57x) & mem cap (-0.01, floor 0.88)
+        p_v125_84_fp8 = recommend_profile_plan("agent-venus-125b-512k", hw84, kv_cache_dtype="fp8")
+        assert p_v125_84_fp8.max_total_tokens == 500000 and p_v125_84_fp8.mem_fraction_static == 0.935, p_v125_84_fp8
+        p_q4_48_fp8 = recommend_profile_plan("qwen4-35b-1m", hw48, kv_cache_dtype="fp8")
+        assert p_q4_48_fp8.max_total_tokens in (1400000, 1450000) and p_q4_48_fp8.mem_fraction_static == 0.92, p_q4_48_fp8
+        p_q4_32_fp8 = recommend_profile_plan("qwen4-35b-1m", hw32, kv_cache_dtype="fp8")
+        assert p_q4_32_fp8.max_total_tokens == 550000 and p_q4_32_fp8.mem_fraction_static == 0.91, p_q4_32_fp8
+
+        # BF16 scaling on QSA (~0.30x, mem <= 0.93)
+        p_8m_bf16 = recommend_profile_plan("qwen4-35b-8m", hw96, kv_cache_dtype="bf16")
+        assert p_8m_bf16.kv_cache_dtype == "bfloat16"
+        assert p_8m_bf16.max_total_tokens == 2400000 and p_8m_bf16.mem_fraction_static <= 0.93, p_8m_bf16
+
+        # Mistral 5 Nano dynamic notes (keep max_total_tokens == 0)
+        p_m5_fp4 = recommend_profile_plan("mistral5-nano", hw96, kv_cache_dtype="nvfp4")
+        p_m5_fp8 = recommend_profile_plan("mistral5-nano", hw96, kv_cache_dtype="fp8")
+        p_m5_bf16 = recommend_profile_plan("mistral5-nano", hw96, kv_cache_dtype="bf16")
+        assert p_m5_fp4.kv_cache_dtype == "fp4_e4m3_block16" and p_m5_fp4.max_total_tokens == 0 and "~6.50M NVFP4" in p_m5_fp4.estimated_kv_note, p_m5_fp4
+        assert p_m5_fp8.kv_cache_dtype == "fp8_e4m3" and p_m5_fp8.max_total_tokens == 0 and "~4.57M FP8" in p_m5_fp8.estimated_kv_note, p_m5_fp8
+        assert any("Triton FP8 fallback" in w for w in p_m5_fp8.warnings), p_m5_fp8.warnings
+        assert p_m5_bf16.kv_cache_dtype == "bfloat16" and p_m5_bf16.max_total_tokens == 0 and "~2.2M BF16" in p_m5_bf16.estimated_kv_note, p_m5_bf16
+    finally:
+        if REPO in sys.path:
+            sys.path.remove(REPO)
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+
+    # 4. `quasar serve --dry-run` checks (QSA + Mistral5 + banner + draft_kv + explicit overrides + fail-fast)
+    out_m5_fp4 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "mistral5-nano", "--gpu-tier", "96g", "--model-path", "/models/m5", "--kv-cache-dtype", "nvfp4", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp4_e4m3_block16" in out_m5_fp4 and "--speculative-draft-kv-cache-dtype fp8_e4m3" in out_m5_fp4, out_m5_fp4
+    assert "kv=fp4_e4m3_block16, draft_kv=fp8_e4m3" in out_m5_fp4, out_m5_fp4
+
+    out_m5_fp8 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "mistral5-nano", "--gpu-tier", "96g", "--model-path", "/models/m5", "--kv-cache-dtype", "fp8", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp8_e4m3" in out_m5_fp8 and "--speculative-draft-kv-cache-dtype fp8_e4m3" in out_m5_fp8, out_m5_fp8
+    assert "kv=fp8_e4m3, draft_kv=fp8_e4m3" in out_m5_fp8, out_m5_fp8
+
+    out_m5_bf16 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "mistral5-nano", "--gpu-tier", "96g", "--model-path", "/models/m5", "--kv-cache-dtype", "bf16", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype bfloat16" in out_m5_bf16 and "--speculative-draft-kv-cache-dtype bfloat16" in out_m5_bf16, out_m5_bf16
+
+    out_v125_fp8 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "agent-venus-125b-512k", "--gpu-tier", "96g", "--model-path", "/models/v125", "--kv-cache-dtype", "fp8", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp8_e4m3" in out_v125_fp8 and "--max-total-tokens 850000" in out_v125_fp8 and "--mem-fraction-static 0.955" in out_v125_fp8, out_v125_fp8
+    assert "--speculative-draft-kv-cache-dtype fp8_e4m3" in out_v125_fp8 and "kv=fp8_e4m3, draft_kv=fp8_e4m3" in out_v125_fp8, out_v125_fp8
+
+    out_v125_fp4 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "agent-venus-125b-512k", "--gpu-tier", "96g", "--model-path", "/models/v125", "--kv-cache-dtype", "nvfp4", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp4_e4m3_block16" in out_v125_fp4 and "--max-total-tokens 1480000" in out_v125_fp4, out_v125_fp4
+    assert "--speculative-draft-kv-cache-dtype" not in out_v125_fp4 and "kv=fp4_e4m3_block16, draft_kv=inherit" in out_v125_fp4, out_v125_fp4
+
+    # Explicit user overrides (--max-total-tokens / --mem-fraction-static) must still be respected
+    out_override = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b-8m", "--gpu-tier", "96g", "--model-path", "/models/q4",
+            "--kv-cache-dtype", "fp8", "--max-total-tokens", "3000000", "--mem-fraction-static", "0.91", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--max-total-tokens 3000000" in out_override and "--mem-fraction-static 0.91" in out_override, out_override
+
+    # CLI fail-fast on unsupported Gemma4 + NVFP4 and QSA + NVFP4 + HiCache
+    r_bad_g4 = subprocess.run(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "gemma4-26b", "--model-path", "/models/g4", "--kv-cache-dtype", "nvfp4", "--dry-run"],
+        env=env, text=True, capture_output=True,
+    )
+    assert r_bad_g4.returncode != 0 and "--kv-cache-dtype fp8" in r_bad_g4.stderr, (r_bad_g4.returncode, r_bad_g4.stderr)
+
+    r_bad_hc = subprocess.run(
+        [sys.executable, "-m", "quasar.runtime.cli", "serve", "--profile", "qwen4-35b-8m", "--model-path", "/models/q4", "--hicache-size", "32", "--kv-cache-dtype", "nvfp4", "--dry-run"],
+        env=env, text=True, capture_output=True,
+    )
+    assert r_bad_hc.returncode != 0 and "--kv-cache-dtype fp8" in r_bad_hc.stderr, (r_bad_hc.returncode, r_bad_hc.stderr)
+
+    # 5. `quasar run --dry-run` forwarding `--kv-cache-dtype`
+    out_run_fp8 = subprocess.check_output(
+        [sys.executable, "-m", "quasar.runtime.cli", "run", "qwen4-35b-8m", "--gpu-tier", "96g", "--kv-cache-dtype", "fp8", "--dry-run"],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp8_e4m3" in out_run_fp8 and "--max-total-tokens 4500000" in out_run_fp8, out_run_fp8
+
+    # 6. `quasar switch --dry-run` with `--kv-cache-dtype fp8` & `nvfp4` (including skipping hardcoded NVFP4 sizing)
+    out_sw_df_fp8 = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "switch", "agent-venus-125b-dflash",
+            "--model-dir", "/models/v125", "--draft-dir", "/models/v125-df",
+            "--kv-cache-dtype", "fp8", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype fp8" in out_sw_df_fp8, out_sw_df_fp8
+    assert "--max-total-tokens 1700000" not in out_sw_df_fp8 and "--mem-fraction-static 0.94" not in out_sw_df_fp8, out_sw_df_fp8
+
+    out_sw_df_fp4 = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "switch", "agent-venus-125b-dflash",
+            "--model-dir", "/models/v125", "--draft-dir", "/models/v125-df",
+            "--kv-cache-dtype", "nvfp4", "--dry-run",
+        ],
+        env=env, text=True,
+    )
+    assert "--kv-cache-dtype nvfp4" in out_sw_df_fp4 and "--max-total-tokens 1700000" in out_sw_df_fp4 and "--mem-fraction-static 0.94" in out_sw_df_fp4, out_sw_df_fp4
+
+    # 7. `scripts/serve-pro6000.sh --dry-run` + `bash -n`
+    sh_path = os.path.join(REPO, "scripts", "serve-pro6000.sh")
+    subprocess.run(["bash", "-n", sh_path], check=True)
+    out_sh_auto = subprocess.check_output(
+        ["bash", sh_path, "--dry-run", "--model", "qwen4-35b-8m", "--model-dir", "/models/q4"],
+        text=True,
+    )
+    assert "--kv-cache-dtype auto" in out_sh_auto and "--kv-cache-dtype nvfp4" not in out_sh_auto, out_sh_auto
+    out_sh_fp8 = subprocess.check_output(
+        ["bash", sh_path, "--dry-run", "--model", "mistral5-nano", "--model-dir", "/models/m5", "--kv-cache-dtype", "fp8"],
+        text=True,
+    )
+    assert "--profile mistral5-nano" in out_sh_fp8 and "--kv-cache-dtype fp8" in out_sh_fp8 and "nemochonk-nano" in out_sh_fp8, out_sh_fp8
+    out_sh_fp4 = subprocess.check_output(
+        ["bash", sh_path, "--dry-run", "--model", "nemochonk-nano", "--model-dir", "/models/m5", "--kv-cache-dtype", "nvfp4"],
+        text=True,
+    )
+    assert "--profile mistral5-nano" in out_sh_fp4 and "--kv-cache-dtype nvfp4" in out_sh_fp4, out_sh_fp4
+    env_sh = dict(os.environ, QUASAR_KV_CACHE_DTYPE="fp8")
+    out_sh_env = subprocess.check_output(
+        ["bash", sh_path, "--dry-run", "--model", "agent-venus-125b-512k", "--model-dir", "/models/v125"],
+        env=env_sh, text=True,
+    )
+    assert "--kv-cache-dtype fp8" in out_sh_env, out_sh_env
+    print("[PASS] Verified FP8 vs NVFP4 vs BF16 KV cache selection, fail-fast checks, auto-scaling, CLI, switch & serve-pro6000.sh")
+
+
+def test_issue4_fixes():
+    """Verify GitHub Issue #4 fixes: API key redaction, 0052 stray </think> strip, cache symlink, compose & script cleanup."""
+    env = dict(os.environ, PYTHONPATH=REPO)
+
+    # 1. Plaintext --api-key / --admin-api-key redaction in [quasar] Launching:
+    out_secret = subprocess.check_output(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b-8m", "--gpu-tier", "84g",
+            "--model-path", "/models/q4",
+            "--api-key", "sk-top-secret-12345",
+            "--dry-run",
+            "--", "--admin-api-key=sk-admin-99999",
+        ],
+        env=env,
+        text=True,
+    )
+    assert "sk-top-secret-12345" not in out_secret, out_secret
+    assert "sk-admin-99999" not in out_secret, out_secret
+    assert "--api-key <redacted>" in out_secret, out_secret
+    assert "--admin-api-key=<redacted>" in out_secret, out_secret
+
+    # 2. Patch 0052: Qwen3Detector & Qwen4ReasoningDetector stray leading </think> strip
+    p52 = os.path.join(REPO, "patches", "sglang", "0052-quasar-qwen4-strip-leading-stray-think-close.patch")
+    assert os.path.isfile(p52), f"Missing {p52}"
+    p52_txt = open(p52, encoding="utf-8").read()
+    for needle in (
+        "class Qwen3Detector",
+        "class Qwen4ReasoningDetector",
+        "_lead_buffer",
+        "_checked_leading_close",
+        "while text.lstrip().startswith(self.think_end_token):",
+        "def finish(self) -> StreamingParseResult:",
+    ):
+        assert needle in p52_txt, f"Missing {needle!r} in 0052 patch"
+
+    # 3. Unified /root/.cache -> /cache symlink in Dockerfile & /cache mount in docker-compose.yml
+    df_txt = open(os.path.join(REPO, "docker", "Dockerfile"), encoding="utf-8").read()
+    assert "ln -sfn /cache /root/.cache" in df_txt, "Dockerfile missing /root/.cache -> /cache symlink"
+    assert "QUASAR_SCREENED_LM_HEAD=auto" in df_txt, "Dockerfile missing QUASAR_SCREENED_LM_HEAD=auto"
+    dc_txt = open(os.path.join(REPO, "docker-compose.yml"), encoding="utf-8").read()
+    assert "quasar_cache:/cache" in dc_txt, "docker-compose.yml should mount quasar_cache:/cache"
+
+    # 4. scripts/serve-pro6000.sh stale pre-v0.47.0 overrides removed
+    sh_txt = open(os.path.join(REPO, "scripts", "serve-pro6000.sh"), encoding="utf-8").read()
+    assert "QUASAR_FUSED_DRAFT_SAMPLE=0" not in sh_txt, "Stale QUASAR_FUSED_DRAFT_SAMPLE=0 in serve-pro6000.sh"
+    assert "SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION=0" not in sh_txt, "Stale GDN env in serve-pro6000.sh"
+    print("[PASS] Verified Issue #4 fixes: API key redaction, 0052 stray </think> strip, /cache symlink & script cleanup")
 
 
 if __name__ == "__main__":
@@ -4316,5 +4679,8 @@ if __name__ == "__main__":
     test_v046_c1_fusions_block_fp8_mtp_and_pdl_57362()
     test_v046_wave2_w4a8_decode_fp8tc_mtp_and_gdn_verify()
     test_p2_persistent_csf_bq64_and_mxfp8_prefill()
+    test_v048_full_front_integration()
+    test_kv_cache_dtype_selection_and_scaling()
+    test_issue4_fixes()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

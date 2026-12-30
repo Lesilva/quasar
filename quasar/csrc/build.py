@@ -32,6 +32,7 @@ load(
         d + "/qf_moe_nvfp4_transposed.cu",
         d + "/qf_fused_router_sm120.cu",
         d + "/qf_bf12_csr_gemv.cu",
+        d + "/qf_screened_lm_head_sm120.cu",
         d + "/qf_persistent_shortcut_moe_sm120.cu",
         d + "/qf_persistent_hc_moe_sm120.cu",
         d + "/qf_csf_scales_sm120.cu",

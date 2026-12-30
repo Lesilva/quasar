@@ -36,6 +36,8 @@ MAX_SUPPORTED_M = 128
 
 _LOGGED_ACTIVE = False
 _PREALLOC_DEVICES: set[int] = set()
+_PREFILL_CSF_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_PREFILL_CSF_STREAMS: dict[int, torch.cuda.Stream] = {}
 
 _UE8M0_DTYPES: tuple[torch.dtype, ...] = tuple(
     dt
@@ -217,29 +219,89 @@ def prefill_enabled() -> bool:
     return ext is not None and hasattr(ext, "mxfp4_moe_relu2_prefill")
 
 
+def _prefill_csf_mode() -> str:
+    """Resolve Marlin MXFP4 prefill CSF strategy: 'hybrid' (default, <1% delta) or 'inline'."""
+    raw = os.environ.get("QUASAR_MXFP4_PREFILL_CSF_MODE", "hybrid").strip().lower()
+    if raw in ("inline", "inlined", "v1"):
+        return "inline"
+    return "hybrid"
+
+
+def _prefill_csf_use_side_stream() -> bool:
+    """Optional side-stream overlap for eager hybrid prefill CSF decode (default off; PDL main stream)."""
+    return _env_flag("QUASAR_MXFP4_PREFILL_CSF_STREAM", "0")
+
+
+def prealloc_prefill_csf_scratch(
+    like: torch.Tensor,
+    num_experts: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Optional pre-capture 1-layer dense scale scratch for captured prefill CUDA graphs."""
+    dev = like.device
+    dev_idx = dev.index if dev.index is not None else 0
+    w1_bytes = int(num_experts) * (SUPPORTED_HIDDEN // 32) * SUPPORTED_INTER
+    w2_bytes = int(num_experts) * (SUPPORTED_INTER // 32) * SUPPORTED_HIDDEN
+    pair = _PREFILL_CSF_SCRATCH.get(dev_idx)
+    if pair is not None and pair[0].numel() >= w1_bytes and pair[1].numel() >= w2_bytes:
+        return pair
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "prealloc_prefill_csf_scratch() must be called before CUDA graph capture"
+        )
+    req1 = max(w1_bytes, int(pair[0].numel()) if pair is not None else 0)
+    req2 = max(w2_bytes, int(pair[1].numel()) if pair is not None else 0)
+    b1 = torch.empty((req1,), dtype=torch.uint8, device=dev)
+    b2 = torch.empty((req2,), dtype=torch.uint8, device=dev)
+    _PREFILL_CSF_SCRATCH[dev_idx] = (b1, b2)
+    return b1, b2
+
+
 def inline_csf_enabled() -> bool:
-    """Return True iff SM120 zero-overhead inline Marlin G=64 CSF MoE (decode + prefill) is enabled."""
+    """Return True iff SM120 Hybrid Marlin G=64 CSF MoE (inline decode + hybrid prefill) is enabled.
+
+    Policy:
+      - ``QUASAR_CSF_SCALES=0``: master kill-switch.
+      - ``QUASAR_MXFP4_INLINE_CSF``: explicit ``"1"``/``"0"``/``"auto"``. When unset,
+        automatically follows ``QUASAR_CSF_MOE_SCALES`` so enabling CSF on NemoChonk uses
+        zero-scratch Hybrid Decode-Inline / Overlapped-Prefill CSF automatically.
+    """
     if not _env_flag("QUASAR_CSF_SCALES", "1"):
         return False
-    raw = os.environ.get("QUASAR_MXFP4_INLINE_CSF", "0").strip().lower()
-    if raw in ("0", "false", "no", "off", ""):
+    raw = os.environ.get("QUASAR_MXFP4_INLINE_CSF", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
         return False
-    if raw == "auto":
+    if raw == "":
         try:
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            if props.total_memory >= 90 * (1024**3):
+            from quasar.kernels.csf_scales_sm120 import csf_moe_compression_enabled
+
+            if not csf_moe_compression_enabled():
                 return False
+        except Exception:
+            return False
+    elif raw == "auto":
+        try:
+            from quasar.kernels.csf_scales_sm120 import csf_moe_compression_enabled
+
+            if not csf_moe_compression_enabled():
+                props = torch.cuda.get_device_properties(torch.cuda.current_device())
+                if props.total_memory >= 90 * (1024**3):
+                    return False
         except Exception:
             return False
     if not enabled() or not prefill_enabled():
         return False
     ext = _get_ext()
-    return (
-        ext is not None
-        and hasattr(ext, "qf_csf_encode_scales")
+    if ext is None:
+        return False
+    has_base = (
+        hasattr(ext, "qf_csf_encode_scales")
         and hasattr(ext, "mxfp4_moe_relu2_decode_csf")
-        and hasattr(ext, "mxfp4_moe_relu2_prefill_csf")
     )
+    if not has_base:
+        return False
+    if _prefill_csf_mode() == "inline":
+        return hasattr(ext, "mxfp4_moe_relu2_prefill_csf")
+    return hasattr(ext, "qf_csf_decode_scales") and hasattr(ext, "mxfp4_moe_relu2_prefill")
 
 
 def prealloc(
@@ -307,7 +369,6 @@ def can_use_mxfp4_moe_relu2_sm120(
     if (
         not hidden_states.is_cuda
         or hidden_states.dtype != torch.bfloat16
-        or not hidden_states.is_contiguous()
         or hidden_states.ndim != 2
     ):
         return False
@@ -320,17 +381,19 @@ def can_use_mxfp4_moe_relu2_sm120(
         if not prefill_enabled() or int(w1.shape[0]) > 2048:
             return False
     if (
-        topk_ids.ndim != 2
+        not topk_ids.is_cuda
+        or topk_ids.device != hidden_states.device
+        or topk_ids.ndim != 2
         or topk_ids.shape != (m, SUPPORTED_TOPK)
-        or topk_ids.dtype != torch.int32
-        or not topk_ids.is_contiguous()
+        or topk_ids.dtype not in (torch.int32, torch.int64)
     ):
         return False
     if (
-        topk_weights.ndim != 2
+        not topk_weights.is_cuda
+        or topk_weights.device != hidden_states.device
+        or topk_weights.ndim != 2
         or topk_weights.shape != (m, SUPPORTED_TOPK)
-        or topk_weights.dtype != torch.float32
-        or not topk_weights.is_contiguous()
+        or topk_weights.dtype not in (torch.float32, torch.bfloat16, torch.float16)
     ):
         return False
     if (
@@ -354,13 +417,21 @@ def can_use_mxfp4_moe_relu2_sm120(
     )
     if use_csf:
         ext = _get_ext()
-        req_sym = (
-            "mxfp4_moe_relu2_prefill_csf"
-            if is_prefill
-            else "mxfp4_moe_relu2_decode_csf"
-        )
-        if ext is None or not hasattr(ext, req_sym):
+        if ext is None:
             return False
+        if is_prefill:
+            if _prefill_csf_mode() == "inline":
+                if not hasattr(ext, "mxfp4_moe_relu2_prefill_csf"):
+                    return False
+            else:
+                if not (
+                    hasattr(ext, "mxfp4_moe_relu2_prefill")
+                    and hasattr(ext, "qf_csf_decode_scales")
+                ):
+                    return False
+        else:
+            if not hasattr(ext, "mxfp4_moe_relu2_decode_csf"):
+                return False
         num_experts = int(w1.shape[0])
         w1_groups = num_experts * (SUPPORTED_HIDDEN // 32) * (SUPPORTED_INTER // 64)
         w2_groups = num_experts * (SUPPORTED_INTER // 32) * (SUPPORTED_HIDDEN // 64)
@@ -474,32 +545,157 @@ def mxfp4_moe_relu2_sm120(
     m = int(hidden_states.shape[0])
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
     clim = float(clamp_limit) if clamp_limit is not None else 0.0
+
+    # Zero-copy no-ops on the fast path; prevents unexpected fallback if a caller passes
+    # sliced views or int64/bf16 router tensors during capture or eager execution.
+    if not hidden_states.is_contiguous():
+        hidden_states = hidden_states.contiguous()
+    if topk_ids.dtype != torch.int32:
+        topk_ids = topk_ids.to(dtype=torch.int32)
+    if not topk_ids.is_contiguous():
+        topk_ids = topk_ids.contiguous()
+    if topk_weights.dtype != torch.float32:
+        topk_weights = topk_weights.to(dtype=torch.float32)
+    if not topk_weights.is_contiguous():
+        topk_weights = topk_weights.contiguous()
+
+    # Preallocate the M <= 128 decode workspace BEFORE any branch (even on prefill warmup)
+    # so subsequent CUDA-graph capture of M = 1..128 decode never allocates!
+    dev_idx = hidden_states.device.index or 0
+    if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
+        prealloc(hidden_states)
+
     if m > max_m():
         if fc2_norm_weight is not None:
             raise ValueError(
                 "mxfp4_moe_relu2_sm120: fused fc2_norm_weight is only supported for M <= max_m()"
             )
         if use_csf:
-            if not hasattr(ext, "mxfp4_moe_relu2_prefill_csf"):
+            if _prefill_csf_mode() == "inline" and hasattr(ext, "mxfp4_moe_relu2_prefill_csf"):
+                _log_active_once(m, int(w1.shape[0]), use_csf=True)
+                return ext.mxfp4_moe_relu2_prefill_csf(
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    w1,
+                    w1_sf_payload,
+                    w1_sf_offsets,
+                    w2,
+                    w2_sf_payload,
+                    w2_sf_offsets,
+                    clim,
+                    out,
+                    use_pdl,
+                    _prefill_variant(),
+                )
+            if not hasattr(ext, "mxfp4_moe_relu2_prefill") or not hasattr(
+                ext, "qf_csf_decode_scales"
+            ):
                 raise RuntimeError(
-                    "qfuse_ext.mxfp4_moe_relu2_prefill_csf is not compiled in this Quasar build"
+                    "Hybrid prefill CSF requires qfuse_ext.mxfp4_moe_relu2_prefill and qf_csf_decode_scales"
                 )
             _log_active_once(m, int(w1.shape[0]), use_csf=True)
-            return ext.mxfp4_moe_relu2_prefill_csf(
+            num_experts = int(w1.shape[0])
+            w1_rows = num_experts * (SUPPORTED_HIDDEN // 32)
+            w1_cols = SUPPORTED_INTER
+            w2_rows = num_experts * (SUPPORTED_INTER // 32)
+            w2_cols = SUPPORTED_HIDDEN
+            w1_total = w1_rows * w1_cols
+            w2_total = w2_rows * w2_cols
+
+            # Reuse preallocated 1-layer scratch if configured for captured prefill;
+            # otherwise allocate transient caching-allocator / graph-pool buffers (0 B persistent!).
+            scratch = _PREFILL_CSF_SCRATCH.get(dev_idx)
+            use_scratch = (
+                scratch is not None
+                and scratch[0].numel() >= w1_total
+                and scratch[1].numel() >= w2_total
+            )
+            w1_out_buf = scratch[0][:w1_total] if use_scratch else None
+            w2_out_buf = scratch[1][:w2_total] if use_scratch else None
+
+            if hasattr(ext, "qf_csf_decode_scales_pair"):
+                w1_flat, w2_flat = ext.qf_csf_decode_scales_pair(
+                    w1_sf_payload,
+                    w1_sf_offsets,
+                    w1_total,
+                    w2_sf_payload,
+                    w2_sf_offsets,
+                    w2_total,
+                    64,
+                    w1_out_buf,
+                    w2_out_buf,
+                    use_pdl,
+                )
+                w1_scale_u8 = w1_flat.view(num_experts, SUPPORTED_HIDDEN // 32, SUPPORTED_INTER)
+                w2_scale_u8 = w2_flat.view(num_experts, SUPPORTED_INTER // 32, SUPPORTED_HIDDEN)
+            elif (
+                _prefill_csf_use_side_stream()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                side = _PREFILL_CSF_STREAMS.get(dev_idx)
+                if side is None:
+                    side = torch.cuda.Stream(device=hidden_states.device)
+                    _PREFILL_CSF_STREAMS[dev_idx] = side
+                main_stream = torch.cuda.current_stream(hidden_states.device)
+                side.wait_stream(main_stream)
+                w1_scale_u8 = ext.qf_csf_decode_scales(
+                    w1_sf_payload,
+                    w1_sf_offsets,
+                    w1_rows,
+                    w1_cols,
+                    64,
+                    w1_out_buf.view(w1_rows, w1_cols) if w1_out_buf is not None else None,
+                    use_pdl,
+                ).view(num_experts, SUPPORTED_HIDDEN // 32, SUPPORTED_INTER)
+                with torch.cuda.stream(side):
+                    w2_scale_u8 = ext.qf_csf_decode_scales(
+                        w2_sf_payload,
+                        w2_sf_offsets,
+                        w2_rows,
+                        w2_cols,
+                        64,
+                        w2_out_buf.view(w2_rows, w2_cols) if w2_out_buf is not None else None,
+                        False,
+                    ).view(num_experts, SUPPORTED_INTER // 32, SUPPORTED_HIDDEN)
+                main_stream.wait_stream(side)
+                w2_scale_u8.record_stream(main_stream)
+            else:
+                w1_scale_u8 = ext.qf_csf_decode_scales(
+                    w1_sf_payload,
+                    w1_sf_offsets,
+                    w1_rows,
+                    w1_cols,
+                    64,
+                    w1_out_buf.view(w1_rows, w1_cols) if w1_out_buf is not None else None,
+                    use_pdl,
+                ).view(num_experts, SUPPORTED_HIDDEN // 32, SUPPORTED_INTER)
+                w2_scale_u8 = ext.qf_csf_decode_scales(
+                    w2_sf_payload,
+                    w2_sf_offsets,
+                    w2_rows,
+                    w2_cols,
+                    64,
+                    w2_out_buf.view(w2_rows, w2_cols) if w2_out_buf is not None else None,
+                    use_pdl,
+                ).view(num_experts, SUPPORTED_INTER // 32, SUPPORTED_HIDDEN)
+
+            res = ext.mxfp4_moe_relu2_prefill(
                 hidden_states,
                 topk_ids,
                 topk_weights,
                 w1,
-                w1_sf_payload,
-                w1_sf_offsets,
+                w1_scale_u8,
                 w2,
-                w2_sf_payload,
-                w2_sf_offsets,
+                w2_scale_u8,
                 clim,
                 out,
                 use_pdl,
                 _prefill_variant(),
             )
+            # Release transient decoded scale buffers immediately (0 B persistent VRAM across layers).
+            del w1_scale_u8, w2_scale_u8
+            return res
         if not hasattr(ext, "mxfp4_moe_relu2_prefill"):
             raise RuntimeError(
                 "qfuse_ext.mxfp4_moe_relu2_prefill is not compiled in this Quasar build"
@@ -520,10 +716,6 @@ def mxfp4_moe_relu2_sm120(
         )
 
     _log_active_once(m, int(w1.shape[0]), use_csf=use_csf)
-
-    dev_idx = hidden_states.device.index or 0
-    if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
-        prealloc(hidden_states)
 
     dec_variant = _decode_variant()
     if use_csf:

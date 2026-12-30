@@ -11,7 +11,7 @@ import glob
 import json
 import os
 import subprocess
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 
 @dataclasses.dataclass(frozen=True)
@@ -816,14 +816,258 @@ def _select_ple_offload_backend(hw: HardwareSnapshot) -> tuple[str, Optional[str
     return ("pinned", None)
 
 
+def _is_qsa_profile(profile: str) -> bool:
+    p = (profile or "").strip().lower()
+    return p.startswith(("qwen4", "agent-venus", "venus-", "qwen38"))
+
+
+def _is_mistral5_profile(profile: str) -> bool:
+    p = (profile or "").strip().lower()
+    return p in ("mistral5", "mistral5-nano") or p.startswith(("mistral5-", "nemochonk"))
+
+
+def _is_nvfp4_kv_unsupported_profile(profile: str) -> bool:
+    p = (profile or "").strip().lower()
+    return p.startswith(("gemma4", "glm5", "deepseek"))
+
+
+def normalize_kv_cache_dtype(
+    raw: Optional[str],
+    profile: str,
+    *,
+    hicache_size: int = 0,
+    is_dmtp: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Normalize user-facing `--kv-cache-dtype` aliases for a target Quasar profile.
+
+    Returns ``(resolved_dtype, optional_warning_or_note)`` and raises ``ValueError``
+    early when an incompatible KV dtype is explicitly requested.
+    """
+    token = (raw or "").strip().lower()
+    is_qsa = _is_qsa_profile(profile)
+    is_m5 = _is_mistral5_profile(profile)
+    has_hicache = bool(hicache_size and int(hicache_size) > 0)
+    dmtp = bool(is_dmtp)
+
+    if token in ("", "auto"):
+        if is_qsa or is_m5:
+            if has_hicache or dmtp:
+                reasons = []
+                if has_hicache:
+                    reasons.append(f"HiCache (--hicache-size={int(hicache_size)})")
+                if dmtp:
+                    reasons.append("DMTP speculative decoding")
+                reason_str = " and ".join(reasons)
+                return (
+                    "fp8_e4m3",
+                    f"Auto-selected kv_cache_dtype='fp8_e4m3' for profile {profile!r} because {reason_str} "
+                    "is incompatible with fp4_e4m3_block16 NVFP4 KV cache.",
+                )
+            return ("fp4_e4m3_block16", None)
+        return ("auto", None)
+
+    if token in ("nvfp4", "fp4", "fp4_e4m3_block16"):
+        if _is_nvfp4_kv_unsupported_profile(profile):
+            raise ValueError(
+                f"--kv-cache-dtype={raw!r} is unsupported for profile {profile!r} on SM120 "
+                "(Triton/MLA attention backends do not support NVFP4 KV cache). "
+                "Use --kv-cache-dtype fp8 (or auto / bf16) instead."
+            )
+        if is_qsa and (has_hicache or dmtp):
+            reasons = []
+            if has_hicache:
+                reasons.append(f"HiCache (--hicache-size={int(hicache_size)})")
+            if dmtp:
+                reasons.append("DMTP speculative decoding")
+            reason_str = " and ".join(reasons)
+            raise ValueError(
+                f"--kv-cache-dtype={raw!r} (fp4_e4m3_block16) is incompatible with {reason_str} "
+                f"on QSA profile {profile!r}. Use --kv-cache-dtype fp8 instead."
+            )
+        if is_qsa or is_m5:
+            return ("fp4_e4m3_block16", None)
+        return ("nvfp4", None)
+
+    if token in ("fp8", "fp8_e4m3"):
+        return ("fp8_e4m3", None)
+
+    if token == "fp8_e5m2":
+        return ("fp8_e5m2", None)
+
+    if token in ("bf16", "bfloat16"):
+        return ("bfloat16", None)
+
+    return ((raw or "").strip(), None)
+
+
+def _round_kv_tokens(val: float, step: int = 50000) -> int:
+    return max(step, int(round(val / float(step))) * step)
+
+
+def _apply_kv_cache_plan_adjustments(
+    plan: ProfilePlan,
+    hw: HardwareSnapshot,
+    resolved_kv: Optional[str],
+    kv_note: Optional[str],
+) -> ProfilePlan:
+    """Scale KV token budget, VRAM cap, notes, and warnings for the resolved KV dtype."""
+    eff_kv = resolved_kv or plan.kv_cache_dtype
+    new_warnings = list(plan.warnings)
+    if kv_note:
+        new_warnings.append(kv_note)
+
+    new_max_tot = plan.max_total_tokens
+    new_mem = plan.mem_fraction_static
+    new_note = plan.estimated_kv_note
+
+    is_qsa = _is_qsa_profile(plan.profile)
+    is_m5 = _is_mistral5_profile(plan.profile)
+    is_fp8 = eff_kv in ("fp8_e4m3", "fp8_e5m2")
+    is_bf16 = eff_kv == "bfloat16"
+    eff_vram = hw.total_vram_gib
+    prof_l = (plan.profile or "").strip().lower()
+
+    if is_qsa and is_fp8:
+        if new_max_tot > 0:
+            if eff_vram >= 90.0 and prof_l in ("qwen4-35b-1m", "agent-venus-35b") and new_max_tot == 4000000:
+                new_max_tot = 2500000
+                new_mem = min(new_mem, 0.93)
+            elif eff_vram >= 90.0 and prof_l in ("qwen4-35b-8m", "agent-venus-35b-8m") and new_max_tot == 8000000:
+                new_max_tot = 4500000
+                new_mem = min(new_mem, 0.935)
+            elif eff_vram >= 90.0 and prof_l == "qwen4-35b-12m" and new_max_tot == 12000000:
+                new_max_tot = 5000000
+                new_mem = min(new_mem, 0.945)
+            elif eff_vram >= 90.0 and eff_vram < 140.0 and prof_l.startswith(("agent-venus-125b", "venus-125b")) and new_max_tot == 1480000:
+                new_max_tot = 850000
+                new_mem = min(new_mem, 0.955)
+            elif eff_vram >= 90.0 and eff_vram < 140.0 and prof_l.startswith("qwen38") and new_max_tot == 2000000:
+                new_max_tot = 1100000
+                new_mem = min(new_mem, 0.950)
+            else:
+                new_max_tot = _round_kv_tokens(new_max_tot * 0.57, step=50000)
+                if eff_vram < 90.0 and prof_l in ("qwen4-35b-8m", "agent-venus-35b-8m", "qwen4-35b-12m"):
+                    new_max_tot = min(new_max_tot, 4500000)
+                new_mem = min(new_mem, max(0.88, round(new_mem - 0.01, 4)))
+            new_note = new_note.replace("NVFP4 KV", f"FP8 ({eff_kv}) KV")
+            if new_max_tot != plan.max_total_tokens:
+                new_note = f"{new_note} [auto-scaled for {eff_kv}: max_total_tokens={new_max_tot:,}, mem<={new_mem}]"
+            new_warnings.append(
+                f"KV cache dtype={eff_kv} on {plan.profile}: higher 8-bit KV fidelity with a smaller KV pool "
+                f"(auto-scaled max_total_tokens {plan.max_total_tokens:,} -> {new_max_tot:,}, mem={new_mem}) "
+                "and Triton/FP8 fallback on QSA paged prefill instead of the SM120 NVFP4 fast path."
+            )
+        else:
+            new_note = new_note.replace("NVFP4/BF16", f"{eff_kv}/BF16").replace("NVFP4 KV", f"FP8 ({eff_kv}) KV")
+            new_warnings.append(
+                f"KV cache dtype={eff_kv} on {plan.profile}: higher 8-bit KV fidelity with a smaller KV pool "
+                "and Triton/FP8 fallback on QSA paged prefill instead of the SM120 NVFP4 fast path."
+            )
+    elif is_qsa and is_bf16:
+        if new_max_tot > 0:
+            new_max_tot = _round_kv_tokens(new_max_tot * 0.30, step=50000)
+            new_mem = min(new_mem, 0.93)
+            new_note = new_note.replace("NVFP4 KV", "BF16 KV")
+            new_note = f"{new_note} [auto-scaled for bfloat16: max_total_tokens={new_max_tot:,}, mem<={new_mem}]"
+            new_warnings.append(
+                f"KV cache dtype=bfloat16 on {plan.profile}: full 16-bit KV precision with ~0.30x KV pool "
+                f"(auto-scaled max_total_tokens {plan.max_total_tokens:,} -> {new_max_tot:,}, mem={new_mem})."
+            )
+        else:
+            new_note = new_note.replace("NVFP4 KV", "BF16 KV")
+    elif is_m5:
+        new_max_tot = 0
+        if eff_vram >= 140.0:
+            if is_fp8:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): auto-sized multi-GPU FP8 Sparse-MQA KV "
+                    "+ 64 GDP slots + Marlin SM12x MoE + SM120 WY-GDP + NEXTN"
+                )
+            elif is_bf16:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): auto-sized multi-GPU BF16 Sparse-MQA KV "
+                    "+ 64 GDP slots + Marlin SM12x MoE + SM120 WY-GDP + NEXTN"
+                )
+        elif eff_vram >= 90.0:
+            if is_fp8:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.57M FP8 Sparse-MQA KV "
+                    "(8-bit KV fidelity, Triton fallback) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
+                    "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (FP8 draft KV)"
+                )
+            elif is_bf16:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~2.2M BF16 Sparse-MQA KV "
+                    "(full 16-bit KV precision) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
+                    "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (BF16 draft KV)"
+                )
+            else:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~6.50M NVFP4 288B Sparse-MQA KV "
+                    "(Sym-KL=0.0034 vs FP8, SM120 PTX TC) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
+                    "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (FP8 draft KV)"
+                )
+        elif eff_vram >= 78.0:
+            if is_fp8:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~1.7M–2.6M FP8 Sparse-MQA KV "
+                    "on 84 GB PRO 6000D + 32 GDP slots + Marlin SM12x MoE + NEXTN"
+                )
+            elif is_bf16:
+                new_note = (
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~0.8M–1.3M BF16 Sparse-MQA KV "
+                    "on 84 GB PRO 6000D + 32 GDP slots + Marlin SM12x MoE + NEXTN"
+                )
+        if is_fp8:
+            new_warnings.append(
+                f"KV cache dtype={eff_kv} on mistral5-nano: higher 8-bit KV fidelity (~4.57M FP8 vs ~6.50M NVFP4 on 96 GB), "
+                "using Triton FP8 fallback on Sparse-MQA instead of the SM120 NVFP4 PTX TC fast path."
+            )
+
+    return dataclasses.replace(
+        plan,
+        max_total_tokens=new_max_tot,
+        mem_fraction_static=new_mem,
+        estimated_kv_note=new_note,
+        warnings=tuple(new_warnings),
+        kv_cache_dtype=eff_kv,
+    )
+
+
 def recommend_profile_plan(
     profile: str,
     hw: HardwareSnapshot,
     *,
     model_path: Optional[str] = None,
     model_config: Optional[dict[str, Any]] = None,
+    kv_cache_dtype: Optional[str] = None,
+    hicache_size: int = 0,
+    is_dmtp: bool = False,
 ) -> ProfilePlan:
     """Compute hardware-aware serving defaults across the SM12x Day-0 model matrix."""
+    resolved_kv, kv_note = normalize_kv_cache_dtype(
+        kv_cache_dtype,
+        profile,
+        hicache_size=hicache_size,
+        is_dmtp=is_dmtp,
+    )
+    base_plan = _recommend_base_profile_plan(
+        profile,
+        hw,
+        model_path=model_path,
+        model_config=model_config,
+    )
+    return _apply_kv_cache_plan_adjustments(base_plan, hw, resolved_kv, kv_note)
+
+
+def _recommend_base_profile_plan(
+    profile: str,
+    hw: HardwareSnapshot,
+    *,
+    model_path: Optional[str] = None,
+    model_config: Optional[dict[str, Any]] = None,
+) -> ProfilePlan:
+    """Compute base NVFP4/auto serving defaults prior to KV-cache dtype adjustments."""
     eff_vram = hw.total_vram_gib
     tp = max(1, hw.tp_size)
     warnings: list[str] = []
@@ -1014,7 +1258,7 @@ def recommend_profile_plan(
             mem_frac = 0.88 if hw.is_uma else 0.935
             mamba, max_req, fits = 80, 16, True
             note = (
-                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~6.45M NVFP4 288B Sparse-MQA KV "
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~6.50M NVFP4 288B Sparse-MQA KV "
                 "(Sym-KL=0.0034 vs FP8, SM120 PTX TC) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
                 "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (FP8 draft KV)"
             )

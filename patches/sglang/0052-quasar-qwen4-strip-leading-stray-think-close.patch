@@ -1,0 +1,116 @@
+diff --git a/python/sglang/srt/parser/reasoning_parser.py b/python/sglang/srt/parser/reasoning_parser.py
+--- a/python/sglang/srt/parser/reasoning_parser.py
++++ b/python/sglang/srt/parser/reasoning_parser.py
+@@ -652,6 +652,50 @@ class Qwen3Detector(BaseReasoningFormatDetector):
+             reasoning_default="enable_thinking",
+             force_nonempty_content=force_nonempty_content,
+         )
++        self._lead_buffer = ""
++        self._checked_leading_close = self._in_reasoning or bool(self.previous_content)
++
++    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
++        if not self._in_reasoning and not self.previous_content:
++            while text.lstrip().startswith(self.think_end_token):
++                text = text.lstrip()[len(self.think_end_token) :]
++        return super()._detect_and_parse_impl(text)
++
++    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
++        if not self._checked_leading_close and not self._in_reasoning:
++            self._lead_buffer += new_text
++            while not self._checked_leading_close:
++                stripped = self._lead_buffer.lstrip()
++                if not stripped:
++                    return StreamingParseResult()
++                if (
++                    self.think_end_token.startswith(stripped)
++                    and stripped != self.think_end_token
++                ):
++                    return StreamingParseResult()
++                if stripped.startswith(self.think_end_token):
++                    self._lead_buffer = stripped[len(self.think_end_token) :]
++                    if not self._lead_buffer:
++                        return StreamingParseResult()
++                    continue
++                self._checked_leading_close = True
++                new_text = self._lead_buffer
++                self._lead_buffer = ""
++        return super()._parse_streaming_increment_impl(new_text)
++
++    def finish(self) -> StreamingParseResult:
++        if not self._in_reasoning and self._lead_buffer:
++            lead = self._lead_buffer
++            self._lead_buffer = ""
++            self._checked_leading_close = True
++            while lead.lstrip().startswith(self.think_end_token):
++                lead = lead.lstrip()[len(self.think_end_token) :]
++            ret = super().finish()
++            return StreamingParseResult(
++                normal_text=lead + ret.normal_text,
++                reasoning_text=ret.reasoning_text,
++            )
++        return super().finish()
+ 
+ 
+ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
+@@ -694,9 +738,14 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
+         )
+         # An echoed opening token is dropped only at the very start of the output.
+         self._at_output_start = not self.previous_content
++        self._lead_buffer = ""
++        self._checked_leading_close = self._in_reasoning or bool(self.previous_content)
+ 
+     def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+         if not self._in_reasoning:
++            if self._at_output_start:
++                while text.lstrip().startswith(self.think_end_token):
++                    text = text.lstrip()[len(self.think_end_token) :]
+             return StreamingParseResult(normal_text=text)
+         if self._at_output_start:
+             text = text.removeprefix(self.think_start_token)
+@@ -710,6 +759,25 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
+ 
+     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+         if not self._in_reasoning:
++            if not self._checked_leading_close:
++                self._lead_buffer += new_text
++                while not self._checked_leading_close:
++                    stripped = self._lead_buffer.lstrip()
++                    if not stripped:
++                        return StreamingParseResult()
++                    if (
++                        self.think_end_token.startswith(stripped)
++                        and stripped != self.think_end_token
++                    ):
++                        return StreamingParseResult()
++                    if stripped.startswith(self.think_end_token):
++                        self._lead_buffer = stripped[len(self.think_end_token) :]
++                        if not self._lead_buffer:
++                            return StreamingParseResult()
++                        continue
++                    self._checked_leading_close = True
++                    new_text = self._lead_buffer
++                    self._lead_buffer = ""
+             return StreamingParseResult(normal_text=new_text)
+         current_text = self._buffer + new_text
+         if self._at_output_start:
+@@ -740,6 +808,20 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
+             reasoning_text=current_text[: len(current_text) - holdback]
+         )
+ 
++    def finish(self) -> StreamingParseResult:
++        if not self._in_reasoning and self._lead_buffer:
++            lead = self._lead_buffer
++            self._lead_buffer = ""
++            self._checked_leading_close = True
++            while lead.lstrip().startswith(self.think_end_token):
++                lead = lead.lstrip()[len(self.think_end_token) :]
++            ret = super().finish()
++            return StreamingParseResult(
++                normal_text=lead + ret.normal_text,
++                reasoning_text=ret.reasoning_text,
++            )
++        return super().finish()
++
+ 
+ class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
+     """Reasoning of ERNIE 5.5 Flash: ``<ernie:think> ... </ernie:think>``.

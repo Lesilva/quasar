@@ -689,10 +689,9 @@ class Mistral5LatentMxfp8LinearMethod(_LinearMethodBase):
                     )
 
                     if can_use_mxfp8_w8a16_gemv(x_2d, w, ws, bias):
-                        # On fc2_latent [3072, 768] at M=12..16, variant 79 (8-warp SK=1) hits
-                        # 10.24 us (1.00x vs BF16-PDL) vs 12.29 us for auto -> >=1.00x for all M!
-                        gemv_var = 79 if (int(w.shape[0]) == 3072 and k == 768 and 12 <= m <= 16) else None
-                        y = mxfp8_w8a16_gemv(x_2d, w, ws, bias, variant=gemv_var)
+                        # Auto-dispatch uses upgraded SK=1 6-warp (2 CTAs/SM) across M=4..64
+                        # on fc2_latent (K<2048, N<=6144), eliminating the M=17..64 split-K cliff.
+                        y = mxfp8_w8a16_gemv(x_2d, w, ws, bias)
                         return y.view(*orig_shape[:-1], w.shape[0]) if len(orig_shape) != 2 else y
                 except ImportError:
                     pass
@@ -1540,10 +1539,312 @@ def benchmark_latent_and_prefill_suite(
     return out
 
 
+def benchmark_prefill_v2_suite(
+    *,
+    warmup: int = 5,
+    iters: int = 20,
+    seed: int = 42,
+) -> dict:
+    """Standalone correctness & 256 MiB Cold-L2 microbenchmark suite for all 4 v0.48.0 Track-2 kernels:
+      1. MXFP4 MoE Prefill (v13 Dn12W / v14 BM64 / v15 BM96-8W / v16 BM96-12W / v17 BM128 vs v18 legacy)
+      2. 2-Kernel BF16-Score Sparse-MQA Indexer + 8+8-bit Radix Top-2048 w/ Inline page_table Gather
+      3. Fused `wide_residual_norm -> 128x4 Swizzled MXFP8` (bit-exact + Cold-L2 speedup)
+      4. `fc2_latent` (`K=768, N in {3072, 6144}`) `M=1..64` SK=1 6-warp cliff-fix (`cos >= 0.9999`)
+    """
+    if not torch.cuda.is_available():
+        raise RuntimeError("benchmark_prefill_v2_suite requires a CUDA GPU")
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+    l2_flush = torch.empty((256 << 20) // 4, device=device, dtype=torch.int32)
+    ext = _get_ext()
+
+    def _time_cold_us(fn) -> float:
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        vals = []
+        for _ in range(iters):
+            l2_flush.zero_()
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            fn()
+            e1.record()
+            torch.cuda.synchronize()
+            vals.append(e0.elapsed_time(e1) * 1000.0)
+        vals.sort()
+        return vals[len(vals) // 2]
+
+    out: dict = {
+        "moe_prefill_v2": [],
+        "bf16_indexer_topk": [],
+        "wide_residual_mxfp8": [],
+        "fc2_latent_m1_64": [],
+    }
+
+    # --- 1. MXFP4 MoE Prefill (v13..v18) ---
+    if ext is not None and hasattr(ext, "mxfp4_moe_relu2_prefill"):
+        print(
+            "\n[v2-bench 1] MXFP4 MoE Prefill Cold-L2 (us): "
+            "v13(BM48/Dn12W) v14(BM64) v15(BM96/8W) v16(BM96/12W) v17(BM128) vs v18(legacy BM48/Dn6W)"
+        )
+        print(
+            f"  {'M':>5s} | {'v18(leg)':>9s} | {'v13(12W)':>9s} | {'v14(64)':>9s} "
+            f"| {'v15(96/8)':>9s} | {'v16(96/12)':>10s} | {'v17(128)':>9s} | {'best/v18':>8s} | {'min_cos':>8s}"
+        )
+        e_cnt, h_dim, i_dim, top_k = 512, 768, 4096, 10
+        w1 = torch.randint(-2**31, 2**31 - 1, (e_cnt, h_dim // 16, i_dim * 2), dtype=torch.int32, device=device)
+        w1_s = torch.randint(120, 130, (e_cnt, h_dim // 32, i_dim), dtype=torch.uint8, device=device)
+        w2 = torch.randint(-2**31, 2**31 - 1, (e_cnt, i_dim // 16, h_dim * 2), dtype=torch.int32, device=device)
+        w2_s = torch.randint(120, 130, (e_cnt, i_dim // 32, h_dim), dtype=torch.uint8, device=device)
+        for m in (4096, 8192):
+            x = (torch.randn((m, h_dim), device=device, dtype=torch.float32, generator=gen) * 0.5).to(torch.bfloat16)
+            probs = torch.arange(1, e_cnt + 1, device=device, dtype=torch.float32).pow(-0.35)
+            probs = probs / probs.sum()
+            topk_ids = torch.multinomial(probs.expand(m, -1), top_k, replacement=False).to(torch.int32).contiguous()
+            topk_w = torch.full((m, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+
+            ref = ext.mxfp4_moe_relu2_prefill(x, topk_ids, topk_w, w1, w1_s, w2, w2_s, 16.0, None, True, 18).float()
+            min_cos = 1.0
+            timings: dict[int, float] = {}
+            for v in (18, 13, 14, 15, 16, 17):
+                yv = ext.mxfp4_moe_relu2_prefill(x, topk_ids, topk_w, w1, w1_s, w2, w2_s, 16.0, None, True, v).float()
+                cv = float(F.cosine_similarity(yv.reshape(-1), ref.reshape(-1), dim=0).item())
+                min_cos = min(min_cos, cv)
+                assert cv >= 0.9999, f"MXFP4 MoE prefill variant {v} parity failed at M={m}: cos={cv}"
+                timings[v] = _time_cold_us(
+                    lambda vv=v: ext.mxfp4_moe_relu2_prefill(x, topk_ids, topk_w, w1, w1_s, w2, w2_s, 16.0, None, True, vv)
+                )
+            best_us = min(timings[v] for v in (13, 14, 15, 16, 17))
+            spd = timings[18] / max(best_us, 1e-3)
+            out["moe_prefill_v2"].append({"M": m, **timings, "best_speedup_vs_v18": spd, "min_cos": min_cos})
+            print(
+                f"  {m:5d} | {timings[18]:9.1f} | {timings[13]:9.1f} | {timings[14]:9.1f} "
+                f"| {timings[15]:9.1f} | {timings[16]:10.1f} | {timings[17]:9.1f} | {spd:7.2f}x | {min_cos:8.6f}"
+            )
+
+    # --- 2. 2-Kernel BF16 Sparse-MQA Indexer + 8+8-bit Radix Top-2048 w/ Inline page_table Gather ---
+    if ext is not None and hasattr(ext, "sparse_mqa_indexer_ragged_bf16_topk_slots_sm120"):
+        from quasar.kernels.sparse_mqa_indexer_sm120 import (
+            packed_topk_to_slots_sm120,
+            sparse_mqa_indexer_ragged_bf16_topk_slots_sm120,
+            sparse_mqa_indexer_ragged_sm120,
+        )
+
+        print(
+            "\n[v2-bench 2] 2-Kernel BF16 Indexer + 8+8-Bit Radix Top-2048 w/ Inline page_table Gather"
+        )
+        # Correctness: short K <= 2048, multi-request variable seq_lens K=4096 (both page_table & fmha)
+        page_size = 64
+        for name, lens_list, q_per_req in (("short_k1536", [1536, 1024], 256), ("multi_k4096", [4096, 3072], 256)):
+            total_k = sum(lens_list)
+            num_q = len(lens_list) * q_per_req
+            q_fp8 = (torch.randn((num_q, 4, 128), device=device, dtype=torch.float32, generator=gen) * 0.5).to(torch.float8_e4m3fn)
+            k_fp8 = (torch.randn((total_k, 128), device=device, dtype=torch.float32, generator=gen) * 0.5).to(torch.float8_e4m3fn)
+            k_sc = torch.rand((total_k,), device=device, dtype=torch.float32, generator=gen) * 0.5 + 0.25
+            w_idx = torch.rand((num_q, 4), device=device, dtype=torch.float32, generator=gen) + 0.1
+            starts_l, ends_l, r2b_l = [], [], []
+            off = 0
+            for bi, ln in enumerate(lens_list):
+                pos = torch.arange(ln - q_per_req + 1, ln + 1, device=device, dtype=torch.int32)
+                starts_l.append(torch.full((q_per_req,), off, device=device, dtype=torch.int32))
+                ends_l.append(off + pos)
+                r2b_l.append(torch.full((q_per_req,), bi, device=device, dtype=torch.int32))
+                off += ln
+            starts = torch.cat(starts_l)
+            ends = torch.cat(ends_l)
+            r2b = torch.cat(r2b_l)
+            max_pages = (max(lens_list) + page_size - 1) // page_size
+            pt = torch.arange(len(lens_list) * max_pages, device=device, dtype=torch.int32).view(len(lens_list), max_pages) * 2 + 1
+
+            slots_pt = sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
+                q_fp8, (k_fp8, k_sc), w_idx, starts, ends,
+                page_table=pt, row_to_batch=r2b, topk=2048, num_heads=4, page_size=page_size,
+            )
+            slots_fmha = sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
+                q_fp8, (k_fp8, k_sc), w_idx, starts, ends,
+                page_table=None, row_to_batch=r2b, topk=2048, num_heads=4, page_size=page_size,
+            )
+            # Verify against FP32 reference scores
+            ref_scores = sparse_mqa_indexer_ragged_sm120(
+                q_fp8, (k_fp8, k_sc), w_idx, starts, ends, num_heads=4, clean_logits=True
+            )
+            ref_topk_vals, ref_topk_idx = torch.topk(ref_scores, k=2048, dim=-1, largest=True, sorted=False)
+            # Check valid counts, causal bounds, page_table mapping, and score recall
+            v_lens = (ends - starts).clamp(max=2048)
+            valid_fmha = (slots_fmha >= 0).sum(dim=-1)
+            assert torch.equal(valid_fmha, v_lens), f"Valid count mismatch on {name}"
+            # Verify slot mapping consistency between fmha and page_table modes.
+            # Pass-2/3 emission uses CTA-local atomicAdd, so element order and exact
+            # BF16-pivot tie selection are warp-schedule dependent; verify exact
+            # inverse page_table validity, uniqueness, and score recall on slots_pt.
+            inv_page = torch.full((int(pt.max().item()) + 1,), -1, device=device, dtype=torch.int32)
+            for bi in range(len(lens_list)):
+                inv_page[pt[bi]] = torch.arange(max_pages, device=device, dtype=torch.int32)
+            valid_pt = slots_pt >= 0
+            assert torch.equal(valid_pt.sum(dim=-1), v_lens), f"Valid count mismatch on slots_pt ({name})"
+            lpos_pt = torch.where(
+                valid_pt,
+                inv_page[slots_pt.clamp(min=0) // page_size] * page_size + (slots_pt.clamp(min=0) % page_size),
+                torch.full_like(slots_pt, -1),
+            )
+            assert bool(((lpos_pt < (ends - starts).unsqueeze(1)) | (~valid_pt)).all().item()), (
+                f"page_table gather out-of-range on {name}"
+            )
+            # Verify BF16 topk score sum matches FP32 topk score sum within BF16 rounding tolerance
+            bf16_gather_idx = torch.where(
+                valid_pt,
+                lpos_pt + starts.unsqueeze(1),
+                starts.unsqueeze(1).expand_as(lpos_pt),
+            ).long()
+            bf16_scores_sum = torch.where(valid_pt, ref_scores.gather(1, bf16_gather_idx), torch.zeros_like(ref_topk_vals)).sum(dim=-1)
+            ref_scores_sum = torch.where(torch.isfinite(ref_topk_vals), ref_topk_vals, torch.zeros_like(ref_topk_vals)).sum(dim=-1)
+            rel_gap = float(((ref_scores_sum - bf16_scores_sum).abs() / ref_scores_sum.abs().clamp(min=1e-3)).max().item())
+            assert rel_gap < 1e-2, f"BF16 radix topk score recall gap too large on {name}: {rel_gap}"
+            print(f"  [verify] {name:14s} | valid_eq=True | pt_valid=True | max_score_rel_gap={rel_gap:.4e}")
+
+        # Cold-L2 benchmark at Q=4096, K=65536 and K=103438
+        print(f"  {'Q':>5s} {'K':>7s} | {'BF16-2K us':>11s} | {'FP32-Idx us':>11s} | {'Idx+TopK us':>11s}")
+        for q_len, k_len in ((4096, 65536), (4096, 103438)):
+            q_fp8 = (torch.randn((q_len, 4, 128), device=device, dtype=torch.float32, generator=gen) * 0.5).to(torch.float8_e4m3fn)
+            k_fp8 = (torch.randn((k_len, 128), device=device, dtype=torch.float32, generator=gen) * 0.5).to(torch.float8_e4m3fn)
+            k_sc = torch.rand((k_len,), device=device, dtype=torch.float32, generator=gen) * 0.5 + 0.25
+            w_idx = torch.rand((q_len, 4), device=device, dtype=torch.float32, generator=gen) + 0.1
+            starts = torch.zeros((q_len,), device=device, dtype=torch.int32)
+            ends = torch.arange(k_len - q_len + 1, k_len + 1, device=device, dtype=torch.int32)
+            r2b = torch.zeros((q_len,), device=device, dtype=torch.int32)
+            pt = torch.arange((k_len + 63) // 64, device=device, dtype=torch.int32).unsqueeze(0)
+
+            t_bf16_2k = _time_cold_us(
+                lambda: sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
+                    q_fp8, (k_fp8, k_sc), w_idx, starts, ends,
+                    page_table=pt, row_to_batch=r2b, topk=2048, num_heads=4, page_size=64,
+                )
+            )
+            t_fp32_idx = _time_cold_us(
+                lambda: sparse_mqa_indexer_ragged_sm120(q_fp8, (k_fp8, k_sc), w_idx, starts, ends, num_heads=4)
+            )
+            out["bf16_indexer_topk"].append({"Q": q_len, "K": k_len, "bf16_2k_us": t_bf16_2k, "fp32_idx_only_us": t_fp32_idx})
+            print(f"  {q_len:5d} {k_len:7d} | {t_bf16_2k:11.1f} | {t_fp32_idx:11.1f} | (idx+topk+gather fused)")
+
+    # --- 3. Fused `wide_residual_norm -> 128x4 Swizzled MXFP8` ---
+    q_fn, _, _ = _probe_flashinfer_mxfp8()
+    if ext is not None and hasattr(ext, "qf_wide_residual_norm_mxfp8_swizzled_sm120") and q_fn is not None:
+        from quasar.kernels.shortcut_sm120 import wide_residual_norm_mxfp8_swizzled_sm120
+
+        print("\n[v2-bench 3] Fused wide_residual_norm -> 128x4 Swizzled MXFP8 (bit-exact + Cold-L2 us)")
+        print(
+            f"  {'M':>5s} {'mode':>12s} | {'Unfused us':>10s} | {'Fused us':>9s} | {'Spd':>6s} "
+            f"| {'ex_q':>5s} {'ex_s':>5s} {'ex_bf16':>7s}"
+        )
+        h_dim = 3072
+        for m, mode_name, ret_bf16, has_r2 in (
+            (137, "unalign+r2", True, True),
+            (512, "shared_up", False, False),
+            (2048, "shared_up", False, False),
+            (4096, "shared_up", False, False),
+            (4096, "qkv+r2+bf16", True, True),
+            (8192, "shared_up", False, False),
+        ):
+            s_ref = torch.randn((m, 3 * h_dim), device=device, dtype=torch.float32, generator=gen) * 0.5
+            s_fus = s_ref.clone()
+            read1 = torch.rand((3,), device=device, dtype=torch.float32, generator=gen) + 0.1
+            norm1 = torch.rand((h_dim,), device=device, dtype=torch.bfloat16, generator=gen) + 0.5
+            upd = (torch.randn((m, h_dim), device=device, dtype=torch.float32, generator=gen) * 0.3).to(torch.bfloat16)
+            ext_u = (torch.randn((m, h_dim), device=device, dtype=torch.float32, generator=gen) * 0.2).to(torch.bfloat16)
+            write_w = torch.rand((3,), device=device, dtype=torch.float32, generator=gen) + 0.1
+            retain_w = torch.rand((3,), device=device, dtype=torch.float32, generator=gen) * 0.5 + 0.5
+            read2 = (torch.rand((3,), device=device, dtype=torch.float32, generator=gen) + 0.1) if has_r2 else None
+            norm2 = (torch.rand((h_dim,), device=device, dtype=torch.bfloat16, generator=gen) + 0.5) if has_r2 else None
+
+            # Reference: exact wide_residual_norm + FlashInfer mxfp8_quantize
+            r_ref1, r_ref2 = ext.wide_residual_norm_sm120(
+                s_ref, read1, norm1, 1e-5, upd, ext_u, write_w, retain_w, read2, norm2, 1e-5, True
+            )
+            q_ref, sf_ref = q_fn(r_ref1, is_sf_swizzled_layout=True)
+
+            q_fus, sf_fus, bf16_fus, r2_fus = wide_residual_norm_mxfp8_swizzled_sm120(
+                s_fus, read1, norm1, 1e-5,
+                update=upd, extra=ext_u, write=write_w, retain=retain_w,
+                read2=read2, norm2=norm2, eps2=1e-5, return_bf16=ret_bf16,
+            )
+            assert torch.equal(s_ref, s_fus), f"streams update mismatch at M={m}"
+            ex_q = bool(torch.equal(q_fus.view(torch.uint8), q_ref.view(torch.uint8)))
+            ex_s = bool(torch.equal(sf_fus.view(-1), sf_ref.view(torch.uint8).view(-1)))
+            ex_bf16 = True
+            if ret_bf16:
+                ex_bf16 = bool(torch.equal(bf16_fus, r_ref1))
+            if has_r2:
+                assert torch.equal(r2_fus, r_ref2), f"out2 mismatch at M={m}"
+            assert ex_q and ex_s and ex_bf16, f"wide_residual_norm_mxfp8 mismatch at M={m}: q={ex_q} s={ex_s} bf16={ex_bf16}"
+
+            def _run_unf():
+                y1, y2 = ext.wide_residual_norm_sm120(
+                    s_ref, read1, norm1, 1e-5, upd, ext_u, write_w, retain_w, read2, norm2, 1e-5, True
+                )
+                return q_fn(y1, is_sf_swizzled_layout=True), y2
+
+            def _run_fus():
+                return wide_residual_norm_mxfp8_swizzled_sm120(
+                    s_fus, read1, norm1, 1e-5,
+                    update=upd, extra=ext_u, write=write_w, retain=retain_w,
+                    read2=read2, norm2=norm2, eps2=1e-5, return_bf16=ret_bf16,
+                )
+
+            t_unf = _time_cold_us(_run_unf)
+            t_fus = _time_cold_us(_run_fus)
+            spd = t_unf / max(t_fus, 1e-3)
+            out["wide_residual_mxfp8"].append(
+                {"M": m, "mode": mode_name, "unfused_us": t_unf, "fused_us": t_fus, "speedup": spd, "ex_q": ex_q, "ex_s": ex_s}
+            )
+            print(
+                f"  {m:5d} {mode_name:>12s} | {t_unf:10.1f} | {t_fus:9.1f} | {spd:5.2f}x "
+                f"| {str(ex_q):>5s} {str(ex_s):>5s} {str(ex_bf16):>7s}"
+            )
+
+    # --- 4. `fc2_latent` (`K=768, N in {3072, 6144}`) `M=1..64` SK=1 6-warp Cliff-Fix ---
+    if ext is not None and hasattr(ext, "mxfp8_w8a16_gemv"):
+        from quasar.kernels.mxfp8_gemv import mxfp8_w8a16_gemv, prealloc as _gemv_prealloc
+
+        _gemv_prealloc(torch.empty((1,), device=device, dtype=torch.bfloat16))
+        print("\n[v2-bench 4] fc2_latent M=1..64 Split-K Cliff Fix Cold-L2 (us): SK=1 6-Warp (2 CTAs/SM)")
+        print(f"  {'shape':14s} {'M':>3s} | {'BF16 us':>9s} | {'MX-auto':>9s} | {'FI-MX us':>9s} | {'cos':>8s} | {'auto/BF16':>9s}")
+        for sname, n_dim, k_dim in (("fc2_3072x768", 3072, 768), ("fc2_6144x768", 6144, 768)):
+            w_bf16 = (torch.randn((n_dim, k_dim), device=device, dtype=torch.float32, generator=gen) * 0.08).to(torch.bfloat16)
+            if q_fn is not None:
+                w_fp8, w_sf_raw = q_fn(w_bf16, is_sf_swizzled_layout=False)
+                w_sf = w_sf_raw.view(torch.uint8).reshape(n_dim, k_dim // 32).contiguous()
+                _, w_sf_swiz = q_fn(w_bf16, is_sf_swizzled_layout=True)
+            else:
+                w_fp8, w_sf = quantize_bf16_to_mxfp8_sm120(w_bf16)
+                w_sf_swiz = _swizzle_sf_128x4_2d(w_sf)
+            w_deq = _dequant_mxfp8_bf16(w_fp8, w_sf).float()
+            for m in (1, 2, 3, 4, 8, 12, 16, 17, 20, 24, 32, 48, 64):
+                x = (torch.randn((m, k_dim), device=device, dtype=torch.float32, generator=gen) * 0.5).to(torch.bfloat16)
+                ref = torch.mm(x.float(), w_deq.t())
+                y_auto = mxfp8_w8a16_gemv(x, w_fp8, w_sf, variant=0).float()
+                cos = float(F.cosine_similarity(y_auto.reshape(-1), ref.reshape(-1), dim=0).item())
+                assert cos >= 0.9999, f"fc2_latent M={m} accuracy failed on {sname}: cos={cos}"
+                t_bf16 = _time_cold_us(lambda: F.linear(x, w_bf16))
+                t_auto = _time_cold_us(lambda: mxfp8_w8a16_gemv(x, w_fp8, w_sf, variant=0))
+                t_fi = _time_cold_us(lambda: _flashinfer_mxfp8_linear(x, w_fp8, w_sf_swiz)) if q_fn is not None else float("nan")
+                spd = t_bf16 / max(t_auto, 1e-3)
+                out["fc2_latent_m1_64"].append(
+                    {"shape": sname, "M": m, "bf16_us": t_bf16, "mx_auto_us": t_auto, "fi_us": t_fi, "cos": cos, "speedup": spd}
+                )
+                print(f"  {sname:14s} {m:3d} | {t_bf16:9.2f} | {t_auto:9.2f} | {t_fi:9.2f} | {cos:8.6f} | {spd:8.2f}x")
+
+    return out
+
+
 if __name__ == "__main__":
     import sys
 
-    if "--suite" in sys.argv:
+    if "--v2-suite" in sys.argv:
+        benchmark_prefill_v2_suite()
+    elif "--suite" in sys.argv:
         benchmark_latent_and_prefill_suite()
     else:
         verify_and_benchmark()

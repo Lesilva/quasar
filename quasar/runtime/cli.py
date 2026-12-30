@@ -16,6 +16,7 @@ from quasar.runtime.hardware import (
     GPU_TIER_CHOICES,
     detect_hardware,
     detect_model_family,
+    normalize_kv_cache_dtype,
     recommend_profile_plan,
     run_doctor,
 )
@@ -484,7 +485,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
     profile = detect_profile(args.model_path) if requested == "auto" else requested
     tp_size = max(1, int(args.tp))
     hw = detect_hardware(gpu_tier=args.gpu_tier, tp_size=tp_size)
-    plan = recommend_profile_plan(profile, hw, model_path=args.model_path)
+    hicache_nvme = getattr(args, "hicache_nvme", None)
+    hicache_nvme_workers = getattr(args, "hicache_nvme_workers", 8) or 8
+    hicache_size = getattr(args, "hicache_size", None)
+    if hicache_nvme and not (hicache_size and hicache_size > 0):
+        hicache_size = 20
+    eff_hicache_size = int(hicache_size or 0)
+    draft_model_path = getattr(args, "draft_model_path", None)
+    is_dmtp = bool(getattr(args, "is_dmtp", False)) or (
+        bool(draft_model_path) and "dmtp" in str(draft_model_path).lower()
+    )
+    try:
+        resolved_kv_dtype, _ = normalize_kv_cache_dtype(
+            args.kv_cache_dtype,
+            profile,
+            hicache_size=eff_hicache_size,
+            is_dmtp=is_dmtp,
+        )
+        plan = recommend_profile_plan(
+            profile,
+            hw,
+            model_path=args.model_path,
+            kv_cache_dtype=args.kv_cache_dtype,
+            hicache_size=eff_hicache_size,
+            is_dmtp=is_dmtp,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
     for w in plan.warnings:
         print(f"[quasar] WARN: {w}", file=sys.stderr)
 
@@ -506,11 +533,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if args.ple_offload_token_embedding is None
         else args.ple_offload_token_embedding
     )
-    hicache_nvme = getattr(args, "hicache_nvme", None)
-    hicache_nvme_workers = getattr(args, "hicache_nvme_workers", 8) or 8
-    hicache_size = args.hicache_size
-    if hicache_nvme and not (hicache_size and hicache_size > 0):
-        hicache_size = 20
     is_mistral5 = profile == "mistral5-nano"
     is_generic = not getattr(plan, "is_hybrid_qwen", profile != "generic")
     quant_arg = getattr(args, "quantization", "auto") or "auto"
@@ -519,12 +541,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if quant_arg == "none"
         else (detect_quantization(args.model_path, profile) if quant_arg == "auto" else quant_arg)
     )
-    kv_cache_dtype = args.kv_cache_dtype
-    if kv_cache_dtype is None:
-        kv_cache_dtype = getattr(plan, "kv_cache_dtype", "auto" if is_generic else "fp4_e4m3_block16")
-    # Upstream SGLang main uses `fp4_e4m3_block16` for native QSA FP4 KV (pure E4M3 block-16 scales).
-    if kv_cache_dtype == "nvfp4" and not is_generic and not (hicache_size and hicache_size > 0):
-        kv_cache_dtype = "fp4_e4m3_block16"
+    kv_cache_dtype = resolved_kv_dtype or getattr(plan, "kv_cache_dtype", "auto" if is_generic else "fp4_e4m3_block16")
     trust_remote_code = args.trust_remote_code or (
         profile
         in (
@@ -564,6 +581,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         extra.extend(["--json-model-override-args", _QWEN38_YARN_OVERRIDE])
 
     use_dflash_ring = False
+    draft_kv_dtype: str | None = None
     if spec_algo == "dflash":
         if not args.draft_model_path:
             raise SystemExit("ERROR: --spec-algo dflash requires --draft-model-path")
@@ -614,9 +632,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if draft_kv_dtype is None:
             if is_mistral5:
                 # Live-verified on RTX PRO 6000: fp8_e4m3 draft KV frees +1.70 GB (+471K KV -> 4.77M pool)
-                # with zero acceptance loss (1.871 vs 1.888).
-                draft_kv_dtype = "fp8_e4m3"
-            elif kv_cache_dtype in ("nvfp4", "fp4_e4m3_block16") or (hicache_size and hicache_size > 0):
+                # with zero acceptance loss (1.871 vs 1.888); match bfloat16 when full-precision KV is requested.
+                draft_kv_dtype = "bfloat16" if kv_cache_dtype == "bfloat16" else "fp8_e4m3"
+            elif kv_cache_dtype == "fp4_e4m3_block16":
+                draft_kv_dtype = "inherit"
+            elif kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2"):
+                draft_kv_dtype = kv_cache_dtype
+            elif kv_cache_dtype == "bfloat16":
+                draft_kv_dtype = "bfloat16"
+            elif kv_cache_dtype == "nvfp4":
                 draft_kv_dtype = "inherit"
             else:
                 draft_kv_dtype = "fp8_e4m3"
@@ -677,10 +701,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             ]
         )
 
+    draft_kv_banner = f", draft_kv={draft_kv_dtype}" if (spec_algo != "none" and draft_kv_dtype) else ""
     print(
         f"[quasar] Resolved profile: {profile} (requested={args.profile}, "
         f"gpu_tier={hw.tier}, tp={tp_size}, eff_vram={hw.total_vram_gib:.1f}GiB, "
         f"spec={spec_algo}{f':{dflash_block_size}' if spec_algo == 'dflash' else ''}, "
+        f"kv={kv_cache_dtype}{draft_kv_banner}, "
         f"ctx={context_length}, max_tokens={max_total_tokens}, "
         f"mem={mem_fraction_static}, mamba={max_mamba_cache_size}, max_req={max_running_requests}, "
         f"ple_offload={ple_offload}, token_embed_offload={ple_offload_token_embedding}, "
@@ -996,10 +1022,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "1"
     elif getattr(args, "dflash_draft_kv_ring", None) is False:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "0"
-    print("[quasar] Launching:", " ".join(cmd), flush=True)
+    print("[quasar] Launching:", " ".join(_redact_launch_cmd(cmd)), flush=True)
     if args.dry_run:
         return 0
     os.execvpe(cmd[0], cmd, runtime_env)
+
+
+def _redact_launch_cmd(argv: list[str]) -> list[str]:
+    """Mask sensitive API keys before logging the resolved SGLang launch command."""
+    out: list[str] = []
+    mask_next = False
+    for tok in argv:
+        if mask_next:
+            out.append("<redacted>")
+            mask_next = False
+        elif tok in ("--api-key", "--admin-api-key"):
+            out.append(tok)
+            mask_next = True
+        elif tok.startswith(("--api-key=", "--admin-api-key=")):
+            out.append(tok.split("=", 1)[0] + "=<redacted>")
+        else:
+            out.append(tok)
+    return out
 
 
 def _download_hf_repo(repo_id: str, local_dir: str, dry_run: bool = False) -> str:
@@ -1087,7 +1131,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         model_path=model_path,
         host=args.host,
         port=args.port,
-        kv_cache_dtype=None,
+        kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
+        is_dmtp=(target == "qwen4-35b-dmtp"),
         quantization="auto",
         qsa_indexer_dtype="fp8_e4m3",
         max_total_tokens=None,
@@ -1134,6 +1179,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         gpus=args.gpus,
         hicache_size=args.hicache_size,
         hicache_nvme=args.hicache_nvme,
+        kv_cache_dtype=args.kv_cache_dtype,
         served_model_name=args.served_model_name,
         api_key=args.api_key,
         adaptive_verify_widths=args.adaptive_verify_widths,
@@ -1324,7 +1370,11 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--model-path", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=30000)
-    p_serve.add_argument("--kv-cache-dtype", default=None, help="KV cache dtype (default: nvfp4 for Qwen hybrid profiles, auto for generic models).")
+    p_serve.add_argument(
+        "--kv-cache-dtype",
+        default=None,
+        help="KV cache dtype: auto, nvfp4 (fp4), fp8 (fp8_e4m3), or bf16 (default: profile auto).",
+    )
     p_serve.add_argument(
         "--quantization",
         default="auto",
@@ -1492,6 +1542,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--tp", type=int, default=1)
     p_run.add_argument("--host", default="0.0.0.0")
     p_run.add_argument("--port", type=int, default=30000)
+    p_run.add_argument(
+        "--kv-cache-dtype",
+        default=None,
+        help="KV cache dtype: auto, nvfp4 (fp4), fp8 (fp8_e4m3), or bf16",
+    )
     p_run.add_argument("--spec-algo", choices=("nextn", "dflash", "none"), default=None)
     p_run.add_argument("--draft-model-path", default=None)
     p_run.add_argument("--dflash-block-size", type=int, default=None)
@@ -1525,6 +1580,11 @@ def main(argv: list[str] | None = None) -> int:
     p_switch.add_argument("--gpus", default=None, help="Docker --gpus value (default: device=0 for tp=1, all for tp>1)")
     p_switch.add_argument("--hicache-size", type=int, default=None, help="Optional L2 Host-RAM HiCache size in GB")
     p_switch.add_argument("--hicache-nvme", default=None, help="Optional host L3 NVMe fast_file HiCache directory (mounted at /hicache-nvme)")
+    p_switch.add_argument(
+        "--kv-cache-dtype",
+        default=None,
+        help="KV cache dtype: auto, nvfp4 (fp4), fp8 (fp8_e4m3), or bf16",
+    )
     p_switch.add_argument("--served-model-name", default=None)
     p_switch.add_argument("--api-key", default=None)
     p_switch.add_argument("--adaptive-verify-widths", default=None)

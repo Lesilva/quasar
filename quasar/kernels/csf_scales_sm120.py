@@ -50,6 +50,12 @@ import torch
 logger = logging.getLogger(__name__)
 
 CSF_FORMAT_VERSION = 1  # csf_32x2_v1
+CSF_FW4_FORMAT_VERSION = 2  # csf_fw4_v1 (fixed 36-byte 4-bit delta + overflow escape)
+CSF_FW4_GROUP_SIZE = 64
+CSF_FW4_SLOT_WORDS = 9
+CSF_FW4_SLOT_BYTES = 36
+CSF_FW4_OVERFLOW_FLAG = 0x100
+CSF_FW4_MAX_OVERFLOW_GROUPS = 0x7FFFFF
 CSF_META_FIELDS = 8
 
 CSF_MODE_CONST = 0
@@ -157,6 +163,83 @@ def inline_mxfp4_moe_prefill_csf_enabled() -> bool:
         return False
     ext = _get_ext()
     return ext is not None and hasattr(ext, "mxfp4_moe_relu2_prefill_csf")
+
+
+def fw4_enabled() -> bool:
+    """Return True iff SM120 AOT CSF-FW4 fixed-36B CUDA kernels are compiled."""
+    if not enabled():
+        return False
+    ext = _get_ext()
+    return (
+        ext is not None
+        and hasattr(ext, "qf_csf_fw4_encode_scales")
+        and hasattr(ext, "qf_csf_fw4_decode_scales")
+    )
+
+
+def fw4_nvfp4_16x4_enabled() -> bool:
+    """Return True iff SM120 AOT 16x4 MMA-tile CSF-FW4 NVFP4 GPU codec is compiled."""
+    if not fw4_enabled():
+        return False
+    ext = _get_ext()
+    return (
+        ext is not None
+        and hasattr(ext, "qf_csf_fw4_encode_nvfp4_16x4")
+        and hasattr(ext, "qf_csf_fw4_decode_nvfp4_16x4_to_128x4")
+    )
+
+
+def fw4_scatter_enabled() -> bool:
+    """Return True iff CUDA-Graph-safe CSF-FW4 topk scatter pair kernel is compiled."""
+    if not fw4_enabled():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "qf_csf_fw4_scatter_topk_experts_pair")
+
+
+def fw4_scatter_nvfp4_16x4_enabled() -> bool:
+    """Return True iff CUDA-Graph-safe 16x4->128x4 CSF-FW4 topk scatter pair kernel is compiled."""
+    if not fw4_nvfp4_16x4_enabled():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "qf_csf_fw4_scatter_topk_nvfp4_16x4_pair")
+
+
+def inline_hc_moe_csf_fw4_enabled() -> bool:
+    """Return True iff inline CSF-FW4 persistent HC NVFP4 MoE entrypoints are compiled."""
+    if not fw4_nvfp4_16x4_enabled():
+        return False
+    ext = _get_ext()
+    return (
+        ext is not None
+        and hasattr(ext, "qf_persistent_hc_moe_with_shared_csf_fw4")
+        and hasattr(ext, "qf_persistent_hc_moe_csf_fw4")
+    )
+
+
+def decode_pair_enabled() -> bool:
+    """Return True iff single-launch fused pair full-layer CSF decoder is compiled."""
+    if not enabled():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "qf_csf_decode_scales_pair")
+
+
+def csf_codec(kind: str = "nvfp4") -> str:
+    """Resolve active CSF codec ('fw4' or 'v1') controlled by ``QUASAR_CSF_CODEC``.
+
+    Defaults to ``'fw4'`` (fixed-width 36-byte 0-ULP 4-bit delta + overflow) for NVFP4
+    scales when compiled, and ``'v1'`` (6-mode adaptive) for MXFP4 UE8M0 scales (where
+    1-bit delta achieves ~78% compression vs 43.75% for FW4).
+    """
+    raw = os.environ.get("QUASAR_CSF_CODEC", "").strip().lower()
+    if raw in ("fw4", "fixed4", "fw4_v1", "v2"):
+        return "fw4"
+    if raw in ("v1", "6mode", "csf1", "csf_32x2_v1"):
+        return "v1"
+    if kind.lower().startswith("nvfp4"):
+        return "fw4" if (not torch.cuda.is_available() or fw4_enabled()) else "v1"
+    return "v1"
 
 
 def mxfp4_inline_csf_enabled() -> bool:
@@ -379,6 +462,115 @@ class CsfCompressedScales:
             meta=self.meta,
             orig_shape=self.orig_shape,
             group_size=self.group_size,
+            layout=self.layout,
+        )
+
+
+@dataclass(frozen=True)
+class CsfFw4CompressedScales:
+    """Lossless Fixed-Width 36-Byte CSF-FW4 expert scale container (`csf_fw4_v1`, G=64).
+
+    Every 64-scale group occupies an exact 36-byte slot (`9 x uint32_t`, stored as `int32`
+    tensor `[num_groups, 9]`) with zero `group_offsets` array and a compact 0-ULP overflow
+    table `overflow_raw [num_overflow_groups, 64]` (`uint8`) for `<0.5%` wide-span groups.
+
+    Supports attribute access and 3-tuple unpacking::
+
+        slots, overflow_raw, meta = encode_csf_fw4_scales(scales_u8)
+    """
+
+    slots: torch.Tensor  # int32 [num_groups, 9] (36 bytes/group, 4B-aligned)
+    overflow_raw: torch.Tensor  # uint8 [num_overflow, 64]
+    meta: torch.Tensor  # CPU int64 [8] (never forces CUDA sync during graph capture)
+    orig_shape: tuple[int, ...]
+    layout: str = "linear"  # "linear" or "nvfp4_16x4"
+
+    def __iter__(self) -> Iterator[torch.Tensor]:
+        yield self.slots
+        yield self.overflow_raw
+        yield self.meta
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        return (self.slots, self.overflow_raw, self.meta)[idx]
+
+    @property
+    def group_size(self) -> int:
+        return CSF_FW4_GROUP_SIZE
+
+    @property
+    def num_rows(self) -> int:
+        return int(self.meta[6].item())
+
+    @property
+    def num_cols(self) -> int:
+        return int(self.meta[7].item())
+
+    @property
+    def num_groups(self) -> int:
+        return int(self.meta[3].item())
+
+    @property
+    def num_experts(self) -> int:
+        return int(self.orig_shape[0]) if len(self.orig_shape) >= 1 else 0
+
+    @property
+    def expert_bytes(self) -> int:
+        if len(self.orig_shape) <= 1:
+            return 1 if len(self.orig_shape) == 1 else 0
+        prod = 1
+        for d in self.orig_shape[1:]:
+            prod *= int(d)
+        return prod
+
+    @property
+    def raw_bytes(self) -> int:
+        return int(self.meta[2].item())
+
+    @property
+    def slots_bytes(self) -> int:
+        return int(self.slots.numel() * self.slots.element_size())
+
+    @property
+    def overflow_bytes(self) -> int:
+        return int(self.overflow_raw.numel())
+
+    @property
+    def overflow_groups(self) -> int:
+        return int(self.overflow_raw.shape[0]) if self.overflow_raw.ndim >= 1 else 0
+
+    @property
+    def overflow_ratio(self) -> float:
+        return (self.overflow_groups / self.num_groups) if self.num_groups > 0 else 0.0
+
+    @property
+    def total_bytes(self) -> int:
+        return self.slots_bytes + self.overflow_bytes
+
+    @property
+    def vram_saved_bytes(self) -> int:
+        return self.raw_bytes - self.total_bytes
+
+    @property
+    def compression_ratio(self) -> float:
+        return (self.total_bytes / self.raw_bytes) if self.raw_bytes > 0 else 1.0
+
+    @property
+    def reduction_pct(self) -> float:
+        return (1.0 - self.compression_ratio) * 100.0
+
+    @property
+    def device(self) -> torch.device:
+        return self.slots.device
+
+    def to(self, device: torch.device | str) -> CsfFw4CompressedScales:
+        return CsfFw4CompressedScales(
+            slots=self.slots.to(device=device),
+            overflow_raw=self.overflow_raw.to(device=device),
+            meta=self.meta,
+            orig_shape=self.orig_shape,
             layout=self.layout,
         )
 
@@ -688,6 +880,45 @@ def decode_csf_scales(
     return _decode_csf_reference(csf, out=out)
 
 
+def decode_csf_scales_pair(
+    csf1: CsfCompressedScales,
+    csf2: CsfCompressedScales,
+    *,
+    out1: Optional[torch.Tensor] = None,
+    out2: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch fused full decode of BOTH `(csf1, csf2)` scale containers (0-ULP, PDL)."""
+    if (
+        csf1.payload.is_cuda
+        and csf2.payload.is_cuda
+        and csf1.group_size == csf2.group_size
+        and decode_pair_enabled()
+    ):
+        ext = _get_ext()
+        use_pdl = _default_pdl() if pdl is None else bool(pdl)
+        o1 = out1.view(torch.uint8).reshape(-1) if out1 is not None else None
+        o2 = out2.view(torch.uint8).reshape(-1) if out2 is not None else None
+        y1, y2 = ext.qf_csf_decode_scales_pair(
+            csf1.payload,
+            csf1.group_offsets,
+            csf1.raw_bytes,
+            csf2.payload,
+            csf2.group_offsets,
+            csf2.raw_bytes,
+            csf1.group_size,
+            o1,
+            o2,
+            use_pdl,
+        )
+        r1 = out1 if out1 is not None else y1.view(csf1.orig_shape)
+        r2 = out2 if out2 is not None else y2.view(csf2.orig_shape)
+        return r1, r2
+    r1 = decode_csf_scales(csf1, out=out1, pdl=pdl)
+    r2 = decode_csf_scales(csf2, out=out2, pdl=pdl)
+    return r1, r2
+
+
 def decode_active_experts(
     csf: CsfCompressedScales,
     expert_ids: torch.Tensor,
@@ -959,7 +1190,16 @@ def maybe_compress_mxfp4_inline_csf_scales(
     ):
         return False
 
-    # Zero shared scratch allocated: inline kernels decode directly in warp registers.
+    # Zero persistent scratch: decode uses inline warp-register CSF (M<=128) and
+    # hybrid transient decode + spill-free prefill (M>128). Preallocate the M<=128
+    # decode workspace now (outside capture) so CUDA-graph capture never allocates!
+    try:
+        from quasar.kernels.mxfp4_moe_sm120 import prealloc as _mxfp4_prealloc
+
+        _mxfp4_prealloc(w13)
+    except Exception:
+        pass
+
     layer._quasar_inline_csf_w1_payload = csf1.payload
     layer._quasar_inline_csf_w1_offsets = csf1.group_offsets
     layer._quasar_inline_csf_w2_payload = csf2.payload
@@ -1065,10 +1305,51 @@ def maybe_compress_moe_layer_scales(
     orig13_dtype = s13.dtype
     orig2_dtype = s2.dtype
     dev = s13.device
+    codec = csf_codec(kind)
+    use_fw4 = codec == "fw4" and (dev.type != "cuda" or fw4_enabled())
+    use_fw4_16x4 = (
+        use_fw4
+        and kind.lower().startswith("nvfp4")
+        and len(orig13_shape) == 3
+        and len(orig2_shape) == 3
+        and (orig13_shape[1] % 128) == 0
+        and (orig13_shape[2] % 4) == 0
+        and (orig2_shape[1] % 128) == 0
+        and (orig2_shape[2] % 4) == 0
+        and (dev.type != "cuda" or fw4_nvfp4_16x4_enabled())
+    )
 
     try:
-        csf13 = encode_csf_scales(s13.detach().contiguous().view(torch.uint8), group_size=group_size)
-        csf2 = encode_csf_scales(s2.detach().contiguous().view(torch.uint8), group_size=group_size)
+        if use_fw4_16x4:
+            csf13: CsfCompressedScales | CsfFw4CompressedScales = encode_csf_fw4_nvfp4_16x4(
+                s13.detach().contiguous().view(torch.uint8)
+            )
+            csf2: CsfCompressedScales | CsfFw4CompressedScales = encode_csf_fw4_nvfp4_16x4(
+                s2.detach().contiguous().view(torch.uint8)
+            )
+            # Safety guard (when QUASAR_CSF_CODEC is not explicitly forced to "fw4"):
+            # if wide inter-row scale variance causes >10% overflow in 16x4 tiles, fall
+            # back to 6-mode adaptive CSF so VRAM savings & latency never regress.
+            if (
+                not os.environ.get("QUASAR_CSF_CODEC", "").strip()
+                and max(csf13.overflow_ratio, csf2.overflow_ratio) > 0.10
+            ):
+                csf13 = encode_csf_scales(
+                    s13.detach().contiguous().view(torch.uint8), group_size=group_size
+                )
+                csf2 = encode_csf_scales(
+                    s2.detach().contiguous().view(torch.uint8), group_size=group_size
+                )
+        elif use_fw4:
+            csf13 = encode_csf_fw4_scales(s13.detach().contiguous().view(torch.uint8))
+            csf2 = encode_csf_fw4_scales(s2.detach().contiguous().view(torch.uint8))
+        else:
+            csf13 = encode_csf_scales(
+                s13.detach().contiguous().view(torch.uint8), group_size=group_size
+            )
+            csf2 = encode_csf_scales(
+                s2.detach().contiguous().view(torch.uint8), group_size=group_size
+            )
     except Exception as exc:
         logger.warning("Quasar CSF %s scale compression failed; keeping raw scales: %s", kind, exc)
         return False
@@ -1087,6 +1368,7 @@ def maybe_compress_moe_layer_scales(
     layer._quasar_csf_w13_dtype = orig13_dtype
     layer._quasar_csf_w2_dtype = orig2_dtype
     layer._quasar_csf_kind = kind
+    layer._quasar_csf_codec = "fw4" if isinstance(csf13, CsfFw4CompressedScales) else "v1"
     layer._derived_weight_cache_error = (
         "Online weight updates are not supported after Quasar CSF MoE scale compression."
     )
@@ -1156,24 +1438,55 @@ def materialize_csf_moe_scales(
     Returns `(w13_scale_view, w2_scale_view)` matching the layer's original shapes & dtypes,
     or `None` if this layer is not CSF-compressed.
     """
-    csf13: Optional[CsfCompressedScales] = getattr(layer, "_quasar_csf_w13_sf", None)
-    csf2: Optional[CsfCompressedScales] = getattr(layer, "_quasar_csf_w2_sf", None)
+    csf13: Optional[CsfCompressedScales | CsfFw4CompressedScales] = getattr(
+        layer, "_quasar_csf_w13_sf", None
+    )
+    csf2: Optional[CsfCompressedScales | CsfFw4CompressedScales] = getattr(
+        layer, "_quasar_csf_w2_sf", None
+    )
     if csf13 is None or csf2 is None:
         return None
 
-    # For zero-scratch inline Marlin CSF layers, only materialize transiently on rare
-    # fallback paths (e.g. batch-invariant mode) so no permanent shared scratch is retained.
-    if (
-        getattr(layer, "_quasar_csf_kind", None) == "mxfp4_inline"
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        w13_u8 = decode_csf_scales(csf13).reshape(-1)
-        w2_u8 = decode_csf_scales(csf2).reshape(-1)
+    # For zero-scratch inline Marlin CSF layers, NEVER call ensure_csf_layer_scratch()
+    # during CUDA-graph capture (fixes dev-v062 capture crash!). If a shared scratch is
+    # already preallocated on this device, reuse it; otherwise decode transiently using
+    # PyTorch's caching allocator (which uses the CUDA graph's private memory pool during
+    # capture, with 0 B persistent scratch and 100% capture safety!).
+    if getattr(layer, "_quasar_csf_kind", None) == "mxfp4_inline":
+        dev_idx = csf13.device.index if csf13.device.index is not None else 0
+        existing = _CSF_SHARED_SCRATCH.get(dev_idx)
+        if (
+            existing is not None
+            and existing[0].numel() >= csf13.raw_bytes
+            and existing[1].numel() >= csf2.raw_bytes
+        ):
+            w13_u8 = existing[0][: csf13.raw_bytes]
+            w2_u8 = existing[1][: csf2.raw_bytes]
+            decode_csf_scales_pair(csf13, csf2, out1=w13_u8, out2=w2_u8)
+        else:
+            w13_u8, w2_u8 = decode_csf_scales_pair(csf13, csf2)
+            w13_u8 = w13_u8.reshape(-1)
+            w2_u8 = w2_u8.reshape(-1)
         w13_view = w13_u8.view(layer._quasar_csf_w13_dtype).view(layer._quasar_csf_w13_shape)
         w2_view = w2_u8.view(layer._quasar_csf_w2_dtype).view(layer._quasar_csf_w2_shape)
         return w13_view, w2_view
 
-    buf13, buf2 = ensure_csf_layer_scratch(csf13.device, csf13.raw_bytes, csf2.raw_bytes)
+    # Reuse preallocated shared scratch when available; if capturing without preallocated
+    # scratch, fall back cleanly to transient graph-pool decode instead of crashing.
+    dev_idx = csf13.device.index if csf13.device.index is not None else 0
+    existing = _CSF_SHARED_SCRATCH.get(dev_idx)
+    if (
+        existing is not None
+        and existing[0].numel() >= csf13.raw_bytes
+        and existing[1].numel() >= csf2.raw_bytes
+    ):
+        buf13, buf2 = existing
+    elif not torch.cuda.is_current_stream_capturing():
+        buf13, buf2 = ensure_csf_layer_scratch(csf13.device, csf13.raw_bytes, csf2.raw_bytes)
+    else:
+        buf13 = torch.empty((csf13.raw_bytes,), dtype=torch.uint8, device=csf13.device)
+        buf2 = torch.empty((csf2.raw_bytes,), dtype=torch.uint8, device=csf2.device)
+
     w13_u8 = buf13[: csf13.raw_bytes]
     w2_u8 = buf2[: csf2.raw_bytes]
 
@@ -1182,18 +1495,32 @@ def materialize_csf_moe_scales(
         m_eff = int(topk_ids.shape[0])
 
     max_scatter_m = csf_decode_scatter_max_m()
-    if (
+    use_scatter = (
         isinstance(topk_ids, torch.Tensor)
         and topk_ids.is_cuda
         and topk_ids.numel() > 0
         and m_eff is not None
         and 1 <= m_eff <= max_scatter_m
         and topk_ids.numel() <= 65535
-    ):
-        scatter_topk_experts_pair(csf13, csf2, topk_ids, w13_u8, w2_u8)
+    )
+
+    if isinstance(csf13, CsfFw4CompressedScales) and isinstance(csf2, CsfFw4CompressedScales):
+        if use_scatter:
+            scatter_topk_experts_fw4_pair(csf13, csf2, topk_ids, w13_u8, w2_u8)
+        elif csf13.layout == "nvfp4_16x4" and csf2.layout == "nvfp4_16x4":
+            decode_csf_fw4_nvfp4_16x4_to_128x4(csf13, out=w13_u8)
+            decode_csf_fw4_nvfp4_16x4_to_128x4(csf2, out=w2_u8)
+        else:
+            decode_csf_fw4_scales(csf13, out=w13_u8)
+            decode_csf_fw4_scales(csf2, out=w2_u8)
     else:
-        decode_csf_scales(csf13, out=w13_u8)
-        decode_csf_scales(csf2, out=w2_u8)
+        if use_scatter and csf13.layout == "linear" and csf2.layout == "linear":
+            scatter_topk_experts_pair(csf13, csf2, topk_ids, w13_u8, w2_u8)
+        elif csf13.layout == "nvfp4_16x4" and csf2.layout == "nvfp4_16x4":
+            decode_nvfp4_16x4_to_128x4(csf13, out=w13_u8)
+            decode_nvfp4_16x4_to_128x4(csf2, out=w2_u8)
+        else:
+            decode_csf_scales_pair(csf13, csf2, out1=w13_u8, out2=w2_u8)
 
     w13_view = w13_u8.view(layer._quasar_csf_w13_dtype).view(layer._quasar_csf_w13_shape)
     w2_view = w2_u8.view(layer._quasar_csf_w2_dtype).view(layer._quasar_csf_w2_shape)
@@ -1385,6 +1712,393 @@ def verify_nvfp4_16x4_bit_exact(
 ) -> bool:
     """Return True iff `16x4` CSF decode back to `128x4` matches `scales_128x4_u8` bit-for-bit."""
     decoded = decode_nvfp4_16x4_to_128x4(csf)
+    return bool(torch.equal(scales_128x4_u8.contiguous().view(torch.uint8), decoded))
+
+
+# ============================================================================
+# CSF-FW4 Fixed-36B 0-ULP Lossless Codec (Reference + AOT SM120 GPU API)
+# ============================================================================
+
+
+def _encode_csf_fw4_reference(
+    scales_u8: torch.Tensor,
+    *,
+    layout: str = "linear",
+    orig_shape_override: Optional[tuple[int, ...]] = None,
+    meta_rows_cols: Optional[tuple[int, int]] = None,
+) -> CsfFw4CompressedScales:
+    orig_shape = (
+        orig_shape_override
+        if orig_shape_override is not None
+        else tuple(int(d) for d in scales_u8.shape)
+    )
+    device = scales_u8.device
+    contig = scales_u8.contiguous().view(torch.uint8)
+    total_elems = int(contig.numel())
+    if meta_rows_cols is not None:
+        num_rows, num_cols = meta_rows_cols
+    else:
+        num_cols = int(contig.shape[-1])
+        num_rows = (total_elems // num_cols) if num_cols > 0 else 0
+    num_groups = (
+        (total_elems + CSF_FW4_GROUP_SIZE - 1) // CSF_FW4_GROUP_SIZE if total_elems > 0 else 0
+    )
+
+    if total_elems == 0:
+        slots = torch.empty((0, CSF_FW4_SLOT_WORDS), dtype=torch.int32, device=device)
+        ov = torch.empty((0, CSF_FW4_GROUP_SIZE), dtype=torch.uint8, device=device)
+        meta = torch.tensor(
+            [CSF_FW4_FORMAT_VERSION, CSF_FW4_GROUP_SIZE, 0, 0, 0, 0, num_rows, num_cols],
+            dtype=torch.int64,
+        )
+        return CsfFw4CompressedScales(slots, ov, meta, orig_shape, layout=layout)
+
+    flat = contig.reshape(-1)
+    pad = num_groups * CSF_FW4_GROUP_SIZE - total_elems
+    if pad > 0:
+        # Pad tail with the first element of the last group so min/max is unaffected.
+        tail_fill = flat[(num_groups - 1) * CSF_FW4_GROUP_SIZE].expand(pad)
+        padded_for_mm = torch.cat([flat, tail_fill], dim=0).view(num_groups, CSF_FW4_GROUP_SIZE)
+        padded_zero = torch.cat(
+            [flat, torch.zeros((pad,), dtype=torch.uint8, device=device)], dim=0
+        ).view(num_groups, CSF_FW4_GROUP_SIZE)
+    else:
+        padded_for_mm = flat.view(num_groups, CSF_FW4_GROUP_SIZE)
+        padded_zero = padded_for_mm
+
+    gmin = padded_for_mm.min(dim=1).values.to(torch.int64)
+    gmax = padded_for_mm.max(dim=1).values.to(torch.int64)
+    is_ov = (gmax - gmin) > 15
+    ov_indices = torch.nonzero(is_ov, as_tuple=False).reshape(-1)
+    num_ov = int(ov_indices.numel())
+    if num_ov > CSF_FW4_MAX_OVERFLOW_GROUPS:
+        raise ValueError(
+            f"CSF-FW4 overflow group count ({num_ov}) exceeds 23-bit capacity ({CSF_FW4_MAX_OVERFLOW_GROUPS})"
+        )
+
+    slots_i64 = torch.zeros((num_groups, CSF_FW4_SLOT_WORDS), dtype=torch.int64, device=device)
+    if num_ov > 0:
+        overflow_raw = padded_zero[ov_indices].contiguous()
+        ov_seq = torch.arange(num_ov, dtype=torch.int64, device=device)
+        slots_i64[ov_indices, 0] = CSF_FW4_OVERFLOW_FLAG | (ov_seq << 9)
+    else:
+        overflow_raw = torch.empty((0, CSF_FW4_GROUP_SIZE), dtype=torch.uint8, device=device)
+
+    fast_mask = ~is_ov
+    if bool(fast_mask.any().item()):
+        fast_idx = torch.nonzero(fast_mask, as_tuple=False).reshape(-1)
+        f_vals = padded_for_mm[fast_idx].to(torch.int64)
+        f_base = gmin[fast_idx]
+        deltas = f_vals - f_base.unsqueeze(1)
+        if pad > 0 and bool(fast_mask[-1].item()):
+            deltas[-1, CSF_FW4_GROUP_SIZE - pad :] = 0
+        # Pack 8 nibbles per uint32 word (little-endian).
+        deltas_8 = deltas.view(-1, 8, 8)
+        shifts = torch.arange(8, dtype=torch.int64, device=device) * 4
+        packed_words = (deltas_8 << shifts.view(1, 1, 8)).sum(dim=2)
+        slots_i64[fast_idx, 0] = f_base
+        slots_i64[fast_idx, 1:] = packed_words
+
+    # Reinterpret low 32 bits as signed int32 (bit-exact uint32 storage).
+    slots_i32 = slots_i64.to(torch.int32).contiguous()
+    meta = torch.tensor(
+        [
+            CSF_FW4_FORMAT_VERSION,
+            CSF_FW4_GROUP_SIZE,
+            total_elems,
+            num_groups,
+            num_groups * CSF_FW4_SLOT_BYTES,
+            num_ov * CSF_FW4_GROUP_SIZE,
+            num_rows,
+            num_cols,
+        ],
+        dtype=torch.int64,
+    )
+    return CsfFw4CompressedScales(slots_i32, overflow_raw, meta, orig_shape, layout=layout)
+
+
+def _decode_csf_fw4_reference(
+    fw4: CsfFw4CompressedScales,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    total_elems = fw4.raw_bytes
+    if total_elems == 0:
+        if out is not None:
+            return out
+        return torch.empty(fw4.orig_shape, dtype=torch.uint8, device=fw4.device)
+
+    slots_u64 = fw4.slots.to(torch.int64) & 0xFFFFFFFF
+    hdr = slots_u64[:, 0]
+    base = (hdr & 0xFF).unsqueeze(1)
+    is_ov = (hdr & CSF_FW4_OVERFLOW_FLAG) != 0
+
+    words = slots_u64[:, 1:]  # [num_groups, 8]
+    shifts = torch.arange(8, dtype=torch.int64, device=fw4.device) * 4
+    nibbles = ((words.unsqueeze(2) >> shifts.view(1, 1, 8)) & 0xF).reshape(
+        fw4.num_groups, CSF_FW4_GROUP_SIZE
+    )
+    decoded = (base + nibbles).to(torch.uint8)
+
+    if bool(is_ov.any().item()):
+        ov_pos = torch.nonzero(is_ov, as_tuple=False).reshape(-1)
+        ov_idx = (hdr[ov_pos] >> 9).to(torch.long)
+        decoded[ov_pos] = fw4.overflow_raw[ov_idx]
+
+    res = decoded.reshape(-1)[:total_elems].contiguous().view(fw4.orig_shape)
+    if out is not None:
+        out.view(torch.uint8).reshape(-1).copy_(res.reshape(-1))
+        return out
+    return res
+
+
+def encode_csf_fw4_scales(scales_u8: torch.Tensor) -> CsfFw4CompressedScales:
+    """Losslessly compress a 1-byte scale tensor into fixed-36B CSF-FW4 (`csf_fw4_v1`, G=64)."""
+    if scales_u8.element_size() != 1:
+        raise ValueError(f"scales_u8 must be a 1-byte dtype, got {scales_u8.dtype}")
+    if scales_u8.ndim < 1:
+        raise ValueError(f"scales_u8 must have ndim >= 1, got shape {tuple(scales_u8.shape)}")
+
+    orig_shape = tuple(int(d) for d in scales_u8.shape)
+    contig_u8 = scales_u8.contiguous().view(torch.uint8)
+    if contig_u8.is_cuda and fw4_enabled():
+        ext = _get_ext()
+        slots_i32, ov_u8, meta_i64 = ext.qf_csf_fw4_encode_scales(contig_u8)
+        return CsfFw4CompressedScales(
+            slots=slots_i32,
+            overflow_raw=ov_u8,
+            meta=meta_i64,
+            orig_shape=orig_shape,
+            layout="linear",
+        )
+    return _encode_csf_fw4_reference(contig_u8, layout="linear")
+
+
+def decode_csf_fw4_scales(
+    fw4: CsfFw4CompressedScales,
+    *,
+    out: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+) -> torch.Tensor:
+    """Losslessly decode a linear `CsfFw4CompressedScales` container back to `uint8` (0-ULP)."""
+    if fw4.slots.is_cuda and fw4_enabled():
+        ext = _get_ext()
+        use_pdl = _default_pdl() if pdl is None else bool(pdl)
+        out_arg = (
+            out.view(torch.uint8).reshape(fw4.num_rows, fw4.num_cols)
+            if out is not None
+            else None
+        )
+        decoded = ext.qf_csf_fw4_decode_scales(
+            fw4.slots,
+            fw4.overflow_raw,
+            fw4.num_rows,
+            fw4.num_cols,
+            out_arg,
+            use_pdl,
+        )
+        return out if out is not None else decoded.view(fw4.orig_shape)
+    return _decode_csf_fw4_reference(fw4, out=out)
+
+
+def encode_csf_fw4_nvfp4_16x4(
+    scales_128x4_u8: torch.Tensor,
+    *,
+    num_experts: Optional[int] = None,
+    n_rows: Optional[int] = None,
+    k_sf_cols: Optional[int] = None,
+) -> CsfFw4CompressedScales:
+    """Reorder CUTLASS `128x4` NVFP4 scales into `16x4` MMA-tile order and encode as CSF-FW4."""
+    if scales_128x4_u8.element_size() != 1:
+        raise ValueError(
+            f"scales_128x4_u8 must be a 1-byte dtype, got {scales_128x4_u8.dtype}"
+        )
+    if num_experts is None or n_rows is None or k_sf_cols is None:
+        if scales_128x4_u8.ndim != 3:
+            raise ValueError(
+                "Pass a 3D [E, N, K_sf] tensor or explicit (num_experts, n_rows, k_sf_cols)"
+            )
+        num_experts = int(scales_128x4_u8.shape[0])
+        n_rows = int(scales_128x4_u8.shape[1])
+        k_sf_cols = int(scales_128x4_u8.shape[2])
+    else:
+        num_experts = int(num_experts)
+        n_rows = int(n_rows)
+        k_sf_cols = int(k_sf_cols)
+
+    if (n_rows % 128) != 0 or (k_sf_cols % 4) != 0:
+        raise ValueError(
+            f"n_rows ({n_rows}) must be multiple of 128 and k_sf_cols ({k_sf_cols}) multiple of 4"
+        )
+    if int(scales_128x4_u8.numel()) != num_experts * n_rows * k_sf_cols:
+        raise ValueError(
+            f"numel mismatch: got {scales_128x4_u8.numel()}, expected {num_experts * n_rows * k_sf_cols}"
+        )
+
+    orig_shape = (num_experts, n_rows, k_sf_cols)
+    contig_u8 = scales_128x4_u8.contiguous().view(torch.uint8)
+    if contig_u8.is_cuda and fw4_nvfp4_16x4_enabled():
+        ext = _get_ext()
+        slots_i32, ov_u8, meta_i64 = ext.qf_csf_fw4_encode_nvfp4_16x4(
+            contig_u8, num_experts, n_rows, k_sf_cols
+        )
+        return CsfFw4CompressedScales(
+            slots=slots_i32,
+            overflow_raw=ov_u8,
+            meta=meta_i64,
+            orig_shape=orig_shape,
+            layout="nvfp4_16x4",
+        )
+
+    reordered = _reorder_nvfp4_128x4_to_16x4_ref(contig_u8, num_experts, n_rows, k_sf_cols)
+    return _encode_csf_fw4_reference(
+        reordered,
+        layout="nvfp4_16x4",
+        orig_shape_override=orig_shape,
+        meta_rows_cols=(num_experts * n_rows, k_sf_cols),
+    )
+
+
+def decode_csf_fw4_nvfp4_16x4_to_128x4(
+    fw4: CsfFw4CompressedScales,
+    *,
+    out: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+) -> torch.Tensor:
+    """Decode a `16x4` CSF-FW4 container back to CUTLASS `128x4` swizzled layout (0-ULP)."""
+    if len(fw4.orig_shape) != 3:
+        raise ValueError(f"expected 3D orig_shape [E, N, K_sf], got {fw4.orig_shape}")
+    num_experts, n_rows, k_sf_cols = (int(d) for d in fw4.orig_shape)
+
+    if fw4.slots.is_cuda and fw4_nvfp4_16x4_enabled():
+        ext = _get_ext()
+        use_pdl = _default_pdl() if pdl is None else bool(pdl)
+        out_arg = out.view(torch.uint8) if out is not None else None
+        decoded = ext.qf_csf_fw4_decode_nvfp4_16x4_to_128x4(
+            fw4.slots,
+            fw4.overflow_raw,
+            num_experts,
+            n_rows,
+            k_sf_cols,
+            out_arg,
+            use_pdl,
+        )
+        return out if out is not None else decoded.view(fw4.orig_shape)
+
+    fw4_16x4 = CsfFw4CompressedScales(
+        slots=fw4.slots,
+        overflow_raw=fw4.overflow_raw,
+        meta=fw4.meta,
+        orig_shape=(num_experts, n_rows // 16, k_sf_cols // 4, 16, 4),
+        layout="linear",
+    )
+    decoded_16x4 = _decode_csf_fw4_reference(fw4_16x4)
+    res = _reorder_nvfp4_16x4_to_128x4_ref(decoded_16x4, num_experts, n_rows, k_sf_cols)
+    if out is not None:
+        out.view(torch.uint8).reshape(-1).copy_(res.reshape(-1))
+        return out
+    return res
+
+
+def scatter_topk_experts_fw4_pair(
+    fw4_w13: CsfFw4CompressedScales,
+    fw4_w2: CsfFw4CompressedScales,
+    topk_ids: torch.Tensor,
+    w13_out: torch.Tensor,
+    w2_out: torch.Tensor,
+    *,
+    pdl: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch fused scatter of BOTH active `(w13, w2)` CSF-FW4 scales into `[E, ...]` scratch."""
+    if fw4_w13.num_experts != fw4_w2.num_experts:
+        raise ValueError(
+            f"num_experts mismatch: w13={fw4_w13.num_experts} vs w2={fw4_w2.num_experts}"
+        )
+    ids_i32 = topk_ids.reshape(-1)
+    if ids_i32.dtype != torch.int32:
+        ids_i32 = ids_i32.to(dtype=torch.int32)
+    ids_i32 = ids_i32.contiguous()
+
+    is_16x4 = fw4_w13.layout == "nvfp4_16x4" and fw4_w2.layout == "nvfp4_16x4"
+    if fw4_w13.slots.is_cuda and fw4_w2.slots.is_cuda and ids_i32.is_cuda:
+        ext = _get_ext()
+        use_pdl = _default_pdl() if pdl is None else bool(pdl)
+        if is_16x4 and fw4_scatter_nvfp4_16x4_enabled():
+            ext.qf_csf_fw4_scatter_topk_nvfp4_16x4_pair(
+                fw4_w13.slots,
+                fw4_w13.overflow_raw,
+                int(fw4_w13.orig_shape[1]),
+                int(fw4_w13.orig_shape[2]),
+                fw4_w2.slots,
+                fw4_w2.overflow_raw,
+                int(fw4_w2.orig_shape[1]),
+                int(fw4_w2.orig_shape[2]),
+                ids_i32,
+                fw4_w13.num_experts,
+                w13_out.view(torch.uint8),
+                w2_out.view(torch.uint8),
+                use_pdl,
+            )
+            return w13_out, w2_out
+        if not is_16x4 and fw4_scatter_enabled():
+            ext.qf_csf_fw4_scatter_topk_experts_pair(
+                fw4_w13.slots,
+                fw4_w13.overflow_raw,
+                fw4_w13.expert_bytes,
+                fw4_w2.slots,
+                fw4_w2.overflow_raw,
+                fw4_w2.expert_bytes,
+                ids_i32,
+                fw4_w13.num_experts,
+                w13_out.view(torch.uint8),
+                w2_out.view(torch.uint8),
+                use_pdl,
+            )
+            return w13_out, w2_out
+
+    # Reference fallback
+    full13 = (
+        decode_csf_fw4_nvfp4_16x4_to_128x4(fw4_w13)
+        if is_16x4
+        else decode_csf_fw4_scales(fw4_w13)
+    ).view(fw4_w13.num_experts, fw4_w13.expert_bytes)
+    full2 = (
+        decode_csf_fw4_nvfp4_16x4_to_128x4(fw4_w2)
+        if is_16x4
+        else decode_csf_fw4_scales(fw4_w2)
+    ).view(fw4_w2.num_experts, fw4_w2.expert_bytes)
+    out13_v = w13_out.view(torch.uint8).reshape(-1)[: fw4_w13.raw_bytes].view(
+        fw4_w13.num_experts, fw4_w13.expert_bytes
+    )
+    out2_v = w2_out.view(torch.uint8).reshape(-1)[: fw4_w2.raw_bytes].view(
+        fw4_w2.num_experts, fw4_w2.expert_bytes
+    )
+    for eid in sorted(
+        {
+            int(e)
+            for e in ids_i32.detach().cpu().tolist()
+            if 0 <= int(e) < fw4_w13.num_experts
+        }
+    ):
+        out13_v[eid].copy_(full13[eid])
+        out2_v[eid].copy_(full2[eid])
+    return w13_out, w2_out
+
+
+def verify_fw4_bit_exact(
+    scales_u8: torch.Tensor,
+    fw4: CsfFw4CompressedScales,
+) -> bool:
+    """Return True iff full linear CSF-FW4 decode matches `scales_u8` bit-for-bit (0-ULP)."""
+    decoded = decode_csf_fw4_scales(fw4)
+    return bool(torch.equal(scales_u8.contiguous().view(torch.uint8), decoded))
+
+
+def verify_fw4_nvfp4_16x4_bit_exact(
+    scales_128x4_u8: torch.Tensor,
+    fw4: CsfFw4CompressedScales,
+) -> bool:
+    """Return True iff `16x4` CSF-FW4 decode back to `128x4` matches `scales_128x4_u8` bit-for-bit."""
+    decoded = decode_csf_fw4_nvfp4_16x4_to_128x4(fw4)
     return bool(torch.equal(scales_128x4_u8.contiguous().view(torch.uint8), decoded))
 
 
@@ -2103,6 +2817,12 @@ def verify_and_benchmark_inline_csf(
 
 __all__ = [
     "CSF_FORMAT_VERSION",
+    "CSF_FW4_FORMAT_VERSION",
+    "CSF_FW4_GROUP_SIZE",
+    "CSF_FW4_MAX_OVERFLOW_GROUPS",
+    "CSF_FW4_OVERFLOW_FLAG",
+    "CSF_FW4_SLOT_BYTES",
+    "CSF_FW4_SLOT_WORDS",
     "CSF_META_FIELDS",
     "CSF_MODE_1BIT",
     "CSF_MODE_2BIT",
@@ -2111,16 +2831,29 @@ __all__ = [
     "CSF_MODE_CONST",
     "CSF_MODE_RAW",
     "CsfCompressedScales",
+    "CsfFw4CompressedScales",
+    "csf_codec",
     "csf_decode_scatter_max_m",
     "csf_moe_compression_enabled",
     "decode_active_experts",
+    "decode_csf_fw4_nvfp4_16x4_to_128x4",
+    "decode_csf_fw4_scales",
     "decode_csf_scales",
+    "decode_csf_scales_pair",
     "decode_nvfp4_16x4_to_128x4",
+    "decode_pair_enabled",
     "enabled",
+    "encode_csf_fw4_nvfp4_16x4",
+    "encode_csf_fw4_scales",
     "encode_csf_scales",
     "encode_nvfp4_16x4",
     "ensure_csf_layer_scratch",
+    "fw4_enabled",
+    "fw4_nvfp4_16x4_enabled",
+    "fw4_scatter_enabled",
+    "fw4_scatter_nvfp4_16x4_enabled",
     "inline_hc_moe_csf_enabled",
+    "inline_hc_moe_csf_fw4_enabled",
     "inline_mxfp4_moe_csf_enabled",
     "inline_mxfp4_moe_prefill_csf_enabled",
     "log_inline_mxfp4_csf_summary",
@@ -2131,10 +2864,13 @@ __all__ = [
     "nvfp4_16x4_enabled",
     "scatter_enabled",
     "scatter_topk_experts",
+    "scatter_topk_experts_fw4_pair",
     "scatter_topk_experts_pair",
     "verify_and_benchmark",
     "verify_and_benchmark_inline_csf",
     "verify_bit_exact",
+    "verify_fw4_bit_exact",
+    "verify_fw4_nvfp4_16x4_bit_exact",
     "verify_nvfp4_16x4_bit_exact",
 ]
 

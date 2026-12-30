@@ -1,0 +1,1555 @@
+diff --git a/python/sglang/kernels/ops/attention/rotary_triton.py b/python/sglang/kernels/ops/attention/rotary_triton.py
+index 6fc67883..c079a9ad 100644
+--- a/python/sglang/kernels/ops/attention/rotary_triton.py
++++ b/python/sglang/kernels/ops/attention/rotary_triton.py
+@@ -135,66 +135,79 @@ def _triton_mrope_forward_fused(
+     rd: tl.constexpr,
+     pad_n_qh: tl.constexpr,
+     pad_n_kh: tl.constexpr,
+-    pad_hd: tl.constexpr,
++    pad_rd: tl.constexpr,
+     mrope_section_t: tl.constexpr,
+     mrope_section_h: tl.constexpr,
+     mrope_section_w: tl.constexpr,
+     is_interleaved: tl.constexpr,
+-    is_interleaved_glm: tl.constexpr,
+     is_neox_style: tl.constexpr,
++    use_axis_map: tl.constexpr,
+     axis_map_ptr,
+ ):
+     pid = tl.program_id(0)
+     q_ptr = q_ptr + pid * q_stride
+     k_ptr = k_ptr + pid * k_stride
+     half_rd = rd // 2
+-    t = tl.load(positions_ptr + 0 * positions_stride + pid)
+-    h = tl.load(positions_ptr + 1 * positions_stride + pid)
+-    w = tl.load(positions_ptr + 2 * positions_stride + pid)
+-    t_cos = cos_sin_cache_ptr + t * rd
+-    h_cos = cos_sin_cache_ptr + h * rd
+-    w_cos = cos_sin_cache_ptr + w * rd
+-    t_sin = t_cos + half_rd
+-    h_sin = h_cos + half_rd
+-    w_sin = w_cos + half_rd
+-    cos_offsets = tl.arange(0, pad_hd // 2)
+-    if is_interleaved:
+-        if is_interleaved_glm:
+-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
+-            t_mask = axes == 0
+-            h_mask = axes == 1
+-            w_mask = axes == 2
+-        else:
+-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
+-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
+-            t_mask = ~(h_mask | w_mask)
+-    else:
+-        t_end = mrope_section_t
+-        h_end = t_end + mrope_section_h
+-        t_mask = cos_offsets < mrope_section_t
+-        h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end)
+-        w_mask = (h_end <= cos_offsets) & (cos_offsets < half_rd)
+-    t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
+-    t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
+-    h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
+-    h_sin_row = tl.load(h_sin + cos_offsets, mask=h_mask, other=0)
+-    w_cos_row = tl.load(w_cos + cos_offsets, mask=w_mask, other=0)
+-    w_sin_row = tl.load(w_sin + cos_offsets, mask=w_mask, other=0)
+-    cos_row = t_cos_row + h_cos_row + w_cos_row
+-    sin_row = t_sin_row + h_sin_row + w_sin_row
+-    if is_neox_style:
+-        fhq = tl.arange(0, pad_n_qh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
+-        fhk = tl.arange(0, pad_n_kh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
+-        fqm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & (
+-            tl.arange(0, pad_hd // 2)[None, :] < rd // 2
++    cos_offsets = tl.arange(0, pad_rd // 2)
++    valid_rd = cos_offsets < half_rd
++    if use_axis_map:
++        axis = tl.load(axis_map_ptr + cos_offsets, mask=valid_rd, other=0)
++        pos = tl.load(
++            positions_ptr + axis * positions_stride + pid, mask=valid_rd, other=0
++        ).to(tl.int64)
++        cos_row = tl.load(
++            cos_sin_cache_ptr + pos * rd + cos_offsets, mask=valid_rd, other=0
+         )
+-        fkm = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & (
+-            tl.arange(0, pad_hd // 2)[None, :] < rd // 2
++        sin_row = tl.load(
++            cos_sin_cache_ptr + pos * rd + half_rd + cos_offsets,
++            mask=valid_rd,
++            other=0,
+         )
++    else:
++        t = tl.load(positions_ptr + 0 * positions_stride + pid)
++        h = tl.load(positions_ptr + 1 * positions_stride + pid)
++        w = tl.load(positions_ptr + 2 * positions_stride + pid)
++        t_cos = cos_sin_cache_ptr + t * rd
++        h_cos = cos_sin_cache_ptr + h * rd
++        w_cos = cos_sin_cache_ptr + w * rd
++        t_sin = t_cos + half_rd
++        h_sin = h_cos + half_rd
++        w_sin = w_cos + half_rd
++        if is_interleaved:
++            h_mask = (
++                ((cos_offsets % 3) == 1)
++                & (cos_offsets < 3 * mrope_section_h)
++                & valid_rd
++            )
++            w_mask = (
++                ((cos_offsets % 3) == 2)
++                & (cos_offsets < 3 * mrope_section_w)
++                & valid_rd
++            )
++            t_mask = ~(h_mask | w_mask) & valid_rd
++        else:
++            t_end = mrope_section_t
++            h_end = t_end + mrope_section_h
++            t_mask = (cos_offsets < mrope_section_t) & valid_rd
++            h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end) & valid_rd
++            w_mask = (h_end <= cos_offsets) & valid_rd
++        t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
++        t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
++        h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
++        h_sin_row = tl.load(h_sin + cos_offsets, mask=h_mask, other=0)
++        w_cos_row = tl.load(w_cos + cos_offsets, mask=w_mask, other=0)
++        w_sin_row = tl.load(w_sin + cos_offsets, mask=w_mask, other=0)
++        cos_row = t_cos_row + h_cos_row + w_cos_row
++        sin_row = t_sin_row + h_sin_row + w_sin_row
++    if is_neox_style:
++        fhq = tl.arange(0, pad_n_qh)[:, None] * hd + cos_offsets[None, :]
++        fhk = tl.arange(0, pad_n_kh)[:, None] * hd + cos_offsets[None, :]
++        fqm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & valid_rd[None, :]
++        fkm = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & valid_rd[None, :]
+         q1 = tl.load(q_ptr + fhq, mask=fqm, other=0).to(sin_row.dtype)
+         k1 = tl.load(k_ptr + fhk, mask=fkm, other=0).to(sin_row.dtype)
+-        shq = fhq + (rd // 2)
+-        shk = fhk + (rd // 2)
++        shq = fhq + half_rd
++        shk = fhk + half_rd
+         q2 = tl.load(q_ptr + shq, mask=fqm, other=0).to(sin_row.dtype)
+         k2 = tl.load(k_ptr + shk, mask=fkm, other=0).to(sin_row.dtype)
+         tl.store(q_ptr + fhq, q1 * cos_row - q2 * sin_row, mask=fqm)
+@@ -204,9 +217,9 @@ def _triton_mrope_forward_fused(
+     else:
+         bq = tl.arange(0, pad_n_qh)[:, None] * hd
+         bk = tl.arange(0, pad_n_kh)[:, None] * hd
+-        ei = 2 * tl.arange(0, pad_hd // 2)[None, :]
++        ei = 2 * cos_offsets[None, :]
+         oi = ei + 1
+-        im = tl.arange(0, pad_hd // 2)[None, :] < (rd // 2)
++        im = valid_rd[None, :]
+         qm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & im
+         km = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & im
+         qe = tl.load(q_ptr + bq + ei, mask=qm, other=0).to(sin_row.dtype)
+@@ -230,7 +243,7 @@ def triton_mrope_fused(
+     mrope_interleaved: bool,
+     mrope_interleaved_glm: bool,
+     is_neox_style: bool,
+-    axis_map: torch.Tensor,
++    axis_map: torch.Tensor | None = None,
+ ) -> None:
+     num_tokens, n_q_dim = q.shape
+     n_k_dim = k.shape[1]
+@@ -238,7 +251,7 @@ def triton_mrope_fused(
+     n_kh = n_k_dim // head_size
+     pad_n_qh = triton.next_power_of_2(n_qh)
+     pad_n_kh = triton.next_power_of_2(n_kh)
+-    pad_hd = triton.next_power_of_2(head_size)
++    pad_rd = triton.next_power_of_2(rotary_dim)
+     _triton_mrope_forward_fused[(num_tokens,)](
+         q,
+         k,
+@@ -253,13 +266,13 @@ def triton_mrope_fused(
+         rotary_dim,
+         pad_n_qh,
+         pad_n_kh,
+-        pad_hd,
++        pad_rd,
+         mrope_section[0],
+         mrope_section[1],
+         mrope_section[2],
+         mrope_interleaved,
+-        mrope_interleaved_glm,
+         is_neox_style,
++        axis_map is not None,
+         axis_map,
+     )
+ 
+diff --git a/python/sglang/kernels/ops/mamba/__init__.py b/python/sglang/kernels/ops/mamba/__init__.py
+index d3ed0be0..6366709e 100644
+--- a/python/sglang/kernels/ops/mamba/__init__.py
++++ b/python/sglang/kernels/ops/mamba/__init__.py
+@@ -130,6 +130,13 @@ for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
+     register_op(
+         f"mamba.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module="kda_prefill_track"
+     )
++for _fn in ("triton_quant_pack_int8", "triton_dequant_unpack_int8"):
++    register_op(
++        f"mamba.{_fn}",
++        KernelBackend.TRITON,
++        spec.CUDA_OR_HIP,
++        module="mamba_int8_hicache",
++    )
+ del _fn
+ 
+ register_op(
+diff --git a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+index 9998e8df..953e8742 100644
+--- a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
++++ b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+@@ -28,7 +28,7 @@ PAD_SLOT_ID = -1
+ CAUSAL_CONV1D_FWD_BLOCK_M = 16
+ 
+ 
+-@triton.jit(do_not_specialize=["num_cache_lines"])
++@triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
+ def _causal_conv1d_fwd_kernel(  # continuous batching
+     # Pointers to matrices
+     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
+@@ -651,7 +651,9 @@ def _causal_conv1d_fn_triton(
+     elif out.dim() == 2:
+         stride_o_seq = 0
+         stride_o_dim = out.stride(0)
+-        stride_o_token = out.stride(1)
++        # empty_like keeps the pitch of x for a single token and packs the rest;
++        # a kernel is compiled per pitch.
++        stride_o_token = out.stride(1) if cu_seqlen > 1 else dim
+     else:
+         stride_o_seq = out.stride(0)
+         stride_o_dim = out.stride(1)
+diff --git a/python/sglang/kernels/ops/mamba/mamba_int8_hicache.py b/python/sglang/kernels/ops/mamba/mamba_int8_hicache.py
+new file mode 100644
+index 00000000..1628c477
+--- /dev/null
++++ b/python/sglang/kernels/ops/mamba/mamba_int8_hicache.py
+@@ -0,0 +1,186 @@
++"""Fused Triton pack/unpack kernels for HiCache int8 Mamba/GDN temporal states."""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++from triton.language.extra import libdevice
++
++
++@triton.jit
++def _quant_pack_int8_kernel(
++    src_ptr,
++    dst_ptr,
++    H: tl.constexpr,
++    dv: tl.constexpr,
++    dk: tl.constexpr,
++    packed_layer_bytes: tl.constexpr,
++    scale_offset: tl.constexpr,
++    IS_FP32_SCALE: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    g = tl.program_id(0)
++    kb = tl.program_id(1)
++    ln = g // H
++    h = g % H
++    k_offs = kb * BLOCK_K + tl.arange(0, BLOCK_K)
++    k_mask = k_offs < dk
++    v_offs = tl.arange(0, dv)
++
++    src_base = src_ptr + g.to(tl.int64) * (dv * dk)
++    x = tl.load(
++        src_base + v_offs[:, None] * dk + k_offs[None, :],
++        mask=k_mask[None, :],
++        other=0.0,
++    ).to(tl.float32)
++
++    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-8)
++    scale_f32 = amax / 127.0
++    if IS_FP32_SCALE:
++        scale_rounded = scale_f32
++    else:
++        scale_rounded = scale_f32.to(tl.bfloat16).to(tl.float32)
++
++    q = tl.clamp(
++        libdevice.rint(tl.div_rn(x, scale_rounded[None, :])),
++        -127.0,
++        127.0,
++    ).to(tl.int8)
++
++    row_base = dst_ptr + ln.to(tl.int64) * packed_layer_bytes
++    q_base = row_base.to(tl.pointer_type(tl.int8)) + h.to(tl.int64) * (dv * dk)
++    tl.store(
++        q_base + v_offs[:, None] * dk + k_offs[None, :],
++        q,
++        mask=k_mask[None, :],
++    )
++    if IS_FP32_SCALE:
++        s_base = (row_base + scale_offset).to(tl.pointer_type(tl.float32)) + h.to(
++            tl.int64
++        ) * dk
++        tl.store(s_base + k_offs, scale_f32, mask=k_mask)
++    else:
++        s_base = (row_base + scale_offset).to(tl.pointer_type(tl.bfloat16)) + h.to(
++            tl.int64
++        ) * dk
++        tl.store(s_base + k_offs, scale_f32.to(tl.bfloat16), mask=k_mask)
++
++
++@triton.jit
++def _dequant_unpack_int8_kernel(
++    src_ptr,
++    dst_ptr,
++    H: tl.constexpr,
++    dv: tl.constexpr,
++    dk: tl.constexpr,
++    packed_layer_bytes: tl.constexpr,
++    scale_offset: tl.constexpr,
++    IS_FP32_SCALE: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    g = tl.program_id(0)
++    kb = tl.program_id(1)
++    ln = g // H
++    h = g % H
++    k_offs = kb * BLOCK_K + tl.arange(0, BLOCK_K)
++    k_mask = k_offs < dk
++    v_offs = tl.arange(0, dv)
++
++    row_base = src_ptr + ln.to(tl.int64) * packed_layer_bytes
++    q_base = row_base.to(tl.pointer_type(tl.int8)) + h.to(tl.int64) * (dv * dk)
++    if IS_FP32_SCALE:
++        s_base = (row_base + scale_offset).to(tl.pointer_type(tl.float32)) + h.to(
++            tl.int64
++        ) * dk
++    else:
++        s_base = (row_base + scale_offset).to(tl.pointer_type(tl.bfloat16)) + h.to(
++            tl.int64
++        ) * dk
++    scale = tl.load(s_base + k_offs, mask=k_mask, other=0.0).to(tl.float32)
++    q = tl.load(
++        q_base + v_offs[:, None] * dk + k_offs[None, :],
++        mask=k_mask[None, :],
++        other=0,
++    ).to(tl.float32)
++    out = q * scale[None, :]
++    dst_base = dst_ptr + g.to(tl.int64) * (dv * dk)
++    if IS_FP32_SCALE:
++        tl.store(
++            dst_base + v_offs[:, None] * dk + k_offs[None, :],
++            out,
++            mask=k_mask[None, :],
++        )
++    else:
++        tl.store(
++            dst_base + v_offs[:, None] * dk + k_offs[None, :],
++            out.to(tl.bfloat16),
++            mask=k_mask[None, :],
++        )
++
++
++def can_use_triton_mamba_int8(
++    device: torch.device, dtype: torch.dtype, d_v: int
++) -> bool:
++    return (
++        device.type == "cuda"
++        and dtype in (torch.float32, torch.bfloat16)
++        and d_v > 0
++        and (d_v & (d_v - 1)) == 0
++        and d_v <= 256
++    )
++
++
++def triton_quant_pack_int8(
++    src: torch.Tensor,
++    packed_out: torch.Tensor,
++    *,
++    H: int,
++    d_v: int,
++    d_k: int,
++    packed_layer_bytes: int,
++    scale_offset: int,
++) -> None:
++    """Quantize contiguous `[L, N, H, d_v, d_k]` into packed `[L, N, packed_layer_bytes]` uint8."""
++    src_c = src.contiguous()
++    n_groups = src_c.shape[0] * src_c.shape[1] * H
++    block_k = 32 if d_k >= 32 else 16
++    grid = (n_groups, triton.cdiv(d_k, block_k))
++    _quant_pack_int8_kernel[grid](
++        src_c,
++        packed_out,
++        H=H,
++        dv=d_v,
++        dk=d_k,
++        packed_layer_bytes=packed_layer_bytes,
++        scale_offset=scale_offset,
++        IS_FP32_SCALE=(src_c.dtype == torch.float32),
++        BLOCK_K=block_k,
++    )
++
++
++def triton_dequant_unpack_int8(
++    packed: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    H: int,
++    d_v: int,
++    d_k: int,
++    packed_layer_bytes: int,
++    scale_offset: int,
++) -> None:
++    """Dequantize packed `[N, packed_layer_bytes]` uint8 into `[N, H, d_v, d_k]`."""
++    n_groups = packed.shape[0] * H
++    block_k = 32 if d_k >= 32 else 16
++    grid = (n_groups, triton.cdiv(d_k, block_k))
++    _dequant_unpack_int8_kernel[grid](
++        packed,
++        out,
++        H=H,
++        dv=d_v,
++        dk=d_k,
++        packed_layer_bytes=packed_layer_bytes,
++        scale_offset=scale_offset,
++        IS_FP32_SCALE=(out.dtype == torch.float32),
++        BLOCK_K=block_k,
++    )
+diff --git a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+index 4a1ce600..6a846f95 100644
+--- a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
++++ b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+@@ -880,7 +880,7 @@ def fused_qwen4_decode_conv(
+     return output
+ 
+ 
+-@triton.jit
++@triton.jit(do_not_specialize=["num_tokens"])
+ def _qwen4_varlen_conv_kernel(
+     x_ptr,
+     weight_ptr,
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index 4be65bb8..c390d2fc 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -642,5 +642,6 @@ POSITIONAL_FIELD_ORDER = (
+     "shortest_prefill_age_cap_s",
+     "shortest_prefill_hard_age_cap_s",
+     "speculative_dflash_lm_head_dtype",
++    "hicache_mamba_dtype",
+ )
+ # fmt: on
+diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
+index 8de69327..cdf1ef39 100644
+--- a/python/sglang/srt/arg_groups/fields/memory.py
++++ b/python/sglang/srt/arg_groups/fields/memory.py
+@@ -163,6 +163,19 @@ class Memory(msgspec.Struct):
+             ],
+         ),
+     ] = "page_first"
++    hicache_mamba_dtype: A[
++        str,
++        Arg(
++            help=(
++                "Storage dtype for Mamba/GDN temporal state in HiCache host "
++                "memory and L3 storage. 'auto' keeps the active device dtype; "
++                "'int8' applies per-(head, k-channel) symmetric int8 "
++                "quantization (~3.6x smaller for FP32 GDN states) on D2H and "
++                "dequantizes back on H2D."
++            ),
++            choices=["auto", "int8"],
++        ),
++    ] = "auto"
+     hicache_storage_backend: A[
+         Optional[str],
+         Arg(
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+index 856b0b05..0cddf6a0 100644
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -282,7 +282,8 @@ def triton_expand_qsa_block_indices(
+     return output
+ 
+ 
+-@triton.jit
++# Both ints vary per batch; do not recompile on them.
++@triton.jit(do_not_specialize=["table_stride", "total_blocks"])
+ def _gather_qsa_compressed_keys_kernel(
+     compressed,
+     output,
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 54afa3b9..2496ea12 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -7,6 +7,7 @@ from typing import Optional
+ 
+ import torch
+ 
++from sglang.kernels.jit.utils import parallel_compile
+ from sglang.srt.utils.device import (
+     is_cuda,
+     is_gfx95_supported,
+@@ -647,6 +648,7 @@ def tilelang_qsa_mqa_prefill(
+ # Key-split levels for the relative prefill kernel; few levels bound the
+ # TileLang specializations.
+ _PREFILL_KEY_SPLIT_LEVELS = (1, 2, 4, 8, 16, 32, 64)
++_PREFILL_BLOCK_N = 64
+ 
+ 
+ def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> int:
+@@ -659,6 +661,67 @@ def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> in
+     return _PREFILL_KEY_SPLIT_LEVELS[-1]
+ 
+ 
++def _prefill_relative_kernel(
++    heads: int,
++    head_dim: int,
++    key_splits: int,
++    scoring_dtype: torch.dtype,
++    logits_dtype: torch.dtype = torch.float32,
++):
++    return _tilelang_qsa_mqa_prefill_relative_kernel(
++        heads=heads,
++        head_dim=head_dim,
++        block_n=_PREFILL_BLOCK_N,
++        block_q=max(1, 128 // heads),
++        key_splits=key_splits,
++        num_stages=_PREFILL_NUM_STAGES,
++        dtype=_TILELANG_DTYPES[scoring_dtype],
++        logits_dtype=_TILELANG_LOGITS_DTYPES[logits_dtype],
++    )
++
++
++def precompile_qsa_mqa_prefill_relative(
++    heads: int,
++    head_dim: int,
++    scoring_dtype: torch.dtype,
++    device: torch.device,
++    logits_dtype: torch.dtype = torch.float32,
++) -> None:
++    """Build every key-split level, since a batch picks one by its rows and prefix.
++    TileLang links a kernel at its first launch, so launch each on empty windows."""
++    if not HAS_TILELANG:
++        return
++    rows = max(1, 128 // heads)
++    try:
++        from sglang.kernels.ops.attention.qsa_mqa_sm120 import (
++            can_use_qsa_mqa_prefill_sm120,
++        )
++
++        if can_use_qsa_mqa_prefill_sm120(
++            torch.empty((rows, heads, head_dim), dtype=scoring_dtype, device=device),
++            torch.empty((rows, 1, head_dim), dtype=scoring_dtype, device=device),
++            scoring_dtype,
++            logits_dtype=logits_dtype,
++            is_relative=True,
++        ):
++            return
++    except ImportError:
++        pass
++    keys = torch.zeros((rows * heads, head_dim), dtype=scoring_dtype, device=device)
++    logits = torch.empty((rows, 1), dtype=logits_dtype, device=device)
++    bounds = torch.zeros(rows, dtype=torch.int32, device=device)
++    inv_scale = float(1.0 / math.sqrt(head_dim))
++
++    def build(key_splits: int) -> None:
++        kernel = _prefill_relative_kernel(
++            heads, head_dim, key_splits, scoring_dtype, logits_dtype=logits_dtype
++        )
++        with torch.cuda.device(keys.device):
++            kernel(keys, keys, logits, bounds, bounds, inv_scale)
++
++    parallel_compile(functools.partial(build, k) for k in _PREFILL_KEY_SPLIT_LEVELS)
++
++
+ def torch_qsa_mqa_prefill_relative(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -720,7 +783,6 @@ def tilelang_qsa_mqa_prefill_relative(
+         )[:, :width]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+-    block_n = 64
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+     need_elems = padded_rows * padded_width
+@@ -770,17 +832,12 @@ def tilelang_qsa_mqa_prefill_relative(
+         starts = torch.cat([starts, starts[-1:].expand(padding)])
+         ends = torch.cat([ends, ends[-1:].expand(padding)])
+ 
+-    _tilelang_qsa_mqa_prefill_relative_kernel(
+-        heads=heads,
+-        head_dim=head_dim,
+-        block_n=block_n,
+-        block_q=block_q,
+-        key_splits=_prefill_key_splits(
+-            padded_rows // block_q, width, block_n, q.device
+-        ),
+-        num_stages=_PREFILL_NUM_STAGES,
+-        dtype=_TILELANG_DTYPES[scoring_dtype],
+-        logits_dtype=_TILELANG_LOGITS_DTYPES[logits_dtype],
++    _prefill_relative_kernel(
++        heads,
++        head_dim,
++        _prefill_key_splits(padded_rows // block_q, width, _PREFILL_BLOCK_N, q.device),
++        scoring_dtype,
++        logits_dtype=logits_dtype,
+     )(
+         q_padded.reshape(-1, head_dim),
+         k_2d,
+@@ -1169,6 +1226,7 @@ def qsa_mqa_decode(
+ 
+ __all__ = [
+     "HAS_TILELANG",
++    "precompile_qsa_mqa_prefill_relative",
+     "qsa_mqa_decode",
+     "qsa_mqa_prefill",
+     "qsa_mqa_prefill_relative",
+diff --git a/python/sglang/srt/layers/attention/qsa/sparse_attn.py b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+index 568e5c06..e4058a29 100644
+--- a/python/sglang/srt/layers/attention/qsa/sparse_attn.py
++++ b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+@@ -26,11 +26,14 @@ _L20_CONFIGS = [
+ ]
+ 
+ 
++def _config_table():
++    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
++
++
+ def _get_best_config(total_q: int):
+     if is_batch_invariant_mode_enabled():
+         return (32, 4, 2)
+-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+-    return next(cfg for limit, cfg in table if total_q <= limit)
++    return next(cfg for limit, cfg in _config_table() if total_q <= limit)
+ 
+ 
+ @triton.jit
+@@ -764,7 +767,8 @@ def sparse_gqa_decode_splitk_triton(
+     return out
+ 
+ 
+-@triton.jit
++# slot_rows and st_m vary per batch; do not recompile on them.
++@triton.jit(do_not_specialize=["slot_rows", "st_m"])
+ def _resolve_prefill_slots(
+     indices,
+     slots,
+@@ -876,6 +880,27 @@ def sparse_gqa_paged_prefill_triton(
+     return out
+ 
+ 
++def precompile_sparse_gqa_paged_prefill(
++    k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype, offsets_dtype
++) -> None:
++    """Run every tile config of ``_get_best_config`` once, on rows that select nothing."""
++    device = k_cache.device
++    kv_lens = torch.zeros(1, dtype=torch.int32, device=device)
++    slot_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
++    for total_q in [1] + [limit + 1 for limit, _ in _config_table()[:-1]]:
++        sparse_gqa_paged_prefill_triton(
++            torch.zeros((total_q, num_q_heads, head_dim), dtype=q_dtype, device=device),
++            k_cache,
++            v_cache,
++            slot_table,
++            torch.full((total_q, topk), -1, dtype=torch.int32, device=device),
++            torch.tensor([0, total_q], dtype=offsets_dtype, device=device),
++            kv_lens,
++            1.0,
++            max_q=total_q,
++        )
++
++
+ @triton.jit
+ def _topk_valid_counts(
+     seq_lens,
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 48274603..e1ad2d0d 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -44,8 +44,10 @@ from sglang.srt.layers.attention.qsa.metadata import (
+     build_rope_position_matrix,
+     compressed_decode_view,
+ )
++from sglang.srt.layers.attention.qsa.mqa import precompile_qsa_mqa_prefill_relative
+ from sglang.srt.layers.attention.qsa.sparse_attn import (
+     pack_qsa_prefill_kv,
++    precompile_sparse_gqa_paged_prefill,
+     qwen_sparse_fa2_cu_seqlens_triton,
+     qwen_sparse_fa3_page_table_triton,
+     qwen_sparse_fp4_kv_gather_paged_triton,
+@@ -2389,6 +2391,33 @@ class QwenSparseAttnBackend(AttentionBackend):
+             output, q.dtype, None if gate_applied[0] else output_gate
+         )
+ 
++    def precompile_prefill_kernels(self, attn, indexer, q_dtype) -> None:
++        """Compile the variants that start-up batches miss: they reach only some
++        key-split levels of the scorer and, without a prefix, no paged prefill."""
++        precompile_qsa_mqa_prefill_relative(
++            indexer.index_n_heads,
++            indexer.index_head_dim,
++            self.token_to_kv_pool.qsa_compressed_dtype,
++            self.device,
++        )
++        if self._fp4_kv(attn.layer_id) is None:
++            kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)
++            # The offsets' type is a compile key: int64 from a cumsum, int32 from
++            # prefill CP.
++            offsets_dtypes = [torch.int64]
++            if get_parallel().attn_cp_size > 1:
++                offsets_dtypes.append(torch.int32)
++            for offsets_dtype in offsets_dtypes:
++                precompile_sparse_gqa_paged_prefill(
++                    kv.key(),
++                    kv.value(),
++                    attn.tp_q_head_num,
++                    attn.head_dim,
++                    indexer.token_topk + indexer.compress_ratio - 1,
++                    q_dtype,
++                    offsets_dtype,
++                )
++
+     def _forward_extend(
+         self,
+         q: torch.Tensor,
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 83feb3b8..738c4d33 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -4,6 +4,7 @@
+ 
+ import inspect
+ import logging
++import threading
+ from enum import Enum
+ from functools import cached_property
+ from typing import Dict, List, Optional, Tuple
+@@ -116,6 +117,8 @@ if _is_mlu:
+ # full message) would otherwise fire once per distinct quant method.
+ _deferred_finalize_info_logged = False
+ 
++_PENDING_FP8_SHARED_LOCK = threading.Lock()
++
+ 
+ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
+     # The LoRA MoE runner applies routed scaling in its own finalize.
+@@ -1275,18 +1278,20 @@ class FusedMoE(torch.nn.Module):
+             return False
+ 
+         key = (expert_id, shard_id)
+-        if is_weight:
+-            fp8_weight = loaded_weight
+-            fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
+-            if fp8_scale is None:
+-                self._pending_fp8_shared_weights[key] = loaded_weight
+-                return True
+-        else:
+-            fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
+-            fp8_scale = loaded_weight
+-            if fp8_weight is None:
+-                self._pending_fp8_shared_scales[key] = loaded_weight
+-                return True
++        # Two loader threads can bring the weight and the scale at the same time.
++        with _PENDING_FP8_SHARED_LOCK:
++            if is_weight:
++                fp8_weight = loaded_weight
++                fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
++                if fp8_scale is None:
++                    self._pending_fp8_shared_weights[key] = loaded_weight
++                    return True
++            else:
++                fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
++                fp8_scale = loaded_weight
++                if fp8_weight is None:
++                    self._pending_fp8_shared_scales[key] = loaded_weight
++                    return True
+ 
+         logging.getLogger(__name__).warning_once(
+             "Loading FP8 shared expert weights into FP4 fused MoE weights. "
+diff --git a/python/sglang/srt/layers/rotary_embedding/mrope.py b/python/sglang/srt/layers/rotary_embedding/mrope.py
+index 2ccaf976..ea99ad3f 100644
+--- a/python/sglang/srt/layers/rotary_embedding/mrope.py
++++ b/python/sglang/srt/layers/rotary_embedding/mrope.py
+@@ -115,7 +115,7 @@ class MRotaryEmbedding(RotaryEmbedding):
+         assert len(section) == 3 and sum(section) == num_pairs, (
+             f"mrope_section {section} must be three axes summing to {num_pairs}"
+         )
+-        if self.mrope_interleaved_glm:
++        if self.mrope_interleaved and self.mrope_interleaved_glm:
+             axes = []
+             spent = [0, 0, 0]
+             for lane in range(num_pairs):
+@@ -286,6 +286,8 @@ class MRotaryEmbedding(RotaryEmbedding):
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         assert self.mrope_section
+         self._match_cos_sin_cache_dtype(query)
++        if self.axis_map is not None and self.axis_map.device != query.device:
++            self.axis_map = self.axis_map.to(query.device)
+         triton_mrope_fused(
+             query,
+             key,
+@@ -297,7 +299,7 @@ class MRotaryEmbedding(RotaryEmbedding):
+             self.mrope_interleaved,
+             self.mrope_interleaved_glm,
+             self.is_neox_style,
+-            self._legacy_axis_map,
++            self.axis_map,
+         )
+         return query, key
+ 
+diff --git a/python/sglang/srt/mem_cache/hicache_auto_size.py b/python/sglang/srt/mem_cache/hicache_auto_size.py
+index 0e683fff..dc6ae70f 100644
+--- a/python/sglang/srt/mem_cache/hicache_auto_size.py
++++ b/python/sglang/srt/mem_cache/hicache_auto_size.py
+@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
+ import torch
+ 
+ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+-from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo
++from sglang.srt.mem_cache.device_pool_info import (
++    IndexKeyBufferInfo,
++    MambaStateBufferInfo,
++)
++from sglang.srt.mem_cache.hicache_storage import PoolName
+ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.memory_pool import (
+     HybridLinearKVPool,
+@@ -25,6 +29,7 @@ from sglang.srt.mem_cache.pool_host.common import (
+     get_allocator_class_from_storage,
+     get_allocator_type,
+ )
++from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+ from sglang.srt.runtime_context import get_context, get_memory, get_parallel
+ 
+ if TYPE_CHECKING:
+@@ -92,10 +97,28 @@ def _draft_bytes(target, draft) -> int:
+     return total
+ 
+ 
++def _state_pool_bytes(state_pool, *, mamba_dtype: str = "auto") -> int:
++    total = _leaf_bytes(state_pool)
++    if mamba_dtype == "int8":
++        infos = state_pool.get_device_pool_infos()
++        if (
++            len(infos) == 1
++            and infos[0].pool_name == PoolName.MAMBA
++            and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
++        ):
++            total = round(
++                total * MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
++            )
++    return total
++
++
+ def _estimate_hicache_bytes(
+-    params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
++    params: CacheInitParams,
++    draft_plan: HiCacheDraftPlan | None,
++    *,
++    mamba_dtype: str = "auto",
+ ) -> int:
+-    """Device bytes whose host mirrors scale with the HiCache ratio."""
++    """Host bytes at ratio 1.0 that scale with the HiCache ratio."""
+     # Every token KV view the pool routes to, and the recurrent state beside it.
+     pool = params.token_to_kv_pool_allocator.get_kvcache()
+     if not (isinstance(pool, _SIZEABLE_POOLS) or _sub_pool_views(pool)):
+@@ -114,7 +137,10 @@ def _estimate_hicache_bytes(
+             for buffer in info.buffer_info.buffers
+         )
+     if params.req_to_token_pool.holds_state_slots:
+-        total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
++        total += _state_pool_bytes(
++            params.token_to_kv_pool_allocator.state.pool,
++            mamba_dtype=mamba_dtype,
++        )
+     drafts = params.mtp_draft_device_pools
+     if draft_plan is not None and draft_plan.mode == "sidecar":
+         drafts = draft_plan.device_pools
+@@ -132,7 +158,8 @@ def auto_size_hicache(
+     if not enabled:
+         yield
+         return
+-    fraction = get_memory().hicache_host_memory_fraction
++    memory = get_memory()
++    fraction = memory.hicache_host_memory_fraction
+     kvcache_device = getattr(
+         params.token_to_kv_pool_allocator.get_kvcache(), "device", None
+     )
+@@ -146,8 +173,10 @@ def auto_size_hicache(
+         with host_memory_budget_scope(budget):
+             yield
+         return
+-    requested = get_memory().hicache_ratio
+-    device_bytes = _estimate_hicache_bytes(params, draft_plan)
++    requested = memory.hicache_ratio
++    device_bytes = _estimate_hicache_bytes(
++        params, draft_plan, mamba_dtype=memory.hicache_mamba_dtype
++    )
+     plain_budget, hugetlb_budget = host_memory_budget_plain_hugetlb(
+         allocator, kvcache_device, auto_size=True
+     )
+diff --git a/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py b/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
+index 9d72c7df..74f6e590 100644
+--- a/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
++++ b/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
+@@ -10,6 +10,7 @@ import torch
+ from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+ from sglang.srt.mem_cache.device_pool_info import (
+     IndexKeyLayout,
++    MambaStateBufferInfo,
+     MHABufferInfo,
+     MLABufferInfo,
+     PageRowBufferInfo,
+@@ -225,17 +226,32 @@ def build_kv_host_pool(
+     return host_pool
+ 
+ 
++def _pool_host_weight_bytes(kv_pool: Any, *, mamba_dtype: str = "auto") -> float:
++    size_bytes = kv_pool.host_capacity_bytes
++    if size_bytes is None:
++        size_bytes = kv_pool.get_kv_size_bytes()
++    total = float(sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes)
++    if mamba_dtype == "int8":
++        infos = kv_pool.get_device_pool_infos()
++        if (
++            len(infos) == 1
++            and infos[0].pool_name == PoolName.MAMBA
++            and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
++        ):
++            total *= MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
++    return total
++
++
+ def _split_hicache_size(
+-    hicache_size: int, kv_pools: tuple[Any, ...]
++    hicache_size: int,
++    kv_pools: tuple[Any, ...],
++    *,
++    mamba_dtype: str = "auto",
+ ) -> tuple[float, ...]:
+-    device_pool_sizes = []
+-    for kv_pool in kv_pools:
+-        size_bytes = kv_pool.host_capacity_bytes
+-        if size_bytes is None:
+-            size_bytes = kv_pool.get_kv_size_bytes()
+-        device_pool_sizes.append(
+-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+-        )
++    device_pool_sizes = [
++        _pool_host_weight_bytes(kv_pool, mamba_dtype=mamba_dtype)
++        for kv_pool in kv_pools
++    ]
+     total_device_pool_size = sum(device_pool_sizes)
+     return tuple(
+         hicache_size * size_bytes / total_device_pool_size
+@@ -1452,6 +1468,7 @@ def build_mamba_host_pool(
+         draft_buffer_infos.append(draft_info.buffer_info)
+     from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
+ 
++    mamba_dtype = get_memory().hicache_mamba_dtype
+     return MambaPoolHost(
+         pool_info.buffer_info,
+         mamba_host_ratio(get_memory().hicache_ratio),
+@@ -1460,6 +1477,7 @@ def build_mamba_host_pool(
+         mtp_draft_buffer_infos=draft_buffer_infos,
+         allocator_type=_get_allocator_type(),
+         layout=layout,
++        temporal_quant=(None if mamba_dtype == "auto" else mamba_dtype),
+     )
+ 
+ 
+@@ -1546,9 +1564,12 @@ def build_hybrid_mamba_stack(
+     )
+     kv_pool = config.root
+     kv_host_size, mamba_host_size = None, 0
+-    if get_memory().hicache_size > 0:
++    memory = get_memory()
++    if memory.hicache_size > 0:
+         kv_host_size, mamba_host_size = _split_hicache_size(
+-            get_memory().hicache_size, (kv_pool, mamba_pool)
++            memory.hicache_size,
++            (kv_pool, mamba_pool),
++            mamba_dtype=memory.hicache_mamba_dtype,
+         )
+     index_bytes = _kv_budget_index_bytes(config)
+     if index_bytes and kv_host_size is not None:
+@@ -1619,9 +1640,12 @@ def build_hybrid_mamba_swa_stack(
+     )
+     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
+     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
+-    if get_memory().hicache_size > 0:
++    memory = get_memory()
++    if memory.hicache_size > 0:
+         kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
+-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
++            memory.hicache_size,
++            (full_kv_pool, swa_kv_pool, mamba_pool),
++            mamba_dtype=memory.hicache_mamba_dtype,
+         )
+     host_pool_group = build_hybrid_swa_group(
+         page_size=params.page_size,
+@@ -1759,6 +1783,7 @@ def build_unified_host_stack(
+                 _split_hicache_size(
+                     memory.hicache_size,
+                     tuple(storage.view(s.name) for s in sub_pools),
++                    mamba_dtype=memory.hicache_mamba_dtype,
+                 ),
+             )
+         )
+@@ -1783,6 +1808,7 @@ def build_unified_host_stack(
+             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
+             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
+             io_backend=memory.hicache_io_backend,
++            mamba_host_dtype=memory.hicache_mamba_dtype,
+         )
+         return layout.build(
+             options,
+diff --git a/python/sglang/srt/mem_cache/kv/layout/base.py b/python/sglang/srt/mem_cache/kv/layout/base.py
+index ed0e702b..f1f73366 100644
+--- a/python/sglang/srt/mem_cache/kv/layout/base.py
++++ b/python/sglang/srt/mem_cache/kv/layout/base.py
+@@ -105,3 +105,4 @@ class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):
+     dcp_rank: int = 0
+     pin_memory: bool = True
+     io_backend: str = "kernel"
++    mamba_host_dtype: str = "auto"
+diff --git a/python/sglang/srt/mem_cache/kv/layout/state.py b/python/sglang/srt/mem_cache/kv/layout/state.py
+index f8c8215b..3481baa8 100644
+--- a/python/sglang/srt/mem_cache/kv/layout/state.py
++++ b/python/sglang/srt/mem_cache/kv/layout/state.py
+@@ -660,6 +660,9 @@ class StateHostLayout(msgspec.Struct, frozen=True, kw_only=True):
+             allocator_type=options.allocator_type,
+             layout=layout,
+             mtp_draft_buffer_infos=draft_buffer_infos,
++            temporal_quant=(
++                None if options.mamba_host_dtype == "auto" else options.mamba_host_dtype
++            ),
+         )
+ 
+ 
+diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
+index 030e72ff..911e8061 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mamba.py
++++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
+@@ -8,6 +8,7 @@ import numpy as np
+ import torch
+ 
+ from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
++from sglang.srt.mem_cache.mamba_checkpoint_pool import Int8CheckpointStore
+ from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
+ from sglang.srt.mem_cache.pool_host.base import (
+     HostKVCache,
+@@ -56,6 +57,8 @@ logger = logging.getLogger(__name__)
+ # Caps the XPU slot-stacking buffer at ~1% of a 24 GB Arc Pro B60, inside the
+ # device headroom mem-fraction-static leaves; arbitrary, not measured.
+ _XPU_STACK_CHUNK_BYTES = 256 << 20
++# Caps the temporary uncompressed gather buffer during int8 temporal D2H backup.
++_INT8_BACKUP_CHUNK_BYTES = 64 << 20
+ 
+ 
+ class MambaPoolHost(HostKVCache):
+@@ -82,6 +85,58 @@ class MambaPoolHost(HostKVCache):
+     slot_state_buffers: tuple = ()
+     # Per side state: its device pointer for the Mamba transfer kernel, or None (blocking copy).
+     slot_state_device_ptrs: tuple = ()
++    temporal_quant: Optional[str] = None
++    _use_int8_temporal: bool = False
++    _packed_temporal_layer_bytes: int = 0
++
++    @property
++    def _temporal_layer_bytes(self) -> int:
++        if self._use_int8_temporal:
++            return self._packed_temporal_layer_bytes
++        return self.temporal_state_elem_size * self.temporal_dtype.itemsize
++
++    @staticmethod
++    def packed_int8_temporal_layout(
++        temporal_shape: Sequence[int], temporal_dtype: torch.dtype
++    ) -> tuple[int, int, int, int]:
++        """Return (qdata_bytes, scale_offset, scale_bytes, packed_layer_bytes)
++        for one layer of a per-(head, k-channel) int8-quantized temporal state."""
++        if len(temporal_shape) != 3:
++            raise ValueError(
++                "HiCache int8 Mamba temporal storage requires 3D temporal state "
++                f"(H, d_v, d_k), got shape {tuple(temporal_shape)}."
++            )
++        H, d_v, d_k = (int(x) for x in temporal_shape)
++        scale_isz = temporal_dtype.itemsize
++        qdata_bytes = H * d_v * d_k
++        scale_offset = ((qdata_bytes + scale_isz - 1) // scale_isz) * scale_isz
++        scale_bytes = H * d_k * scale_isz
++        return qdata_bytes, scale_offset, scale_bytes, scale_offset + scale_bytes
++
++    @classmethod
++    def int8_host_size_ratio(cls, buffer_info: MambaStateBufferInfo) -> float:
++        """Ratio of int8 host slot bytes to uncompressed device slot bytes."""
++        num_layers = buffer_info.temporal.shape[0]
++        temporal_shape = buffer_info.temporal.shape[2:]
++        temporal_elem = int(np.prod(temporal_shape))
++        conv_bytes = sum(
++            int(np.prod(c.shape[2:])) * c.dtype.itemsize for c in buffer_info.conv
++        )
++        side_bytes = sum(
++            buf[0].numel() * buf.element_size()
++            for buf in buffer_info.extra_checkpoint_buffers
++        )
++        raw_temporal = temporal_elem * buffer_info.temporal.dtype.itemsize
++        raw_total = (conv_bytes + raw_temporal) * num_layers + side_bytes
++        if temporal_elem == 0 or raw_total == 0:
++            return 1.0
++        _, _, _, packed_temporal = cls.packed_int8_temporal_layout(
++            temporal_shape, buffer_info.temporal.dtype
++        )
++        if packed_temporal >= raw_temporal:
++            return 1.0
++        int8_total = (conv_bytes + packed_temporal) * num_layers + side_bytes
++        return int8_total / raw_total
+ 
+     def __init__(
+         self,
+@@ -95,6 +150,7 @@ class MambaPoolHost(HostKVCache):
+         allocator_type: str = "default",
+         layout: str = "layer_first",
+         mtp_draft_buffer_infos: Sequence[MambaStateBufferInfo] = (),
++        temporal_quant: Optional[str] = None,
+     ):
+         buffer_info.validate()
+         self.buffer_info = buffer_info
+@@ -153,6 +209,43 @@ class MambaPoolHost(HostKVCache):
+         self.conv_dtype = self.buffer_info.conv[0].dtype
+         self.temporal_dtype = self.buffer_info.temporal.dtype
+         self.dtype = self.conv_dtype
++        if temporal_quant not in (None, "int8"):
++            raise ValueError(
++                f"Unsupported MambaPoolHost temporal_quant: {temporal_quant!r}"
++            )
++        self.temporal_quant = temporal_quant
++        self._use_int8_temporal = False
++        self._qdata_bytes = 0
++        self._scale_offset = 0
++        self._scale_bytes = 0
++        self._packed_temporal_layer_bytes = 0
++        if temporal_quant == "int8" and self.temporal_state_elem_size > 0:
++            raw_temporal_bytes = (
++                self.temporal_state_elem_size * self.temporal_dtype.itemsize
++            )
++            (
++                qdata_bytes,
++                scale_offset,
++                scale_bytes,
++                packed_temporal_bytes,
++            ) = self.packed_int8_temporal_layout(
++                self.temporal_state_shape, self.temporal_dtype
++            )
++            if packed_temporal_bytes < raw_temporal_bytes:
++                self._use_int8_temporal = True
++                self._qdata_bytes = qdata_bytes
++                self._scale_offset = scale_offset
++                self._scale_bytes = scale_bytes
++                self._packed_temporal_layer_bytes = packed_temporal_bytes
++            else:
++                logger.info(
++                    "Skipping int8 temporal storage for shape %s (%s): packed %d B >= raw %d B.",
++                    tuple(self.temporal_state_shape),
++                    self.temporal_dtype,
++                    packed_temporal_bytes,
++                    raw_temporal_bytes,
++                )
++                self.temporal_quant = None
+         # Registered side states share the checkpoint slot with conv/temporal,
+         # so a host round trip that skips them leaves the previous occupant's rows.
+         self.slot_state_device_tensors = [
+@@ -198,10 +291,12 @@ class MambaPoolHost(HostKVCache):
+                 f"size of the hierarchical cache."
+             )
+         logger.info(
+-            "Allocating %.2f GB host memory for hierarchical Mamba cache (%d state slots, layout=%s).",
++            "Allocating %.2f GB host memory for hierarchical Mamba cache "
++            "(%d state slots, layout=%s, temporal_quant=%s).",
+             allocation_bytes / 1e9,
+             self.size,
+             self.layout,
++            self.temporal_quant or "none",
+         )
+ 
+         self.temporal_device_ptrs = torch.tensor(
+@@ -245,14 +340,24 @@ class MambaPoolHost(HostKVCache):
+ 
+         if self.layout in ["page_first", "page_first_direct"]:
+             # page-first: (page_num, num_layers, 1, *shape) — per-page data is contiguous
+-            temporal_dims = (
+-                self.size,
+-                self.num_mamba_layers,
+-                1,
+-            ) + self.temporal_state_shape
++            if self._use_int8_temporal:
++                temporal_dims = (
++                    self.size,
++                    self.num_mamba_layers,
++                    1,
++                    self._temporal_layer_bytes,
++                )
++                temporal_alloc_dtype = torch.uint8
++            else:
++                temporal_dims = (
++                    self.size,
++                    self.num_mamba_layers,
++                    1,
++                ) + self.temporal_state_shape
++                temporal_alloc_dtype = self.temporal_dtype
+             self.temporal_buffer = alloc_func(
+                 temporal_dims,
+-                dtype=self.temporal_dtype,
++                dtype=temporal_alloc_dtype,
+                 device=self.device,
+                 pin_memory=self.pin_memory,
+                 allocator=self.allocator,
+@@ -389,7 +494,7 @@ class MambaPoolHost(HostKVCache):
+             conv_elem_size * self.conv_dtype.itemsize
+             for conv_elem_size in self.conv_state_elem_sizes
+         )
+-        temporal_size = self.temporal_state_elem_size * self.temporal_dtype.itemsize
++        temporal_size = self._temporal_layer_bytes
+         # Side-state rows are per-slot, not per-layer: each entry is already a
+         # single layer's view, so its own row size is added once.
+         side_size = sum(
+@@ -404,9 +509,7 @@ class MambaPoolHost(HostKVCache):
+     def get_mapping_lengths(self) -> list[int]:
+         token_layer_bytes = self.size * self.num_mamba_layers
+         return [
+-            token_layer_bytes
+-            * self.temporal_state_elem_size
+-            * self.temporal_dtype.itemsize,
++            token_layer_bytes * self._temporal_layer_bytes,
+             *(
+                 token_layer_bytes * elem_size * self.conv_dtype.itemsize
+                 for elem_size in self.conv_state_elem_sizes
+@@ -676,15 +779,24 @@ class MambaPoolHost(HostKVCache):
+             )
+         # no ssm state on conv-only models: nothing to transfer
+         if self.temporal_state_elem_size > 0:
+-            self._copy_tensor_pf_lf(
+-                src=self.temporal_buffer,
+-                dst=temporal_layers[layer_id],
+-                src_indices=host_indices,
+-                dst_indices=device_indices,
+-                layer_id=layer_id,
+-                num_layers=self.num_mamba_layers,
+-                io_backend=io_backend,
+-            )
++            if self._use_int8_temporal:
++                self._load_temporal_int8_per_layer(
++                    dst=temporal_layers[layer_id],
++                    host_indices=host_indices,
++                    device_indices=device_indices,
++                    layer_id=layer_id,
++                    io_backend=io_backend,
++                )
++            else:
++                self._copy_tensor_pf_lf(
++                    src=self.temporal_buffer,
++                    dst=temporal_layers[layer_id],
++                    src_indices=host_indices,
++                    dst_indices=device_indices,
++                    layer_id=layer_id,
++                    num_layers=self.num_mamba_layers,
++                    io_backend=io_backend,
++                )
+         for conv_idx in range(len(self.conv_state_shapes)):
+             self._copy_tensor_pf_lf(
+                 src=self.conv_buffer[conv_idx],
+@@ -696,6 +808,162 @@ class MambaPoolHost(HostKVCache):
+                 io_backend=io_backend,
+             )
+ 
++    def _load_temporal_int8_per_layer(
++        self,
++        *,
++        dst: torch.Tensor,
++        host_indices: torch.Tensor,
++        device_indices: torch.Tensor,
++        layer_id: int,
++        io_backend: str,
++    ) -> None:
++        num_slots = int(device_indices.numel())
++        if num_slots == 0:
++            return
++        packed = torch.empty(
++            (num_slots, self._temporal_layer_bytes),
++            dtype=torch.uint8,
++            device=dst.device,
++        )
++        idx_dev = "cpu" if io_backend == "direct" else dst.device
++        self._copy_tensor_pf_lf(
++            src=self.temporal_buffer,
++            dst=packed,
++            src_indices=host_indices,
++            dst_indices=torch.arange(num_slots, device=idx_dev, dtype=torch.int64),
++            layer_id=layer_id,
++            num_layers=self.num_mamba_layers,
++            io_backend=io_backend,
++        )
++        H, d_v, d_k = self.temporal_state_shape
++        from sglang.kernels.ops.mamba.mamba_int8_hicache import (
++            can_use_triton_mamba_int8,
++            triton_dequant_unpack_int8,
++        )
++
++        if can_use_triton_mamba_int8(dst.device, self.temporal_dtype, d_v):
++            deq = torch.empty(
++                (num_slots, H, d_v, d_k), dtype=self.temporal_dtype, device=dst.device
++            )
++            triton_dequant_unpack_int8(
++                packed,
++                deq,
++                H=H,
++                d_v=d_v,
++                d_k=d_k,
++                packed_layer_bytes=self._temporal_layer_bytes,
++                scale_offset=self._scale_offset,
++            )
++        else:
++            q = (
++                packed[:, : self._qdata_bytes]
++                .contiguous()
++                .view(torch.int8)
++                .reshape(num_slots, H, d_v, d_k)
++            )
++            scale = (
++                packed[:, self._scale_offset : self._scale_offset + self._scale_bytes]
++                .contiguous()
++                .view(self.temporal_dtype)
++                .reshape(num_slots, H, 1, d_k)
++            )
++            deq = Int8CheckpointStore.dequantize(q, scale, self.temporal_dtype)
++        dev_idx = device_indices.to(
++            device=dst.device, dtype=torch.long, non_blocking=True
++        )
++        dst.index_copy_(0, dev_idx, deq)
++
++    def _backup_temporal_int8(
++        self,
++        *,
++        temporal_layers: torch.Tensor | Sequence[torch.Tensor],
++        host_indices: torch.Tensor,
++        device_indices: torch.Tensor,
++        io_backend: str,
++    ) -> None:
++        num_slots = int(device_indices.numel())
++        if num_slots == 0:
++            return
++        dev_idx = device_indices.to(
++            device=self._buffer_device, dtype=torch.long, non_blocking=True
++        )
++        num_layers = self.num_mamba_layers
++        H, d_v, d_k = self.temporal_state_shape
++        raw_slot_bytes = (
++            num_layers * self.temporal_state_elem_size * self.temporal_dtype.itemsize
++        )
++        chunk_slots = max(1, _INT8_BACKUP_CHUNK_BYTES // max(1, raw_slot_bytes))
++
++        from sglang.kernels.ops.mamba.mamba_int8_hicache import (
++            can_use_triton_mamba_int8,
++            triton_quant_pack_int8,
++        )
++
++        use_triton = can_use_triton_mamba_int8(
++            self._buffer_device, self.temporal_dtype, d_v
++        )
++        for start in range(0, num_slots, chunk_slots):
++            end = min(start + chunk_slots, num_slots)
++            n = end - start
++            c_dev_idx = dev_idx[start:end]
++            if isinstance(temporal_layers, torch.Tensor):
++                gathered = temporal_layers.index_select(1, c_dev_idx)
++            else:
++                gathered = torch.stack(
++                    [layer.index_select(0, c_dev_idx) for layer in temporal_layers]
++                )
++            packed = torch.empty(
++                (num_layers, n, self._temporal_layer_bytes),
++                dtype=torch.uint8,
++                device=gathered.device,
++            )
++            if use_triton:
++                triton_quant_pack_int8(
++                    gathered,
++                    packed,
++                    H=H,
++                    d_v=d_v,
++                    d_k=d_k,
++                    packed_layer_bytes=self._temporal_layer_bytes,
++                    scale_offset=self._scale_offset,
++                )
++            else:
++                q, scale = Int8CheckpointStore.quantize(gathered)
++                packed[:, :, : self._qdata_bytes] = (
++                    q.contiguous()
++                    .view(torch.uint8)
++                    .reshape(num_layers, n, self._qdata_bytes)
++                )
++                packed[
++                    :, :, self._scale_offset : self._scale_offset + self._scale_bytes
++                ] = (
++                    scale.contiguous()
++                    .view(torch.uint8)
++                    .reshape(num_layers, n, self._scale_bytes)
++                )
++            # Compute layer base pointers on device to avoid pageable H2D sync.
++            packed_ptrs = (
++                (
++                    torch.arange(num_layers, device=packed.device, dtype=torch.int64)
++                    * packed.stride(0)
++                    + packed.data_ptr()
++                ).view(torch.uint64)
++                if io_backend == "kernel"
++                else None
++            )
++            idx_dev = "cpu" if io_backend == "direct" else packed.device
++            self._copy_tensor_all_layers_lf_pf(
++                src_layers=packed,
++                dst=self.temporal_buffer,
++                src_indices=torch.arange(n, device=idx_dev, dtype=torch.int64),
++                dst_indices=host_indices[start:end],
++                num_layers=num_layers,
++                io_backend=io_backend,
++                staging=self.temporal_staging_buffer,
++                can_use_jit=self._temporal_can_use_jit,
++                src_ptrs=packed_ptrs,
++            )
++
+     def backup_from_device_all_layer(
+         self, device_pool, host_indices, device_indices, io_backend="kernel"
+     ):
+@@ -716,17 +984,25 @@ class MambaPoolHost(HostKVCache):
+             host_indices = host_indices.to(device_indices.device, non_blocking=True)
+         # no ssm state on conv-only models: a 0-size batched memcpy errors
+         if self.temporal_state_elem_size > 0:
+-            self._copy_tensor_all_layers_lf_pf(
+-                src_layers=temporal_layers,
+-                dst=self.temporal_buffer,
+-                src_indices=device_indices,
+-                dst_indices=host_indices,
+-                num_layers=self.num_mamba_layers,
+-                io_backend=io_backend,
+-                staging=self.temporal_staging_buffer,
+-                can_use_jit=self._temporal_can_use_jit,
+-                src_ptrs=self.temporal_device_ptrs,
+-            )
++            if self._use_int8_temporal:
++                self._backup_temporal_int8(
++                    temporal_layers=temporal_layers,
++                    host_indices=host_indices,
++                    device_indices=device_indices,
++                    io_backend=io_backend,
++                )
++            else:
++                self._copy_tensor_all_layers_lf_pf(
++                    src_layers=temporal_layers,
++                    dst=self.temporal_buffer,
++                    src_indices=device_indices,
++                    dst_indices=host_indices,
++                    num_layers=self.num_mamba_layers,
++                    io_backend=io_backend,
++                    staging=self.temporal_staging_buffer,
++                    can_use_jit=self._temporal_can_use_jit,
++                    src_ptrs=self.temporal_device_ptrs,
++                )
+         for conv_idx in range(len(self.conv_state_shapes)):
+             self._copy_tensor_all_layers_lf_pf(
+                 src_layers=conv_layers[conv_idx],
+@@ -866,12 +1142,14 @@ class MambaPoolHost(HostKVCache):
+     ) -> None:
+         flat_bytes = data_page.contiguous().view(torch.uint8).reshape(-1)
+         expected = self.page_size * self.size_per_token
+-        if self.slot_state_device_tensors and flat_bytes.numel() != expected:
+-            # A page stored by a build without the side state is shorter; say so
+-            # instead of failing inside a reshape halfway through the restore.
++        if (
++            self.slot_state_device_tensors or self._use_int8_temporal
++        ) and flat_bytes.numel() != expected:
++            # A page stored with a different host layout (e.g. missing side
++            # states or uncompressed temporal dtype) has a mismatched byte size.
+             raise ValueError(
+                 f"Mamba state page has {flat_bytes.numel()} bytes, expected "
+-                f"{expected}: the page predates registered slot side states."
++                f"{expected} (temporal_quant={self.temporal_quant or 'none'})."
+             )
+         start = 0
+         for tensor in self._iter_page_tensors(index):
+@@ -911,10 +1189,7 @@ class MambaPoolHost(HostKVCache):
+         conv_base_ptrs = [buf.data_ptr() for buf in self.conv_buffer]
+         # Component sizes are constant across pages, so precompute once as well.
+         temporal_element_size = (
+-            self.page_size
+-            * self.num_mamba_layers
+-            * self.temporal_dtype.itemsize
+-            * self.temporal_state_elem_size
++            self.page_size * self.num_mamba_layers * self._temporal_layer_bytes
+         )
+         conv_element_sizes = [
+             (
+@@ -934,10 +1209,7 @@ class MambaPoolHost(HostKVCache):
+             if self.temporal_state_elem_size > 0:
+                 temporal_ptr = (
+                     temporal_base_ptr
+-                    + indices[i]
+-                    * self.num_mamba_layers
+-                    * self.temporal_state_elem_size
+-                    * self.temporal_dtype.itemsize
++                    + indices[i] * self.num_mamba_layers * self._temporal_layer_bytes
+                 )
+                 ptr_list.append(temporal_ptr)
+                 element_size_list.append(temporal_element_size)
+@@ -960,11 +1232,7 @@ class MambaPoolHost(HostKVCache):
+             return False
+         if self.layout not in ["page_first", "page_first_direct"]:
+             return False
+-        temporal_stride = (
+-            self.num_mamba_layers
+-            * self.temporal_state_elem_size
+-            * self.temporal_dtype.itemsize
+-        )
++        temporal_stride = self.num_mamba_layers * self._temporal_layer_bytes
+         if self.temporal_buffer.data_ptr() % page_size_bytes != 0:
+             return False
+         if temporal_stride % page_size_bytes != 0:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 10f56fc9..dafa94dd 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3,6 +3,7 @@
+ import math
+ import os
+ import re
++import time
+ from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+ from functools import partial
+@@ -150,6 +151,7 @@ from sglang.srt.models.qwen3_5 import (
+ )
+ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+ from sglang.srt.runtime_context import (
++    get_disagg,
+     get_forward,
+     get_memory,
+     get_model,
+@@ -3279,6 +3281,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         if self.pp_group.is_last_rank:
+             self.hyper_connection_mixer.prewarm_fused_hc()
+ 
++    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
++        super().prepare_before_cuda_graph_capture(model_runner)
++        if get_disagg().disaggregation_mode == "decode":
++            return
++        for layer in self.layers[self.start_layer : self.end_layer]:
++            if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.is_qsa:
++                # Every layer runs the same kernels.
++                start = time.perf_counter()
++                model_runner.attn_backend.resolve(
++                    ForwardMode.EXTEND
++                ).precompile_prefill_kernels(
++                    layer.attn, layer.indexer, model_runner.dtype
++                )
++                logger.info(
++                    "Precompiled Qwen4 prefill kernels in %.1f s",
++                    time.perf_counter() - start,
++                )
++                break
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,

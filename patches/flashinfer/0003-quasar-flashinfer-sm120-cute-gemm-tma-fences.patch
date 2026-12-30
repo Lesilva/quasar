@@ -1,0 +1,525 @@
+diff --git a/data/csrc/cute_sm12x_gemm/sm120_blockscaled/kernel_impl.cuh b/data/csrc/cute_sm12x_gemm/sm120_blockscaled/kernel_impl.cuh
+index 3a2d0d1..a1cfe20 100644
+--- a/data/csrc/cute_sm12x_gemm/sm120_blockscaled/kernel_impl.cuh
++++ b/data/csrc/cute_sm12x_gemm/sm120_blockscaled/kernel_impl.cuh
+@@ -288,6 +288,15 @@ struct SM120BlockScaledGemmKernel {
+         sf_full_mbar[sf_stage].wait(sf_phase);
+         cute::copy(s2r_copy_SFA, tXsSFA(_, _, _, sf_stage), tXrSFA);
+         cute::copy(s2r_copy_SFB, tXsSFB(_, _, _, sf_stage), tXrSFB);
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         sf_empty_mbar[sf_stage].arrive();
+ 
+         cute::for_each(
+@@ -299,6 +308,15 @@ struct SM120BlockScaledGemmKernel {
+               ab_full_mbar[ab_stage].wait(ab_phase);
+               cute::copy(s2r_copy_A, tXsA(_, _, _, Int<ab_stage>{}), tXrA);
+               cute::copy(s2r_copy_B, tXsB(_, _, _, Int<ab_stage>{}), tXrB);
++              asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++                  "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++                  "fence.proxy.async.shared::cta;"
++#endif
++                  ::
++                      : "memory");
+               ab_empty_mbar[ab_stage].arrive();
+               if constexpr (ab_stage == KT::AB_Stages - 1) {
+                 ab_phase ^= 1;
+@@ -315,6 +333,15 @@ struct SM120BlockScaledGemmKernel {
+       sf_full_mbar[sf_stage].wait(sf_phase);
+       cute::copy(s2r_copy_SFA, tXsSFA(_, _, _, sf_stage), tXrSFA);
+       cute::copy(s2r_copy_SFB, tXsSFB(_, _, _, sf_stage), tXrSFB);
++      asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++          "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++          "fence.proxy.async.shared::cta;"
++#endif
++          ::
++              : "memory");
+       sf_empty_mbar[sf_stage].arrive();
+ 
+       cute::for_each(
+@@ -328,6 +355,15 @@ struct SM120BlockScaledGemmKernel {
+             ab_full_mbar[ab_stage].wait(ab_phase);
+             cute::copy(s2r_copy_A, tXsA(_, _, _, Int<ab_stage>{}), tXrA);
+             cute::copy(s2r_copy_B, tXsB(_, _, _, Int<ab_stage>{}), tXrB);
++            asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++                "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++                "fence.proxy.async.shared::cta;"
++#endif
++                ::
++                    : "memory");
+             ab_empty_mbar[ab_stage].arrive();
+             if constexpr (ab_stage == KT::AB_Stages - 1) {
+               ab_phase ^= 1;
+diff --git a/data/csrc/cute_sm12x_gemm/sm120_blockscaling/kernel_impl.cuh b/data/csrc/cute_sm12x_gemm/sm120_blockscaling/kernel_impl.cuh
+index 9ec4fa4..570ee11 100644
+--- a/data/csrc/cute_sm12x_gemm/sm120_blockscaling/kernel_impl.cuh
++++ b/data/csrc/cute_sm12x_gemm/sm120_blockscaling/kernel_impl.cuh
+@@ -529,6 +529,15 @@ struct SM120BlockScalingGemmKernel {
+ 
+     sf_full_mbar[read_stage].wait(sf_phase);
+     copy_scale_s2r(read_stage);
++    asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++        "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++        "fence.proxy.async.shared::cta;"
++#endif
++        ::
++            : "memory");
+     sf_empty_mbar[read_stage].arrive();
+ 
+     ab_full_mbar[read_stage].wait(ab_phase);
+@@ -538,6 +547,15 @@ struct SM120BlockScalingGemmKernel {
+       cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+         auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
+         if (k_block == K_BLOCK_MAX - 1) {
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           ab_empty_mbar[read_stage].arrive();
+           advance_read_stage();
+           tXsA_stage = tXsA(_, _, _, read_stage);
+@@ -550,6 +568,15 @@ struct SM120BlockScalingGemmKernel {
+           rescale();
+           sf_full_mbar[read_stage].wait(sf_phase);
+           copy_scale_s2r(read_stage);
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           sf_empty_mbar[read_stage].arrive();
+         }
+       });
+@@ -561,6 +588,15 @@ struct SM120BlockScalingGemmKernel {
+         copy_ab_s2r(k_block_next);
+       }
+       if (k_block == K_BLOCK_MAX - 1) {
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         ab_empty_mbar[read_stage].arrive();
+         if constexpr (KT::kUnionSmem) {
+           cutlass::arch::NamedBarrier::sync(KT::MMAConfig::kNumMathThreads, 0);
+diff --git a/data/csrc/cute_sm12x_gemm/sm120_blockscaling/moe_kernel_impl.cuh b/data/csrc/cute_sm12x_gemm/sm120_blockscaling/moe_kernel_impl.cuh
+index e28edc2..2500a5a 100644
+--- a/data/csrc/cute_sm12x_gemm/sm120_blockscaling/moe_kernel_impl.cuh
++++ b/data/csrc/cute_sm12x_gemm/sm120_blockscaling/moe_kernel_impl.cuh
+@@ -409,6 +409,15 @@ struct SM120BlockScalingMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+ 
+     sf_full_mbar[read_stage].wait(sf_phase);
+     copy_scale_s2r(read_stage);
++    asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++        "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++        "fence.proxy.async.shared::cta;"
++#endif
++        ::
++            : "memory");
+     sf_empty_mbar[read_stage].arrive();
+ 
+     ab_full_mbar[read_stage].wait(ab_phase);
+@@ -418,6 +427,15 @@ struct SM120BlockScalingMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+       cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+         auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
+         if (k_block == K_BLOCK_MAX - 1) {
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           ab_empty_mbar[read_stage].arrive();
+           advance_read_stage();
+           tXsA_stage = tXsA(_, _, _, read_stage);
+@@ -430,6 +448,15 @@ struct SM120BlockScalingMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+           rescale();
+           sf_full_mbar[read_stage].wait(sf_phase);
+           copy_scale_s2r(read_stage);
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           sf_empty_mbar[read_stage].arrive();
+         }
+       });
+@@ -441,6 +468,15 @@ struct SM120BlockScalingMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+         copy_ab_s2r(k_block_next);
+       }
+       if (k_block == K_BLOCK_MAX - 1) {
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         ab_empty_mbar[read_stage].arrive();
+         if constexpr (KT::kUnionSmem) {
+           cutlass::arch::NamedBarrier::sync(KT::MMAConfig::kNumMathThreads, 0);
+diff --git a/data/csrc/cute_sm12x_gemm/sm120_fused_moe/fp8_kernel_impl.cuh b/data/csrc/cute_sm12x_gemm/sm120_fused_moe/fp8_kernel_impl.cuh
+index 7ba483a..5bce0ba 100644
+--- a/data/csrc/cute_sm12x_gemm/sm120_fused_moe/fp8_kernel_impl.cuh
++++ b/data/csrc/cute_sm12x_gemm/sm120_fused_moe/fp8_kernel_impl.cuh
+@@ -577,6 +577,15 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+       cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+         cute::gemm(mma, tCrA_gate(_, _, k_block), tCrB(_, _, k_block), tmp_accum);
+       });
++      asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++          "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++          "fence.proxy.async.shared::cta;"
++#endif
++          ::
++              : "memory");
+       ab_empty_mbar[read_stage].arrive();
+       advance_read_stage();
+       ab_full_mbar[read_stage].wait(ab_phase);
+@@ -597,6 +606,15 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+     cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+       cute::gemm(mma, tCrA_gate(_, _, k_block), tCrB(_, _, k_block), tmp_accum);
+     });
++    asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++        "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++        "fence.proxy.async.shared::cta;"
++#endif
++        ::
++            : "memory");
+     ab_empty_mbar[read_stage].arrive();
+     advance_read_stage();
+     rescale_gate();
+@@ -794,6 +812,15 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+ 
+     sf_full_mbar[read_stage].wait(sf_phase);
+     copy_scale_s2r();
++    asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++        "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++        "fence.proxy.async.shared::cta;"
++#endif
++        ::
++            : "memory");
+     sf_empty_mbar[read_stage].arrive();
+     ab_full_mbar[read_stage].wait(ab_phase);
+     copy_up_s2r(Int<0>{});
+@@ -814,6 +841,15 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+         if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
+           copy_gate_s2r(Int<k_block_idx + 1>{});
+         } else {
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           ab_empty_mbar[read_stage].arrive();
+           advance_read_stage();
+           ab_full_mbar[read_stage].wait(ab_phase);
+@@ -825,6 +861,15 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+ 
+       sf_full_mbar[read_stage].wait(sf_phase);
+       copy_scale_s2r();
++      asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++          "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++          "fence.proxy.async.shared::cta;"
++#endif
++          ::
++              : "memory");
+       sf_empty_mbar[read_stage].arrive();
+     }
+ 
+@@ -843,6 +888,15 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
+       if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
+         copy_gate_s2r(Int<k_block_idx + 1>{});
+       } else {
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         ab_empty_mbar[read_stage].arrive();
+         advance_read_stage();
+       }
+diff --git a/data/csrc/cute_sm12x_gemm/sm120_fused_moe/mxfp8_kernel_impl.cuh b/data/csrc/cute_sm12x_gemm/sm120_fused_moe/mxfp8_kernel_impl.cuh
+index f99aa23..16ebbcb 100644
+--- a/data/csrc/cute_sm12x_gemm/sm120_fused_moe/mxfp8_kernel_impl.cuh
++++ b/data/csrc/cute_sm12x_gemm/sm120_fused_moe/mxfp8_kernel_impl.cuh
+@@ -495,6 +495,15 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+         cute::copy(s2r_copy_SFA, tXsSFA_up(_, _, _, Int<0>{}), tXrSFA_up);
+         cute::copy(s2r_copy_SFA, tXsSFA_gate(_, _, _, Int<0>{}), tXrSFA_gate);
+         cute::copy(s2r_copy_SFB, tXsSFB(_, _, _, Int<0>{}), tXrSFB);
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         sf_empty_mbar[0].arrive();
+         sf_phase ^= 1;
+       } else {
+@@ -502,6 +511,15 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+         cute::copy(s2r_copy_SFA, tXsSFA_up(_, _, _, sf_read_stage), tXrSFA_up);
+         cute::copy(s2r_copy_SFA, tXsSFA_gate(_, _, _, sf_read_stage), tXrSFA_gate);
+         cute::copy(s2r_copy_SFB, tXsSFB(_, _, _, sf_read_stage), tXrSFB);
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         sf_empty_mbar[sf_read_stage].arrive();
+         sf_read_stage = (sf_read_stage + 1) % KT::SFConfig::SF_Stages;
+         sf_phase ^= uint32_t(sf_read_stage == 0);
+@@ -514,30 +532,36 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+ 
+     int32_t sf_pack_count = num_sf_cycles * KT::SFConfig::SF_Stages;
+     for (int32_t sf_pack_idx = 0; sf_pack_idx < sf_pack_count - 1; ++sf_pack_idx) {
+-      cute::for_each(
+-          cute::make_int_sequence<KT::SFConfig::kNumTileKPerPackSF>{}, [&](auto k_in_sf) {
+-            cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+-              constexpr int k_block_idx = decltype(k_block)::value;
+-              if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
+-                copy_ab_s2r(Int<k_block_idx + 1>{});
+-              } else {
+-                ab_empty_mbar[ab_read_stage].arrive();
+-                advance_ab_read_stage();
+-                ab_full_mbar[ab_read_stage].wait(ab_phase);
+-                copy_ab_s2r(Int<0>{});
+-              }
+-              cute::gemm(
+-                  mma,
+-                  make_zip_tensor(tCrA_up(_, _, k_block), tCrSFA_up_frg(_, _, k_block, k_in_sf)),
+-                  make_zip_tensor(tCrB(_, _, k_block), tCrSFB_frg(_, _, k_block, k_in_sf)),
+-                  accum_up);
+-              cute::gemm(mma,
+-                         make_zip_tensor(tCrA_gate(_, _, k_block),
+-                                         tCrSFA_gate_frg(_, _, k_block, k_in_sf)),
+-                         make_zip_tensor(tCrB(_, _, k_block), tCrSFB_frg(_, _, k_block, k_in_sf)),
+-                         accum_gate);
+-            });
+-          });
++      cute::for_each(cute::make_int_sequence<KT::SFConfig::kNumTileKPerPackSF>{}, [&](auto
++                                                                                          k_in_sf) {
++        cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
++          constexpr int k_block_idx = decltype(k_block)::value;
++          if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
++            copy_ab_s2r(Int<k_block_idx + 1>{});
++          } else {
++            asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++                "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++                    "fence.proxy.async.shared::cta;"
++#endif
++                ::
++                    : "memory");
++            ab_empty_mbar[ab_read_stage].arrive();
++            advance_ab_read_stage();
++            ab_full_mbar[ab_read_stage].wait(ab_phase);
++            copy_ab_s2r(Int<0>{});
++          }
++          cute::gemm(
++              mma, make_zip_tensor(tCrA_up(_, _, k_block), tCrSFA_up_frg(_, _, k_block, k_in_sf)),
++              make_zip_tensor(tCrB(_, _, k_block), tCrSFB_frg(_, _, k_block, k_in_sf)), accum_up);
++          cute::gemm(
++              mma,
++              make_zip_tensor(tCrA_gate(_, _, k_block), tCrSFA_gate_frg(_, _, k_block, k_in_sf)),
++              make_zip_tensor(tCrB(_, _, k_block), tCrSFB_frg(_, _, k_block, k_in_sf)), accum_gate);
++        });
++      });
+ 
+       copy_sf_s2r();
+     }
+@@ -550,6 +574,15 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+         if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
+           copy_ab_s2r(Int<k_block_idx + 1>{});
+         } else {
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           ab_empty_mbar[ab_read_stage].arrive();
+           advance_ab_read_stage();
+           if constexpr (!is_last_k_tile) {
+@@ -668,6 +701,15 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+         cute::copy(s2r_copy_SFA, tXsSFA(_, _, _, Int<0>{}), tXrSFA);
+         cute::copy(s2r_copy_SFB, tXsSFB_up(_, _, _, Int<0>{}), tXrSFB_up);
+         cute::copy(s2r_copy_SFB, tXsSFB_gate(_, _, _, Int<0>{}), tXrSFB_gate);
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         sf_empty_mbar[0].arrive();
+         sf_phase ^= 1;
+       } else {
+@@ -675,6 +717,15 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+         cute::copy(s2r_copy_SFA, tXsSFA(_, _, _, sf_read_stage), tXrSFA);
+         cute::copy(s2r_copy_SFB, tXsSFB_up(_, _, _, sf_read_stage), tXrSFB_up);
+         cute::copy(s2r_copy_SFB, tXsSFB_gate(_, _, _, sf_read_stage), tXrSFB_gate);
++        asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++            "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++            "fence.proxy.async.shared::cta;"
++#endif
++            ::
++                : "memory");
+         sf_empty_mbar[sf_read_stage].arrive();
+         sf_read_stage = (sf_read_stage + 1) % KT::SFConfig::SF_Stages;
+         sf_phase ^= uint32_t(sf_read_stage == 0);
+@@ -687,29 +738,36 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+ 
+     int32_t sf_pack_count = num_sf_cycles * KT::SFConfig::SF_Stages;
+     for (int32_t sf_pack_idx = 0; sf_pack_idx < sf_pack_count - 1; ++sf_pack_idx) {
+-      cute::for_each(
+-          cute::make_int_sequence<KT::SFConfig::kNumTileKPerPackSF>{}, [&](auto k_in_sf) {
+-            cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+-              constexpr int k_block_idx = decltype(k_block)::value;
+-              if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
+-                copy_ab_s2r(Int<k_block_idx + 1>{});
+-              } else {
+-                ab_empty_mbar[ab_read_stage].arrive();
+-                advance_ab_read_stage();
+-                ab_full_mbar[ab_read_stage].wait(ab_phase);
+-                copy_ab_s2r(Int<0>{});
+-              }
+-              cute::gemm(
+-                  mma, make_zip_tensor(tCrA(_, _, k_block), tCrSFA_frg(_, _, k_block, k_in_sf)),
+-                  make_zip_tensor(tCrB_up(_, _, k_block), tCrSFB_up_frg(_, _, k_block, k_in_sf)),
+-                  accum_up);
+-              cute::gemm(mma,
+-                         make_zip_tensor(tCrA(_, _, k_block), tCrSFA_frg(_, _, k_block, k_in_sf)),
+-                         make_zip_tensor(tCrB_gate(_, _, k_block),
+-                                         tCrSFB_gate_frg(_, _, k_block, k_in_sf)),
+-                         accum_gate);
+-            });
+-          });
++      cute::for_each(cute::make_int_sequence<KT::SFConfig::kNumTileKPerPackSF>{}, [&](auto
++                                                                                          k_in_sf) {
++        cute::for_each(cute::make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
++          constexpr int k_block_idx = decltype(k_block)::value;
++          if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
++            copy_ab_s2r(Int<k_block_idx + 1>{});
++          } else {
++            asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++                "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++                    "fence.proxy.async.shared::cta;"
++#endif
++                ::
++                    : "memory");
++            ab_empty_mbar[ab_read_stage].arrive();
++            advance_ab_read_stage();
++            ab_full_mbar[ab_read_stage].wait(ab_phase);
++            copy_ab_s2r(Int<0>{});
++          }
++          cute::gemm(mma, make_zip_tensor(tCrA(_, _, k_block), tCrSFA_frg(_, _, k_block, k_in_sf)),
++                     make_zip_tensor(tCrB_up(_, _, k_block), tCrSFB_up_frg(_, _, k_block, k_in_sf)),
++                     accum_up);
++          cute::gemm(
++              mma, make_zip_tensor(tCrA(_, _, k_block), tCrSFA_frg(_, _, k_block, k_in_sf)),
++              make_zip_tensor(tCrB_gate(_, _, k_block), tCrSFB_gate_frg(_, _, k_block, k_in_sf)),
++              accum_gate);
++        });
++      });
+ 
+       copy_sf_s2r();
+     }
+@@ -722,6 +780,15 @@ struct SM120BlockScaledFusedMoeGemmKernel : SM120BlockScaledGemmKernel<KT> {
+         if constexpr (k_block_idx + 1 < K_BLOCK_MAX) {
+           copy_ab_s2r(Int<k_block_idx + 1>{});
+         } else {
++          asm volatile(
++#if defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
++              "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
++#else
++              "fence.proxy.async.shared::cta;"
++#endif
++              ::
++                  : "memory");
+           ab_empty_mbar[ab_read_stage].arrive();
+           advance_ab_read_stage();
+           if constexpr (!is_last_k_tile) {

@@ -726,5 +726,235 @@ struct CsfScaleReader {
     }
 };
 
+// ============================================================================
+// CSF-FW4: Fixed-Width 36-Byte (9 x uint32_t) 0-ULP Lossless NVFP4/MXFP4 Codec
+//   - Every 64-scale group occupies an EXACT fixed 36-byte slot (9 x uint32_t,
+//     4-byte aligned) -> ZERO `group_offsets` array, ZERO pointer chase!
+//   - Header `slot[0]` (uint32_t):
+//       * bits [0..7]  : `base_u8` = min(x[0..len-1]) (guaranteeing base_u8 + delta <= 255)
+//       * bit  [8]     : `is_overflow` (1 iff max - min > 15; <0.5% of real scale groups)
+//       * bits [9..31] : `overflow_idx` (23-bit index into `overflow_raw[num_overflow, 64]`,
+//                        supporting up to 8,388,607 overflow groups!)
+//   - Payload `slot[1..8]` (32 bytes = 8 x uint32_t):
+//       * 64 x 4-bit unsigned deltas packed little-endian (8 nibbles/word, 2 quads/word).
+//       * Element `i` decoded in 1 PTX `bfe.u32` + 1 add; 4-byte quad in 4 SWAR ops + 1 add.
+//   - Compression: 36/64 = 56.25% (-43.75% direct, ~-43% net with <0.5% overflow),
+//     100% 0-ULP bit-exact lossless reconstruction, ZERO SMEM, ZERO __syncthreads()!
+// ============================================================================
+constexpr int64_t kCsfFw4FormatVersion = 2;  // csf_fw4_v1
+constexpr int kCsfFw4GroupSize = 64;
+constexpr int kCsfFw4SlotWords = 9;          // 36 bytes = 1 header + 8 nibble words
+constexpr int kCsfFw4SlotBytes = 36;
+constexpr uint32_t kCsfFw4OverflowFlag = 0x100u;
+constexpr uint32_t kCsfFw4MaxOverflowGroups = 0x7FFFFFu;  // 23-bit index (8,388,607)
+
+__host__ __device__ __forceinline__ uint32_t csf_fw4_pack_header(
+        uint8_t base_u8, bool is_overflow, uint32_t overflow_idx) {
+    return static_cast<uint32_t>(base_u8) |
+           (is_overflow ? kCsfFw4OverflowFlag : 0u) |
+           ((overflow_idx & kCsfFw4MaxOverflowGroups) << 9);
+}
+
+// Single-byte O(1) decode: direct slot offset `group_id * 9`, 1 PTX bfe.u32 on fast path.
+__device__ __forceinline__ uint8_t csf_fw4_decode_u8(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        uint32_t group_id,
+        uint32_t elem_in_group) {
+    const uint32_t* slot = fw4_slots + static_cast<uint64_t>(group_id) * kCsfFw4SlotWords;
+    const uint32_t hdr = __ldg(slot);
+    if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+        const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+        return __ldg(overflow_raw + (ov_idx << 6) + elem_in_group);
+    }
+    const uint32_t word = __ldg(slot + 1u + (elem_in_group >> 3));
+    const uint32_t delta = csf_bfe_u32(word, (elem_in_group & 7u) << 2, 4u);
+    return static_cast<uint8_t>((hdr & 0xFFu) + delta);
+}
+
+__device__ __forceinline__ uint8_t csf_fw4_decode_u8(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        uint64_t group_id,
+        uint32_t elem_in_group) {
+    const uint32_t* slot = fw4_slots + group_id * kCsfFw4SlotWords;
+    const uint32_t hdr = __ldg(slot);
+    if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+        const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+        return __ldg(overflow_raw + (ov_idx << 6) + elem_in_group);
+    }
+    const uint32_t word = __ldg(slot + 1u + (elem_in_group >> 3));
+    const uint32_t delta = csf_bfe_u32(word, (elem_in_group & 7u) << 2, 4u);
+    return static_cast<uint8_t>((hdr & 0xFFu) + delta);
+}
+
+// Single-quad (4 adjacent bytes -> uint32_t) O(1) decode:
+//   - `quad_idx` in 0..15 selects bytes [4*quad_idx .. 4*quad_idx+3].
+//   - In 16x4 NVFP4 layout, `quad_idx` == `local_row` (0..15).
+//   - ZERO group_offsets, ZERO SMEM, ZERO __syncthreads(), ZERO cross-byte carry!
+__device__ __forceinline__ uint32_t csf_fw4_decode_4bytes(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        uint64_t group_id,
+        uint32_t quad_idx) {
+    const uint32_t* slot = fw4_slots + group_id * kCsfFw4SlotWords;
+    const uint32_t hdr = __ldg(slot);
+    if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+        const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+        return __ldg(reinterpret_cast<const uint32_t*>(
+            overflow_raw + (ov_idx << 6) + (quad_idx << 2)));
+    }
+    const uint32_t word = __ldg(slot + 1u + (quad_idx >> 1));
+    const uint32_t m16 = (quad_idx & 1u) ? (word >> 16) : (word & 0xFFFFu);
+    const uint32_t d4 = csf_expand_4bit_4(m16);
+    const uint32_t base4 = (hdr & 0xFFu) * 0x01010101u;
+    return base4 + d4;  // Exact: base_u8 + delta <= max <= 255 -> zero cross-byte carry.
+}
+
+__device__ __forceinline__ uint32_t csf_fw4_decode_4bytes_evict(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        uint64_t group_id,
+        uint32_t quad_idx,
+        uint64_t cache_policy) {
+    const uint32_t* slot = fw4_slots + group_id * kCsfFw4SlotWords;
+    const uint32_t hdr = csf_ld_nc_evict_u32(slot, cache_policy);
+    if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+        const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+        return csf_ld_nc_evict_u32(
+            reinterpret_cast<const uint32_t*>(
+                overflow_raw + (ov_idx << 6) + (quad_idx << 2)),
+            cache_policy);
+    }
+    const uint32_t word = csf_ld_nc_evict_u32(slot + 1u + (quad_idx >> 1), cache_policy);
+    const uint32_t m16 = (quad_idx & 1u) ? (word >> 16) : (word & 0xFFFFu);
+    const uint32_t d4 = csf_expand_4bit_4(m16);
+    const uint32_t base4 = (hdr & 0xFFu) * 0x01010101u;
+    return base4 + d4;
+}
+
+// 16-byte (4 adjacent quads -> uint4) O(1) decode (`chunk16_idx` in 0..3).
+__device__ __forceinline__ uint4 csf_fw4_decode_u32x4(
+        const uint32_t* __restrict__ fw4_slots,
+        const uint8_t* __restrict__ overflow_raw,
+        uint64_t group_id,
+        uint32_t chunk16_idx) {
+    const uint32_t* slot = fw4_slots + group_id * kCsfFw4SlotWords;
+    const uint32_t hdr = __ldg(slot);
+    if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+        const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+        const uint32_t* ov = reinterpret_cast<const uint32_t*>(
+            overflow_raw + (ov_idx << 6) + (chunk16_idx << 4));
+        return make_uint4(__ldg(ov + 0), __ldg(ov + 1), __ldg(ov + 2), __ldg(ov + 3));
+    }
+    const uint32_t w0 = __ldg(slot + 1u + (chunk16_idx << 1));
+    const uint32_t w1 = __ldg(slot + 2u + (chunk16_idx << 1));
+    const uint32_t base4 = (hdr & 0xFFu) * 0x01010101u;
+    return make_uint4(
+        base4 + csf_expand_4bit_4(w0 & 0xFFFFu),
+        base4 + csf_expand_4bit_4(w0 >> 16),
+        base4 + csf_expand_4bit_4(w1 & 0xFFFFu),
+        base4 + csf_expand_4bit_4(w1 >> 16));
+}
+
+// Register-resident zero-SMEM SM120 inline reader for fixed-36B CSF-FW4 scales.
+struct CsfFw4ScaleReader {
+    const uint32_t* __restrict__ fw4_slots;
+    const uint8_t* __restrict__ overflow_raw;
+    uint64_t cache_policy;
+
+    __device__ __forceinline__ static CsfFw4ScaleReader make(
+            const uint32_t* __restrict__ slots_ptr,
+            const uint8_t* __restrict__ overflow_ptr) {
+        CsfFw4ScaleReader r;
+        r.fw4_slots = slots_ptr;
+        r.overflow_raw = overflow_ptr;
+        r.cache_policy = csf_l2_evict_first_policy();
+        return r;
+    }
+
+    __device__ __forceinline__ uint8_t decode_u8(int64_t group_idx, uint32_t elem_in_group) const {
+        return csf_fw4_decode_u8(
+            fw4_slots, overflow_raw, static_cast<uint64_t>(group_idx), elem_in_group);
+    }
+
+    // Per-thread O(1) quad decode (ideal for DP4A: zero SMEM, zero __syncthreads()!).
+    __device__ __forceinline__ uint32_t decode_4bytes(
+            int64_t group_idx, uint32_t quad_idx) const {
+        return csf_fw4_decode_4bytes_evict(
+            fw4_slots, overflow_raw, static_cast<uint64_t>(group_idx), quad_idx, cache_policy);
+    }
+
+    __device__ __forceinline__ uint4 decode_u32x4(
+            int64_t group_idx, uint32_t chunk16_idx) const {
+        return csf_fw4_decode_u32x4(
+            fw4_slots, overflow_raw, static_cast<uint64_t>(group_idx), chunk16_idx);
+    }
+
+    // Warp-cooperative 64-byte decode into coalesced uint32_t quads in lanes 0..15:
+    //   - Single coalesced 9-lane load fetches header + all 8 nibble words in 1 transaction!
+    //   - 2 shuffles + 5 ALU ops, zero SMEM, zero mode branches, 100% warp-convergent.
+    __device__ __forceinline__ uint32_t decode_group_warp_u32(int64_t group_idx) const {
+        constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t* slot = fw4_slots + static_cast<uint64_t>(group_idx) * kCsfFw4SlotWords;
+        uint32_t raw = 0u;
+        if (lane < kCsfFw4SlotWords) {
+            raw = csf_ld_nc_evict_u32(slot + lane, cache_policy);
+        }
+        const uint32_t hdr = __shfl_sync(kFullMask, raw, 0);
+        if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+            if (lane < 16u) {
+                const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+                return csf_ld_nc_evict_u32(
+                    reinterpret_cast<const uint32_t*>(overflow_raw + (ov_idx << 6)) + lane,
+                    cache_policy);
+            }
+            return 0u;
+        }
+        const uint32_t src_lane = (lane < 16u) ? (1u + (lane >> 1)) : 1u;
+        const uint32_t word = __shfl_sync(kFullMask, raw, static_cast<int>(src_lane));
+        if (lane < 16u) {
+            const uint32_t m16 = (lane & 1u) ? (word >> 16) : (word & 0xFFFFu);
+            const uint32_t base4 = (hdr & 0xFFu) * 0x01010101u;
+            return base4 + csf_expand_4bit_4(m16);
+        }
+        return 0u;
+    }
+
+    // Direct zero-SMEM, zero-spill decoder for SM120 `nvfp4_mma_m16n8k64` consuming 16x4 FW4:
+    //   - Single coalesced 9-lane load fetches header + all 8 nibble words in 1 transaction!
+    //   - lane = q*4 + c (q in 0..7, c in 0..3) -> returns exact 4-byte sfa for
+    //     local_row = q + 8*(c & 1) with ~4 live temp regs (keeps 564 CTAs / 3 CTAs/SM!).
+    __device__ __forceinline__ uint32_t decode_nvfp4_16x4_mma_sfa(int64_t group_idx) const {
+        constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t* slot = fw4_slots + static_cast<uint64_t>(group_idx) * kCsfFw4SlotWords;
+        uint32_t raw = 0u;
+        if (lane < kCsfFw4SlotWords) {
+            raw = csf_ld_nc_evict_u32(slot + lane, cache_policy);
+        }
+        const uint32_t hdr = __shfl_sync(kFullMask, raw, 0);
+        const uint32_t q = lane >> 2;
+        const uint32_t c = lane & 3u;
+        const uint32_t local_row = q + ((c & 1u) << 3);  // 0..15 == quad_idx in 16x4 group
+        if (__builtin_expect((hdr & kCsfFw4OverflowFlag) != 0u, 0)) {
+            uint32_t ov_val = 0u;
+            if (c < 2u) {
+                const uint64_t ov_idx = static_cast<uint64_t>(hdr >> 9);
+                ov_val = csf_ld_nc_evict_u32(
+                    reinterpret_cast<const uint32_t*>(
+                        overflow_raw + (ov_idx << 6) + (local_row << 2)),
+                    cache_policy);
+            }
+            return __shfl_sync(kFullMask, ov_val, static_cast<int>(lane & ~2u));
+        }
+        const uint32_t word = __shfl_sync(kFullMask, raw, static_cast<int>(1u + (local_row >> 1)));
+        const uint32_t m16 = (local_row & 1u) ? (word >> 16) : (word & 0xFFFFu);
+        const uint32_t base4 = (hdr & 0xFFu) * 0x01010101u;
+        return base4 + csf_expand_4bit_4(m16);
+    }
+};
+
 }  // namespace csf
 }  // namespace quasar

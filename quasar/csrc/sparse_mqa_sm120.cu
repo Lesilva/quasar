@@ -156,34 +156,62 @@ __device__ __forceinline__ void cp_async16_pred_cg_l2_128b(void* smem, const voi
 //     and zero createpolicy/branch overhead so 4096 query CTAs reuse KV in SM120's 128 MiB L2.
 template <bool L2_STREAM>
 __device__ __forceinline__ void cp_async16_pred_kv(
-    void* smem, const void* gmem, int src_bytes) {
+    void* smem, const void* gmem, int src_bytes, uint64_t l2_ef_pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if constexpr (L2_STREAM) {
-        const uint64_t policy = l2_evict_first_policy();
         asm volatile(
             "{ .reg .u32 sm; and.b32 sm, %0, 0x000fffff; "
             "cp.async.cg.shared.global.L2::128B.L2::cache_hint [sm], [%1], 16, %2, %3; }"
-            :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_bytes), "l"(policy) : "memory");
+            :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_bytes), "l"(l2_ef_pol) : "memory");
         return;
     }
 #endif
+    (void)l2_ef_pol;
     cp_async16_pred_cg_l2_128b(smem, gmem, src_bytes);
 }
 
-__device__ __forceinline__ int32_t ld_global_cs_i32(const int32_t* p) {
+__device__ __forceinline__ int32_t ld_global_na_efl2_i32(const int32_t* p, uint64_t policy) {
     int32_t v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("ld.global.cs.s32 %0, [%1];" : "=r"(v) : "l"(p));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.s32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(p), "l"(policy));
 #else
+    (void)policy;
     v = __ldg(p);
 #endif
     return v;
 }
 
-__device__ __forceinline__ void st_global_cs_u32(void* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+__device__ __forceinline__ uint4 ld_global_na_efl2_u4(const void* p, uint64_t policy) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
 #else
+    (void)policy;
+    v = *reinterpret_cast<const uint4*>(p);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_global_na_efl2_u32(const void* p, uint64_t policy) {
+    uint32_t v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(p), "l"(policy));
+#else
+    (void)policy;
+    v = *reinterpret_cast<const uint32_t*>(p);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void st_global_na_efl2_u32(void* p, uint32_t v, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.u32 [%0], %1, %2;"
+                 :: "l"(p), "r"(v), "l"(policy));
+#else
+    (void)policy;
     *reinterpret_cast<uint32_t*>(p) = v;
 #endif
 }
@@ -277,10 +305,10 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-__device__ __forceinline__ uint32_t bf16x2_to_f16x2(const __nv_bfloat16* p) {
-    __nv_bfloat162 b2 = __ldg(reinterpret_cast<const __nv_bfloat162*>(p));
-    float2 f = __bfloat1622float2(b2);
-    __half2 h = __floats2half2_rn(f.x, f.y);
+__device__ __forceinline__ uint32_t bf16x2_u32_to_f16x2(uint32_t raw) {
+    const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 f = __bfloat1622float2(b2);
+    const __half2 h = __floats2half2_rn(f.x, f.y);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -362,24 +390,45 @@ sparse_mqa_sm120_nvfp4_kernel(
     float* s_alpha    = reinterpret_cast<float*>(smem + SmemLayout<N_SLICE>::OFF_ALPHA);
     uint32_t* s_valid = reinterpret_cast<uint32_t*>(smem + SmemLayout<N_SLICE>::OFF_META);
 
-    // 1. Load Q into registers once (contiguous 8-elem blocks per lane matching ldmatrix.x4 K order!)
+    // Single uniform L2::evict_first policy (2 UR regs, 0 R regs) for read-once Q/indices
+    // and write-once O (~100 MiB at Q=4096) so the reused NVFP4 KV cache stays 100% L2-hot!
+    const uint64_t l2_ef_pol = l2_evict_first_policy();
+
+    // 1. Load Q into registers once via 128-bit L1::no_allocate + L2::evict_first loads
+    //    (contiguous 8-elem blocks per lane matching ldmatrix.x4 K order: 4x fewer LDG ops!).
     //    kb=0: w*64 + 8*t + {0..3}, kb=1: w*64 + 8*t + {4..7},
     //    kb=2: w*64 + 32 + 8*t + {0..3}, kb=3: w*64 + 32 + 8*t + {4..7}
     uint32_t q_reg[N_SLICE][4][2];
     const __nv_bfloat16* q_row_base = q_ptr + static_cast<int64_t>(row) * q_stride_row;
+    const bool q_aligned16 =
+        ((reinterpret_cast<uintptr_t>(q_row_base) & 15u) == 0u) && ((q_stride_head & 7) == 0);
 #pragma unroll
     for (int hs = 0; hs < N_SLICE; ++hs) {
         const int h_local = hs * 8 + g;
         if (h_local < heads_q) {
             const __nv_bfloat16* qh = q_row_base + static_cast<int64_t>(h_local) * q_stride_head + w * 64 + 8 * t;
-            q_reg[hs][0][0] = bf16x2_to_f16x2(qh + 0);
-            q_reg[hs][0][1] = bf16x2_to_f16x2(qh + 2);
-            q_reg[hs][1][0] = bf16x2_to_f16x2(qh + 4);
-            q_reg[hs][1][1] = bf16x2_to_f16x2(qh + 6);
-            q_reg[hs][2][0] = bf16x2_to_f16x2(qh + 32);
-            q_reg[hs][2][1] = bf16x2_to_f16x2(qh + 34);
-            q_reg[hs][3][0] = bf16x2_to_f16x2(qh + 36);
-            q_reg[hs][3][1] = bf16x2_to_f16x2(qh + 38);
+            uint4 q0, q1;
+            if (q_aligned16) {
+                q0 = ld_global_na_efl2_u4(qh + 0, l2_ef_pol);
+                q1 = ld_global_na_efl2_u4(qh + 32, l2_ef_pol);
+            } else {
+                q0.x = ld_global_na_efl2_u32(qh + 0, l2_ef_pol);
+                q0.y = ld_global_na_efl2_u32(qh + 2, l2_ef_pol);
+                q0.z = ld_global_na_efl2_u32(qh + 4, l2_ef_pol);
+                q0.w = ld_global_na_efl2_u32(qh + 6, l2_ef_pol);
+                q1.x = ld_global_na_efl2_u32(qh + 32, l2_ef_pol);
+                q1.y = ld_global_na_efl2_u32(qh + 34, l2_ef_pol);
+                q1.z = ld_global_na_efl2_u32(qh + 36, l2_ef_pol);
+                q1.w = ld_global_na_efl2_u32(qh + 38, l2_ef_pol);
+            }
+            q_reg[hs][0][0] = bf16x2_u32_to_f16x2(q0.x);
+            q_reg[hs][0][1] = bf16x2_u32_to_f16x2(q0.y);
+            q_reg[hs][1][0] = bf16x2_u32_to_f16x2(q0.z);
+            q_reg[hs][1][1] = bf16x2_u32_to_f16x2(q0.w);
+            q_reg[hs][2][0] = bf16x2_u32_to_f16x2(q1.x);
+            q_reg[hs][2][1] = bf16x2_u32_to_f16x2(q1.y);
+            q_reg[hs][3][0] = bf16x2_u32_to_f16x2(q1.z);
+            q_reg[hs][3][1] = bf16x2_u32_to_f16x2(q1.w);
         } else {
 #pragma unroll
             for (int kb = 0; kb < 4; ++kb) {
@@ -441,12 +490,18 @@ sparse_mqa_sm120_nvfp4_kernel(
     // identical sink/hub KV cache lines simultaneously in L2.
     const int tile_rot = (SINGLE_SPLIT && n_tiles > 1) ? (row % n_tiles) : 0;
 
-    auto resolve_tile = [&](int it, int rslot) {
+    auto prefetch_tile_slot = [&](int it) -> int32_t {
         if (tid < kVT) {
             int it_eff = it + tile_rot;
             if (it_eff >= n_tiles) it_eff -= n_tiles;
             const int e = split_start + it_eff * kVT + tid;
-            const int32_t slot32 = (e < split_end) ? ld_global_cs_i32(idx_row + e) : -1;
+            return (e < split_end) ? ld_global_na_efl2_i32(idx_row + e, l2_ef_pol) : -1;
+        }
+        return -1;
+    };
+
+    auto commit_tile_slot = [&](int32_t slot32, int rslot) {
+        if (tid < kVT) {
             const bool valid = (slot32 >= 0 && static_cast<int64_t>(slot32) < num_slots);
             const uint32_t mask = __ballot_sync(0xffffffffu, valid);
             s_slot[rslot * kVT + tid] = valid ? (static_cast<int64_t>(slot32) * kv_stride_slot) : 0LL;
@@ -454,6 +509,10 @@ sparse_mqa_sm120_nvfp4_kernel(
                 s_valid[rslot] = mask;
             }
         }
+    };
+
+    auto resolve_tile = [&](int it, int rslot) {
+        commit_tile_slot(prefetch_tile_slot(it), rslot);
     };
 
     auto stage_k = [&](int rslot) {
@@ -464,11 +523,11 @@ sparse_mqa_sm120_nvfp4_kernel(
             for (int c = 0; c < 2; ++c) {
                 const int kv_row = cp_kv_row0 + c * 16;
                 const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
-                cp_async16_pred_kv<L2_STREAM>(k_code_dst0 + c * 16 * kHalfRow, kv_rows + sl[kv_row] + cp_code_off, sz);
+                cp_async16_pred_kv<L2_STREAM>(k_code_dst0 + c * 16 * kHalfRow, kv_rows + sl[kv_row] + cp_code_off, sz, l2_ef_pol);
             }
             if (tid < kVT) {
                 const int sz = ((vmask >> tid) & 1u) ? 16 : 0;
-                cp_async16_pred_kv<L2_STREAM>(k_sc_dst, kv_rows + sl[tid] + 128, sz);
+                cp_async16_pred_kv<L2_STREAM>(k_sc_dst, kv_rows + sl[tid] + 128, sz, l2_ef_pol);
             }
         }
         cp_async_commit();
@@ -483,11 +542,11 @@ sparse_mqa_sm120_nvfp4_kernel(
             for (int c = 0; c < 2; ++c) {
                 const int kv_row = cp_kv_row0 + c * 16;
                 const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
-                cp_async16_pred_kv<L2_STREAM>(v_code_dst0 + voff + c * 16 * kHalfRow, kv_rows + sl[kv_row] + kHalfRow + cp_code_off, sz);
+                cp_async16_pred_kv<L2_STREAM>(v_code_dst0 + voff + c * 16 * kHalfRow, kv_rows + sl[kv_row] + kHalfRow + cp_code_off, sz, l2_ef_pol);
             }
             if (tid < kVT) {
                 const int sz = ((vmask >> tid) & 1u) ? 16 : 0;
-                cp_async16_pred_kv<L2_STREAM>(v_sc_dst + voff, kv_rows + sl[tid] + kHalfRow + 128, sz);
+                cp_async16_pred_kv<L2_STREAM>(v_sc_dst + voff, kv_rows + sl[tid] + kHalfRow + 128, sz, l2_ef_pol);
             }
         }
         cp_async_commit();
@@ -607,15 +666,23 @@ sparse_mqa_sm120_nvfp4_kernel(
         // Wait for s_partial writes AND release raw_k for K[it+1]!
         __syncthreads();
 
-        // Overlap K[it+1] load and tile[it+2] index resolution with Softmax + PV!
+        // Overlap K[it+1] load and non-blocking tile[it+2] index load with Softmax + PV!
+        // Warp 0 issues only the global LDG here and commits s_slot/s_valid after PV so
+        // Softmax's __syncthreads() NEVER stalls on indices[it+2] global memory latency!
         if (it + 1 < n_tiles) {
             stage_k(rs_n);
         }
+        int32_t pref_slot32 = -1;
         if (it + 2 < n_tiles) {
-            resolve_tile(it + 2, rs_c);
+            pref_slot32 = prefetch_tile_slot(it + 2);
         }
 
-        if (vmask == 0u) continue;
+        if (vmask == 0u) {
+            if (it + 2 < n_tiles) {
+                commit_tile_slot(pref_slot32, rs_c);
+            }
+            continue;
+        }
 
         // 3. Cross-warp dot reduction (vectorized LDS.128!) + online softmax + pack P
         uint32_t p_b_local[N_SLICE == 1 ? 2 : 1][1][2];
@@ -676,8 +743,9 @@ sparse_mqa_sm120_nvfp4_kernel(
 
 #pragma unroll
             for (int hs = 0; hs < 2; ++hs) {
-                const float alpha_even = s_alpha[hs * 8 + 2 * t];
-                const float alpha_odd  = s_alpha[hs * 8 + 2 * t + 1];
+                const float2 a2 = *reinterpret_cast<const float2*>(&s_alpha[hs * 8 + 2 * t]);
+                const float alpha_even = a2.x;
+                const float alpha_odd  = a2.y;
                 if (__any_sync(0xffffffffu, (alpha_even != 1.0f) | (alpha_odd != 1.0f))) {
 #pragma unroll
                     for (int kb = 0; kb < 4; ++kb) {
@@ -837,6 +905,12 @@ sparse_mqa_sm120_nvfp4_kernel(
                 }
             }
         }
+
+        // Commit prefetched tile[it+2] slot offsets after Softmax+PV hid 100% of index LDG latency.
+        // Next iteration's __syncthreads() makes s_slot/s_valid visible before stage_v/stage_k.
+        if (it + 2 < n_tiles) {
+            commit_tile_slot(pref_slot32, rs_c);
+        }
     }
 
     pdl_trigger();
@@ -891,9 +965,10 @@ sparse_mqa_sm120_nvfp4_kernel(
             const float inv_l = (any_valid && l_tot > 0.f) ? fast_rcp(l_tot) : 0.f;
             const float2 ov = any_valid ? *reinterpret_cast<const float2*>(o_smem + hl * kOStride + 2 * tid)
                                         : make_float2(0.f, 0.f);
-            st_global_cs_u32(
+            st_global_na_efl2_u32(
                 out_row_base + static_cast<int64_t>(hl) * out_stride_head + 2 * tid,
-                pack_bf16(ov.x * inv_l, ov.y * inv_l));
+                pack_bf16(ov.x * inv_l, ov.y * inv_l),
+                l2_ef_pol);
         }
     } else {
         if (tid < heads_q) {
