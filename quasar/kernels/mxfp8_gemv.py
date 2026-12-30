@@ -21,9 +21,15 @@ Environment controls:
     back to FlashInfer W8A8 MXFP8.
   - ``QUASAR_MXFP8_MXF8_TC`` (default ``"1"``): enable SM120 hardware
     ``mxf8f6f4`` Tensor-Core path for wide-N ``M=5..16`` and ``M=17..64`` cells.
-  - ``QUASAR_MXFP8_PREQ_TC`` (default ``"0"``): opt-in 2-launch pre-quantized
+  - ``QUASAR_MXFP8_PREQ_TC`` (default ``"1"``): opt-in 2-launch pre-quantized
     SM120 ``mxf8f6f4`` Tensor-Core path (``mxfp8_quant_x_kernel`` +
     ``mxfp8_gemm_mxf8_preq_tc_kernel``) for mid-M wide-N / square cells.
+  - ``QUASAR_MXFP8_L2_STREAM`` (default ``"1"``): use SM120 256-bit
+    ``L1::no_allocate.L2::evict_first.v8.b32`` streaming weight loads so
+    streaming weights keep activations & scales resident in L2.
+  - ``QUASAR_MXFP8_DSMEM`` (default ``"0"``): opt-in SM120 2/4-CTA DSMEM
+    cluster split-K (``qf_mxfp8_gemv_dsmem_kernel`` via ``cudaLaunchKernelEx``)
+    for ``M=1..16``, eliminating global/L2 split-K workspace round-trips.
   - ``QUASAR_MXFP8_GEMV_MAX_M`` (default ``"64"`` if ``QUASAR_MXFP8_MXF8_TC=1``
     else ``"16"``): maximum token count ``M`` routed to ``mxfp8_w8a16_gemv``
     (clamped to ``[0, 64]``).
@@ -31,11 +37,12 @@ Environment controls:
   - ``QUASAR_MXFP8_GEMV_VARIANT`` (default ``"0"``): kernel variant override
     (``0`` = auto SM120 dispatch, ``1`` = force FMA, ``2`` = force W8A16 TC,
     ``3`` = force SM120 inline ``mxf8f6f4`` TC, ``4`` = force SM120 pre-quantized
-    2-launch ``mxf8f6f4`` TC, ``10..29`` = explicit W8A16 TC geometry,
-    ``31..37`` = explicit FMA geometry, ``40..53`` = explicit inline ``mxf8f6f4``
-    geometry, ``54..59`` = explicit zero-tail-wave ``<= 188``-CTA inline
-    ``mxf8f6f4`` geometry, ``60..69`` = explicit pre-quantized ``<= 188``-CTA
-    ``mxf8f6f4`` geometry).
+    2-launch ``mxf8f6f4`` TC, ``5`` = force SM120 DSMEM cluster split-K,
+    ``10..29`` = explicit W8A16 TC geometry, ``31..37`` = explicit FMA geometry,
+    ``40..53`` = explicit inline ``mxf8f6f4`` geometry, ``54..59`` = explicit
+    zero-tail-wave ``<= 188``-CTA inline ``mxf8f6f4`` geometry, ``60..69`` =
+    explicit pre-quantized ``<= 188``-CTA ``mxf8f6f4`` geometry, ``70..75`` =
+    explicit SM120 DSMEM 2/4-CTA cluster split-K geometry).
 """
 
 from __future__ import annotations
@@ -77,6 +84,16 @@ def mxf8_tc_enabled() -> bool:
 def preq_tc_enabled() -> bool:
     """Return True iff the 2-launch pre-quantized SM120 ``mxf8f6f4`` TC path is enabled."""
     return mxf8_tc_enabled() and _env_flag("QUASAR_MXFP8_PREQ_TC", "1")
+
+
+def l2_stream_enabled() -> bool:
+    """Return True iff SM120 256-bit ``L2::evict_first`` streaming weight loads are enabled."""
+    return _env_flag("QUASAR_MXFP8_L2_STREAM", "1")
+
+
+def dsmem_enabled() -> bool:
+    """Return True iff opt-in SM120 2/4-CTA DSMEM cluster split-K is enabled (default False)."""
+    return _env_flag("QUASAR_MXFP8_DSMEM", "0")
 
 
 def max_m() -> int:
@@ -136,6 +153,19 @@ def supports_clamped_relu2() -> bool:
     if ext is None or not hasattr(ext, "mxfp8_w8a16_gemv"):
         return False
     return "clamp_limit" in (getattr(ext.mxfp8_w8a16_gemv, "__doc__", "") or "")
+
+
+def supports_norm_to_mxfp8() -> bool:
+    """Return True iff zero-BF16 fused RMSNorm/Gated-RMSNorm -> MXFP8 kernels are compiled."""
+    if not enabled():
+        return False
+    ext = _get_ext()
+    return (
+        ext is not None
+        and hasattr(ext, "qf_rmsnorm_to_mxfp8")
+        and hasattr(ext, "qf_gated_rmsnorm_to_mxfp8")
+        and hasattr(ext, "mxfp8_gemm_preq")
+    )
 
 
 def prealloc(
@@ -281,13 +311,15 @@ def _log_active_once(m: int, n: int, k: int) -> None:
         _LOGGED_ACTIVE = True
         logger.info(
             "Quasar: SM120/SM121 AOT PDL MXFP8 GEMV/GEMM active "
-            "(first=(M=%d, N=%d, K=%d), max_m=%d, mxf8_tc=%s, preq_tc=%s, pdl=%s, variant=%d)",
+            "(first=(M=%d, N=%d, K=%d), max_m=%d, mxf8_tc=%s, preq_tc=%s, l2_stream=%s, dsmem=%s, pdl=%s, variant=%d)",
             m,
             n,
             k,
             max_m(),
             mxf8_tc_enabled(),
             preq_tc_enabled(),
+            l2_stream_enabled(),
+            dsmem_enabled(),
             _default_pdl(),
             _default_variant(),
         )
@@ -367,6 +399,180 @@ def mxfp8_w8a16_gemv(
             use_pdl,
             var,
         )
+    if len(orig_shape) != 2:
+        return y.view(*orig_shape[:-1], n)
+    return y
+
+
+def rmsnorm_to_mxfp8(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    residual: Optional[torch.Tensor] = None,
+    xq_out: Optional[torch.Tensor] = None,
+    xsf_out: Optional[torch.Tensor] = None,
+    residual_out: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-BF16-intermediate fused RMSNorm (+ optional residual add) -> MXFP8.
+
+    Computes FP32 RMSNorm directly in registers and emits ``(xq [..., K] float8_e4m3fn,
+    xsf [..., K // 32] uint8)`` in the exact row-major layout consumed by
+    :func:`mxfp8_gemm_preq` — zero BF16 intermediate written to or read from global memory.
+
+    Pass ``residual_out=residual`` to update ``residual`` in-place with ``bf16(x + residual)``.
+    """
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "qf_rmsnorm_to_mxfp8"):
+        raise RuntimeError(
+            "qfuse_ext.qf_rmsnorm_to_mxfp8 is not compiled in this Quasar build"
+        )
+
+    orig_shape = x.shape
+    k = int(orig_shape[-1])
+    x_2d = x if x.ndim == 2 else x.reshape(-1, k)
+    r_2d = (
+        None
+        if residual is None
+        else (residual if residual.ndim == 2 else residual.reshape(-1, k))
+    )
+    ro_2d = (
+        None
+        if residual_out is None
+        else (residual_out if residual_out.ndim == 2 else residual_out.reshape(-1, k))
+    )
+    xq_2d = (
+        None
+        if xq_out is None
+        else (xq_out if xq_out.ndim == 2 else xq_out.reshape(-1, k))
+    )
+    xsf_2d = (
+        None
+        if xsf_out is None
+        else (xsf_out if xsf_out.ndim == 2 else xsf_out.reshape(-1, k // 32))
+    )
+
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    xq, xsf = ext.qf_rmsnorm_to_mxfp8(
+        x_2d,
+        weight,
+        float(eps),
+        r_2d,
+        xq_2d,
+        xsf_2d,
+        ro_2d,
+        use_pdl,
+    )
+    if len(orig_shape) != 2:
+        return xq.view(*orig_shape), xsf.view(*orig_shape[:-1], k // 32)
+    return xq, xsf
+
+
+def gated_rmsnorm_to_mxfp8(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    group_size: int = 0,
+    sigmoid_gate: bool = False,
+    xq_out: Optional[torch.Tensor] = None,
+    xsf_out: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-BF16-intermediate fused Gated RMSNorm (SiLU or Sigmoid) -> MXFP8.
+
+    Supports both full-row (``group_size=0`` or ``group_size=K``) and zero-SMEM
+    warp-only grouped RMSNormGated (``group_size in {64, 128, 256}``, e.g. GDN
+    ``group_size=128`` with ``[128]`` or ``[K]`` norm weight). Directly emits
+    ``(xq [..., K] float8_e4m3fn, xsf [..., K // 32] uint8)`` for :func:`mxfp8_gemm_preq`.
+    """
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "qf_gated_rmsnorm_to_mxfp8"):
+        raise RuntimeError(
+            "qfuse_ext.qf_gated_rmsnorm_to_mxfp8 is not compiled in this Quasar build"
+        )
+
+    orig_shape = x.shape
+    k = int(orig_shape[-1])
+    x_2d = x if x.ndim == 2 else x.reshape(-1, k)
+    z_2d = z if z.ndim == 2 else z.reshape(-1, k)
+    xq_2d = (
+        None
+        if xq_out is None
+        else (xq_out if xq_out.ndim == 2 else xq_out.reshape(-1, k))
+    )
+    xsf_2d = (
+        None
+        if xsf_out is None
+        else (xsf_out if xsf_out.ndim == 2 else xsf_out.reshape(-1, k // 32))
+    )
+
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    xq, xsf = ext.qf_gated_rmsnorm_to_mxfp8(
+        x_2d,
+        z_2d,
+        weight,
+        float(eps),
+        int(group_size),
+        bool(sigmoid_gate),
+        xq_2d,
+        xsf_2d,
+        use_pdl,
+    )
+    if len(orig_shape) != 2:
+        return xq.view(*orig_shape), xsf.view(*orig_shape[:-1], k // 32)
+    return xq, xsf
+
+
+def mxfp8_gemm_preq(
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    out: Optional[torch.Tensor] = None,
+    pdl: Optional[bool] = None,
+    variant: Optional[int] = None,
+    clamp_limit: Optional[float] = None,
+) -> torch.Tensor:
+    """Run SM120 hardware ``mxf8f6f4`` TC GEMM directly on pre-quantized ``(xq, xsf)``.
+
+    Pairs with :func:`rmsnorm_to_mxfp8` / :func:`gated_rmsnorm_to_mxfp8` for a
+    zero-BF16-intermediate Norm -> MXFP8 GEMM pipeline with PDL weight-prefetch overlap.
+    """
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "mxfp8_gemm_preq"):
+        raise RuntimeError(
+            "qfuse_ext.mxfp8_gemm_preq is not compiled in this Quasar build"
+        )
+
+    orig_shape = xq.shape
+    k = int(orig_shape[-1])
+    n = int(weight.shape[0])
+    xq_2d = xq if xq.ndim == 2 else xq.reshape(-1, k)
+    xsf_2d = xsf if xsf.ndim == 2 else xsf.reshape(-1, k // 32)
+
+    dev_idx = xq_2d.device.index or 0
+    if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
+        prealloc(xq_2d)
+
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    var = 0 if variant is None else int(variant)
+    clim = float(clamp_limit) if clamp_limit is not None else 0.0
+    y = ext.mxfp8_gemm_preq(
+        xq_2d,
+        xsf_2d,
+        weight,
+        weight_scale_inv,
+        out,
+        bias,
+        use_pdl,
+        var,
+        clim,
+    )
     if len(orig_shape) != 2:
         return y.view(*orig_shape[:-1], n)
     return y

@@ -1062,6 +1062,7 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
     t1_payload = {
         "model": model,
         "max_tokens": 1536,
+        "temperature": 0,
         "thinking": {"type": "enabled", "budget_tokens": 1024},
         "messages": [{"role": "user", "content": "Compute 18 * 25. End with the integer."}],
     }
@@ -1072,6 +1073,7 @@ def _run_functional_gates(base_url: str, model: str) -> list[dict[str, Any]]:
         t2_payload = {
             "model": model,
             "max_tokens": 1536,
+            "temperature": 0,
             "thinking": {"type": "enabled", "budget_tokens": 1024},
             "messages": [
                 {"role": "user", "content": "Compute 18 * 25. End with the integer."},

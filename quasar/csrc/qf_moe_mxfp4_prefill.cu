@@ -34,7 +34,11 @@
 // Auto-dispatch (`variant == 0`, W4A8):
 //   - M <= 384:        variant 11 — BM=16, Up(8W BN=512, 3st, L1F, CS), Down(12W BN=768, 3st, L1F)
 //   - 384 < M <= 896:  variant 12 — BM=32, Up(8W BN=512, 4st, L1F, CS), Down(12W BN=768, 3st, L1F)
-//   - M > 896:         variant 13 — BM=48, Up(4W BN=256, 4st, L1F, CS, 1-pass), Down(6W BN=384, 4st, L1F)
+//   - 896 < M < 1024:  variant 13 — BM=48, Up(4W BN=256, 4st, L1F, CS, 1-pass), Down(6W BN=384, 4st, L1F)
+//   - M >= 1024:       variant 14 — BM=64, Up(4W BN=256, 4st, EvictL2, CS, 1-pass), Down(6W BN=384, 4st, EvictL2)
+//   - Explicit overrides:
+//       variant 15 — BM=64, Up(4W BN=256, 4st, EvictL2, CS), Down(4W BN=256, 4st, EvictL2, 2 CTA/SM)
+//       variant 16 — BM=128 (2 M-warps x 4 N-warps), Up(8W BN=256, 3st, EvictL2, CS), Down(8W BN=256, 3st, EvictL2)
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -48,6 +52,8 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+
+#include "qf_csf_scales_sm120.cuh"
 
 namespace qf_moe_mxfp4_prefill {
 
@@ -131,9 +137,28 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
-template <bool kCacheL1>
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+template <bool kCacheL1, bool kEvictL2 = false>
 __device__ __forceinline__ uint4 ldg_weight(const uint32_t* p) {
     uint4 r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (kEvictL2 && !kCacheL1) {
+        const uint64_t policy = l2_evict_first_policy();
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(p), "l"(policy));
+        return r;
+    }
+#endif
     if constexpr (kCacheL1) {
         asm volatile("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -146,9 +171,18 @@ __device__ __forceinline__ uint4 ldg_weight(const uint32_t* p) {
     return r;
 }
 
-template <bool kCacheL1>
+template <bool kCacheL1, bool kEvictL2 = false>
 __device__ __forceinline__ uint2 ldg_scale(const uint8_t* p) {
     uint2 r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (kEvictL2 && !kCacheL1) {
+        const uint64_t policy = l2_evict_first_policy();
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(p), "l"(policy));
+        return r;
+    }
+#endif
     if constexpr (kCacheL1) {
         asm volatile("ld.global.nc.L2::128B.v2.u32 {%0,%1}, [%2];"
                      : "=r"(r.x), "=r"(r.y)
@@ -159,6 +193,12 @@ __device__ __forceinline__ uint2 ldg_scale(const uint8_t* p) {
                      : "l"(p));
     }
     return r;
+}
+
+__device__ __forceinline__ uint2 load_marlin_csf_u64(
+    const uint8_t* payload, const int32_t* offsets, int64_t group_idx) {
+    const auto reader = quasar::csf::CsfScaleReader::make(payload, offsets);
+    return reader.decode_group_warp_marlin_u64(group_idx);
 }
 
 __device__ __forceinline__ void st_global_cs_u4(void* dst, uint4 v) {
@@ -379,6 +419,11 @@ __device__ __forceinline__ void load_b_tile_fp8(
             ldmatrix_x4(b0[4], b1[4], b0[5], b1[5], smem_u32(sx + (ld_row + 32) * kXStrideB + col_off));
         }
     }
+    if constexpr (kMGroups >= 8) {
+        if (kFullM || active_mg > 6) {
+            ldmatrix_x4(b0[6], b1[6], b0[7], b1[7], smem_u32(sx + (ld_row + 48) * kXStrideB + col_off));
+        }
+    }
 }
 
 // Unpack one Marlin 16(N) x 32(K) weight slice (q0w for K=0..15, q1w for K=16..31) directly
@@ -419,6 +464,14 @@ __device__ __forceinline__ void mma_w_slice_fp8(
         }
         if (kFullM || active_mg > 5) {
             mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[5][kW], a0, a1, a2, a3, b0[5], b1[5], sfa, sfb1);
+        }
+    }
+    if constexpr (kMGroups >= 8) {
+        if (kFullM || active_mg > 6) {
+            mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[6][kW], a0, a1, a2, a3, b0[6], b1[6], sfa, sfb1);
+        }
+        if (kFullM || active_mg > 7) {
+            mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[7][kW], a0, a1, a2, a3, b0[7], b1[7], sfa, sfb1);
         }
     }
 }
@@ -761,13 +814,14 @@ constexpr size_t down_smem_bytes() {
 
 template <int kBM, int kNWarps>
 constexpr int w4a8_up_pass_rows() {
-    // For BM=48, 4W (BN=256), 48 * 272 = 13,056 B < 15,872 B mainloop SMEM -> 1 single pass!
-    if constexpr (kBM == 48 && kNWarps == 4) return 48;
+    // For BM=48/64, 4W (BN=256), 64 * 272 + 64 * 8 = 17,920 B < 20,992 B mainloop SMEM -> 1 single pass!
+    if constexpr ((kBM == 48 || kBM == 64) && kNWarps == 4) return kBM;
     return kBM;
 }
 
 template <int kBM, int kNWarps>
 constexpr int w4a8_dn_pass_rows() {
+    if constexpr (kBM == 64) return 32;
     if constexpr (kBM == 48) return 24;
     if constexpr (kBM == 32 && kNWarps == 12) return 16;
     return kBM;
@@ -801,12 +855,13 @@ constexpr size_t w4a8_dn_smem_bytes() {
 // ============================================================================
 // Stage 2 (W4A8): Fused GEMM1 + Clamped-ReLU^2 + Marlin-permuted MXFP8 Quant
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, bool kEvictL2 = false, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefill_kernel(
     const uint8_t* __restrict__ x_q,
     const uint8_t* __restrict__ x_sf,
     const uint32_t* __restrict__ w1,
     const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
     uint8_t* __restrict__ act_q,
     uint8_t* __restrict__ act_sf,
     const int* __restrict__ d_num_tiles,
@@ -819,7 +874,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
     static_assert(kStages == 3 || kStages == 4, "kStages must be 3 or 4");
     constexpr int kThreads = kNWarps * 32;
     constexpr int kMGroups = kBM / 8;
-    static_assert(kMGroups == 2 || kMGroups == 4 || kMGroups == 6, "kMGroups in {2,4,6}");
+    static_assert(kMGroups == 2 || kMGroups == 4 || kMGroups == 6 || kMGroups == 8, "kMGroups in {2,4,6,8}");
     constexpr int kBN = kNWarps * kTileN;
 
     constexpr int kStageXBytes = kBM * kXStrideB;
@@ -866,8 +921,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
 
     const uint32_t* w_warp_base =
         w1 + static_cast<int64_t>(expert) * kUpExpertWords + static_cast<int64_t>(n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_warp_base =
-        s1 + static_cast<int64_t>(expert) * kUpKGroups * kInter + n_tile * kTileN + g * 8;
+    const uint8_t* s_warp_base = kUseCsf
+        ? nullptr
+        : (s1 + static_cast<int64_t>(expert) * kUpKGroups * kInter + n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? (static_cast<int64_t>(expert) * kUpKGroups * kUpNTiles + n_tile)
+        : 0;
     constexpr int64_t kWStep1 = static_cast<int64_t>(kUpNTiles) * kTileWords;
     constexpr int64_t kWStep2 = 2 * kWStep1;
 
@@ -918,9 +977,11 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
             issue_stage(st, st);
         }
 
-        uint4 q0_c = ldg_weight<kCacheL1>(w_warp_base);
-        uint4 q1_c = ldg_weight<kCacheL1>(w_warp_base + kWStep1);
-        uint2 sv_c = ldg_scale<kCacheL1>(s_warp_base);
+        uint4 q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base);
+        uint4 q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + kWStep1);
+        uint2 sv_c = kUseCsf
+            ? load_marlin_csf_u64(s1, s1_off, sf_g_base)
+            : ldg_scale<kCacheL1, kEvictL2>(s_warp_base);
 
 #pragma unroll 1
         for (int ks = 0; ks < kUpKStages; ++ks) {
@@ -943,9 +1004,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
             const uint8_t* ssf = sx + kStageXBytes;
             const int kg0 = ks * 2;
 
-            uint4 q0_n = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
-            uint4 q1_n = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
-            uint2 sv_n = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter);
+            uint4 q0_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
+            uint4 q1_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint2 sv_n = make_uint2(0u, 0u);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter);
+            }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
                 load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, active_mg);
@@ -953,11 +1017,16 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, active_mg);
             }
+            if constexpr (kUseCsf) {
+                sv_n = load_marlin_csf_u64(s1, s1_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kUpNTiles);
+            }
 
             if (ks + 1 < kUpKStages) {
-                q0_c = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
-                q1_c = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
-                sv_c = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter);
+                q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
+                q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                if constexpr (!kUseCsf) {
+                    sv_c = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter);
+                }
             }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
@@ -965,6 +1034,11 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
                 const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, active_mg);
+            }
+            if constexpr (kUseCsf) {
+                if (ks + 1 < kUpKStages) {
+                    sv_c = load_marlin_csf_u64(s1, s1_off, sf_g_base + static_cast<int64_t>(kg0 + 2) * kUpNTiles);
+                }
             }
         }
     };
@@ -1064,12 +1138,13 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
 // ============================================================================
 // Stage 3 (W4A8): Fused GEMM2 + topk_weights Prefill Kernel
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, bool kEvictL2 = false, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_kernel(
     const uint8_t* __restrict__ act_q,
     const uint8_t* __restrict__ act_sf,
     const uint32_t* __restrict__ w2,
     const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
     bf16* __restrict__ routed,
     const int* __restrict__ d_num_tiles,
     const int* __restrict__ d_tile_expert,
@@ -1080,7 +1155,7 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
     static_assert(kStages == 3 || kStages == 4, "kStages must be 3 or 4");
     constexpr int kThreads = kNWarps * 32;
     constexpr int kMGroups = kBM / 8;
-    static_assert(kMGroups == 2 || kMGroups == 4 || kMGroups == 6, "kMGroups in {2,4,6}");
+    static_assert(kMGroups == 2 || kMGroups == 4 || kMGroups == 6 || kMGroups == 8, "kMGroups in {2,4,6,8}");
     constexpr int kBN = kNWarps * kTileN;
 
     constexpr int kStageXBytes = kBM * kXStrideB;
@@ -1120,8 +1195,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
     const uint8_t* act_sf_tile = act_sf + static_cast<int64_t>(offset) * kDownKGroups;
     const uint32_t* w_warp_base =
         w2 + static_cast<int64_t>(expert) * kDownExpertWords + static_cast<int64_t>(n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_warp_base =
-        s2 + static_cast<int64_t>(expert) * kDownKGroups * kHidden + n_tile * kTileN + g * 8;
+    const uint8_t* s_warp_base = kUseCsf
+        ? nullptr
+        : (s2 + static_cast<int64_t>(expert) * kDownKGroups * kHidden + n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? (static_cast<int64_t>(expert) * kDownKGroups * kDownNTiles + n_tile)
+        : 0;
     constexpr int64_t kWStep1 = static_cast<int64_t>(kDownNTiles) * kTileWords;
     constexpr int64_t kWStep2 = 2 * kWStep1;
 
@@ -1171,9 +1250,11 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             issue_stage(st, st);
         }
 
-        uint4 q0_c = ldg_weight<kCacheL1>(w_warp_base);
-        uint4 q1_c = ldg_weight<kCacheL1>(w_warp_base + kWStep1);
-        uint2 sv_c = ldg_scale<kCacheL1>(s_warp_base);
+        uint4 q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base);
+        uint4 q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + kWStep1);
+        uint2 sv_c = kUseCsf
+            ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
+            : ldg_scale<kCacheL1, kEvictL2>(s_warp_base);
 
 #pragma unroll 1
         for (int ks = 0; ks < kDownKStages; ++ks) {
@@ -1196,9 +1277,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             const uint8_t* ssf = sx + kStageXBytes;
             const int kg0 = ks * 2;
 
-            uint4 q0_n = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
-            uint4 q1_n = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
-            uint2 sv_n = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden);
+            uint4 q0_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
+            uint4 q1_n = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint2 sv_n = make_uint2(0u, 0u);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden);
+            }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
                 load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, active_mg);
@@ -1206,11 +1290,16 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, active_mg);
             }
+            if constexpr (kUseCsf) {
+                sv_n = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kDownNTiles);
+            }
 
             if (ks + 1 < kDownKStages) {
-                q0_c = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
-                q1_c = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
-                sv_c = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden);
+                q0_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
+                q1_c = ldg_weight<kCacheL1, kEvictL2>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                if constexpr (!kUseCsf) {
+                    sv_c = ldg_scale<kCacheL1, kEvictL2>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden);
+                }
             }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
@@ -1218,6 +1307,11 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
                 const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
                 const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
                 mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, active_mg);
+            }
+            if constexpr (kUseCsf) {
+                if (ks + 1 < kDownKStages) {
+                    sv_c = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 2) * kDownNTiles);
+                }
             }
         }
     };
@@ -1285,13 +1379,565 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
 }
 
 // ============================================================================
+// Stage 2 & 3 (W4A8 BM=128 Hot-Expert 2x4 Warp Tiles):
+//   2 M-warps (each owning 64 rows = 8 M-groups, 128 FP32 acc regs, 0 spills)
+//   x 4 N-warps (BN = 256) = 8 warps (256 threads/CTA).
+//   Halves Marlin weight passes on hot experts (65..128 tokens/expert at M=4096/8192).
+// ============================================================================
+constexpr size_t w4a8_2mw_up_smem_bytes(int kStages) {
+    constexpr int kStageBytes = 128 * kXStrideB + 256;
+    const int kMainBytes = kStages * kStageBytes;
+    constexpr int kBN = 4 * kTileN;
+    constexpr int kOutStride = kBN + 16;
+    constexpr int kSfStride = 4 * 2;
+    constexpr int kOutBytes = ((64 * kOutStride + 15) & ~15) + ((64 * kSfStride + 15) & ~15);
+    const int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
+    return static_cast<size_t>(kBodyBytes + 128 * sizeof(int));
+}
+
+constexpr size_t w4a8_2mw_dn_smem_bytes(int kStages) {
+    constexpr int kStageBytes = 128 * kXStrideB + 256;
+    const int kMainBytes = kStages * kStageBytes;
+    constexpr int kBN = 4 * kTileN;
+    constexpr int kOutStride = kBN + 8;
+    constexpr int kOutBytes = 64 * kOutStride * sizeof(bf16);
+    const int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
+    return static_cast<size_t>(kBodyBytes + 128 * (sizeof(int) + sizeof(float)));
+}
+
+template <int kStages, bool kPdl, bool kUseCsf = false>
+__global__ void __launch_bounds__(256, 1) up_relu2_w4a8_bm128_prefill_kernel(
+    const uint8_t* __restrict__ x_q,
+    const uint8_t* __restrict__ x_sf,
+    const uint32_t* __restrict__ w1,
+    const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
+    uint8_t* __restrict__ act_q,
+    uint8_t* __restrict__ act_sf,
+    const int* __restrict__ d_num_tiles,
+    const int* __restrict__ d_tile_expert,
+    const int* __restrict__ d_tile_offset,
+    const int* __restrict__ d_tile_count,
+    const int* __restrict__ d_slot_tok,
+    float clamp_limit,
+    float inv_clamp_limit) {
+    constexpr int kBM = 128;
+    constexpr int kWarpM = 64;
+    constexpr int kMGroups = 8;
+    constexpr int kNWarps = 4;
+    constexpr int kThreads = 256;
+    constexpr int kBN = kNWarps * kTileN;
+
+    constexpr int kStageXBytes = kBM * kXStrideB;
+    constexpr int kStageBytes = kStageXBytes + 256;
+    constexpr int kMainBytes = kStages * kStageBytes;
+    constexpr int kOutStride = kBN + 16;
+    constexpr int kSfStride = kNWarps * 2;
+    constexpr int kOutQBytes = (kWarpM * kOutStride + 15) & ~15;
+    constexpr int kOutSfBytes = (kWarpM * kSfStride + 15) & ~15;
+    constexpr int kOutBytes = kOutQBytes + kOutSfBytes;
+    constexpr int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
+
+    extern __shared__ __align__(16) uint8_t smem[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int m_warp = warp >> 2;   // 0 or 1
+    const int n_warp = warp & 3;    // 0..3
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    pdl_wait<kPdl>();
+
+    const int tile = static_cast<int>(blockIdx.y);
+    const int num_tiles = d_num_tiles[0];
+    if (tile >= num_tiles) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int expert = d_tile_expert[tile];
+    const int offset = d_tile_offset[tile];
+    const int count = d_tile_count[tile];
+    const int n_block = static_cast<int>(blockIdx.x);
+    const int n_tile_base = n_block * kNWarps;
+    const int n_tile = n_tile_base + n_warp;
+
+    int* s_tok = reinterpret_cast<int*>(smem + kBodyBytes);
+    if (tid < kBM) {
+        s_tok[tid] = (tid < count) ? d_slot_tok[offset + tid] : 0;
+    }
+    __syncthreads();
+
+    const uint32_t* w_warp_base =
+        w1 + static_cast<int64_t>(expert) * kUpExpertWords + static_cast<int64_t>(n_tile) * kTileWords + lane * 4;
+    const uint8_t* s_warp_base = kUseCsf
+        ? nullptr
+        : (s1 + static_cast<int64_t>(expert) * kUpKGroups * kInter + n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? (static_cast<int64_t>(expert) * kUpKGroups * kUpNTiles + n_tile)
+        : 0;
+    constexpr int64_t kWStep1 = static_cast<int64_t>(kUpNTiles) * kTileWords;
+    constexpr int64_t kWStep2 = 2 * kWStep1;
+
+    const int ld_row = ((lane & 16) >> 1) + (lane & 7);
+    const int ld_col = (lane & 8) << 1;
+    const int local_count = min(kWarpM, max(0, count - m_warp * kWarpM));
+    const int local_active_mg = min(kMGroups, (local_count + 7) >> 3);
+    float acc[kMGroups][4][4] = {};
+
+    auto run_mainloop = [&](auto full_tag) {
+        constexpr bool kFullM = decltype(full_tag)::value;
+        const int load_chunks = kFullM ? (kBM * 4) : (min(kBM, (count + 15) & ~15) * 4);
+
+        auto issue_stage = [&](int ks, int st) {
+            uint8_t* sx = smem + st * kStageBytes;
+            uint8_t* ssf = sx + kStageXBytes;
+            constexpr int kXChunks = kBM * 4;
+#pragma unroll
+            for (int idx = tid; idx < kXChunks; idx += kThreads) {
+                if (kFullM || idx < load_chunks) {
+                    const int row = idx >> 2;
+                    const int c = idx & 3;
+                    const int tok = s_tok[row];
+                    const uint8_t* src = x_q + static_cast<int64_t>(tok) * kHidden + ks * kStageK + c * 16;
+                    if constexpr (kFullM) {
+                        cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                    } else {
+                        cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                    }
+                }
+            }
+            cp_commit();
+            if (tid < kBM) {
+                uint16_t sf2 = 0x7F7Fu;
+                if (kFullM || tid < count) {
+                    const int tok = s_tok[tid];
+                    sf2 = __ldg(reinterpret_cast<const uint16_t*>(
+                        x_sf + static_cast<int64_t>(tok) * kUpKGroups + ks * 2));
+                }
+                const int half = tid >> 6;        // 0 or 1
+                const int local_r = tid & 63;
+                const int rg = local_r & 7;
+                const int rmg = local_r >> 3;
+                ssf[half * 128 + rg * 8 + rmg] = static_cast<uint8_t>(sf2 & 0xFFu);
+                ssf[half * 128 + 64 + rg * 8 + rmg] = static_cast<uint8_t>(sf2 >> 8);
+            }
+        };
+
+#pragma unroll
+        for (int st = 0; st < kStages - 1; ++st) {
+            issue_stage(st, st);
+        }
+
+        uint4 q0_c = ldg_weight<false, true>(w_warp_base);
+        uint4 q1_c = ldg_weight<false, true>(w_warp_base + kWStep1);
+        uint2 sv_c = kUseCsf
+            ? load_marlin_csf_u64(s1, s1_off, sf_g_base)
+            : ldg_scale<false, true>(s_warp_base);
+
+#pragma unroll 1
+        for (int ks = 0; ks < kUpKStages; ++ks) {
+            if (ks + (kStages - 2) < kUpKStages) {
+                cp_wait<kStages - 2>();
+            } else {
+                const int rem = kUpKStages - 1 - ks;
+                if (rem == 0) cp_wait<0>();
+                else if (rem == 1) cp_wait<1>();
+                else cp_wait<2>();
+            }
+            __syncthreads();
+
+            const int next_ks = ks + (kStages - 1);
+            if (next_ks < kUpKStages) {
+                issue_stage(next_ks, next_ks % kStages);
+            }
+
+            const uint8_t* sx_base = smem + (ks % kStages) * kStageBytes;
+            const uint8_t* sx = sx_base + m_warp * (kWarpM * kXStrideB);
+            const uint8_t* ssf = sx_base + kStageXBytes + m_warp * 128;
+            const int kg0 = ks * 2;
+
+            uint4 q0_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
+            uint4 q1_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint2 sv_n = make_uint2(0u, 0u);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kInter);
+            }
+            if (kFullM || local_active_mg > 0) {
+                uint32_t b0[kMGroups], b1[kMGroups];
+                load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, local_active_mg);
+                const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
+                const uint32_t sfb1 = *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4);
+                mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, local_active_mg);
+            }
+            if constexpr (kUseCsf) {
+                sv_n = load_marlin_csf_u64(s1, s1_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kUpNTiles);
+            }
+
+            if (ks + 1 < kUpKStages) {
+                q0_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
+                q1_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                if constexpr (!kUseCsf) {
+                    sv_c = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kInter);
+                }
+            }
+            if (kFullM || local_active_mg > 0) {
+                uint32_t b0[kMGroups], b1[kMGroups];
+                load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, 32 + ld_col, local_active_mg);
+                const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
+                const uint32_t sfb1 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4);
+                mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, local_active_mg);
+            }
+            if constexpr (kUseCsf) {
+                if (ks + 1 < kUpKStages) {
+                    sv_c = load_marlin_csf_u64(s1, s1_off, sf_g_base + static_cast<int64_t>(kg0 + 2) * kUpNTiles);
+                }
+            }
+        }
+    };
+
+    if (count == kBM) {
+        run_mainloop(std::true_type{});
+    } else {
+        run_mainloop(std::false_type{});
+    }
+
+    __syncthreads();
+
+    uint8_t* s_out = smem;
+    uint8_t* s_out_sf = smem + kOutQBytes;
+    constexpr int kRowVecs = kBN / 16;
+    const int col_base = n_tile_base * kTileN;
+    const int sf_col_base = n_tile_base * 2;
+
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int p_row0 = pass * kWarpM;
+        const int p_rows = min(kWarpM, max(0, count - p_row0));
+        if (p_rows <= 0) break;
+
+        if (m_warp == pass) {
+#pragma unroll
+            for (int mg = 0; mg < kMGroups; ++mg) {
+                if (mg < local_active_mg) {
+                    const int lr_base = mg * 8;
+#pragma unroll
+                    for (int rbit = 0; rbit < 2; ++rbit) {
+                        const int lrow = lr_base + 2 * t + rbit;
+#pragma unroll
+                        for (int grp = 0; grp < 2; ++grp) {
+                            const int w0 = grp * 2;
+                            const int w1 = grp * 2 + 1;
+                            const float v0 = clamped_relu2_f32(acc[mg][w0][rbit], clamp_limit, inv_clamp_limit);
+                            const float v1 = clamped_relu2_f32(acc[mg][w0][rbit + 2], clamp_limit, inv_clamp_limit);
+                            const float v2 = clamped_relu2_f32(acc[mg][w1][rbit], clamp_limit, inv_clamp_limit);
+                            const float v3 = clamped_relu2_f32(acc[mg][w1][rbit + 2], clamp_limit, inv_clamp_limit);
+
+                            float amax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+
+                            uint8_t sf_u8;
+                            float inv_scale;
+                            compute_ue8m0_e4m3_scale(amax, sf_u8, inv_scale);
+
+                            const uint16_t q01 = cvt_f32x2_to_e4m3x2(v0 * inv_scale, v1 * inv_scale);
+                            const uint16_t q23 = cvt_f32x2_to_e4m3x2(v2 * inv_scale, v3 * inv_scale);
+
+                            if (lrow < p_rows) {
+                                uint8_t* dst = s_out + lrow * kOutStride + n_warp * kTileN + grp * 32;
+                                *reinterpret_cast<uint16_t*>(dst + 2 * g) = q01;
+                                *reinterpret_cast<uint16_t*>(dst + 16 + 2 * g) = q23;
+                                if (g == 0) {
+                                    s_out_sf[lrow * kSfStride + n_warp * 2 + grp] = sf_u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        const int total_vecs = p_rows * kRowVecs;
+        for (int idx = tid; idx < total_vecs; idx += kThreads) {
+            const int lrow = idx / kRowVecs;
+            const int v = idx % kRowVecs;
+            const uint4 val = *reinterpret_cast<const uint4*>(s_out + lrow * kOutStride + v * 16);
+            st_global_cs_u4(
+                act_q + static_cast<int64_t>(offset + p_row0 + lrow) * kInter + col_base + v * 16,
+                val);
+        }
+        for (int lrow = tid; lrow < p_rows; lrow += kThreads) {
+            uint8_t* dst_sf = act_sf + static_cast<int64_t>(offset + p_row0 + lrow) * kDownKGroups + sf_col_base;
+            const uint8_t* src_sf = s_out_sf + lrow * kSfStride;
+            *reinterpret_cast<uint2*>(dst_sf) = *reinterpret_cast<const uint2*>(src_sf);
+        }
+        if (pass == 0) __syncthreads();
+    }
+
+    pdl_trigger<kPdl>();
+}
+
+template <int kStages, bool kPdl, bool kUseCsf = false>
+__global__ void __launch_bounds__(256, 1) down_w4a8_bm128_prefill_kernel(
+    const uint8_t* __restrict__ act_q,
+    const uint8_t* __restrict__ act_sf,
+    const uint32_t* __restrict__ w2,
+    const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
+    bf16* __restrict__ routed,
+    const int* __restrict__ d_num_tiles,
+    const int* __restrict__ d_tile_expert,
+    const int* __restrict__ d_tile_offset,
+    const int* __restrict__ d_tile_count,
+    const int* __restrict__ d_slot_route,
+    const float* __restrict__ d_slot_weight) {
+    constexpr int kBM = 128;
+    constexpr int kWarpM = 64;
+    constexpr int kMGroups = 8;
+    constexpr int kNWarps = 4;
+    constexpr int kThreads = 256;
+    constexpr int kBN = kNWarps * kTileN;
+
+    constexpr int kStageXBytes = kBM * kXStrideB;
+    constexpr int kStageBytes = kStageXBytes + 256;
+    constexpr int kMainBytes = kStages * kStageBytes;
+    constexpr int kOutStride = kBN + 8;
+    constexpr int kOutBytes = kWarpM * kOutStride * sizeof(bf16);
+    constexpr int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
+
+    extern __shared__ __align__(16) uint8_t smem[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int m_warp = warp >> 2;
+    const int n_warp = warp & 3;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    pdl_wait<kPdl>();
+
+    const int tile = static_cast<int>(blockIdx.y);
+    const int num_tiles = d_num_tiles[0];
+    if (tile >= num_tiles) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int expert = d_tile_expert[tile];
+    const int offset = d_tile_offset[tile];
+    const int count = d_tile_count[tile];
+    const int n_block = static_cast<int>(blockIdx.x);
+    const int n_tile_base = n_block * kNWarps;
+    const int n_tile = n_tile_base + n_warp;
+
+    const uint8_t* act_q_tile = act_q + static_cast<int64_t>(offset) * kInter;
+    const uint8_t* act_sf_tile = act_sf + static_cast<int64_t>(offset) * kDownKGroups;
+    const uint32_t* w_warp_base =
+        w2 + static_cast<int64_t>(expert) * kDownExpertWords + static_cast<int64_t>(n_tile) * kTileWords + lane * 4;
+    const uint8_t* s_warp_base = kUseCsf
+        ? nullptr
+        : (s2 + static_cast<int64_t>(expert) * kDownKGroups * kHidden + n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? (static_cast<int64_t>(expert) * kDownKGroups * kDownNTiles + n_tile)
+        : 0;
+    constexpr int64_t kWStep1 = static_cast<int64_t>(kDownNTiles) * kTileWords;
+    constexpr int64_t kWStep2 = 2 * kWStep1;
+
+    const int ld_row = ((lane & 16) >> 1) + (lane & 7);
+    const int ld_col = (lane & 8) << 1;
+    const int local_count = min(kWarpM, max(0, count - m_warp * kWarpM));
+    const int local_active_mg = min(kMGroups, (local_count + 7) >> 3);
+    float acc[kMGroups][4][4] = {};
+
+    auto run_mainloop = [&](auto full_tag) {
+        constexpr bool kFullM = decltype(full_tag)::value;
+        const int load_chunks = kFullM ? (kBM * 4) : (min(kBM, (count + 15) & ~15) * 4);
+
+        auto issue_stage = [&](int ks, int st) {
+            uint8_t* sx = smem + st * kStageBytes;
+            uint8_t* ssf = sx + kStageXBytes;
+            constexpr int kXChunks = kBM * 4;
+#pragma unroll
+            for (int idx = tid; idx < kXChunks; idx += kThreads) {
+                if (kFullM || idx < load_chunks) {
+                    const int row = idx >> 2;
+                    const int c = idx & 3;
+                    if constexpr (kFullM) {
+                        const uint8_t* src = act_q_tile + static_cast<int64_t>(row) * kInter + ks * kStageK + c * 16;
+                        cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                    } else {
+                        const uint8_t* src = act_q_tile + static_cast<int64_t>(row < count ? row : 0) * kInter + ks * kStageK + c * 16;
+                        cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                    }
+                }
+            }
+            cp_commit();
+            if (tid < kBM) {
+                uint16_t sf2 = 0x7F7Fu;
+                if (kFullM || tid < count) {
+                    sf2 = __ldg(reinterpret_cast<const uint16_t*>(
+                        act_sf_tile + static_cast<int64_t>(tid) * kDownKGroups + ks * 2));
+                }
+                const int half = tid >> 6;
+                const int local_r = tid & 63;
+                const int rg = local_r & 7;
+                const int rmg = local_r >> 3;
+                ssf[half * 128 + rg * 8 + rmg] = static_cast<uint8_t>(sf2 & 0xFFu);
+                ssf[half * 128 + 64 + rg * 8 + rmg] = static_cast<uint8_t>(sf2 >> 8);
+            }
+        };
+
+#pragma unroll
+        for (int st = 0; st < kStages - 1; ++st) {
+            issue_stage(st, st);
+        }
+
+        uint4 q0_c = ldg_weight<false, true>(w_warp_base);
+        uint4 q1_c = ldg_weight<false, true>(w_warp_base + kWStep1);
+        uint2 sv_c = kUseCsf
+            ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
+            : ldg_scale<false, true>(s_warp_base);
+
+#pragma unroll 1
+        for (int ks = 0; ks < kDownKStages; ++ks) {
+            if (ks + (kStages - 2) < kDownKStages) {
+                cp_wait<kStages - 2>();
+            } else {
+                const int rem = kDownKStages - 1 - ks;
+                if (rem == 0) cp_wait<0>();
+                else if (rem == 1) cp_wait<1>();
+                else cp_wait<2>();
+            }
+            __syncthreads();
+
+            const int next_ks = ks + (kStages - 1);
+            if (next_ks < kDownKStages) {
+                issue_stage(next_ks, next_ks % kStages);
+            }
+
+            const uint8_t* sx_base = smem + (ks % kStages) * kStageBytes;
+            const uint8_t* sx = sx_base + m_warp * (kWarpM * kXStrideB);
+            const uint8_t* ssf = sx_base + kStageXBytes + m_warp * 128;
+            const int kg0 = ks * 2;
+
+            uint4 q0_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2);
+            uint4 q1_n = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1);
+            uint2 sv_n = make_uint2(0u, 0u);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden);
+            }
+            if (kFullM || local_active_mg > 0) {
+                uint32_t b0[kMGroups], b1[kMGroups];
+                load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, local_active_mg);
+                const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
+                const uint32_t sfb1 = *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4);
+                mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, local_active_mg);
+            }
+            if constexpr (kUseCsf) {
+                sv_n = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kDownNTiles);
+            }
+
+            if (ks + 1 < kDownKStages) {
+                q0_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2);
+                q1_c = ldg_weight<false, true>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1);
+                if constexpr (!kUseCsf) {
+                    sv_c = ldg_scale<false, true>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden);
+                }
+            }
+            if (kFullM || local_active_mg > 0) {
+                uint32_t b0[kMGroups], b1[kMGroups];
+                load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, 32 + ld_col, local_active_mg);
+                const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
+                const uint32_t sfb1 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4);
+                mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, local_active_mg);
+            }
+            if constexpr (kUseCsf) {
+                if (ks + 1 < kDownKStages) {
+                    sv_c = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 2) * kDownNTiles);
+                }
+            }
+        }
+    };
+
+    if (count == kBM) {
+        run_mainloop(std::true_type{});
+    } else {
+        run_mainloop(std::false_type{});
+    }
+
+    int* s_rt = reinterpret_cast<int*>(smem + kBodyBytes);
+    float* s_tw = reinterpret_cast<float*>(s_rt + kBM);
+    if (tid < count) {
+        s_rt[tid] = d_slot_route[offset + tid];
+        s_tw[tid] = d_slot_weight[offset + tid];
+    }
+    __syncthreads();
+
+    bf16* s_out = reinterpret_cast<bf16*>(smem);
+    constexpr int kRowVecs = kBN / 8;
+    const int col_base = n_tile_base * kTileN;
+
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int p_row0 = pass * kWarpM;
+        const int p_rows = min(kWarpM, max(0, count - p_row0));
+        if (p_rows <= 0) break;
+
+        if (m_warp == pass) {
+#pragma unroll
+            for (int mg = 0; mg < kMGroups; ++mg) {
+                if (mg < local_active_mg) {
+                    const int lr_base = mg * 8;
+                    const int g_row0 = p_row0 + lr_base;
+                    const float tw0 = (g_row0 + 2 * t < count) ? s_tw[g_row0 + 2 * t] : 0.0f;
+                    const float tw1 = (g_row0 + 2 * t + 1 < count) ? s_tw[g_row0 + 2 * t + 1] : 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int lrow = lr_base + 2 * t + (i & 1);
+                            const int col = n_warp * kTileN + w * 16 + g + (i >= 2 ? 8 : 0);
+                            if (lrow < p_rows) {
+                                const float tw = (i & 1) ? tw1 : tw0;
+                                s_out[lrow * kOutStride + col] =
+                                    __float2bfloat16_rn(bf16_round(acc[mg][w][i]) * tw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        const int total_vecs = p_rows * kRowVecs;
+        for (int idx = tid; idx < total_vecs; idx += kThreads) {
+            const int lrow = idx / kRowVecs;
+            const int v = idx % kRowVecs;
+            const uint4 val = *reinterpret_cast<const uint4*>(s_out + lrow * kOutStride + v * 8);
+            *reinterpret_cast<uint4*>(
+                routed + static_cast<int64_t>(s_rt[p_row0 + lrow]) * kHidden + col_base + v * 8) = val;
+        }
+        if (pass == 0) __syncthreads();
+    }
+
+    pdl_trigger<kPdl>();
+}
+
+// ============================================================================
 // Stage 2 (BF16 Fallback): Fused GEMM1 + Clamped-ReLU^2 Prefill Kernel
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_kernel(
     const bf16* __restrict__ x,
     const uint32_t* __restrict__ w1,
     const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
     bf16* __restrict__ act,
     const int* __restrict__ d_num_tiles,
     const int* __restrict__ d_tile_expert,
@@ -1345,8 +1991,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_ker
 
     const uint32_t* w_warp_base =
         w1 + static_cast<int64_t>(expert) * kUpExpertWords + static_cast<int64_t>(n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_warp_base =
-        s1 + static_cast<int64_t>(expert) * kUpKGroups * kInter + n_tile * kTileN + g * 8;
+    const uint8_t* s_warp_base = kUseCsf
+        ? nullptr
+        : (s1 + static_cast<int64_t>(expert) * kUpKGroups * kInter + n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? (static_cast<int64_t>(expert) * kUpKGroups * kUpNTiles + n_tile)
+        : 0;
     constexpr int64_t kWStep1 = static_cast<int64_t>(kUpNTiles) * kTileWords;
     constexpr int64_t kWStep2 = 2 * kWStep1;
 
@@ -1386,7 +2036,9 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_ker
 
         uint4 q0_c = ldg_weight<kCacheL1>(w_warp_base);
         uint4 q1_c = ldg_weight<kCacheL1>(w_warp_base + kWStep1);
-        uint2 sv_c = ldg_scale<kCacheL1>(s_warp_base);
+        uint2 sv_c = kUseCsf
+            ? load_marlin_csf_u64(s1, s1_off, sf_g_base)
+            : ldg_scale<kCacheL1>(s_warp_base);
 
 #pragma unroll 1
         for (int kg = 0; kg < kUpKGroups; ++kg) {
@@ -1411,10 +2063,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_ker
             const uint32_t sy_eff = fs ? (sv_c.y + 0x7E7E7E7Eu) : sv_c.y;
 
             uint4 q0_n, q1_n;
-            uint2 sv_n;
+            uint2 sv_n = make_uint2(0u, 0u);
             if (kg + 1 < kUpKGroups) {
                 q0_n = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg + 1) * kWStep2);
-                sv_n = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg + 1) * kInter);
+                if constexpr (!kUseCsf) {
+                    sv_n = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg + 1) * kInter);
+                }
             }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
@@ -1431,7 +2085,13 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_ker
             }
             q0_c = q0_n;
             q1_c = q1_n;
-            sv_c = sv_n;
+            if constexpr (kUseCsf) {
+                if (kg + 1 < kUpKGroups) {
+                    sv_c = load_marlin_csf_u64(s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+                }
+            } else {
+                sv_c = sv_n;
+            }
         }
     };
 
@@ -1491,11 +2151,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_prefill_ker
 // ============================================================================
 // Stage 3 (BF16 Fallback): Fused GEMM2 + topk_weights Prefill Kernel
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_prefill_kernel(
     const bf16* __restrict__ act,
     const uint32_t* __restrict__ w2,
     const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
     bf16* __restrict__ routed,
     const int* __restrict__ d_num_tiles,
     const int* __restrict__ d_tile_expert,
@@ -1543,8 +2204,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_prefill_kernel(
     const bf16* act_tile = act + static_cast<int64_t>(offset) * kInter;
     const uint32_t* w_warp_base =
         w2 + static_cast<int64_t>(expert) * kDownExpertWords + static_cast<int64_t>(n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_warp_base =
-        s2 + static_cast<int64_t>(expert) * kDownKGroups * kHidden + n_tile * kTileN + g * 8;
+    const uint8_t* s_warp_base = kUseCsf
+        ? nullptr
+        : (s2 + static_cast<int64_t>(expert) * kDownKGroups * kHidden + n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? (static_cast<int64_t>(expert) * kDownKGroups * kDownNTiles + n_tile)
+        : 0;
     constexpr int64_t kWStep1 = static_cast<int64_t>(kDownNTiles) * kTileWords;
     constexpr int64_t kWStep2 = 2 * kWStep1;
 
@@ -1584,7 +2249,9 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_prefill_kernel(
 
         uint4 q0_c = ldg_weight<kCacheL1>(w_warp_base);
         uint4 q1_c = ldg_weight<kCacheL1>(w_warp_base + kWStep1);
-        uint2 sv_c = ldg_scale<kCacheL1>(s_warp_base);
+        uint2 sv_c = kUseCsf
+            ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
+            : ldg_scale<kCacheL1>(s_warp_base);
 
 #pragma unroll 1
         for (int kg = 0; kg < kDownKGroups; ++kg) {
@@ -1609,10 +2276,12 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_prefill_kernel(
             const uint32_t sy_eff = fs ? (sv_c.y + 0x7E7E7E7Eu) : sv_c.y;
 
             uint4 q0_n, q1_n;
-            uint2 sv_n;
+            uint2 sv_n = make_uint2(0u, 0u);
             if (kg + 1 < kDownKGroups) {
                 q0_n = ldg_weight<kCacheL1>(w_warp_base + static_cast<int64_t>(kg + 1) * kWStep2);
-                sv_n = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg + 1) * kHidden);
+                if constexpr (!kUseCsf) {
+                    sv_n = ldg_scale<kCacheL1>(s_warp_base + static_cast<int64_t>(kg + 1) * kHidden);
+                }
             }
             {
                 uint32_t b0[kMGroups], b1[kMGroups];
@@ -1629,7 +2298,13 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_prefill_kernel(
             }
             q0_c = q0_n;
             q1_c = q1_n;
-            sv_c = sv_n;
+            if constexpr (kUseCsf) {
+                if (kg + 1 < kDownKGroups) {
+                    sv_c = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+                }
+            } else {
+                sv_c = sv_n;
+            }
         }
     };
 
@@ -1762,7 +2437,7 @@ inline void launch_with_pdl(
 template <int kBM,
           int kUpNW, int kUpSt, bool kUpL1, int kUpMinB,
           int kDnNW, int kDnSt, bool kDnL1, int kDnMinB,
-          bool kPdl>
+          bool kPdl, bool kUseCsf = false>
 inline void launch_bf16_pipeline(
     int tokens,
     int routes,
@@ -1772,8 +2447,10 @@ inline void launch_bf16_pipeline(
     const float* w_ptr,
     const uint32_t* w1_ptr,
     const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
     const uint32_t* w2_ptr,
     const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
     bf16* act_ptr,
     bf16* routed_ptr,
     bf16* out_ptr,
@@ -1814,26 +2491,26 @@ inline void launch_bf16_pipeline(
     constexpr size_t kUpSmem = up_smem_bytes<kBM, kUpNW, kUpSt>();
     constexpr int kUpNBlocks = kUpNTiles / kUpNW;
     launch_with_pdl(
-        up_relu2_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl>,
+        up_relu2_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl, kUseCsf>,
         dim3(static_cast<unsigned>(kUpNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kUpNW * 32)),
         kUpSmem,
         stream,
         kPdl,
-        x_ptr, w1_ptr, s1_ptr, act_ptr,
+        x_ptr, w1_ptr, s1_ptr, s1_off_ptr, act_ptr,
         d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok,
         clim, inv_clim);
 
     constexpr size_t kDnSmem = down_smem_bytes<kBM, kDnNW, kDnSt>();
     constexpr int kDnNBlocks = kDownNTiles / kDnNW;
     launch_with_pdl(
-        down_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl>,
+        down_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl, kUseCsf>,
         dim3(static_cast<unsigned>(kDnNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kDnNW * 32)),
         kDnSmem,
         stream,
         kPdl,
-        act_ptr, w2_ptr, s2_ptr, routed_ptr,
+        act_ptr, w2_ptr, s2_ptr, s2_off_ptr, routed_ptr,
         d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_route, d_slot_weight);
 
     launch_with_pdl(
@@ -1849,7 +2526,7 @@ inline void launch_bf16_pipeline(
 template <int kBM,
           int kUpNW, int kUpSt, bool kUpL1, int kUpMinB,
           int kDnNW, int kDnSt, bool kDnL1, int kDnMinB,
-          bool kPdl>
+          bool kPdl, bool kEvictL2 = false, bool kUseCsf = false>
 inline void launch_w4a8_pipeline(
     int tokens,
     int routes,
@@ -1861,8 +2538,10 @@ inline void launch_w4a8_pipeline(
     const float* w_ptr,
     const uint32_t* w1_ptr,
     const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
     const uint32_t* w2_ptr,
     const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
     uint8_t* actq_ptr,
     uint8_t* actsf_ptr,
     bf16* routed_ptr,
@@ -1913,26 +2592,126 @@ inline void launch_w4a8_pipeline(
     constexpr size_t kUpSmem = w4a8_up_smem_bytes<kBM, kUpNW, kUpSt>();
     constexpr int kUpNBlocks = kUpNTiles / kUpNW;
     launch_with_pdl(
-        up_relu2_w4a8_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl>,
+        up_relu2_w4a8_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl, kEvictL2, kUseCsf>,
         dim3(static_cast<unsigned>(kUpNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kUpNW * 32)),
         kUpSmem,
         stream,
         kPdl,
-        xq_ptr, xsf_ptr, w1_ptr, s1_ptr, actq_ptr, actsf_ptr,
+        xq_ptr, xsf_ptr, w1_ptr, s1_ptr, s1_off_ptr, actq_ptr, actsf_ptr,
         d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok,
         clim, inv_clim);
 
     constexpr size_t kDnSmem = w4a8_dn_smem_bytes<kBM, kDnNW, kDnSt>();
     constexpr int kDnNBlocks = kDownNTiles / kDnNW;
     launch_with_pdl(
-        down_w4a8_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl>,
+        down_w4a8_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl, kEvictL2, kUseCsf>,
         dim3(static_cast<unsigned>(kDnNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kDnNW * 32)),
         kDnSmem,
         stream,
         kPdl,
-        actq_ptr, actsf_ptr, w2_ptr, s2_ptr, routed_ptr,
+        actq_ptr, actsf_ptr, w2_ptr, s2_ptr, s2_off_ptr, routed_ptr,
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_route, d_slot_weight);
+
+    launch_with_pdl(
+        sum_prefill_kernel<kPdl>,
+        dim3(static_cast<unsigned>(tokens)),
+        dim3(96),
+        0,
+        stream,
+        kPdl,
+        routed_ptr, ids_ptr, out_ptr, num_experts);
+}
+
+template <bool kPdl, bool kUseCsf = false>
+inline void launch_w4a8_bm128_pipeline(
+    int tokens,
+    int routes,
+    int num_experts,
+    const bf16* x_ptr,
+    uint8_t* xq_ptr,
+    uint8_t* xsf_ptr,
+    const int* ids_ptr,
+    const float* w_ptr,
+    const uint32_t* w1_ptr,
+    const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
+    const uint32_t* w2_ptr,
+    const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
+    uint8_t* actq_ptr,
+    uint8_t* actsf_ptr,
+    bf16* routed_ptr,
+    bf16* out_ptr,
+    int* part_cnt,
+    int* d_num_tiles,
+    int* d_tile_expert,
+    int* d_tile_offset,
+    int* d_tile_count,
+    int* d_slot_tok,
+    int* d_slot_route,
+    float* d_slot_weight,
+    float clim,
+    float inv_clim,
+    cudaStream_t stream) {
+    constexpr int kBM = 128;
+    constexpr int kStages = 3;
+    const int max_tiles = std::min(routes, num_experts + routes / kBM);
+
+    launch_with_pdl(
+        quant_x_mxfp8_kernel<kPdl>,
+        dim3(static_cast<unsigned>(tokens)),
+        dim3(96),
+        0,
+        stream,
+        kPdl,
+        x_ptr, xq_ptr, xsf_ptr);
+
+    launch_with_pdl(
+        route_prefill_hist_kernel<kPdl>,
+        dim3(kRouteChunks),
+        dim3(256),
+        static_cast<size_t>(num_experts) * sizeof(int),
+        stream,
+        kPdl,
+        ids_ptr, part_cnt, routes, num_experts);
+
+    launch_with_pdl(
+        route_prefill_scan_scatter_kernel<kBM, 4, kPdl>,
+        dim3(kRouteChunks),
+        dim3(256),
+        static_cast<size_t>(5 * num_experts) * sizeof(int),
+        stream,
+        kPdl,
+        ids_ptr, w_ptr, part_cnt,
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+        d_slot_tok, d_slot_route, d_slot_weight,
+        routes, num_experts);
+
+    constexpr size_t kUpSmem = w4a8_2mw_up_smem_bytes(kStages);
+    constexpr int kUpNBlocks = kUpNTiles / 4;
+    launch_with_pdl(
+        up_relu2_w4a8_bm128_prefill_kernel<kStages, kPdl, kUseCsf>,
+        dim3(static_cast<unsigned>(kUpNBlocks), static_cast<unsigned>(max_tiles)),
+        dim3(256),
+        kUpSmem,
+        stream,
+        kPdl,
+        xq_ptr, xsf_ptr, w1_ptr, s1_ptr, s1_off_ptr, actq_ptr, actsf_ptr,
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok,
+        clim, inv_clim);
+
+    constexpr size_t kDnSmem = w4a8_2mw_dn_smem_bytes(kStages);
+    constexpr int kDnNBlocks = kDownNTiles / 4;
+    launch_with_pdl(
+        down_w4a8_bm128_prefill_kernel<kStages, kPdl, kUseCsf>,
+        dim3(static_cast<unsigned>(kDnNBlocks), static_cast<unsigned>(max_tiles)),
+        dim3(256),
+        kDnSmem,
+        stream,
+        kPdl,
+        actq_ptr, actsf_ptr, w2_ptr, s2_ptr, s2_off_ptr, routed_ptr,
         d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_route, d_slot_weight);
 
     launch_with_pdl(
@@ -1950,7 +2729,8 @@ inline int select_variant(int variant, int tokens) {
         // Default SM120 W4A8 block-scaled mxf8f6f4 pipeline
         if (tokens <= 384) return 11;
         if (tokens <= 896) return 12;
-        return 13;
+        if (tokens < 6144) return 13;
+        return 14;
     }
     if (variant == -1) {
         // BF16 W4A16 auto-dispatch fallback
@@ -1961,7 +2741,7 @@ inline int select_variant(int variant, int tokens) {
     return variant;
 }
 
-template <bool kPdl>
+template <bool kPdl, bool kUseCsf = false>
 inline void dispatch_bf16_variant(
     int v,
     int tokens,
@@ -1972,8 +2752,10 @@ inline void dispatch_bf16_variant(
     const float* w_ptr,
     const uint32_t* w1_ptr,
     const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
     const uint32_t* w2_ptr,
     const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
     bf16* act_ptr,
     bf16* routed_ptr,
     bf16* out_ptr,
@@ -1990,29 +2772,32 @@ inline void dispatch_bf16_variant(
     cudaStream_t stream) {
     switch (v) {
         case 1:
-            launch_bf16_pipeline<16, 8, 4, false, 2, 4, 4, false, 4, kPdl>(
-                tokens, routes, num_experts, x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
-                act_ptr, routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            launch_bf16_pipeline<16, 8, 4, false, 2, 4, 4, false, 4, kPdl, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr,
+                w2_ptr, s2_ptr, s2_off_ptr, act_ptr, routed_ptr, out_ptr, part_cnt, d_num_tiles,
+                d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok, d_slot_route, d_slot_weight,
+                clim, inv_clim, stream);
             break;
         case 2:
-            launch_bf16_pipeline<32, 8, 4, true, 2, 4, 4, true, 4, kPdl>(
-                tokens, routes, num_experts, x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
-                act_ptr, routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            launch_bf16_pipeline<32, 8, 4, true, 2, 4, 4, true, 4, kPdl, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr,
+                w2_ptr, s2_ptr, s2_off_ptr, act_ptr, routed_ptr, out_ptr, part_cnt, d_num_tiles,
+                d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok, d_slot_route, d_slot_weight,
+                clim, inv_clim, stream);
             break;
         case 3:
-            launch_bf16_pipeline<48, 4, 4, true, 3, 4, 4, true, 3, kPdl>(
-                tokens, routes, num_experts, x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
-                act_ptr, routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            launch_bf16_pipeline<48, 4, 4, true, 3, 4, 4, true, 3, kPdl, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr,
+                w2_ptr, s2_ptr, s2_off_ptr, act_ptr, routed_ptr, out_ptr, part_cnt, d_num_tiles,
+                d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok, d_slot_route, d_slot_weight,
+                clim, inv_clim, stream);
             break;
         default:
             TORCH_CHECK(false, "mxfp4_moe_relu2_prefill: unsupported BF16 variant ", v);
     }
 }
 
-template <bool kPdl>
+template <bool kPdl, bool kUseCsf = false>
 inline void dispatch_w4a8_variant(
     int v,
     int tokens,
@@ -2025,8 +2810,10 @@ inline void dispatch_w4a8_variant(
     const float* w_ptr,
     const uint32_t* w1_ptr,
     const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
     const uint32_t* w2_ptr,
     const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
     uint8_t* actq_ptr,
     uint8_t* actsf_ptr,
     bf16* routed_ptr,
@@ -2045,27 +2832,51 @@ inline void dispatch_w4a8_variant(
     switch (v) {
         case 11:
             // BM=16, Up(8W BN=512, 3st, L1F, CS), Down(12W BN=768, 3st, L1F) — 0 spills
-            launch_w4a8_pipeline<16, 8, 3, false, 2, 12, 3, false, 1, kPdl>(
+            launch_w4a8_pipeline<16, 8, 3, false, 2, 12, 3, false, 1, kPdl, false, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
-                w1_ptr, s1_ptr, w2_ptr, s2_ptr, actq_ptr, actsf_ptr, routed_ptr, out_ptr,
-                part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
-                d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         case 12:
             // BM=32, Up(8W BN=512, 4st, L1F, CS), Down(12W BN=768, 3st, L1F) — 128/151 regs, 0 spills
-            launch_w4a8_pipeline<32, 8, 4, false, 2, 12, 3, false, 1, kPdl>(
+            launch_w4a8_pipeline<32, 8, 4, false, 2, 12, 3, false, 1, kPdl, false, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
-                w1_ptr, s1_ptr, w2_ptr, s2_ptr, actq_ptr, actsf_ptr, routed_ptr, out_ptr,
-                part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
-                d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         case 13:
             // BM=48, Up(4W BN=256, 4st, L1F, CS, 1-pass), Down(6W BN=384, 4st, L1F) — 168/168 regs, 0 spills
-            launch_w4a8_pipeline<48, 4, 4, false, 3, 6, 4, false, 2, kPdl>(
+            launch_w4a8_pipeline<48, 4, 4, false, 3, 6, 4, false, 2, kPdl, false, kUseCsf>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
-                w1_ptr, s1_ptr, w2_ptr, s2_ptr, actq_ptr, actsf_ptr, routed_ptr, out_ptr,
-                part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
-                d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            break;
+        case 14:
+            // BM=64, Up(4W BN=256, 4st, EvictL2, CS, 1-pass), Down(6W BN=384, 4st, EvictL2) — 0 spills
+            launch_w4a8_pipeline<64, 4, 4, false, 2, 6, 4, false, 1, kPdl, true, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            break;
+        case 15:
+            // BM=64, Up(4W BN=256, 4st, EvictL2, CS, 1-pass), Down(4W BN=256, 4st, EvictL2, 2 CTA/SM) — 0 spills
+            launch_w4a8_pipeline<64, 4, 4, false, 2, 4, 4, false, 2, kPdl, true, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+            break;
+        case 16:
+            // BM=128 (2M x 4N = 8W, BN=256, 3st, EvictL2, CS) for M=4096/8192 hot experts — 0 spills
+            launch_w4a8_bm128_pipeline<kPdl, kUseCsf>(
+                tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
+                w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
+                routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
             break;
         default:
             TORCH_CHECK(false, "mxfp4_moe_relu2_prefill: unsupported W4A8 variant ", v);
@@ -2074,14 +2885,17 @@ inline void dispatch_w4a8_variant(
 
 }  // namespace qf_moe_mxfp4_prefill
 
-at::Tensor mxfp4_moe_relu2_prefill(
+template <bool kUseCsf>
+inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     const at::Tensor& x,
     const at::Tensor& topk_ids,
     const at::Tensor& topk_weights,
     const at::Tensor& w1,
     const at::Tensor& w1_scale,
+    const c10::optional<at::Tensor>& w1_sf_offsets,
     const at::Tensor& w2,
     const at::Tensor& w2_scale,
+    const c10::optional<at::Tensor>& w2_sf_offsets,
     double clamp_limit,
     const c10::optional<at::Tensor>& out_opt,
     bool pdl,
@@ -2114,19 +2928,50 @@ at::Tensor mxfp4_moe_relu2_prefill(
     TORCH_CHECK(w2.is_cuda() && w2.is_contiguous() && w2.dtype() == torch::kInt32 &&
                     w2.size(0) == num_experts && w2.size(1) * w2.size(2) == kDownExpertWords,
                 "mxfp4_moe_relu2_prefill: w2 is not Marlin-packed [E, 256, 1536] int32");
-    TORCH_CHECK(w1_scale.is_cuda() && w1_scale.is_contiguous() && w1_scale.element_size() == 1 &&
-                    w1_scale.size(0) == num_experts &&
-                    w1_scale.size(1) * w1_scale.size(2) == static_cast<int64_t>(kUpKGroups) * kInter,
-                "mxfp4_moe_relu2_prefill: w1_scale shape mismatch");
-    TORCH_CHECK(w2_scale.is_cuda() && w2_scale.is_contiguous() && w2_scale.element_size() == 1 &&
-                    w2_scale.size(0) == num_experts &&
-                    w2_scale.size(1) * w2_scale.size(2) == static_cast<int64_t>(kDownKGroups) * kHidden,
-                "mxfp4_moe_relu2_prefill: w2_scale shape mismatch");
+
+    const int32_t* s1_off_ptr = nullptr;
+    const int32_t* s2_off_ptr = nullptr;
+    if constexpr (kUseCsf) {
+        const int64_t w1_groups = static_cast<int64_t>(num_experts) * kUpKGroups * kUpNTiles;
+        const int64_t w2_groups = static_cast<int64_t>(num_experts) * kDownKGroups * kDownNTiles;
+        TORCH_CHECK(w1_scale.is_cuda() && w1_scale.device() == x.device() &&
+                        w1_scale.is_contiguous() && w1_scale.dim() == 1 &&
+                        w1_scale.scalar_type() == at::kByte,
+                    "mxfp4_moe_relu2_prefill_csf: w1_sf_payload must be contiguous 1D uint8");
+        TORCH_CHECK(w2_scale.is_cuda() && w2_scale.device() == x.device() &&
+                        w2_scale.is_contiguous() && w2_scale.dim() == 1 &&
+                        w2_scale.scalar_type() == at::kByte,
+                    "mxfp4_moe_relu2_prefill_csf: w2_sf_payload must be contiguous 1D uint8");
+        TORCH_CHECK(w1_sf_offsets.has_value() && w1_sf_offsets.value().defined() &&
+                        w2_sf_offsets.has_value() && w2_sf_offsets.value().defined(),
+                    "mxfp4_moe_relu2_prefill_csf: w1_sf_offsets and w2_sf_offsets are required");
+        const auto& off1 = w1_sf_offsets.value();
+        const auto& off2 = w2_sf_offsets.value();
+        TORCH_CHECK(off1.is_cuda() && off1.device() == x.device() && off1.is_contiguous() &&
+                        off1.dim() == 1 && off1.scalar_type() == at::kInt &&
+                        off1.size(0) == w1_groups + 1,
+                    "mxfp4_moe_relu2_prefill_csf: w1_sf_offsets length mismatch");
+        TORCH_CHECK(off2.is_cuda() && off2.device() == x.device() && off2.is_contiguous() &&
+                        off2.dim() == 1 && off2.scalar_type() == at::kInt &&
+                        off2.size(0) == w2_groups + 1,
+                    "mxfp4_moe_relu2_prefill_csf: w2_sf_offsets length mismatch");
+        s1_off_ptr = off1.data_ptr<int32_t>();
+        s2_off_ptr = off2.data_ptr<int32_t>();
+    } else {
+        TORCH_CHECK(w1_scale.is_cuda() && w1_scale.is_contiguous() && w1_scale.element_size() == 1 &&
+                        w1_scale.size(0) == num_experts &&
+                        w1_scale.size(1) * w1_scale.size(2) == static_cast<int64_t>(kUpKGroups) * kInter,
+                    "mxfp4_moe_relu2_prefill: w1_scale shape mismatch");
+        TORCH_CHECK(w2_scale.is_cuda() && w2_scale.is_contiguous() && w2_scale.element_size() == 1 &&
+                        w2_scale.size(0) == num_experts &&
+                        w2_scale.size(1) * w2_scale.size(2) == static_cast<int64_t>(kDownKGroups) * kHidden,
+                    "mxfp4_moe_relu2_prefill: w2_scale shape mismatch");
+    }
 
     c10::cuda::CUDAGuard guard(x.device());
 
     at::Tensor out;
-    if (out_opt.has_value()) {
+    if (out_opt.has_value() && out_opt.value().defined()) {
         out = out_opt.value();
         TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dtype() == torch::kBFloat16 &&
                         out.sizes() == x.sizes(),
@@ -2136,11 +2981,14 @@ at::Tensor mxfp4_moe_relu2_prefill(
     }
 
     const int v = select_variant(static_cast<int>(variant), tokens);
-    const bool is_w4a8 = (v >= 11 && v <= 13);
+    const bool is_w4a8 = (v >= 11 && v <= 16);
     TORCH_CHECK(is_w4a8 || (v >= 1 && v <= 3),
                 "mxfp4_moe_relu2_prefill: unsupported variant ", v);
 
-    const int bm = (v == 1 || v == 11) ? 16 : ((v == 2 || v == 12) ? 32 : 48);
+    const int bm = (v == 1 || v == 11) ? 16
+                 : ((v == 2 || v == 12) ? 32
+                 : ((v == 3 || v == 13) ? 48
+                 : ((v == 16) ? 128 : 64)));
     const int routes = tokens * kTopK;
     const int max_tiles_alloc = std::min(routes, num_experts + routes / bm);
 
@@ -2187,20 +3035,20 @@ at::Tensor mxfp4_moe_relu2_prefill(
         at::Tensor act_sf = at::empty({routes, kDownKGroups}, opts_u8);
 
         if (pdl) {
-            dispatch_w4a8_variant<true>(
+            dispatch_w4a8_variant<true, kUseCsf>(
                 v, tokens, routes, num_experts,
                 x_ptr, x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
-                ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+                ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 act_q.data_ptr<uint8_t>(), act_sf.data_ptr<uint8_t>(),
                 routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
                 d_slot_tok, d_slot_route, slot_w_ptr,
                 clim, inv_clim, stream);
         } else {
-            dispatch_w4a8_variant<false>(
+            dispatch_w4a8_variant<false, kUseCsf>(
                 v, tokens, routes, num_experts,
                 x_ptr, x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
-                ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+                ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 act_q.data_ptr<uint8_t>(), act_sf.data_ptr<uint8_t>(),
                 routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
@@ -2212,17 +3060,17 @@ at::Tensor mxfp4_moe_relu2_prefill(
         auto* act_ptr = reinterpret_cast<bf16*>(act.data_ptr());
 
         if (pdl) {
-            dispatch_bf16_variant<true>(
+            dispatch_bf16_variant<true, kUseCsf>(
                 v, tokens, routes, num_experts,
-                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 act_ptr, routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
                 d_slot_tok, d_slot_route, slot_w_ptr,
                 clim, inv_clim, stream);
         } else {
-            dispatch_bf16_variant<false>(
+            dispatch_bf16_variant<false, kUseCsf>(
                 v, tokens, routes, num_experts,
-                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 act_ptr, routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
                 d_slot_tok, d_slot_route, slot_w_ptr,
@@ -2231,4 +3079,44 @@ at::Tensor mxfp4_moe_relu2_prefill(
     }
 
     return out;
+}
+
+at::Tensor mxfp4_moe_relu2_prefill(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    int64_t variant) {
+    return mxfp4_moe_relu2_prefill_impl<false>(
+        x, topk_ids, topk_weights,
+        w1, w1_scale, c10::nullopt,
+        w2, w2_scale, c10::nullopt,
+        clamp_limit, out_opt, pdl, variant);
+}
+
+at::Tensor mxfp4_moe_relu2_prefill_csf(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_sf_payload,
+    const at::Tensor& w1_sf_offsets,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf_payload,
+    const at::Tensor& w2_sf_offsets,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    int64_t variant) {
+    return mxfp4_moe_relu2_prefill_impl<true>(
+        x, topk_ids, topk_weights,
+        w1, w1_sf_payload, w1_sf_offsets,
+        w2, w2_sf_payload, w2_sf_offsets,
+        clamp_limit, out_opt, pdl, variant);
 }

@@ -6,6 +6,43 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Multi-Model Head-to-Head (`Quasar v0.47.0` vs `Hyperflare v0.8.0` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-30`)
+
+**Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):
+- **Quasar `v0.47.0`** (`48/48` sequential patches on `bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`, 30 AOT SM12x CUDA/C++ sources):
+  - `NemoChonk-Nano-95B`: `mistral5-nano` (`6.50M` NVFP4 Sparse-MQA KV, AOT PTX `e2m1x2` NVFP4 KV packing, reuse-aware L2 Sparse-MQA prefill, fused `clamped_relu2 → 128×4` swizzled MXFP8, native SM120 `mxf8f6f4` pre-quantized MXFP8 TC GEMM, block-scaled W4A8 MXFP4 Prefill MoE with `BM=64` for `M >= 6144`, AOT CUDA WY-GDP Prefill, opt-in 0-ULP inline Marlin CSF saving `+2,058 MiB` for `7.47M` KV).
+  - `Agent-Venus-125B`: `agent-venus-125b-512k` (`1.48M` NVFP4 KV, single-launch GB202 persistent NVFP4 MoE + fused Rowwise-FP8 Shared Expert `M=1..16`, SM120 AOT PDL Block-FP8 MTP MoE, QSA `COMPACT12` + `union_attn_fp8`, opt-in 0-ULP `CSF` scale compression reclaiming `+2,725 MiB` across 48 layers for `4,563 MiB` free VRAM).
+  - `Qwen4-35B-A3B-NVFP4`: `qwen4-35b-8m` (`8.00M` NVFP4 KV, single-launch GB202 persistent NVFP4 MoE + fused Rowwise-FP8 Shared Expert `M=1..16`, auto-adaptive DFlash2 `4,6,8`, `0.08 GB` FP8 Ring, `96K` `CLOCK-2` FR-Spec).
+- **Hyperflare `v0.8.0`** (`2026-12-29`, Rust runtime on `1× RTX PRO 6000 350 W`, `56 GiB` exported `NemoChonk-Nano-95B` core, `5.86M` FP8 KV, `11 s` warm boot after `412 s` export).
+- **Basalt `v0.12.0`** (`d5f512f9`, `2026-12-29`, compiled SM120a) and **Upstream SGLang `main`** (`0bcaed99` / `e605cff8`).
+
+### A. `NemoChonk-Nano-95B-A7B-Preview` (`Quasar v0.47.0` vs `Hyperflare v0.8.0` vs `Basalt v0.12.0`)
+
+| Metric (`NemoChonk-Nano-95B`, True SSE) | Hyperflare `v0.8.0` (`5.86M` FP8 KV) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.47.0`** (`6.50M` NVFP4 KV) | Quasar Highlights |
+|---|---:|---:|---:|---|
+| **GPU KV Pool / Post-Bench Free VRAM** | `5.86M` (`fp8`) / `11 s` boot (after `412 s` export) | `131K` / `2 s` API (`12 s` load) | **`6.50M` (`nvfp4`, `7.47M` w/ CSF) / `3,689 MiB` free** | Native HF · **`+11%` larger KV pool** (`+27%` w/ CSF) |
+| **C1 `T=0.0` Agg / Decode (`TPOT`)** | `201.4` (`20–23 ms` TTFT) | `474.5` (`det_c1`) | **`357.7 / 387.5 tok/s` (`2.58 ms` TPOT)** | **`+77.6%` agg / `+92%` decode vs Hyperflare** |
+| **C8 `T=0.0` Agg** | `746.9 tok/s` | `1,095.6 tok/s` | **`1,182.9–1,201.6 tok/s`** 🏆 | **`+60.9%` vs Hyperflare · `+9.7%` vs Basalt** |
+| **C16 `T=0.0` Agg** | `1,187.2 tok/s` | `1,394.0 tok/s` | **`1,726.8 tok/s`** 🏆 | **`+45.5%` vs Hyperflare · `+23.9%` vs Basalt!** |
+| **16K Agent `C8` · T3 Agg** | `615.0 tok/s` | `885.0 tok/s` | **`1,233.9 tok/s`** 🏆 | **`2.01×` vs Hyperflare · `+39.4%` vs Basalt!** |
+| **103K / 67K Prefill (`HIT`)** | **`21,882` / `22,154 tok/s`** | `18,566` / `19,070 tok/s` | `20,419.8` (`20,508` @ `8K`) / `20,790.5 tok/s` | **`+10.0% / +9.0%` vs Basalt** · Hyperflare leads cold prefill `+6.6%–+7.2%` |
+
+### B. `Agent-Venus-125BA6B-NVFP4` (`Quasar v0.47.0` 512K vs `v0.46.0` vs Upstream `SGLang main`)
+
+| Metric (`Agent-Venus-125B`, True SSE, `5/5 PASS`) | Upstream SGLang `main` (`e605cff8`, `fp8` KV, `max_running=2`) | Quasar `v0.46.0` (`512K YaRN`) | **Quasar `v0.47.0`** (`512K YaRN`, Persistent MoE+Shared `M=1..16`) | `v0.47.0` Advantage |
+|---|---:|---:|---:|---|
+| **GPU KV Pool / Free VRAM** | `290K` / `max_running=2` | `1.48M` / `1,985 MiB` free | **`1.48M` / `2,107 MiB` free (`4,563 MiB` w/ 0-ULP CSF!)** | **`+122 MiB` default · `+2,578 MiB` opt-in CSF (`-39.9%` scales!)** |
+| **Deterministic C1 3-Prompt Avg** (`prose`/`code`/`json`) | — | `377.2` (`265.5`/`419.9`/`446.1`) | **`384.3`** (**`287.0`**/`423.6`/`442.2`) 🏆 | **All-time `det_c1` record (`prose +21.5 tok/s`)** |
+| **C4 `T=0.0` / C8 `T=0.7` / C16 `T=0.0` Agg** | `272.4` / `253.8` / `275.5` | `517.7` / `809.0` / `1,202.0` | **`606.0`★ / `806.7` / `1,178.2–1,202.0 tok/s`** 🏆 | **`+17.1%` `C4 T=0.0` vs `v0.46.0` · `4.36×` upstream** |
+| **128K Prefill (`HIT`)** | `5,839.4 tok/s` (`21.95 s`) | `17,506.2 tok/s` (`7.32 s`) | **`17,638.2 tok/s` (`7.25 s`)** 🏆 | **All-time `128K` record (`3.02×` upstream)** |
+| **16K Agent `C8` · T1 / T3 Agg** | `—` / `264.1 tok/s` | `388.0` / `934.0 tok/s` | **`457.8`★ / `891.2 tok/s`** | **`+18.0%` `C8 T1` · `3.37×` upstream** |
+
+### C. `Qwen4-35B-A3B-NVFP4` (`Quasar v0.47.0` 8M DFlash2 — Persistent MoE+Shared `M=1..16`)
+- **`5/5 ALL GATES PASSED`** (deterministic `temperature=0` `anthropic_2turn_thinking = 500` in `0.203 s`), **`19,169 MiB` free VRAM**.
+- **`C1 T=0.0 534.8–606.7 agg / 609.1–702.5 decode` (`1.42–1.64 ms` TPOT)**, **`det_c1 coding 746.7 tok/s` (`1.34 ms` TPOT)**, **`C2 624.1`**, **`C4 T=0.0 959.0` / `T=0.7 1,047.1`**, **`C16 TPOT 5.93 ms`**, **`128K HIT 38,094.9 tok/s` (`3.362 s`)**, **`16K` Agent `C8 T2/T3 1,516.3 / 1,501.2 tok/s`**.
+
+---
+
 ## Verified Multi-Model Head-to-Head (`Quasar v0.46.0` vs `Basalt v0.12.0` vs Latest `SGLang main`, `2026-12-29`)
 
 **Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):

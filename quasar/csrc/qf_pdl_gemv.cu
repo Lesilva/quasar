@@ -37,7 +37,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -45,6 +47,86 @@ using bf16 = __nv_bfloat16;
 
 constexpr int kMaxRows = 16;
 constexpr int kSmCountHint = 188;  // RTX PRO 6000 Blackwell (SM120)
+constexpr int kMaxDevices = 16;
+
+inline bool sm120_l2_stream_enabled() {
+    const char* env = std::getenv("QUASAR_SM120_L2_STREAM");
+    if (!env || env[0] == '\0') return true;
+    return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+inline bool sm120_l2_persist_enabled() {
+    const char* env = std::getenv("QUASAR_SM120_L2_PERSIST");
+    if (!env || env[0] == '\0') return false;
+    return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+inline bool sm120_dsmem_splitk_enabled() {
+    const char* env = std::getenv("QUASAR_SM120_DSMEM_SPLITK");
+    if (!env || env[0] == '\0') return false;
+    return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+// Lightweight stream-level cudaAccessPolicyWindow RAII helper:
+// clamps to cudaDevAttrMaxAccessPolicyWindowSize, skips cleanly during CUDA Graph capture,
+// and resets num_bytes = 0 on exit so no L2 residency policy leaks to downstream kernels.
+struct ScopedL2PersistWindow {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+
+    static int max_window_bytes(int dev) {
+        static int s_max_win[kMaxDevices] = {};
+        static int s_inited[kMaxDevices] = {};
+        if (dev >= 0 && dev < kMaxDevices && s_inited[dev]) return s_max_win[dev];
+        int win = 0;
+        int max_persist = 0;
+        cudaDeviceGetAttribute(&win, cudaDevAttrMaxAccessPolicyWindowSize, dev);
+        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev);
+        if (max_persist <= 0 || win <= 0) win = 0;
+        if (dev >= 0 && dev < kMaxDevices) {
+            s_max_win[dev] = win;
+            s_inited[dev] = 1;
+        }
+        return win;
+    }
+
+    ScopedL2PersistWindow(cudaStream_t s, int dev, const void* base_ptr, size_t num_bytes, bool enable) {
+        if (!enable || !base_ptr || num_bytes == 0) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap_status) != cudaSuccess ||
+            cap_status != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        int const max_win = max_window_bytes(dev);
+        if (max_win <= 0) return;
+        size_t const clamped = std::min<size_t>(num_bytes, static_cast<size_t>(max_win));
+        cudaStreamAttrValue attr = {};
+        attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+        attr.accessPolicyWindow.num_bytes = clamped;
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        if (cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
+            stream = s;
+            active = true;
+        } else {
+            cudaGetLastError();
+        }
+    }
+
+    ~ScopedL2PersistWindow() {
+        if (!active) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+            cudaStreamAttrValue attr = {};
+            attr.accessPolicyWindow.num_bytes = 0;
+            if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+                cudaGetLastError();
+            }
+        }
+    }
+};
 
 inline int single_wave_cta_limit(int threads_per_cta) {
     int const ctas_per_sm = (threads_per_cta <= 160) ? 4 : ((threads_per_cta <= 320) ? 2 : 1);
@@ -100,17 +182,124 @@ __device__ __forceinline__ void pdl_trigger(bool enable) {
                  : "memory")
 #endif
 
-// Coherent streaming load issued before griddepcontrol.wait so ptxas keeps it ahead of the wait.
-__device__ __forceinline__ u32x8 load_u32x8_now(void const* ptr) {
-    u32x8 r;
-    QF_PDL_LOAD32(".L1::no_allocate.L2::256B", r, ptr);
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ float ld_dsm_f32(void const* smem_ptr, uint32_t peer_rank) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    float v;
+    uint32_t const saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "{\n\t"
+        ".reg .u32 raddr;\n\t"
+        "mapa.shared::cluster.u32 raddr, %1, %2;\n\t"
+        "ld.shared::cluster.f32 %0, [raddr];\n\t"
+        "}"
+        : "=f"(v)
+        : "r"(saddr), "r"(peer_rank)
+        : "memory");
+    return v;
+#else
+    (void)peer_rank;
+    return *reinterpret_cast<float const*>(smem_ptr);
+#endif
+}
+
+__device__ __forceinline__ void cluster_sync() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("barrier.cluster.arrive;\n\tbarrier.cluster.wait;" ::: "memory");
+#endif
+}
+
+// 16-byte streaming / cached loads (for 16-byte FP8 chunks & M == 1 warp-per-row).
+template <bool L2_STREAM = true>
+__device__ __forceinline__ uint4 load_u32x4_now(void const* ptr) {
+    uint4 r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (L2_STREAM) {
+        uint64_t const policy = l2_evict_first_policy();
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(policy)
+                     : "memory");
+    } else
+#endif
+    {
+        asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
     return r;
 }
 
-// Non-coherent streaming load issued after griddepcontrol.wait (bypasses L1 to keep X hot).
+template <bool L2_STREAM = true>
+__device__ __forceinline__ uint4 load_u32x4_nc(void const* ptr) {
+    uint4 r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (L2_STREAM) {
+        uint64_t const policy = l2_evict_first_policy();
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(policy)
+                     : "memory");
+    } else
+#endif
+    {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return r;
+}
+
+// Coherent streaming load issued before griddepcontrol.wait so ptxas keeps it ahead of the wait.
+template <bool L2_STREAM = true>
+__device__ __forceinline__ u32x8 load_u32x8_now(void const* ptr) {
+    u32x8 r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && CUDA_VERSION >= 12090
+    if constexpr (L2_STREAM) {
+        asm volatile(
+            "ld.global.L1::no_allocate.L2::evict_first.v8.b32 "
+            "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+            : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+              "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+            : "l"(ptr)
+            : "memory");
+    } else
+#endif
+    {
+        QF_PDL_LOAD32(".L1::no_allocate.L2::256B", r, ptr);
+    }
+    return r;
+}
+
+// Non-coherent streaming load issued after griddepcontrol.wait (bypasses L1 & evicts-first in L2 to keep X hot).
+template <bool L2_STREAM = true>
 __device__ __forceinline__ u32x8 load_u32x8_nc(void const* ptr) {
     u32x8 r;
-    QF_PDL_LOAD32(".nc.L1::no_allocate.L2::256B", r, ptr);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && CUDA_VERSION >= 12090
+    if constexpr (L2_STREAM) {
+        asm volatile(
+            "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 "
+            "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+            : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+              "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+            : "l"(ptr)
+            : "memory");
+    } else
+#endif
+    {
+        QF_PDL_LOAD32(".nc.L1::no_allocate.L2::256B", r, ptr);
+    }
     return r;
 }
 
@@ -122,25 +311,6 @@ __device__ __forceinline__ u32x8 load_u32x8(void const* ptr) {
 }
 
 #undef QF_PDL_LOAD32
-
-// 16-byte streaming / cached loads (for 16-byte FP8 chunks & M == 1 warp-per-row).
-__device__ __forceinline__ uint4 load_u32x4_now(void const* ptr) {
-    uint4 r;
-    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr)
-                 : "memory");
-    return r;
-}
-
-__device__ __forceinline__ uint4 load_u32x4_nc(void const* ptr) {
-    uint4 r;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr)
-                 : "memory");
-    return r;
-}
 
 __device__ __forceinline__ float low_bf16(uint32_t pair) {
     return __uint_as_float(pair << 16);
@@ -483,13 +653,40 @@ inline void launch_pdl(cudaStream_t stream, dim3 grid, dim3 block, bool use_pdl,
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, args...));
 }
 
+template <typename KernelFn, typename... Args>
+inline void launch_pdl_cluster(
+        cudaStream_t stream, dim3 grid, dim3 block, int cluster_y, bool use_pdl, KernelFn fn, Args... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[2];
+    int num_attrs = 0;
+    if (use_pdl) {
+        attr[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+        ++num_attrs;
+    }
+    if (cluster_y > 1) {
+        attr[num_attrs].id = cudaLaunchAttributeClusterDimension;
+        attr[num_attrs].val.clusterDim.x = 1;
+        attr[num_attrs].val.clusterDim.y = static_cast<unsigned int>(cluster_y);
+        attr[num_attrs].val.clusterDim.z = 1;
+        ++num_attrs;
+    }
+    cfg.attrs = attr;
+    cfg.numAttrs = num_attrs;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, args...));
+}
+
 // ============================================================================
 // FAMILY 1: BF16 PDL GEMV (M = 1..16, ANY K % 64 == 0, arbitrary N)
 // ============================================================================
 
 // 1A. Static-K unrolled MMA kernel (generalization of #58344 to K in {512,640,1024,2048,2560,3072,4096}
 //     plus HALF_N=true 8-row/CTA option for higher SM utilization on narrow N such as in_proj_ba/router).
-template <int KS, int KC, int NB, bool HALF_N>
+template <int KS, int KC, int NB, bool HALF_N, bool L2_STREAM = true>
 __global__ void __launch_bounds__(KS * 32) bf16_gemv_static_kernel(
         bf16 const* __restrict__ x,
         bf16 const* __restrict__ w,
@@ -526,9 +723,9 @@ __global__ void __launch_bounds__(KS * 32) bf16_gemv_static_kernel(
     if constexpr (HALF_N) wh[0] = zero_u32x8();
 #pragma unroll
     for (int c = 0; c < kEarly; ++c) {
-        wl[c] = lo_ok ? load_u32x8_now(lo_ptr + c * kSpan) : zero_u32x8();
+        wl[c] = lo_ok ? load_u32x8_now<L2_STREAM>(lo_ptr + c * kSpan) : zero_u32x8();
         if constexpr (!HALF_N) {
-            wh[c] = hi_ok ? load_u32x8_now(hi_ptr + c * kSpan) : zero_u32x8();
+            wh[c] = hi_ok ? load_u32x8_now<L2_STREAM>(hi_ptr + c * kSpan) : zero_u32x8();
         }
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -574,10 +771,10 @@ __global__ void __launch_bounds__(KS * 32) bf16_gemv_static_kernel(
     // Stream remaining chunks (if KC > kEarly) one chunk at a time to avoid register spilling.
 #pragma unroll
     for (int c = kEarly; c < KC; ++c) {
-        u32x8 const wlc = lo_ok ? load_u32x8_nc(lo_ptr + c * kSpan) : zero_u32x8();
+        u32x8 const wlc = lo_ok ? load_u32x8_nc<L2_STREAM>(lo_ptr + c * kSpan) : zero_u32x8();
         u32x8 whc = zero_u32x8();
         if constexpr (!HALF_N) {
-            whc = hi_ok ? load_u32x8_nc(hi_ptr + c * kSpan) : zero_u32x8();
+            whc = hi_ok ? load_u32x8_nc<L2_STREAM>(hi_ptr + c * kSpan) : zero_u32x8();
         }
         if constexpr (kStreamBatchX) {
 #pragma unroll
@@ -634,7 +831,7 @@ __global__ void __launch_bounds__(KS * 32) bf16_gemv_static_kernel(
 }
 
 // 1B. Generic streaming-K BF16 MMA kernel for ANY K % 64 == 0 (e.g., K=6144, K=8192, or arbitrary).
-template <int KS, int NB, bool HALF_N>
+template <int KS, int NB, bool HALF_N, bool L2_STREAM = true>
 __global__ void __launch_bounds__(KS * 32, 1) bf16_gemv_generic_kernel(
         bf16 const* __restrict__ x,
         bf16 const* __restrict__ w,
@@ -669,9 +866,9 @@ __global__ void __launch_bounds__(KS * 32, 1) bf16_gemv_generic_kernel(
     u32x8 wh_cur = zero_u32x8();
     if (warp < num_chunks) {
         int64_t const k_off0 = static_cast<int64_t>(warp) * kSpan;
-        wl_cur = lo_ok ? load_u32x8_now(lo_ptr + k_off0) : zero_u32x8();
+        wl_cur = lo_ok ? load_u32x8_now<L2_STREAM>(lo_ptr + k_off0) : zero_u32x8();
         if constexpr (!HALF_N) {
-            wh_cur = hi_ok ? load_u32x8_now(hi_ptr + k_off0) : zero_u32x8();
+            wh_cur = hi_ok ? load_u32x8_now<L2_STREAM>(hi_ptr + k_off0) : zero_u32x8();
         }
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -701,9 +898,9 @@ __global__ void __launch_bounds__(KS * 32, 1) bf16_gemv_generic_kernel(
         u32x8 wh_nxt = zero_u32x8();
         if (has_next) {
             int64_t const k_off_next = static_cast<int64_t>(c_next) * kSpan;
-            wl_nxt = lo_ok ? load_u32x8_nc(lo_ptr + k_off_next) : zero_u32x8();
+            wl_nxt = lo_ok ? load_u32x8_nc<L2_STREAM>(lo_ptr + k_off_next) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = hi_ok ? load_u32x8_nc(hi_ptr + k_off_next) : zero_u32x8();
+                wh_nxt = hi_ok ? load_u32x8_nc<L2_STREAM>(hi_ptr + k_off_next) : zero_u32x8();
             }
         }
 
@@ -745,7 +942,7 @@ __global__ void __launch_bounds__(KS * 32, 1) bf16_gemv_generic_kernel(
 }
 
 // 1C. Dedicated zero-SMEM M == 1 warp-per-row BF16 PDL FMA kernel (32B/lane = 1024B/warp coalesced).
-template <int WARPS_PER_CTA, int ROWS_PER_WARP>
+template <int WARPS_PER_CTA, int ROWS_PER_WARP, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) bf16_gemv_m1_kernel(
         bf16 const* __restrict__ x,
         bf16 const* __restrict__ w,
@@ -772,7 +969,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) bf16_gemv_m1_kernel(
         row_ok[r] = (row_base + r) < n;
         row_ptr[r] = w + static_cast<int64_t>(row_ok[r] ? (row_base + r) : 0) * w_stride;
         acc[r] = 0.0f;
-        w_cur[r] = (row_ok[r] && col0 < k) ? load_u32x8_now(row_ptr[r] + col0) : zero_u32x8();
+        w_cur[r] = (row_ok[r] && col0 < k) ? load_u32x8_now<L2_STREAM>(row_ptr[r] + col0) : zero_u32x8();
     }
     if (early_trigger) pdl_trigger(pdl);
     pdl_wait(pdl);
@@ -786,7 +983,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) bf16_gemv_m1_kernel(
         if (has_next) {
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                w_nxt[r] = row_ok[r] ? load_u32x8_nc(row_ptr[r] + col_next) : zero_u32x8();
+                w_nxt[r] = row_ok[r] ? load_u32x8_nc<L2_STREAM>(row_ptr[r] + col_next) : zero_u32x8();
             }
         }
 
@@ -836,7 +1033,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) bf16_gemv_m1_kernel(
 //       ONCE per K-chunk and reuse it across all RN row tiles, overlapping HBM prefetch of tile r=1
 //       (or next K-chunk) with both X conversion and tile r=0 MMAs.
 //     - Single-barrier bank-conflict-free SMEM reduction (stride = kRedTileN + 4) whenever SMEM <= 44 KB.
-template <int KS, int RN, int NB, bool HALF_N>
+template <int KS, int RN, int NB, bool HALF_N, bool L2_STREAM = true>
 __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -883,9 +1080,9 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_kernel(
     u32x8 wh_cur = zero_u32x8();
     if (warp < num_chunks) {
         int64_t const k_off0 = static_cast<int64_t>(warp) * 128;
-        wl_cur = (row_lo0 < n) ? load_u32x8_now(w_lo0 + k_off0) : zero_u32x8();
+        wl_cur = (row_lo0 < n) ? load_u32x8_now<L2_STREAM>(w_lo0 + k_off0) : zero_u32x8();
         if constexpr (!HALF_N) {
-            wh_cur = (row_hi0 < n) ? load_u32x8_now(w_hi0 + k_off0) : zero_u32x8();
+            wh_cur = (row_hi0 < n) ? load_u32x8_now<L2_STREAM>(w_hi0 + k_off0) : zero_u32x8();
         }
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -922,14 +1119,14 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_kernel(
         u32x8 wl_nxt = zero_u32x8();
         u32x8 wh_nxt = zero_u32x8();
         if constexpr (RN > 1) {
-            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc(w_lo0 + w_step + k_off) : zero_u32x8();
+            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + w_step + k_off) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc(w_hi0 + w_step + k_off) : zero_u32x8();
+                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + w_step + k_off) : zero_u32x8();
             }
         } else if (has_next) {
-            wl_nxt = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            wl_nxt = (row_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                wh_nxt = (row_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
             }
         }
 
@@ -952,17 +1149,17 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_kernel(
             u32x8 wh_n = zero_u32x8();
             if (r + 1 < RN) {
                 wl_n = ((row_lo0 + (r + 1) * TW) < n)
-                           ? load_u32x8_nc(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                           ? load_u32x8_nc<L2_STREAM>(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                            : zero_u32x8();
                 if constexpr (!HALF_N) {
                     wh_n = ((row_hi0 + (r + 1) * TW) < n)
-                               ? load_u32x8_nc(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                               ? load_u32x8_nc<L2_STREAM>(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                                : zero_u32x8();
                 }
             } else if (has_next) {
-                wl_n = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+                wl_n = (row_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
                 if constexpr (!HALF_N) {
-                    wh_n = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                    wh_n = (row_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
                 }
             }
 
@@ -1014,7 +1211,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_kernel(
 }
 
 // 2B. Generic K % 64 == 0 FP8 -> Native FP16 MMA fallback (16-byte uint4 weight loads, handles K % 128 != 0 or 16B alignment).
-template <int KS, int NB>
+template <int KS, int NB, bool L2_STREAM = true>
 __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -1049,8 +1246,8 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
     uint4 wh_cur = zero_uint4();
     if (warp < num_chunks) {
         int const k_off0 = warp * 64;
-        wl_cur = lo_ok ? load_u32x4_now(lo_ptr + k_off0) : zero_uint4();
-        wh_cur = hi_ok ? load_u32x4_now(hi_ptr + k_off0) : zero_uint4();
+        wl_cur = lo_ok ? load_u32x4_now<L2_STREAM>(lo_ptr + k_off0) : zero_uint4();
+        wh_cur = hi_ok ? load_u32x4_now<L2_STREAM>(hi_ptr + k_off0) : zero_uint4();
     }
     if (early_trigger) pdl_trigger(pdl);
     pdl_wait(pdl);
@@ -1079,8 +1276,8 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
         uint4 wh_nxt = zero_uint4();
         if (has_next) {
             int const k_off_next = c_next * 64;
-            wl_nxt = lo_ok ? load_u32x4_nc(lo_ptr + k_off_next) : zero_uint4();
-            wh_nxt = hi_ok ? load_u32x4_nc(hi_ptr + k_off_next) : zero_uint4();
+            wl_nxt = lo_ok ? load_u32x4_nc<L2_STREAM>(lo_ptr + k_off_next) : zero_uint4();
+            wh_nxt = hi_ok ? load_u32x4_nc<L2_STREAM>(hi_ptr + k_off_next) : zero_uint4();
         }
 
 #pragma unroll
@@ -1124,7 +1321,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k64_kernel(
 // 2C. Dedicated zero-SMEM M == 1 warp-per-row FP8 PDL FMA kernel (16B/lane = 512B/warp coalesced).
 //     Dual FP32 accumulators halve FFMA latency dependency chains; ROWS_PER_WARP in {1, 2, 4} scales
 //     X reuse and HBM MLP from narrow N up to lm_head (N = 248320).
-template <int WARPS_PER_CTA, int ROWS_PER_WARP>
+template <int WARPS_PER_CTA, int ROWS_PER_WARP, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -1156,7 +1353,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
         acc0[r] = 0.0f;
         acc1[r] = 0.0f;
         w_cur[r] = (row_ok[r] && col0 < k)
-                       ? load_u32x4_now(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
+                       ? load_u32x4_now<L2_STREAM>(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
                        : zero_uint4();
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -1172,7 +1369,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
                 w_nxt[r] = row_ok[r]
-                               ? load_u32x4_nc(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
+                               ? load_u32x4_nc<L2_STREAM>(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
                                : zero_uint4();
             }
         }
@@ -1227,7 +1424,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_kernel(
 //     Supports both BF16 activations (INPUT_F16=false) and L2-resident pre-normed FP16 activations
 //     (INPUT_F16=true). Unpacks each FP8 weight chunk ONCE via 1-op cvt.rn.f16x2.e4m3x2 and reuses
 //     it across all M_CAP rows with dual FP32 accumulators to break FFMA latency chains.
-template <int M_CAP, int WARPS_PER_CTA, int ROWS_PER_WARP, bool INPUT_F16>
+template <int M_CAP, int WARPS_PER_CTA, int ROWS_PER_WARP, bool INPUT_F16, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_batched_fma_kernel(
         void const* __restrict__ x_raw,
         uint8_t const* __restrict__ w,
@@ -1260,7 +1457,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_batched_fma_kerne
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         row_ok[r] = (row_base + r) < n;
         w_cur[r] = (row_ok[r] && col0 < k)
-                       ? load_u32x4_now(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
+                       ? load_u32x4_now<L2_STREAM>(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
                        : zero_uint4();
 #pragma unroll
         for (int m = 0; m < M_CAP; ++m) {
@@ -1287,7 +1484,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_batched_fma_kerne
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
                 w_nxt[r] = row_ok[r]
-                               ? load_u32x4_nc(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
+                               ? load_u32x4_nc<L2_STREAM>(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
                                : zero_uint4();
             }
         }
@@ -1426,7 +1623,7 @@ __global__ void __launch_bounds__(128) norm_gate_to_f16_kernel(
 }
 
 // 3A-1. Stage-2 Pure-FP16-Input FP8-TC GEMV (0 BF16->FP16 conversion, 0 norm/gate, 0 splitk_reduce!).
-template <int KS, int RN, int NB, bool HALF_N>
+template <int KS, int RN, int NB, bool HALF_N, bool L2_STREAM = true>
 __global__ void __launch_bounds__(KS * 32) fp8_gemv_f16in_mma_k128_kernel(
         __half const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -1471,9 +1668,9 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_f16in_mma_k128_kernel(
     u32x8 wh_cur = zero_u32x8();
     if (warp < num_chunks) {
         int64_t const k_off0 = static_cast<int64_t>(warp) * 128;
-        wl_cur = (row_lo0 < n) ? load_u32x8_now(w_lo0 + k_off0) : zero_u32x8();
+        wl_cur = (row_lo0 < n) ? load_u32x8_now<L2_STREAM>(w_lo0 + k_off0) : zero_u32x8();
         if constexpr (!HALF_N) {
-            wh_cur = (row_hi0 < n) ? load_u32x8_now(w_hi0 + k_off0) : zero_u32x8();
+            wh_cur = (row_hi0 < n) ? load_u32x8_now<L2_STREAM>(w_hi0 + k_off0) : zero_u32x8();
         }
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -1508,14 +1705,14 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_f16in_mma_k128_kernel(
         u32x8 wl_nxt = zero_u32x8();
         u32x8 wh_nxt = zero_u32x8();
         if constexpr (RN > 1) {
-            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc(w_lo0 + w_step + k_off) : zero_u32x8();
+            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + w_step + k_off) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc(w_hi0 + w_step + k_off) : zero_u32x8();
+                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + w_step + k_off) : zero_u32x8();
             }
         } else if (has_next) {
-            wl_nxt = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            wl_nxt = (row_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                wh_nxt = (row_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
             }
         }
 
@@ -1529,17 +1726,17 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_f16in_mma_k128_kernel(
             u32x8 wh_n = zero_u32x8();
             if (r + 1 < RN) {
                 wl_n = ((row_lo0 + (r + 1) * TW) < n)
-                           ? load_u32x8_nc(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                           ? load_u32x8_nc<L2_STREAM>(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                            : zero_u32x8();
                 if constexpr (!HALF_N) {
                     wh_n = ((row_hi0 + (r + 1) * TW) < n)
-                               ? load_u32x8_nc(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                               ? load_u32x8_nc<L2_STREAM>(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                                : zero_u32x8();
                 }
             } else if (has_next) {
-                wl_n = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+                wl_n = (row_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
                 if constexpr (!HALF_N) {
-                    wh_n = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                    wh_n = (row_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
                 }
             }
             mma_step_fp8_k128<NB, HALF_N>(acc[r], wl_cur, wh_cur, x_lo, x_hi);
@@ -1594,7 +1791,8 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_f16in_mma_k128_kernel(
 // zero SMEM and zero extra barriers. Supports both shared [128] and full [K] norm weights
 // (BF16 or FP32), strided z [M, K] views, silu/sigmoid gate, and single-split or
 // deterministic workspace split-K with SM120 PDL.
-template <int KS, int RN, int NB, bool HALF_N, bool SPLIT_K_OUT>
+// SPLIT_K_MODE: 0 = single-split direct store, 1 = workspace split-K, 2 = SM120 DSMEM cluster split-K.
+template <int KS, int RN, int NB, bool HALF_N, int SPLIT_K_MODE, bool L2_STREAM = true>
 __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
         bf16 const* __restrict__ x,
         bf16 const* __restrict__ z,
@@ -1634,9 +1832,9 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
     int const group = lane >> 2;
     int const quarter = lane & 3;
     int const n0 = static_cast<int>(blockIdx.x) * kTileN;
-    int const pid_k = SPLIT_K_OUT ? static_cast<int>(blockIdx.y) : 0;
-    int const c_start = SPLIT_K_OUT ? ((pid_k * num_chunks) / split_k) : 0;
-    int const c_end = SPLIT_K_OUT ? (((pid_k + 1) * num_chunks) / split_k) : num_chunks;
+    int const pid_k = (SPLIT_K_MODE > 0) ? static_cast<int>(blockIdx.y) : 0;
+    int const c_start = (SPLIT_K_MODE > 0) ? ((pid_k * num_chunks) / split_k) : 0;
+    int const c_end = (SPLIT_K_MODE > 0) ? (((pid_k + 1) * num_chunks) / split_k) : num_chunks;
 
     int const row_lo0 = n0 + group;
     int const row_hi0 = n0 + group + 8;
@@ -1651,9 +1849,9 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
     u32x8 wh_cur = zero_u32x8();
     if (c_start + warp < c_end) {
         int64_t const k_off0 = static_cast<int64_t>(c_start + warp) * 128;
-        wl_cur = (row_lo0 < n) ? load_u32x8_now(w_lo0 + k_off0) : zero_u32x8();
+        wl_cur = (row_lo0 < n) ? load_u32x8_now<L2_STREAM>(w_lo0 + k_off0) : zero_u32x8();
         if constexpr (!HALF_N) {
-            wh_cur = (row_hi0 < n) ? load_u32x8_now(w_hi0 + k_off0) : zero_u32x8();
+            wh_cur = (row_hi0 < n) ? load_u32x8_now<L2_STREAM>(w_hi0 + k_off0) : zero_u32x8();
         }
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -1689,14 +1887,14 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
         u32x8 wl_nxt = zero_u32x8();
         u32x8 wh_nxt = zero_u32x8();
         if constexpr (RN > 1) {
-            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc(w_lo0 + w_step + k_off) : zero_u32x8();
+            wl_nxt = ((row_lo0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + w_step + k_off) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc(w_hi0 + w_step + k_off) : zero_u32x8();
+                wh_nxt = ((row_hi0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + w_step + k_off) : zero_u32x8();
             }
         } else if (has_next) {
-            wl_nxt = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            wl_nxt = (row_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                wh_nxt = (row_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
             }
         }
 
@@ -1728,17 +1926,17 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
             u32x8 wh_n = zero_u32x8();
             if (r + 1 < RN) {
                 wl_n = ((row_lo0 + (r + 1) * TW) < n)
-                           ? load_u32x8_nc(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                           ? load_u32x8_nc<L2_STREAM>(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                            : zero_u32x8();
                 if constexpr (!HALF_N) {
                     wh_n = ((row_hi0 + (r + 1) * TW) < n)
-                               ? load_u32x8_nc(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                               ? load_u32x8_nc<L2_STREAM>(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                                : zero_u32x8();
                 }
             } else if (has_next) {
-                wl_n = (row_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+                wl_n = (row_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
                 if constexpr (!HALF_N) {
-                    wh_n = (row_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                    wh_n = (row_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
                 }
             }
 
@@ -1781,15 +1979,37 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
                 for (int s = 1; s < KS; ++s) {
                     sum = __fadd_rn(sum, s_part[s][batch][rr]);
                 }
-                if constexpr (SPLIT_K_OUT) {
+                if constexpr (SPLIT_K_MODE == 1) {
                     int64_t const ws_off =
                         (static_cast<int64_t>(pid_k) * rows + batch) * n + n_idx;
                     reinterpret_cast<float*>(out)[ws_off] = sum;
+                } else if constexpr (SPLIT_K_MODE == 2) {
+                    s_part[0][batch][rr] = sum;
                 } else {
                     float const sc = per_channel ? scale[n_idx] : scale[0];
                     store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
                 }
             }
+        }
+        if constexpr (SPLIT_K_MODE == 2) {
+            __syncthreads();
+            cluster_sync();
+            if (pid_k == 0) {
+                for (int idx = tid; idx < NB * 8 * kRedTileN; idx += KS * 32) {
+                    int const batch = idx / kRedTileN;
+                    int const rr = idx % kRedTileN;
+                    int const n_idx = n_base + rr;
+                    if (batch < rows && n_idx < n) {
+                        float sum = s_part[0][batch][rr];
+                        for (int peer = 1; peer < split_k; ++peer) {
+                            sum = __fadd_rn(sum, ld_dsm_f32(&s_part[0][batch][rr], static_cast<uint32_t>(peer)));
+                        }
+                        float const sc = per_channel ? scale[n_idx] : scale[0];
+                        store_out(out, static_cast<int64_t>(batch) * out_stride + n_idx, sum * sc, out_fp32);
+                    }
+                }
+            }
+            cluster_sync();
         }
     }
 }
@@ -1800,7 +2020,7 @@ __global__ void __launch_bounds__(KS * 32) fp8_gemv_mma_k128_norm_gated_kernel(
 //       (32 lanes = 4 groups = 512 K-cols/iter): exact FP32 sum-of-squares uses 3 warp shuffles
 //       (__shfl_xor_sync 1, 2, 4) with ZERO SMEM and ZERO __syncthreads().
 //     - Pre-wait streaming weight prefetch overlaps HBM weight loads with upstream kernel drain via PDL.
-template <int WARPS_PER_CTA, int ROWS_PER_WARP>
+template <int WARPS_PER_CTA, int ROWS_PER_WARP, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_kernel(
         bf16 const* __restrict__ x,
         bf16 const* __restrict__ z,
@@ -1839,7 +2059,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_ker
         acc0[r] = 0.0f;
         acc1[r] = 0.0f;
         w_cur[r] = (row_ok[r] && col0 < k)
-                       ? load_u32x4_now(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
+                       ? load_u32x4_now<L2_STREAM>(row_ptr0 + static_cast<int64_t>(r) * w_stride + col0)
                        : zero_uint4();
     }
     if (early_trigger) pdl_trigger(pdl);
@@ -1860,7 +2080,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) fp8_gemv_m1_norm_gated_ker
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
                 w_nxt[r] = row_ok[r]
-                               ? load_u32x4_nc(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
+                               ? load_u32x4_nc<L2_STREAM>(row_ptr0 + static_cast<int64_t>(r) * w_stride + col_next)
                                : zero_uint4();
             }
         }
@@ -2016,15 +2236,20 @@ inline void dispatch_bf16_static(
     constexpr int kTileN = HALF_N ? 8 : 16;
     int const blocks = (n + kTileN - 1) / kTileN;
     bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
-    if (rows <= 8) {
-        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   bf16_gemv_static_kernel<KS, KC, 1, HALF_N>,
-                   x, w, out, x_stride, w_stride, out_stride, rows, n, pdl, early_trigger, out_fp32);
-    } else {
-        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   bf16_gemv_static_kernel<KS, KC, 2, HALF_N>,
-                   x, w, out, x_stride, w_stride, out_stride, rows, n, pdl, early_trigger, out_fp32);
-    }
+    auto go = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (rows <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       bf16_gemv_static_kernel<KS, KC, 1, HALF_N, L2S>,
+                       x, w, out, x_stride, w_stride, out_stride, rows, n, pdl, early_trigger, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       bf16_gemv_static_kernel<KS, KC, 2, HALF_N, L2S>,
+                       x, w, out, x_stride, w_stride, out_stride, rows, n, pdl, early_trigger, out_fp32);
+        }
+    };
+    if (sm120_l2_stream_enabled()) go(std::true_type{});
+    else go(std::false_type{});
 }
 
 template <bool HALF_N>
@@ -2038,15 +2263,20 @@ inline void dispatch_bf16_generic(
     int const blocks = (n + kTileN - 1) / kTileN;
     bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
     int const num_chunks = k / 64;
-    if (rows <= 8) {
-        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   bf16_gemv_generic_kernel<KS, 1, HALF_N>,
-                   x, w, out, x_stride, w_stride, out_stride, rows, n, num_chunks, pdl, early_trigger, out_fp32);
-    } else {
-        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   bf16_gemv_generic_kernel<KS, 2, HALF_N>,
-                   x, w, out, x_stride, w_stride, out_stride, rows, n, num_chunks, pdl, early_trigger, out_fp32);
-    }
+    auto go = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (rows <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       bf16_gemv_generic_kernel<KS, 1, HALF_N, L2S>,
+                       x, w, out, x_stride, w_stride, out_stride, rows, n, num_chunks, pdl, early_trigger, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       bf16_gemv_generic_kernel<KS, 2, HALF_N, L2S>,
+                       x, w, out, x_stride, w_stride, out_stride, rows, n, num_chunks, pdl, early_trigger, out_fp32);
+        }
+    };
+    if (sm120_l2_stream_enabled()) go(std::true_type{});
+    else go(std::false_type{});
 }
 
 template <int KS, int RN, bool HALF_N>
@@ -2058,17 +2288,110 @@ inline void launch_fp8_k128(
     constexpr int kTileN = RN * (HALF_N ? 8 : 16);
     int const blocks = (n + kTileN - 1) / kTileN;
     bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
-    if (rows <= 8) {
+    auto go = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (rows <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       fp8_gemv_mma_k128_kernel<KS, RN, 1, HALF_N, L2S>,
+                       x, w, scale, out, x_stride, w_stride, out_stride,
+                       rows, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       fp8_gemv_mma_k128_kernel<KS, RN, 2, HALF_N, L2S>,
+                       x, w, scale, out, x_stride, w_stride, out_stride,
+                       rows, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+        }
+    };
+    if (sm120_l2_stream_enabled()) go(std::true_type{});
+    else go(std::false_type{});
+}
+
+template <int WARPS, int RPW>
+inline void launch_bf16_m1(
+        cudaStream_t stream, bf16 const* x_ptr, bf16 const* w_ptr, void* out_ptr,
+        int64_t ws, int n, int k, bool pdl, bool out_fp32) {
+    int const blocks = (n + WARPS * RPW - 1) / (WARPS * RPW);
+    bool const early_trigger = (blocks <= single_wave_cta_limit(WARPS * 32));
+    if (sm120_l2_stream_enabled()) {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   bf16_gemv_m1_kernel<WARPS, RPW, true>,
+                   x_ptr, w_ptr, out_ptr, ws, n, k, pdl, early_trigger, out_fp32);
+    } else {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   bf16_gemv_m1_kernel<WARPS, RPW, false>,
+                   x_ptr, w_ptr, out_ptr, ws, n, k, pdl, early_trigger, out_fp32);
+    }
+}
+
+template <int WARPS, int RPW>
+inline void launch_fp8_m1(
+        cudaStream_t stream, bf16 const* x_ptr, uint8_t const* w_ptr, float const* s_ptr,
+        void* out_ptr, int64_t ws, int n, int k, bool per_channel, bool pdl, bool out_fp32) {
+    int const blocks = (n + WARPS * RPW - 1) / (WARPS * RPW);
+    bool const early_trigger = (blocks <= single_wave_cta_limit(WARPS * 32));
+    if (sm120_l2_stream_enabled()) {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   fp8_gemv_m1_kernel<WARPS, RPW, true>,
+                   x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
+    } else {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   fp8_gemv_m1_kernel<WARPS, RPW, false>,
+                   x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
+    }
+}
+
+template <int M_CAP, int WARPS, int RPW, bool INPUT_F16>
+inline void launch_fp8_batched_fma(
+        cudaStream_t stream, void const* x_ptr, uint8_t const* w_ptr, float const* s_ptr,
+        void* out_ptr, int64_t xs, int64_t ws, int64_t os,
+        int rows, int n, int k, bool per_channel, bool pdl, bool out_fp32,
+        bool allow_l2_stream = true) {
+    int const blocks = (n + WARPS * RPW - 1) / (WARPS * RPW);
+    bool const early_trigger = (blocks <= single_wave_cta_limit(WARPS * 32));
+    if (allow_l2_stream && sm120_l2_stream_enabled()) {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   fp8_gemv_batched_fma_kernel<M_CAP, WARPS, RPW, INPUT_F16, true>,
+                   x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, rows, n, k, per_channel, pdl, early_trigger, out_fp32);
+    } else {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   fp8_gemv_batched_fma_kernel<M_CAP, WARPS, RPW, INPUT_F16, false>,
+                   x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os, rows, n, k, per_channel, pdl, early_trigger, out_fp32);
+    }
+}
+
+template <int KS, int RN, int NB, bool HALF_N>
+inline void launch_fp8_f16in(
+        cudaStream_t stream, __half const* x_f16, uint8_t const* w_ptr, float const* s_ptr,
+        void* out_ptr, int64_t xs, int64_t ws, int64_t os,
+        int m, int n, int num_chunks, bool per_channel, bool pdl, bool out_fp32) {
+    constexpr int kTileN = RN * (HALF_N ? 8 : 16);
+    int const blocks = (n + kTileN - 1) / kTileN;
+    bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
+    bool const use_l2_stream = (m > 2) && sm120_l2_stream_enabled();
+    if (use_l2_stream) {
         launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   fp8_gemv_mma_k128_kernel<KS, RN, 1, HALF_N>,
-                   x, w, scale, out, x_stride, w_stride, out_stride,
-                   rows, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+                   fp8_gemv_f16in_mma_k128_kernel<KS, RN, NB, HALF_N, true>,
+                   x_f16, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
     } else {
         launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   fp8_gemv_mma_k128_kernel<KS, RN, 2, HALF_N>,
-                   x, w, scale, out, x_stride, w_stride, out_stride,
-                   rows, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+                   fp8_gemv_f16in_mma_k128_kernel<KS, RN, NB, HALF_N, false>,
+                   x_f16, w_ptr, s_ptr, out_ptr, xs, ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
     }
+}
+
+template <int WARPS, int RPW>
+inline void launch_fp8_m1_norm_gated(
+        cudaStream_t stream, bf16 const* x_ptr, bf16 const* z_ptr, void const* nw_ptr,
+        uint8_t const* w_ptr, float const* s_ptr, void* out_ptr,
+        int64_t ws, int n, int k, float eps_f,
+        bool per_channel, bool sigmoid_gate, bool nw_fp32, bool nw_full, bool pdl, bool out_fp32) {
+    int const blocks = (n + WARPS * RPW - 1) / (WARPS * RPW);
+    bool const early_trigger = (blocks <= single_wave_cta_limit(WARPS * 32));
+    // M == 1 (<= 2): disable L2::evict_first on norm_gated to avoid -6.7% Cold-L2 regression.
+    launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+               fp8_gemv_m1_norm_gated_kernel<WARPS, RPW, false>,
+               x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
+               per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
 }
 
 template <int RN, bool HALF_N>
@@ -2198,23 +2521,54 @@ inline void launch_fp8_k128_norm_gated(
         bool pdl, bool out_fp32) {
     constexpr int kTileN = RN * (HALF_N ? 8 : 16);
     int const blocks = (n + kTileN - 1) / kTileN;
+    bool const use_l2_stream = (rows > 2) && sm120_l2_stream_enabled();
+    bool const l2s = use_l2_stream;
+    if (split_k > 1 && sm120_dsmem_splitk_enabled() && (split_k == 2 || split_k == 4)) {
+        bool const early_trigger = (blocks * split_k <= single_wave_cta_limit(KS * 32));
+        auto go_dsm = [&](auto l2_tag) {
+            constexpr bool L2S = decltype(l2_tag)::value;
+            if (rows <= 8) {
+                launch_pdl_cluster(stream, dim3(blocks, split_k), dim3(KS * 32), split_k, pdl,
+                                   fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, 2, L2S>,
+                                   x, z, norm_w, w, scale, out,
+                                   x_stride, z_stride, w_stride, out_stride,
+                                   rows, n, num_chunks, split_k, eps,
+                                   per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl_cluster(stream, dim3(blocks, split_k), dim3(KS * 32), split_k, pdl,
+                                   fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, 2, L2S>,
+                                   x, z, norm_w, w, scale, out,
+                                   x_stride, z_stride, w_stride, out_stride,
+                                   rows, n, num_chunks, split_k, eps,
+                                   per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            }
+        };
+        if (l2s) go_dsm(std::true_type{});
+        else go_dsm(std::false_type{});
+        return;
+    }
     if (split_k > 1 && ws_ptr != nullptr) {
         bool const early_trigger = (blocks * split_k <= single_wave_cta_limit(KS * 32));
-        if (rows <= 8) {
-            launch_pdl(stream, dim3(blocks, split_k), dim3(KS * 32), pdl,
-                       fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, true>,
-                       x, z, norm_w, w, scale, static_cast<void*>(ws_ptr),
-                       x_stride, z_stride, w_stride, out_stride,
-                       rows, n, num_chunks, split_k, eps,
-                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
-        } else {
-            launch_pdl(stream, dim3(blocks, split_k), dim3(KS * 32), pdl,
-                       fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, true>,
-                       x, z, norm_w, w, scale, static_cast<void*>(ws_ptr),
-                       x_stride, z_stride, w_stride, out_stride,
-                       rows, n, num_chunks, split_k, eps,
-                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
-        }
+        auto go_ws = [&](auto l2_tag) {
+            constexpr bool L2S = decltype(l2_tag)::value;
+            if (rows <= 8) {
+                launch_pdl(stream, dim3(blocks, split_k), dim3(KS * 32), pdl,
+                           fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, 1, L2S>,
+                           x, z, norm_w, w, scale, static_cast<void*>(ws_ptr),
+                           x_stride, z_stride, w_stride, out_stride,
+                           rows, n, num_chunks, split_k, eps,
+                           per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl(stream, dim3(blocks, split_k), dim3(KS * 32), pdl,
+                           fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, 1, L2S>,
+                           x, z, norm_w, w, scale, static_cast<void*>(ws_ptr),
+                           x_stride, z_stride, w_stride, out_stride,
+                           rows, n, num_chunks, split_k, eps,
+                           per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            }
+        };
+        if (l2s) go_ws(std::true_type{});
+        else go_ws(std::false_type{});
         int const red_blocks_x = (n + 127) / 128;
         if (split_k == 2) {
             launch_pdl(stream, dim3(red_blocks_x, rows), dim3(128), pdl,
@@ -2236,21 +2590,26 @@ inline void launch_fp8_k128_norm_gated(
         return;
     }
     bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
-    if (rows <= 8) {
-        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, false>,
-                   x, z, norm_w, w, scale, out,
-                   x_stride, z_stride, w_stride, out_stride,
-                   rows, n, num_chunks, 1, eps,
-                   per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
-    } else {
-        launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                   fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, false>,
-                   x, z, norm_w, w, scale, out,
-                   x_stride, z_stride, w_stride, out_stride,
-                   rows, n, num_chunks, 1, eps,
-                   per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
-    }
+    auto go_single = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (rows <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 1, HALF_N, 0, L2S>,
+                       x, z, norm_w, w, scale, out,
+                       x_stride, z_stride, w_stride, out_stride,
+                       rows, n, num_chunks, 1, eps,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                       fp8_gemv_mma_k128_norm_gated_kernel<KS, RN, 2, HALF_N, 0, L2S>,
+                       x, z, norm_w, w, scale, out,
+                       x_stride, z_stride, w_stride, out_stride,
+                       rows, n, num_chunks, 1, eps,
+                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+        }
+    };
+    if (l2s) go_single(std::true_type{});
+    else go_single(std::false_type{});
 }
 
 template <int RN, bool HALF_N>
@@ -2336,24 +2695,18 @@ at::Tensor qf_pdl_bf16_gemv(
     int64_t const ws = w.stride(0);
     int64_t const os = y.stride(0);
 
+    ScopedL2PersistWindow l2_win(
+        stream, x.get_device(), x.data_ptr(),
+        static_cast<size_t>(m) * static_cast<size_t>(xs) * sizeof(bf16),
+        sm120_l2_persist_enabled());
+
     // M == 1 dedicated warp-per-row FMA path (zero SMEM, zero __syncthreads).
     // Narrow N <= 1024 (e.g. Venus router [512,2560], Qwen4 router [256,2048]) wins on static MMA.
     if (m == 1 && (variant == 4 || (variant == 0 && n > 1024))) {
-        constexpr int kWarps = 4;
         if (n <= 4096) {
-            constexpr int kRpw = 1;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       bf16_gemv_m1_kernel<kWarps, kRpw>,
-                       x_ptr, w_ptr, out_ptr, ws, n, k, pdl, early_trigger, out_fp32);
+            launch_bf16_m1<4, 1>(stream, x_ptr, w_ptr, out_ptr, ws, n, k, pdl, out_fp32);
         } else {
-            constexpr int kRpw = 2;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       bf16_gemv_m1_kernel<kWarps, kRpw>,
-                       x_ptr, w_ptr, out_ptr, ws, n, k, pdl, early_trigger, out_fp32);
+            launch_bf16_m1<4, 2>(stream, x_ptr, w_ptr, out_ptr, ws, n, k, pdl, out_fp32);
         }
         return y;
     }
@@ -2482,6 +2835,11 @@ at::Tensor qf_pdl_fp8_gemv(
                          ((w.stride(0) % 32) == 0) &&
                          ((reinterpret_cast<uintptr_t>(w.data_ptr()) & 31u) == 0u);
 
+    ScopedL2PersistWindow l2_win(
+        stream, x.get_device(), x.data_ptr(),
+        static_cast<size_t>(m) * static_cast<size_t>(xs) * sizeof(bf16),
+        sm120_l2_persist_enabled());
+
     // M == 1 dedicated warp-per-row FMA path (zero SMEM, zero __syncthreads, 512B coalesced W loads).
     // Empirically on RTX PRO 6000 (SM120) Cold-L2:
     // - Small-N/K (n <= 2560, k <= 2560): k128 single-step MMA wins +17%..+62% vs M1 FMA.
@@ -2492,32 +2850,16 @@ at::Tensor qf_pdl_fp8_gemv(
         (variant == 0 && !(k128_ok && ((n <= 2560 && k <= 2560) || (n <= 3072 && k >= 6144))))
     );
     if (use_m1_fma) {
-        constexpr int kWarps = 4;
         int const rpw = (variant == 5)  ? 1 :
                         (variant == 6)  ? 2 :
                         (variant == 12) ? 4 :
                         ((n > 16384) ? 4 : ((n > 8192) ? 2 : 1));
         if (rpw == 1) {
-            constexpr int kRpw = 1;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_m1_kernel<kWarps, kRpw>,
-                       x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_m1<4, 1>(stream, x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, out_fp32);
         } else if (rpw == 2) {
-            constexpr int kRpw = 2;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_m1_kernel<kWarps, kRpw>,
-                       x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_m1<4, 2>(stream, x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, out_fp32);
         } else {
-            constexpr int kRpw = 4;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_m1_kernel<kWarps, kRpw>,
-                       x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_m1<4, 4>(stream, x_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, per_channel, pdl, out_fp32);
         }
         return y;
     }
@@ -2525,19 +2867,14 @@ at::Tensor qf_pdl_fp8_gemv(
     // M = 2..4 wide-N (e.g. Venus qkv [6144, 2560]): zero-SMEM batched warp-per-row FMA (RPW=2)
     // reuses 1-op FP8 unpack across M rows and wins +5.4% Cold-L2 over MMA!
     if (variant == 0 && m >= 2 && m <= 4 && n > 5120 && n <= 8192 && k <= 4096) {
-        constexpr int kWarps = 4, kRpw = 2;
-        int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-        bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
         if (m <= 2) {
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_batched_fma_kernel<2, kWarps, kRpw, false>,
-                       static_cast<void const*>(x_ptr), w_ptr, s_ptr, out_ptr,
-                       xs, ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_batched_fma<2, 4, 2, false>(
+                stream, static_cast<void const*>(x_ptr), w_ptr, s_ptr, out_ptr,
+                xs, ws, os, m, n, k, per_channel, pdl, out_fp32);
         } else {
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_batched_fma_kernel<4, kWarps, kRpw, false>,
-                       static_cast<void const*>(x_ptr), w_ptr, s_ptr, out_ptr,
-                       xs, ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_batched_fma<4, 4, 2, false>(
+                stream, static_cast<void const*>(x_ptr), w_ptr, s_ptr, out_ptr,
+                xs, ws, os, m, n, k, per_channel, pdl, out_fp32);
         }
         return y;
     }
@@ -2547,17 +2884,22 @@ at::Tensor qf_pdl_fp8_gemv(
         int const blocks = (n + 15) / 16;
         bool const early_trigger = (blocks <= single_wave_cta_limit(KS * 32));
         int const num_chunks = k / 64;
-        if (m <= 8) {
-            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                       fp8_gemv_mma_k64_kernel<KS, 1>,
-                       x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os,
-                       m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-        } else {
-            launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
-                       fp8_gemv_mma_k64_kernel<KS, 2>,
-                       x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os,
-                       m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-        }
+        auto go_k64 = [&](auto l2_tag) {
+            constexpr bool L2S = decltype(l2_tag)::value;
+            if (m <= 8) {
+                launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                           fp8_gemv_mma_k64_kernel<KS, 1, L2S>,
+                           x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os,
+                           m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            } else {
+                launch_pdl(stream, dim3(blocks), dim3(KS * 32), pdl,
+                           fp8_gemv_mma_k64_kernel<KS, 2, L2S>,
+                           x_ptr, w_ptr, s_ptr, out_ptr, xs, ws, os,
+                           m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            }
+        };
+        if (sm120_l2_stream_enabled()) go_k64(std::true_type{});
+        else go_k64(std::false_type{});
         return y;
     }
 
@@ -2747,6 +3089,11 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
         }
     }
 
+    ScopedL2PersistWindow l2_win(
+        stream, x.get_device(), x.data_ptr(),
+        static_cast<size_t>(m) * static_cast<size_t>(xs) * sizeof(bf16),
+        sm120_l2_persist_enabled());
+
     // Fast L2-resident 2-stage PDL path (norm_gate_to_f16 -> pure-FP16-input FP8 GEMV):
     // Eliminates z/norm_w/sigmoid/BF16->FP16 clamp from the GEMV loop AND eliminates splitk_reduce.
     // Wins +20%..+70% vs old v0 and +3%..+30% vs old v6 across Venus (2560,6144) & Qwen4 (2048,4096) M=1..16!
@@ -2760,224 +3107,83 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
                    sigmoid_gate, nw_fp32, nw_full, pdl);
 
         if (variant == 18) {
-            int const blocks = (n + 15) / 16;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(16 * 32));
-            if (m <= 8) {
-                launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<16, 1, 1, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            } else {
-                launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<16, 1, 2, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            }
+            if (m <= 8) launch_fp8_f16in<16, 1, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
+            else        launch_fp8_f16in<16, 1, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
         if (variant == 19) {
-            int const blocks = (n + 7) / 8;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
-            if (m <= 8) {
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 1, true>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            } else {
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, true>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            }
+            if (m <= 8) launch_fp8_f16in<8, 1, 1, true>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
+            else        launch_fp8_f16in<8, 1, 2, true>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
         if (variant == 20) {
-            int const blocks = (n + 15) / 16;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(12 * 32));
-            if (m <= 8) {
-                launch_pdl(stream, dim3(blocks), dim3(12 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<12, 1, 1, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            } else {
-                launch_pdl(stream, dim3(blocks), dim3(12 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<12, 1, 2, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            }
+            if (m <= 8) launch_fp8_f16in<12, 1, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
+            else        launch_fp8_f16in<12, 1, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
         if (variant == 21) {
-            int const blocks = (n + 15) / 16;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
-            if (m <= 8) {
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 1, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            } else {
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            }
+            if (m <= 8) launch_fp8_f16in<8, 1, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
+            else        launch_fp8_f16in<8, 1, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
 
         if (m == 1) {
             if (n > 2048 && n <= 3072 && k >= 4096) {
-                // Venus GDN norm_gated [2560, 6144] M=1: 2-stage KS=16 TN=16 f16in MMA wins +5.4% (17.49 vs 18.43 us).
-                int const blocks = (n + 15) / 16;
-                bool const early_trigger = (blocks <= single_wave_cta_limit(16 * 32));
-                launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<16, 1, 1, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_f16in<16, 1, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
                 return y;
             }
-            constexpr int kWarps = 4;
             if (n <= 4096) {
-                constexpr int kRpw = 1;
-                int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-                bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-                launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                           fp8_gemv_batched_fma_kernel<1, kWarps, kRpw, true>,
-                           static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_batched_fma<1, 4, 1, true>(stream, static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, out_fp32, false);
             } else if (n <= 16384) {
-                constexpr int kRpw = 2;
-                int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-                bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-                launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                           fp8_gemv_batched_fma_kernel<1, kWarps, kRpw, true>,
-                           static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_batched_fma<1, 4, 2, true>(stream, static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, out_fp32, false);
             } else {
-                constexpr int kRpw = 4;
-                int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-                bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-                launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                           fp8_gemv_batched_fma_kernel<1, kWarps, kRpw, true>,
-                           static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_batched_fma<1, 4, 4, true>(stream, static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, out_fp32, false);
             }
             return y;
         }
         if (m <= 4 && n <= 3072 && k >= 6144) {
-            constexpr int kWarps = 4, kRpw = 1;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
             if (m <= 2) {
-                launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                           fp8_gemv_batched_fma_kernel<2, kWarps, kRpw, true>,
-                           static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_batched_fma<2, 4, 1, true>(stream, static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, out_fp32, false);
             } else {
-                launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                           fp8_gemv_batched_fma_kernel<4, kWarps, kRpw, true>,
-                           static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_batched_fma<4, 4, 1, true>(stream, static_cast<void const*>(x_f16), w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, k, per_channel, pdl, out_fp32, true);
             }
             return y;
         }
         if (m <= 8 && n <= 2048) {
-            int const blocks = (n + 7) / 8;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
-            launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                       fp8_gemv_f16in_mma_k128_kernel<8, 1, 1, true>,
-                       x_f16, w_ptr, s_ptr, out_ptr,
-                       static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_f16in<8, 1, 1, true>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
         if (m <= 8 && n <= 3072) {
-            int const blocks = (n + 15) / 16;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(16 * 32));
-            launch_pdl(stream, dim3(blocks), dim3(16 * 32), pdl,
-                       fp8_gemv_f16in_mma_k128_kernel<16, 1, 1, false>,
-                       x_f16, w_ptr, s_ptr, out_ptr,
-                       static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+            launch_fp8_f16in<16, 1, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
         if (n <= 3072) {
-            // M = 9..16, N <= 3072: when single-wave (<= 188 CTAs) and num_chunks % 12 == 0
-            // (e.g. Venus 2560x6144 = 160 CTAs, 48 chunks), KS=12 boosts SM residency +50% (12 vs 8 warps/SM)
-            // with exact 4 chunks/warp; otherwise KS=8 (e.g. Qwen4 2048x4096 = 32 chunks).
             int const blocks = (n + 15) / 16;
             if (blocks <= kSmCountHint && (num_chunks % 12 == 0)) {
-                bool const early_trigger = (blocks <= single_wave_cta_limit(12 * 32));
-                launch_pdl(stream, dim3(blocks), dim3(12 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<12, 1, 2, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_f16in<12, 1, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             } else {
-                bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 1, 2, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
+                launch_fp8_f16in<8, 1, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             }
             return y;
         }
         if (n <= 16384) {
-            int const blocks = (n + 31) / 32;
-            bool const early_trigger = (blocks <= single_wave_cta_limit(8 * 32));
-            if (m <= 8) {
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 2, 1, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            } else {
-                launch_pdl(stream, dim3(blocks), dim3(8 * 32), pdl,
-                           fp8_gemv_f16in_mma_k128_kernel<8, 2, 2, false>,
-                           x_f16, w_ptr, s_ptr, out_ptr,
-                           static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-            }
+            if (m <= 8) launch_fp8_f16in<8, 2, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
+            else        launch_fp8_f16in<8, 2, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
             return y;
         }
-        int const blocks = (n + 63) / 64;
-        bool const early_trigger = (blocks <= single_wave_cta_limit(4 * 32));
-        if (m <= 8) {
-            launch_pdl(stream, dim3(blocks), dim3(4 * 32), pdl,
-                       fp8_gemv_f16in_mma_k128_kernel<4, 4, 1, false>,
-                       x_f16, w_ptr, s_ptr, out_ptr,
-                       static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-        } else {
-            launch_pdl(stream, dim3(blocks), dim3(4 * 32), pdl,
-                       fp8_gemv_f16in_mma_k128_kernel<4, 4, 2, false>,
-                       x_f16, w_ptr, s_ptr, out_ptr,
-                       static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, early_trigger, out_fp32);
-        }
+        if (m <= 8) launch_fp8_f16in<4, 4, 1, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
+        else        launch_fp8_f16in<4, 4, 2, false>(stream, x_f16, w_ptr, s_ptr, out_ptr, static_cast<int64_t>(k), ws, os, m, n, num_chunks, per_channel, pdl, out_fp32);
         return y;
     }
 
     // Dedicated zero-SMEM M == 1 warp-per-row fused RMSNormGated + FP8 PDL kernel (fallback when workspace is absent).
     if (m == 1 && (variant == 0 || variant == 10 || variant == 11 || variant == 17)) {
         if (variant == 10) {
-            constexpr int kWarps = 4, kRpw = 1;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_m1_norm_gated_kernel<kWarps, kRpw>,
-                       x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
-                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            launch_fp8_m1_norm_gated<4, 1>(stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
         } else if (variant == 11 || (variant == 0 && n > 4096)) {
-            constexpr int kWarps = 4, kRpw = 2;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_m1_norm_gated_kernel<kWarps, kRpw>,
-                       x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
-                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            launch_fp8_m1_norm_gated<4, 2>(stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
         } else {
-            // variant == 17 or (variant == 0 && n <= 4096): 2 warps x 2 rows/warp = 4 rows/CTA
-            // -> 512/640/768 CTAs on N=2048/2560/3072 with 2x X/Z/norm_w reuse and 0 SMEM.
-            constexpr int kWarps = 2, kRpw = 2;
-            int const blocks = (n + kWarps * kRpw - 1) / (kWarps * kRpw);
-            bool const early_trigger = (blocks <= single_wave_cta_limit(kWarps * 32));
-            launch_pdl(stream, dim3(blocks), dim3(kWarps * 32), pdl,
-                       fp8_gemv_m1_norm_gated_kernel<kWarps, kRpw>,
-                       x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f,
-                       per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, early_trigger, out_fp32);
+            launch_fp8_m1_norm_gated<2, 2>(stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws, n, k, eps_f, per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
         }
         return y;
     }
@@ -2995,20 +3201,21 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
         }
     }
 
+    bool const dsm_ok = sm120_dsmem_splitk_enabled();
     if (mode == 5) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n && num_chunks >= 8) ? 2 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n)) && num_chunks >= 8) ? 2 : 1;
         launch_fp8_k128_norm_gated<4, 2, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 6) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 16) ? 4 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n)) && num_chunks >= 16) ? 4 : 1;
         launch_fp8_k128_norm_gated<4, 2, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 7) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 16) ? 4 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n)) && num_chunks >= 16) ? 4 : 1;
         launch_fp8_k128_norm_gated<4, 4, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
@@ -3024,25 +3231,25 @@ at::Tensor qf_pdl_fp8_gemv_norm_gated(
             xs, zs, ws, os, m, n, num_chunks, 1, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 12) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 24) ? 4 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n)) && num_chunks >= 24) ? 4 : 1;
         launch_fp8_k128_norm_gated<6, 4, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 13) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n && num_chunks >= 24) ? 4 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(4) * m * n)) && num_chunks >= 24) ? 4 : 1;
         launch_fp8_k128_norm_gated<6, 2, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 14) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n && num_chunks >= 16) ? 2 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n)) && num_chunks >= 16) ? 2 : 1;
         launch_fp8_k128_norm_gated<8, 2, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,
             per_channel, sigmoid_gate, nw_fp32, nw_full, pdl, out_fp32);
     } else if (mode == 15) {
-        int const sk = (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n && num_chunks >= 12) ? 2 : 1;
+        int const sk = ((dsm_ok || (ws_buf != nullptr && ws_cap >= static_cast<int64_t>(2) * m * n)) && num_chunks >= 12) ? 2 : 1;
         launch_fp8_k128_norm_gated<6, 1, false>(
             stream, x_ptr, z_ptr, nw_ptr, w_ptr, s_ptr, out_ptr, ws_buf,
             xs, zs, ws, os, m, n, num_chunks, sk, eps_f,

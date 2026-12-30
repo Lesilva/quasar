@@ -43,6 +43,8 @@
 #include <cstdint>
 #include <tuple>
 
+#include "qf_csf_scales_sm120.cuh"
+
 namespace qf_moe_mxfp4_relu2 {
 
 using bf16 = __nv_bfloat16;
@@ -230,6 +232,12 @@ __device__ __forceinline__ uint2 ldg_scale_128(const uint8_t* p) {
                  : "=r"(r.x), "=r"(r.y)
                  : "l"(p));
     return r;
+}
+
+__device__ __forceinline__ uint2 load_marlin_csf_u64(
+    const uint8_t* payload, const int32_t* offsets, int64_t group_idx) {
+    const auto reader = quasar::csf::CsfScaleReader::make(payload, offsets);
+    return reader.decode_group_warp_marlin_u64(group_idx);
 }
 
 // ============================================================================
@@ -542,12 +550,13 @@ __global__ void __launch_bounds__(128) route_mxfp4_small512_kernel(
 //   - `sum_m1_splitk_kernel<4>`: fixed-order deterministic L2 reduction + exact
 //     `bf16_round(p) * tw` parity (bit-exact across CUDA Graph replays).
 // ============================================================================
-template <int kSK, int kMinBlocks, bool kPdl>
+template <int kSK, int kMinBlocks, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_direct_kernel(
     const bf16* __restrict__ x,
     const int* __restrict__ topk_ids,
     const uint32_t* __restrict__ w1,
     const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
     bf16* __restrict__ act,
     int num_experts,
     float clamp_limit,
@@ -576,15 +585,19 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_direct_kernel(
     const uint32_t* w_base =
         w1 + static_cast<int64_t>(expert) * kUpExpertWords +
         (static_cast<int64_t>(kt0) * kUpNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base =
-        s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
-        n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kUpKGroups + kg0) * kUpNTiles + n_tile)
+        : 0;
     const bf16* xrow = x + kt0 * kTileK + 2 * t;
 
     float acc[4][4] = {};
     uint4 q0_c = ldg_weight(w_base);
     uint4 q1_c = ldg_weight(w_base + static_cast<int64_t>(kUpNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s1, s1_off, sf_g_base) : ldg_scale(s_base);
 #pragma unroll 1
     for (int kg = 0; kg < kGroupsPerWarp; ++kg) {
         const int kt_a = kg * 2;
@@ -597,16 +610,25 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_direct_kernel(
             b1_1 = __ldg(reinterpret_cast<const uint32_t*>(xrow + kt_b * kTileK + 8));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight(w_base + static_cast<int64_t>(kt_a + 2) * kUpNTiles * kTileWords);
             q1_n = ldg_weight(w_base + static_cast<int64_t>(kt_b + 2) * kUpNTiles * kTileWords);
-            sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            }
         }
         mma_mxfp4_group_1x(acc, q0_c, q1_c, sv_c, b0_0, b1_0, b0_1, b1_1);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
     if (t == 0) {
@@ -637,12 +659,13 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_direct_kernel(
     }
 }
 
-template <int kBlockSplitK, int kSK, int kMinBlocks, bool kPdl>
+template <int kBlockSplitK, int kSK, int kMinBlocks, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kSK * 32, kMinBlocks) down_m1_splitk_kernel(
     const bf16* __restrict__ act,
     const int* __restrict__ topk_ids,
     const uint32_t* __restrict__ w2,
     const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
     float* __restrict__ partial,
     int num_experts) {
     constexpr int kGroupsPerBlock = kDownKGroups / kBlockSplitK;
@@ -671,11 +694,16 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) down_m1_splitk_kernel(
     }
     const uint32_t* w_base = w2 + static_cast<int64_t>(expert) * kDownExpertWords +
                              (static_cast<int64_t>(kt0) * kDownNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base = s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
-                            n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kDownKGroups + kg0) * kDownNTiles + n_tile)
+        : 0;
     uint4 q0_c = ldg_weight(w_base);
     uint4 q1_c = ldg_weight(w_base + static_cast<int64_t>(kDownNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s2, s2_off, sf_g_base) : ldg_scale(s_base);
 
     const bf16* arow = act + static_cast<int64_t>(rt) * kInter + kt0 * kTileK + 2 * t;
     float acc[4][4] = {};
@@ -691,16 +719,25 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) down_m1_splitk_kernel(
             b1_1 = __ldg(reinterpret_cast<const uint32_t*>(arow + kt_b * kTileK + 8));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight(w_base + static_cast<int64_t>(kt_a + 2) * kDownNTiles * kTileWords);
             q1_n = ldg_weight(w_base + static_cast<int64_t>(kt_b + 2) * kDownNTiles * kTileWords);
-            sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            }
         }
         mma_mxfp4_group_1x(acc, q0_c, q1_c, sv_c, b0_0, b1_0, b0_1, b1_1);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
     if (t == 0) {
@@ -799,12 +836,13 @@ __global__ void __launch_bounds__(96) quant_x_mxfp8_decode_kernel(
     pdl_trigger(kPdl);
 }
 
-template <int kSK, int kMinBlocks, bool kPdl>
+template <int kSK, int kMinBlocks, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_w4a8_kernel(
     const bf16* __restrict__ x,
     const int* __restrict__ topk_ids,
     const uint32_t* __restrict__ w1,
     const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
     uint8_t* __restrict__ act_q,
     uint8_t* __restrict__ act_sf,
     int num_experts,
@@ -834,24 +872,30 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_w4a8_kernel(
     const uint32_t* w_base =
         w1 + static_cast<int64_t>(expert) * kUpExpertWords +
         (static_cast<int64_t>(kt0) * kUpNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base =
-        s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
-        n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kUpKGroups + kg0) * kUpNTiles + n_tile)
+        : 0;
 
     float acc[4][4] = {};
     uint4 q0_c = ldg_weight_256(w_base);
     uint4 q1_c = ldg_weight_256(w_base + static_cast<int64_t>(kUpNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale_128(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s1, s1_off, sf_g_base) : ldg_scale_128(s_base);
 #pragma unroll 1
     for (int kg = 0; kg < kGroupsPerWarp; ++kg) {
         const int kt_a = kg * 2;
         const int kt_b = kt_a + 1;
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_a + 2) * kUpNTiles * kTileWords);
             q1_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_b + 2) * kUpNTiles * kTileWords);
-            sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            }
         }
 
         // Inline per-K32 MXFP8 quantization directly in registers (ZERO quant_x launch).
@@ -895,7 +939,14 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_w4a8_kernel(
         mma_mxfp4_fp8_group_1x(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
     if (t == 0) {
@@ -941,13 +992,14 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) up_m1_w4a8_kernel(
     }
 }
 
-template <int kBlockSplitK, int kSK, int kMinBlocks, bool kPdl>
+template <int kBlockSplitK, int kSK, int kMinBlocks, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kSK * 32, kMinBlocks) down_m1_w4a8_splitk_kernel(
     const uint8_t* __restrict__ act_q,
     const uint8_t* __restrict__ act_sf,
     const int* __restrict__ topk_ids,
     const uint32_t* __restrict__ w2,
     const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
     float* __restrict__ partial,
     int num_experts) {
     constexpr int kGroupsPerBlock = kDownKGroups / kBlockSplitK;
@@ -977,11 +1029,16 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) down_m1_w4a8_splitk_kern
 
     const uint32_t* w_base = w2 + static_cast<int64_t>(expert) * kDownExpertWords +
                              (static_cast<int64_t>(kt0) * kDownNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base = s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
-                            n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kDownKGroups + kg0) * kDownNTiles + n_tile)
+        : 0;
     uint4 q0_c = ldg_weight_256(w_base);
     uint4 q1_c = ldg_weight_256(w_base + static_cast<int64_t>(kDownNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale_128(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s2, s2_off, sf_g_base) : ldg_scale_128(s_base);
 
     const uint8_t* aq_row = act_q + static_cast<int64_t>(rt) * kInter + kg0 * kGroupK + 4 * t;
     const uint8_t* asf_row = act_sf + static_cast<int64_t>(rt) * kDownKGroups + kg0;
@@ -998,16 +1055,25 @@ __global__ void __launch_bounds__(kSK * 32, kMinBlocks) down_m1_w4a8_splitk_kern
             sfb = static_cast<uint32_t>(__ldg(asf_row + kg));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_a + 2) * kDownNTiles * kTileWords);
             q1_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_b + 2) * kDownNTiles * kTileWords);
-            sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            }
         }
         mma_mxfp4_fp8_group_1x(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
     if (t == 0) {
@@ -1484,11 +1550,12 @@ __global__ void __launch_bounds__(256) route_mxfp4_generic_kernel(
 // Uses padded conflict-free SMEM (`kTileN + 4`), continuous cross-iteration software
 // pipelining on both count <= 8 and count > 8, and coalesced 32-bit bf16x2 stores.
 // ============================================================================
-template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl>
+template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kernel(
     const bf16* __restrict__ x,
     const uint32_t* __restrict__ w1,
     const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
     bf16* __restrict__ act,
     const int* __restrict__ d_slots,
     const int* __restrict__ d_expert,
@@ -1532,9 +1599,13 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
     const uint32_t* w_base =
         w1 + static_cast<int64_t>(expert) * kUpExpertWords +
         (static_cast<int64_t>(kt0) * kUpNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base =
-        s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
-        n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kUpKGroups + kg0) * kUpNTiles + n_tile)
+        : 0;
 
     auto store_rows = [&](int num_rows, int rt_base) {
         constexpr int kRowPairs = kNWarps * (kTileN / 2);
@@ -1574,7 +1645,7 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
             float acc1[4][4] = {};
             uint4 q0_c = ldg_weight(w_base);
             uint4 q1_c = ldg_weight(w_base + static_cast<int64_t>(kUpNTiles) * kTileWords);
-            uint2 sv_c = ldg_scale(s_base);
+            uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s1, s1_off, sf_g_base) : ldg_scale(s_base);
 #pragma unroll 1
             for (int kg = 0; kg < kGroupsPerWarp; ++kg) {
                 const int kt_a = kg * 2;
@@ -1587,10 +1658,12 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
                     b1_0_hi = __ldg(reinterpret_cast<const uint32_t*>(xrow1 + kt_a * kTileK + 8));
                 }
                 uint4 q0_n;
-                uint2 sv_n;
+                uint2 sv_n = make_uint2(0u, 0u);
                 if (kg + 1 < kGroupsPerWarp) {
                     q0_n = ldg_weight(w_base + static_cast<int64_t>(kt_a + 2) * kUpNTiles * kTileWords);
-                    sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kInter);
+                    if constexpr (!kUseCsf) {
+                        sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kInter);
+                    }
                 }
                 mma_mxfp4_tile_2x_sv(acc0, acc1, q0_c, sv_c, b0_0_lo, b1_0_lo, b0_0_hi, b1_0_hi);
 
@@ -1608,7 +1681,14 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
                 mma_mxfp4_tile_2x_sv(acc0, acc1, q1_c, sv_c, b0_1_lo, b1_1_lo, b0_1_hi, b1_1_hi);
                 q0_c = q0_n;
                 q1_c = q1_n;
-                sv_c = sv_n;
+                if constexpr (kUseCsf) {
+                    if (kg + 1 < kGroupsPerWarp) {
+                        sv_c = load_marlin_csf_u64(
+                            s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+                    }
+                } else {
+                    sv_c = sv_n;
+                }
             }
 
             // Pass 1: rows 0..7
@@ -1655,7 +1735,7 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
     float acc0[4][4] = {};
     uint4 q0_c = ldg_weight(w_base);
     uint4 q1_c = ldg_weight(w_base + static_cast<int64_t>(kUpNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s1, s1_off, sf_g_base) : ldg_scale(s_base);
 #pragma unroll 1
     for (int kg = 0; kg < kGroupsPerWarp; ++kg) {
         const int kt_a = kg * 2;
@@ -1668,16 +1748,25 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
             b1_1 = __ldg(reinterpret_cast<const uint32_t*>(xrow0 + kt_b * kTileK + 8));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight(w_base + static_cast<int64_t>(kt_a + 2) * kUpNTiles * kTileWords);
             q1_n = ldg_weight(w_base + static_cast<int64_t>(kt_b + 2) * kUpNTiles * kTileWords);
-            sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            }
         }
         mma_mxfp4_group_1x(acc0, q0_c, q1_c, sv_c, b0_0, b1_0, b0_1, b1_1);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
 #pragma unroll
@@ -1710,12 +1799,13 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_kern
 //   - Padded conflict-free SMEM (`kTileN + 4`) + vectorized float2/bf16x2 epilogue
 //   - Eliminates split-K=2 global FP32 workspace write/read even at M = 1..2
 // ============================================================================
-template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl>
+template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_kernel(
     const bf16* __restrict__ act,
     const float* __restrict__ topk_weights,
     const uint32_t* __restrict__ w2,
     const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
     bf16* __restrict__ routed,
     const int* __restrict__ d_slots,
     const int* __restrict__ d_expert,
@@ -1757,11 +1847,16 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_ke
     const int rt0 = (g < count) ? d_flat_routes[offset + g] : -1;
     const uint32_t* w_base = w2 + static_cast<int64_t>(expert) * kDownExpertWords +
                              (static_cast<int64_t>(kt0) * kDownNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base = s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
-                            n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kDownKGroups + kg0) * kDownNTiles + n_tile)
+        : 0;
     uint4 q0_c = ldg_weight(w_base);
     uint4 q1_c = ldg_weight(w_base + static_cast<int64_t>(kDownNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s2, s2_off, sf_g_base) : ldg_scale(s_base);
 
     auto store_rows = [&](int num_rows, int rt_base) {
         constexpr int kRowPairs = kNWarps * (kTileN / 2);
@@ -1807,10 +1902,12 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_ke
                     b1_0_hi = __ldg(reinterpret_cast<const uint32_t*>(arow1 + kt_a * kTileK + 8));
                 }
                 uint4 q0_n;
-                uint2 sv_n;
+                uint2 sv_n = make_uint2(0u, 0u);
                 if (kg + 1 < kGroupsPerWarp) {
                     q0_n = ldg_weight(w_base + static_cast<int64_t>(kt_a + 2) * kDownNTiles * kTileWords);
-                    sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+                    if constexpr (!kUseCsf) {
+                        sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+                    }
                 }
                 mma_mxfp4_tile_2x_sv(acc0, acc1, q0_c, sv_c, b0_0_lo, b1_0_lo, b0_0_hi, b1_0_hi);
 
@@ -1828,7 +1925,14 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_ke
                 mma_mxfp4_tile_2x_sv(acc0, acc1, q1_c, sv_c, b0_1_lo, b1_1_lo, b0_1_hi, b1_1_hi);
                 q0_c = q0_n;
                 q1_c = q1_n;
-                sv_c = sv_n;
+                if constexpr (kUseCsf) {
+                    if (kg + 1 < kGroupsPerWarp) {
+                        sv_c = load_marlin_csf_u64(
+                            s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+                    }
+                } else {
+                    sv_c = sv_n;
+                }
             }
 
             // Pass 1: rows 0..7
@@ -1885,16 +1989,25 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_ke
             b1_1 = __ldg(reinterpret_cast<const uint32_t*>(arow0 + kt_b * kTileK + 8));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight(w_base + static_cast<int64_t>(kt_a + 2) * kDownNTiles * kTileWords);
             q1_n = ldg_weight(w_base + static_cast<int64_t>(kt_b + 2) * kDownNTiles * kTileWords);
-            sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            }
         }
         mma_mxfp4_group_1x(acc0, q0_c, q1_c, sv_c, b0_0, b1_0, b0_1, b1_1);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
 #pragma unroll
@@ -1921,12 +2034,13 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_ke
 // ============================================================================
 // Stage 2 (W4A8, M = 2..128): Fused GEMM1 + Clamped-ReLU^2 + Marlin K32 MXFP8 Quant
 // ============================================================================
-template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl>
+template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8_kernel(
     const uint8_t* __restrict__ x_q,
     const uint8_t* __restrict__ x_sf,
     const uint32_t* __restrict__ w1,
     const uint8_t* __restrict__ s1,
+    const int32_t* __restrict__ s1_off,
     uint8_t* __restrict__ act_q,
     uint8_t* __restrict__ act_sf,
     const int* __restrict__ d_slots,
@@ -1973,9 +2087,13 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8
     const uint32_t* w_base =
         w1 + static_cast<int64_t>(expert) * kUpExpertWords +
         (static_cast<int64_t>(kt0) * kUpNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base =
-        s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
-        n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s1 + (static_cast<int64_t>(expert) * kUpKGroups + kg0) * kInter +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kUpKGroups + kg0) * kUpNTiles + n_tile)
+        : 0;
 
     auto store_rows_w4a8 = [&](int num_rows, int rt_base) {
         constexpr int kRowGroups = kNWarps * 2;  // Always even (2 or 4) -> 100% warp-convergent
@@ -2033,7 +2151,7 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8
             float acc1[4][4] = {};
             uint4 q0_c = ldg_weight_256(w_base);
             uint4 q1_c = ldg_weight_256(w_base + static_cast<int64_t>(kUpNTiles) * kTileWords);
-            uint2 sv_c = ldg_scale_128(s_base);
+            uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s1, s1_off, sf_g_base) : ldg_scale_128(s_base);
 #pragma unroll 1
             for (int kg = 0; kg < kGroupsPerWarp; ++kg) {
                 const int kt_a = kg * 2;
@@ -2050,16 +2168,25 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8
                 const uint32_t sfb = sf_lo | (sf_hi << 8);
 
                 uint4 q0_n, q1_n;
-                uint2 sv_n;
+                uint2 sv_n = make_uint2(0u, 0u);
                 if (kg + 1 < kGroupsPerWarp) {
                     q0_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_a + 2) * kUpNTiles * kTileWords);
                     q1_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_b + 2) * kUpNTiles * kTileWords);
-                    sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kInter);
+                    if constexpr (!kUseCsf) {
+                        sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kInter);
+                    }
                 }
                 mma_mxfp4_fp8_group_2x(acc0, acc1, q0_c, q1_c, sv_c, t, b0_lo, b1_lo, b0_hi, b1_hi, sfb);
                 q0_c = q0_n;
                 q1_c = q1_n;
-                sv_c = sv_n;
+                if constexpr (kUseCsf) {
+                    if (kg + 1 < kGroupsPerWarp) {
+                        sv_c = load_marlin_csf_u64(
+                            s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+                    }
+                } else {
+                    sv_c = sv_n;
+                }
             }
 
             // Pass 1: rows 0..7
@@ -2107,7 +2234,7 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8
     float acc0[4][4] = {};
     uint4 q0_c = ldg_weight_256(w_base);
     uint4 q1_c = ldg_weight_256(w_base + static_cast<int64_t>(kUpNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale_128(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s1, s1_off, sf_g_base) : ldg_scale_128(s_base);
 #pragma unroll 1
     for (int kg = 0; kg < kGroupsPerWarp; ++kg) {
         const int kt_a = kg * 2;
@@ -2119,16 +2246,25 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8
             sfb = static_cast<uint32_t>(__ldg(xsf0 + kg));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_a + 2) * kUpNTiles * kTileWords);
             q1_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_b + 2) * kUpNTiles * kTileWords);
-            sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kInter);
+            }
         }
         mma_mxfp4_fp8_group_1x(acc0, q0_c, q1_c, sv_c, t, b0, b1, sfb);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s1, s1_off, sf_g_base + static_cast<int64_t>(kg + 1) * kUpNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
 #pragma unroll
@@ -2153,13 +2289,14 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) up_hybrid_w4a8
 // ============================================================================
 // Stage 3 (W4A8, M = 2..128): GEMM2 Native `mxf8f6f4` + Fused topk_weights
 // ============================================================================
-template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl>
+template <int kNWarps, int kSK, int kMinBlocks, bool kAllow16, bool kPdl, bool kUseCsf = false>
 __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_w4a8_kernel(
     const uint8_t* __restrict__ act_q,
     const uint8_t* __restrict__ act_sf,
     const float* __restrict__ topk_weights,
     const uint32_t* __restrict__ w2,
     const uint8_t* __restrict__ s2,
+    const int32_t* __restrict__ s2_off,
     bf16* __restrict__ routed,
     const int* __restrict__ d_slots,
     const int* __restrict__ d_expert,
@@ -2202,11 +2339,16 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_w4
     const int rt0 = (g < count) ? d_flat_routes[offset + g] : -1;
     const uint32_t* w_base = w2 + static_cast<int64_t>(expert) * kDownExpertWords +
                              (static_cast<int64_t>(kt0) * kDownNTiles + n_tile) * kTileWords + lane * 4;
-    const uint8_t* s_base = s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
-                            n_tile * kTileN + g * 8;
+    const uint8_t* s_base = kUseCsf
+        ? nullptr
+        : (s2 + (static_cast<int64_t>(expert) * kDownKGroups + kg0) * kHidden +
+           n_tile * kTileN + g * 8);
+    const int64_t sf_g_base = kUseCsf
+        ? ((static_cast<int64_t>(expert) * kDownKGroups + kg0) * kDownNTiles + n_tile)
+        : 0;
     uint4 q0_c = ldg_weight_256(w_base);
     uint4 q1_c = ldg_weight_256(w_base + static_cast<int64_t>(kDownNTiles) * kTileWords);
-    uint2 sv_c = ldg_scale_128(s_base);
+    uint2 sv_c = kUseCsf ? load_marlin_csf_u64(s2, s2_off, sf_g_base) : ldg_scale_128(s_base);
 
     auto store_rows = [&](int num_rows, int rt_base) {
         constexpr int kRowPairs = kNWarps * (kTileN / 2);
@@ -2264,18 +2406,27 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_w4
                 mma_w_slice_fp8_2x<1>(acc0, acc1, q0_c.y, q1_c.y, sfa_01, b0_lo, b1_lo, b0_hi, b1_hi, sfb);
 
                 uint4 q0_n, q1_n;
-                uint2 sv_n;
+                uint2 sv_n = make_uint2(0u, 0u);
                 if (kg + 1 < kGroupsPerWarp) {
                     q0_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_a + 2) * kDownNTiles * kTileWords);
                     q1_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_b + 2) * kDownNTiles * kTileWords);
-                    sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+                    if constexpr (!kUseCsf) {
+                        sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+                    }
                 }
 
                 mma_w_slice_fp8_2x<2>(acc0, acc1, q0_c.z, q1_c.z, sfa_23, b0_lo, b1_lo, b0_hi, b1_hi, sfb);
                 mma_w_slice_fp8_2x<3>(acc0, acc1, q0_c.w, q1_c.w, sfa_23, b0_lo, b1_lo, b0_hi, b1_hi, sfb);
                 q0_c = q0_n;
                 q1_c = q1_n;
-                sv_c = sv_n;
+                if constexpr (kUseCsf) {
+                    if (kg + 1 < kGroupsPerWarp) {
+                        sv_c = load_marlin_csf_u64(
+                            s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+                    }
+                } else {
+                    sv_c = sv_n;
+                }
             }
 
             // Pass 1: rows 0..7
@@ -2332,16 +2483,25 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) down_hybrid_w4
             sfb = static_cast<uint32_t>(__ldg(asf0 + kg));
         }
         uint4 q0_n, q1_n;
-        uint2 sv_n;
+        uint2 sv_n = make_uint2(0u, 0u);
         if (kg + 1 < kGroupsPerWarp) {
             q0_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_a + 2) * kDownNTiles * kTileWords);
             q1_n = ldg_weight_256(w_base + static_cast<int64_t>(kt_b + 2) * kDownNTiles * kTileWords);
-            sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            if constexpr (!kUseCsf) {
+                sv_n = ldg_scale_128(s_base + static_cast<int64_t>(kg + 1) * kHidden);
+            }
         }
         mma_mxfp4_fp8_group_1x(acc0, q0_c, q1_c, sv_c, t, b0, b1, sfb);
         q0_c = q0_n;
         q1_c = q1_n;
-        sv_c = sv_n;
+        if constexpr (kUseCsf) {
+            if (kg + 1 < kGroupsPerWarp) {
+                sv_c = load_marlin_csf_u64(
+                    s2, s2_off, sf_g_base + static_cast<int64_t>(kg + 1) * kDownNTiles);
+            }
+        } else {
+            sv_c = sv_n;
+        }
     }
 
 #pragma unroll
@@ -2753,7 +2913,7 @@ inline void launch_route(
     }
 }
 
-template <bool kPdl>
+template <bool kPdl, bool kUseCsf>
 inline void dispatch_mxfp4_moe_w4a8(
     int tokens,
     int routes,
@@ -2765,8 +2925,10 @@ inline void dispatch_mxfp4_moe_w4a8(
     const float* w_ptr,
     const uint32_t* w1_ptr,
     const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
     const uint32_t* w2_ptr,
     const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
     uint8_t* ws_act_bytes,
     bf16* routed_ptr,
     bf16* out_ptr,
@@ -2792,7 +2954,7 @@ inline void dispatch_mxfp4_moe_w4a8(
     if (tokens == 1) {
         float* partial_ptr = reinterpret_cast<float*>(routed_ptr);
         launch_with_pdl(
-            up_m1_w4a8_kernel<8, 4, kPdl>,
+            up_m1_w4a8_kernel<8, 4, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(kTopK * kUpNTiles)),
             dim3(256),
             stream,
@@ -2801,13 +2963,14 @@ inline void dispatch_mxfp4_moe_w4a8(
             ids_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_q_ptr,
             act_sf_ptr,
             num_experts,
             clim,
             inv_clim);
         launch_with_pdl(
-            down_m1_w4a8_splitk_kernel<4, 8, 4, kPdl>,
+            down_m1_w4a8_splitk_kernel<4, 8, 4, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(kTopK * kDownNTiles * 4)),
             dim3(256),
             stream,
@@ -2817,6 +2980,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             ids_ptr,
             w2_ptr,
             s2_ptr,
+            s2_off_ptr,
             partial_ptr,
             num_experts);
         if (fc2_norm_ptr != nullptr) {
@@ -2874,7 +3038,7 @@ inline void dispatch_mxfp4_moe_w4a8(
 
     if (tokens <= 8) {
         launch_with_pdl(
-            up_hybrid_w4a8_kernel<1, 4, 6, false, kPdl>,
+            up_hybrid_w4a8_kernel<1, 4, 6, false, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kUpNTiles)),
             dim3(128),
             stream,
@@ -2883,6 +3047,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             x_sf_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_q_ptr,
             act_sf_ptr,
             d_slots,
@@ -2894,7 +3059,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             inv_clim);
     } else if (tokens <= 24) {
         launch_with_pdl(
-            up_hybrid_w4a8_kernel<1, 4, 6, true, kPdl>,
+            up_hybrid_w4a8_kernel<1, 4, 6, true, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kUpNTiles)),
             dim3(128),
             stream,
@@ -2903,6 +3068,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             x_sf_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_q_ptr,
             act_sf_ptr,
             d_slots,
@@ -2915,7 +3081,7 @@ inline void dispatch_mxfp4_moe_w4a8(
     } else {
         constexpr int kUpNBlocks = kUpNTiles / 2;  // 32
         launch_with_pdl(
-            up_hybrid_w4a8_kernel<2, 2, 6, true, kPdl>,
+            up_hybrid_w4a8_kernel<2, 2, 6, true, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kUpNBlocks)),
             dim3(128),
             stream,
@@ -2924,6 +3090,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             x_sf_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_q_ptr,
             act_sf_ptr,
             d_slots,
@@ -2937,7 +3104,7 @@ inline void dispatch_mxfp4_moe_w4a8(
 
     if (tokens <= 8) {
         launch_with_pdl(
-            down_hybrid_w4a8_kernel<1, 8, 4, false, kPdl>,
+            down_hybrid_w4a8_kernel<1, 8, 4, false, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kDownNTiles)),
             dim3(256),
             stream,
@@ -2947,6 +3114,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             w_ptr,
             w2_ptr,
             s2_ptr,
+            s2_off_ptr,
             routed_ptr,
             d_slots,
             d_expert,
@@ -2955,7 +3123,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             d_flat_routes);
     } else {
         launch_with_pdl(
-            down_hybrid_w4a8_kernel<1, 8, 3, true, kPdl>,
+            down_hybrid_w4a8_kernel<1, 8, 3, true, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kDownNTiles)),
             dim3(256),
             stream,
@@ -2965,6 +3133,7 @@ inline void dispatch_mxfp4_moe_w4a8(
             w_ptr,
             w2_ptr,
             s2_ptr,
+            s2_off_ptr,
             routed_ptr,
             d_slots,
             d_expert,
@@ -3000,7 +3169,7 @@ inline void dispatch_mxfp4_moe_w4a8(
     }
 }
 
-template <bool kPdl>
+template <bool kPdl, bool kUseCsf>
 inline void dispatch_mxfp4_moe(
     int tokens,
     int routes,
@@ -3010,8 +3179,10 @@ inline void dispatch_mxfp4_moe(
     const float* w_ptr,
     const uint32_t* w1_ptr,
     const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
     const uint32_t* w2_ptr,
     const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
     bf16* act_ptr,
     bf16* routed_ptr,
     bf16* out_ptr,
@@ -3030,7 +3201,7 @@ inline void dispatch_mxfp4_moe(
         // in down (480 CTAs vs 120 CTAs) aliasing existing g_ws.routed (122 KB << 1.97 MB).
         float* partial_ptr = reinterpret_cast<float*>(routed_ptr);
         launch_with_pdl(
-            up_m1_direct_kernel<8, 4, kPdl>,
+            up_m1_direct_kernel<8, 4, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(kTopK * kUpNTiles)),
             dim3(256),
             stream,
@@ -3039,12 +3210,13 @@ inline void dispatch_mxfp4_moe(
             ids_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_ptr,
             num_experts,
             clim,
             inv_clim);
         launch_with_pdl(
-            down_m1_splitk_kernel<4, 8, 4, kPdl>,
+            down_m1_splitk_kernel<4, 8, 4, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(kTopK * kDownNTiles * 4)),
             dim3(256),
             stream,
@@ -3053,6 +3225,7 @@ inline void dispatch_mxfp4_moe(
             ids_ptr,
             w2_ptr,
             s2_ptr,
+            s2_off_ptr,
             partial_ptr,
             num_experts);
         if (fc2_norm_ptr != nullptr) {
@@ -3100,7 +3273,7 @@ inline void dispatch_mxfp4_moe(
 
     if (tokens <= 8) {
         launch_with_pdl(
-            up_hybrid_kernel<1, 4, 6, false, kPdl>,
+            up_hybrid_kernel<1, 4, 6, false, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kUpNTiles)),
             dim3(128),
             stream,
@@ -3108,6 +3281,7 @@ inline void dispatch_mxfp4_moe(
             x_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_ptr,
             d_slots,
             d_expert,
@@ -3118,7 +3292,7 @@ inline void dispatch_mxfp4_moe(
             inv_clim);
     } else if (tokens <= 24) {
         launch_with_pdl(
-            up_hybrid_kernel<1, 4, 6, true, kPdl>,
+            up_hybrid_kernel<1, 4, 6, true, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kUpNTiles)),
             dim3(128),
             stream,
@@ -3126,6 +3300,7 @@ inline void dispatch_mxfp4_moe(
             x_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_ptr,
             d_slots,
             d_expert,
@@ -3137,7 +3312,7 @@ inline void dispatch_mxfp4_moe(
     } else {
         constexpr int kUpNBlocks = kUpNTiles / 2;  // 32
         launch_with_pdl(
-            up_hybrid_kernel<2, 2, 6, true, kPdl>,
+            up_hybrid_kernel<2, 2, 6, true, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kUpNBlocks)),
             dim3(128),
             stream,
@@ -3145,6 +3320,7 @@ inline void dispatch_mxfp4_moe(
             x_ptr,
             w1_ptr,
             s1_ptr,
+            s1_off_ptr,
             act_ptr,
             d_slots,
             d_expert,
@@ -3157,7 +3333,7 @@ inline void dispatch_mxfp4_moe(
 
     if (tokens <= 8) {
         launch_with_pdl(
-            down_hybrid_kernel<1, 8, 4, false, kPdl>,
+            down_hybrid_kernel<1, 8, 4, false, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kDownNTiles)),
             dim3(256),
             stream,
@@ -3166,6 +3342,7 @@ inline void dispatch_mxfp4_moe(
             w_ptr,
             w2_ptr,
             s2_ptr,
+            s2_off_ptr,
             routed_ptr,
             d_slots,
             d_expert,
@@ -3174,7 +3351,7 @@ inline void dispatch_mxfp4_moe(
             d_flat_routes);
     } else {
         launch_with_pdl(
-            down_hybrid_kernel<1, 8, 3, true, kPdl>,
+            down_hybrid_kernel<1, 8, 3, true, kPdl, kUseCsf>,
             dim3(static_cast<unsigned>(max_slots * kDownNTiles)),
             dim3(256),
             stream,
@@ -3183,6 +3360,7 @@ inline void dispatch_mxfp4_moe(
             w_ptr,
             w2_ptr,
             s2_ptr,
+            s2_off_ptr,
             routed_ptr,
             d_slots,
             d_expert,
@@ -3306,14 +3484,17 @@ bool mxfp4_moe_relu2_prealloc(
     return qf_moe_mxfp4_relu2::g_ws.ensure(like, req);
 }
 
-at::Tensor mxfp4_moe_relu2_decode(
+template <bool kUseCsf>
+inline at::Tensor mxfp4_moe_relu2_decode_impl(
     const at::Tensor& x,
     const at::Tensor& topk_ids,
     const at::Tensor& topk_weights,
     const at::Tensor& w1,
     const at::Tensor& w1_scale,
+    const c10::optional<at::Tensor>& w1_sf_offsets,
     const at::Tensor& w2,
     const at::Tensor& w2_scale,
+    const c10::optional<at::Tensor>& w2_sf_offsets,
     double clamp_limit,
     const c10::optional<at::Tensor>& out_opt,
     bool pdl,
@@ -3350,14 +3531,45 @@ at::Tensor mxfp4_moe_relu2_decode(
     TORCH_CHECK(w2.is_cuda() && w2.is_contiguous() && w2.dtype() == torch::kInt32 &&
                     w2.size(0) == num_experts && w2.size(1) * w2.size(2) == kDownExpertWords,
                 "mxfp4_moe_relu2_decode: w2 is not Marlin-packed [E, 256, 1536] int32");
-    TORCH_CHECK(w1_scale.is_cuda() && w1_scale.is_contiguous() && w1_scale.element_size() == 1 &&
-                    w1_scale.size(0) == num_experts &&
-                    w1_scale.size(1) * w1_scale.size(2) == static_cast<int64_t>(kUpKGroups) * kInter,
-                "mxfp4_moe_relu2_decode: w1_scale shape mismatch");
-    TORCH_CHECK(w2_scale.is_cuda() && w2_scale.is_contiguous() && w2_scale.element_size() == 1 &&
-                    w2_scale.size(0) == num_experts &&
-                    w2_scale.size(1) * w2_scale.size(2) == static_cast<int64_t>(kDownKGroups) * kHidden,
-                "mxfp4_moe_relu2_decode: w2_scale shape mismatch");
+
+    const int32_t* s1_off_ptr = nullptr;
+    const int32_t* s2_off_ptr = nullptr;
+    if constexpr (kUseCsf) {
+        const int64_t w1_groups = static_cast<int64_t>(num_experts) * kUpKGroups * kUpNTiles;
+        const int64_t w2_groups = static_cast<int64_t>(num_experts) * kDownKGroups * kDownNTiles;
+        TORCH_CHECK(w1_scale.is_cuda() && w1_scale.device() == x.device() &&
+                        w1_scale.is_contiguous() && w1_scale.dim() == 1 &&
+                        w1_scale.scalar_type() == at::kByte,
+                    "mxfp4_moe_relu2_decode_csf: w1_sf_payload must be contiguous 1D uint8");
+        TORCH_CHECK(w2_scale.is_cuda() && w2_scale.device() == x.device() &&
+                        w2_scale.is_contiguous() && w2_scale.dim() == 1 &&
+                        w2_scale.scalar_type() == at::kByte,
+                    "mxfp4_moe_relu2_decode_csf: w2_sf_payload must be contiguous 1D uint8");
+        TORCH_CHECK(w1_sf_offsets.has_value() && w1_sf_offsets.value().defined() &&
+                        w2_sf_offsets.has_value() && w2_sf_offsets.value().defined(),
+                    "mxfp4_moe_relu2_decode_csf: w1_sf_offsets and w2_sf_offsets are required");
+        const auto& off1 = w1_sf_offsets.value();
+        const auto& off2 = w2_sf_offsets.value();
+        TORCH_CHECK(off1.is_cuda() && off1.device() == x.device() && off1.is_contiguous() &&
+                        off1.dim() == 1 && off1.scalar_type() == at::kInt &&
+                        off1.size(0) == w1_groups + 1,
+                    "mxfp4_moe_relu2_decode_csf: w1_sf_offsets length mismatch");
+        TORCH_CHECK(off2.is_cuda() && off2.device() == x.device() && off2.is_contiguous() &&
+                        off2.dim() == 1 && off2.scalar_type() == at::kInt &&
+                        off2.size(0) == w2_groups + 1,
+                    "mxfp4_moe_relu2_decode_csf: w2_sf_offsets length mismatch");
+        s1_off_ptr = off1.data_ptr<int32_t>();
+        s2_off_ptr = off2.data_ptr<int32_t>();
+    } else {
+        TORCH_CHECK(w1_scale.is_cuda() && w1_scale.is_contiguous() && w1_scale.element_size() == 1 &&
+                        w1_scale.size(0) == num_experts &&
+                        w1_scale.size(1) * w1_scale.size(2) == static_cast<int64_t>(kUpKGroups) * kInter,
+                    "mxfp4_moe_relu2_decode: w1_scale shape mismatch");
+        TORCH_CHECK(w2_scale.is_cuda() && w2_scale.is_contiguous() && w2_scale.element_size() == 1 &&
+                        w2_scale.size(0) == num_experts &&
+                        w2_scale.size(1) * w2_scale.size(2) == static_cast<int64_t>(kDownKGroups) * kHidden,
+                    "mxfp4_moe_relu2_decode: w2_scale shape mismatch");
+    }
 
     const bf16* fc2_norm_ptr = nullptr;
     float fc2_norm_eps_f = 0.0f;
@@ -3378,7 +3590,7 @@ at::Tensor mxfp4_moe_relu2_decode(
                 "mxfp4_moe_relu2_decode: workspace not preallocated before CUDA graph capture");
 
     at::Tensor out;
-    if (out_opt.has_value()) {
+    if (out_opt.has_value() && out_opt.value().defined()) {
         out = out_opt.value();
         TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dtype() == torch::kBFloat16 &&
                         out.sizes() == x.sizes(),
@@ -3416,37 +3628,83 @@ at::Tensor mxfp4_moe_relu2_decode(
     if (use_w4a8) {
         auto* ws_act_bytes = reinterpret_cast<uint8_t*>(g_ws.act.data_ptr());
         if (pdl) {
-            dispatch_mxfp4_moe_w4a8<true>(
+            dispatch_mxfp4_moe_w4a8<true, kUseCsf>(
                 tokens, routes, num_experts, g_ws.max_m, max_r,
-                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 ws_act_bytes, routed_ptr, out_ptr,
                 d_slots, d_expert, d_count, d_offset, d_flat_routes,
                 fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim, stream);
         } else {
-            dispatch_mxfp4_moe_w4a8<false>(
+            dispatch_mxfp4_moe_w4a8<false, kUseCsf>(
                 tokens, routes, num_experts, g_ws.max_m, max_r,
-                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+                x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 ws_act_bytes, routed_ptr, out_ptr,
                 d_slots, d_expert, d_count, d_offset, d_flat_routes,
                 fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim, stream);
         }
     } else if (pdl) {
-        dispatch_mxfp4_moe<true>(
+        dispatch_mxfp4_moe<true, kUseCsf>(
             tokens, routes, num_experts,
-            x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+            x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
             act_ptr, routed_ptr, out_ptr,
             d_slots, d_expert, d_count, d_offset, d_flat_routes,
             fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim, stream);
     } else {
-        dispatch_mxfp4_moe<false>(
+        dispatch_mxfp4_moe<false, kUseCsf>(
             tokens, routes, num_experts,
-            x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr,
+            x_ptr, ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
             act_ptr, routed_ptr, out_ptr,
             d_slots, d_expert, d_count, d_offset, d_flat_routes,
             fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim, stream);
     }
 
     return out;
+}
+
+at::Tensor mxfp4_moe_relu2_decode(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight_opt,
+    double fc2_norm_eps,
+    int64_t variant) {
+    return mxfp4_moe_relu2_decode_impl<false>(
+        x, topk_ids, topk_weights,
+        w1, w1_scale, c10::nullopt,
+        w2, w2_scale, c10::nullopt,
+        clamp_limit, out_opt, pdl,
+        fc2_norm_weight_opt, fc2_norm_eps, variant);
+}
+
+at::Tensor mxfp4_moe_relu2_decode_csf(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_sf_payload,
+    const at::Tensor& w1_sf_offsets,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf_payload,
+    const at::Tensor& w2_sf_offsets,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight_opt,
+    double fc2_norm_eps,
+    int64_t variant) {
+    return mxfp4_moe_relu2_decode_impl<true>(
+        x, topk_ids, topk_weights,
+        w1, w1_sf_payload, w1_sf_offsets,
+        w2, w2_sf_payload, w2_sf_offsets,
+        clamp_limit, out_opt, pdl,
+        fc2_norm_weight_opt, fc2_norm_eps, variant);
 }
 
 std::tuple<at::Tensor, at::Tensor> route_mistral5_sm120(

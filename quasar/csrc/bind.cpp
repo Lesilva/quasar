@@ -354,6 +354,412 @@ at::Tensor gdn_recurrent_verify_sm120(
     bool round_beta_bf16,
     bool pdl);
 
+bool qf_moe_nvfp4_transposed_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t max_h,
+    int64_t max_i,
+    int64_t max_topk,
+    int64_t max_e);
+
+at::Tensor qf_moe_nvfp4_transposed(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w13,
+    const at::Tensor& w13_sf,
+    const at::Tensor& g1_alpha,
+    const at::Tensor& a1_gscale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf,
+    const at::Tensor& g2_alpha,
+    const at::Tensor& a2_gscale,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl);
+
+bool qf_fused_router_topk_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t max_experts,
+    int64_t max_split_k);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_fused_router_topk(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const c10::optional<at::Tensor>& correction_bias,
+    int64_t top_k,
+    int64_t score_func,
+    bool renormalize,
+    double routed_scaling_factor,
+    bool pdl,
+    int64_t cluster_size_override);
+
+at::Tensor qf_bf12_csr_gemv(
+    const at::Tensor& x,
+    const at::Tensor& packed_dense,
+    const at::Tensor& csr_row_ptr,
+    const at::Tensor& csr_col_val,
+    int64_t lut0,
+    int64_t lut1,
+    int64_t lut2,
+    int64_t lut3,
+    const c10::optional<at::Tensor>& out,
+    bool out_fp32,
+    bool pdl,
+    int64_t variant);
+
+std::tuple<at::Tensor, at::Tensor> qf_rmsnorm_to_mxfp8(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    double eps,
+    const c10::optional<at::Tensor>& residual,
+    const c10::optional<at::Tensor>& xq_out,
+    const c10::optional<at::Tensor>& xsf_out,
+    const c10::optional<at::Tensor>& residual_out,
+    bool pdl);
+
+std::tuple<at::Tensor, at::Tensor> qf_gated_rmsnorm_to_mxfp8(
+    const at::Tensor& x,
+    const at::Tensor& z,
+    const at::Tensor& weight,
+    double eps,
+    int64_t group_size,
+    bool sigmoid_gate,
+    const c10::optional<at::Tensor>& xq_out,
+    const c10::optional<at::Tensor>& xsf_out,
+    bool pdl);
+
+at::Tensor mxfp8_gemm_preq(
+    const at::Tensor& xq,
+    const at::Tensor& xsf,
+    const at::Tensor& weight,
+    const at::Tensor& weight_scale_inv,
+    const c10::optional<at::Tensor>& out,
+    const c10::optional<at::Tensor>& bias,
+    bool pdl,
+    int64_t variant,
+    double clamp_limit);
+
+at::Tensor sparse_mqa_indexer_ragged_topk_sm120(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& k,
+    const at::Tensor& k_scales,
+    const at::Tensor& starts,
+    const at::Tensor& ends,
+    int64_t topk,
+    int64_t num_heads,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl);
+
+at::Tensor sparse_mqa_indexer_paged_topk_sm120(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& k_cache,
+    const at::Tensor& block_table,
+    const at::Tensor& context_lens,
+    int64_t topk,
+    int64_t num_heads,
+    const c10::optional<at::Tensor>& row_to_req,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl);
+
+bool qf_persistent_shortcut_moe_prealloc(
+    const at::Tensor& like,
+    int64_t max_m);
+
+at::Tensor qf_persistent_shortcut_moe(
+    const at::Tensor& x,
+    const at::Tensor& gate_w,
+    const c10::optional<at::Tensor>& correction_bias,
+    const at::Tensor& fc1_latent_w,
+    const c10::optional<at::Tensor>& fc1_latent_scale,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    const c10::optional<at::Tensor>& fc2_norm_w,
+    const at::Tensor& fc2_latent_w,
+    const c10::optional<at::Tensor>& fc2_latent_scale,
+    const c10::optional<at::Tensor>& residual,
+    const c10::optional<at::Tensor>& out,
+    double clamp_limit,
+    double fc2_norm_eps,
+    bool renormalize,
+    bool bias_on_logits,
+    double routed_scale,
+    bool pdl);
+
+bool qf_persistent_hc_moe_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t max_h,
+    int64_t max_i,
+    int64_t max_e,
+    int64_t max_topk);
+
+at::Tensor qf_persistent_hc_moe(
+    const at::Tensor& x,
+    const at::Tensor& gate_w,
+    const c10::optional<at::Tensor>& correction_bias,
+    const at::Tensor& w13,
+    const at::Tensor& w13_sf,
+    const at::Tensor& g1_alpha,
+    const at::Tensor& a1_gscale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf,
+    const at::Tensor& g2_alpha,
+    const at::Tensor& a2_gscale,
+    const c10::optional<at::Tensor>& shared_out,
+    const c10::optional<at::Tensor>& shared_gate_w,
+    const c10::optional<at::Tensor>& out,
+    int64_t top_k,
+    int64_t score_func,
+    bool renormalize,
+    double routed_scaling_factor,
+    bool pdl,
+    int64_t shared_event_handle);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_csf_encode_scales(
+    const at::Tensor& scales_u8,
+    int64_t group_size);
+
+at::Tensor qf_csf_decode_scales(
+    const at::Tensor& payload_u8,
+    const at::Tensor& group_offsets_i32,
+    int64_t num_rows,
+    int64_t num_cols,
+    int64_t group_size,
+    const c10::optional<at::Tensor>& out,
+    bool pdl);
+
+at::Tensor qf_csf_decode_experts_subset(
+    const at::Tensor& payload_u8,
+    const at::Tensor& group_offsets_i32,
+    const at::Tensor& expert_ids_i32,
+    int64_t num_experts,
+    int64_t expert_bytes,
+    int64_t group_size,
+    const c10::optional<at::Tensor>& out,
+    bool pdl);
+
+void qf_csf_scatter_topk_experts_pair(
+    const at::Tensor& w13_payload_u8,
+    const at::Tensor& w13_group_offsets_i32,
+    int64_t w13_expert_bytes,
+    const at::Tensor& w2_payload_u8,
+    const at::Tensor& w2_group_offsets_i32,
+    int64_t w2_expert_bytes,
+    const at::Tensor& topk_ids_i32,
+    int64_t num_experts,
+    int64_t group_size,
+    const at::Tensor& w13_out_u8,
+    const at::Tensor& w2_out_u8,
+    bool pdl);
+
+void qf_csf_scatter_topk_experts(
+    const at::Tensor& payload_u8,
+    const at::Tensor& group_offsets_i32,
+    const at::Tensor& topk_ids_i32,
+    int64_t num_experts,
+    int64_t expert_bytes,
+    int64_t group_size,
+    const at::Tensor& out_u8,
+    bool pdl);
+
+bool qf_mxfp8_prefill_prealloc(
+    const at::Tensor& like,
+    int64_t max_m,
+    int64_t max_k);
+
+std::tuple<at::Tensor, at::Tensor> qf_mxfp8_quantize_bf16_sm120(
+    const at::Tensor& x,
+    const c10::optional<at::Tensor>& xq_out_opt,
+    const c10::optional<at::Tensor>& xsf_out_opt,
+    bool pdl);
+
+at::Tensor qf_mxfp8_prefill_gemm_preq_sm120(
+    const at::Tensor& a_fp8,
+    const at::Tensor& a_sf,
+    const at::Tensor& w_fp8,
+    const at::Tensor& w_sf,
+    const c10::optional<at::Tensor>& out_opt,
+    const c10::optional<at::Tensor>& bias_opt,
+    bool pdl,
+    int64_t variant,
+    double clamp_limit);
+
+at::Tensor qf_mxfp8_prefill_gemm_sm120(
+    const at::Tensor& x,
+    const at::Tensor& w_fp8,
+    const at::Tensor& w_sf,
+    const c10::optional<at::Tensor>& out_opt,
+    const c10::optional<at::Tensor>& bias_opt,
+    bool pdl,
+    int64_t variant,
+    double clamp_limit);
+
+at::Tensor qf_persistent_hc_moe_with_shared(
+    const at::Tensor& x,
+    const at::Tensor& gate_w,
+    const c10::optional<at::Tensor>& correction_bias,
+    const at::Tensor& w13,
+    const at::Tensor& w13_sf,
+    const at::Tensor& g1_alpha,
+    const at::Tensor& a1_gscale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf,
+    const at::Tensor& g2_alpha,
+    const at::Tensor& a2_gscale,
+    const at::Tensor& shared_gate_up_w,
+    const c10::optional<at::Tensor>& shared_gate_up_scale,
+    const at::Tensor& shared_down_w,
+    const c10::optional<at::Tensor>& shared_down_scale,
+    const c10::optional<at::Tensor>& shared_gate_w,
+    const c10::optional<at::Tensor>& out_opt,
+    int64_t top_k,
+    int64_t score_func,
+    bool renormalize,
+    double routed_scaling_factor,
+    bool pdl);
+
+at::Tensor qf_persistent_shortcut_moe_with_shared(
+    const at::Tensor& x,
+    const at::Tensor& gate_w,
+    const c10::optional<at::Tensor>& correction_bias,
+    const at::Tensor& fc1_latent_w,
+    const c10::optional<at::Tensor>& fc1_latent_scale,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    const c10::optional<at::Tensor>& fc2_norm_w,
+    const at::Tensor& fc2_latent_w,
+    const c10::optional<at::Tensor>& fc2_latent_scale,
+    const c10::optional<at::Tensor>& shared_x,
+    const at::Tensor& shared_up_w,
+    const c10::optional<at::Tensor>& shared_up_scale,
+    const at::Tensor& shared_down_w,
+    const c10::optional<at::Tensor>& shared_down_scale,
+    const c10::optional<at::Tensor>& residual,
+    const c10::optional<at::Tensor>& out_opt,
+    double clamp_limit,
+    double shared_clamp_limit,
+    double fc2_norm_eps,
+    bool renormalize,
+    bool bias_on_logits,
+    double routed_scale,
+    bool pdl);
+
+void qf_pack_sparse_mqa_nvfp4_kv_sm120(
+    const at::Tensor& rows,
+    const at::Tensor& loc,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    bool pdl);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qf_csf_encode_nvfp4_16x4(
+    const at::Tensor& scales_128x4_u8,
+    int64_t num_experts,
+    int64_t n_rows,
+    int64_t k_sf_cols);
+
+at::Tensor qf_csf_decode_nvfp4_16x4_to_128x4(
+    const at::Tensor& payload_u8,
+    const at::Tensor& group_offsets_i32,
+    int64_t num_experts,
+    int64_t n_rows,
+    int64_t k_sf_cols,
+    const c10::optional<at::Tensor>& out,
+    bool pdl);
+
+at::Tensor qf_persistent_hc_moe_csf(
+    const at::Tensor& x,
+    const at::Tensor& gate_w,
+    const c10::optional<at::Tensor>& correction_bias,
+    const at::Tensor& w13,
+    const at::Tensor& w13_sf_payload,
+    const at::Tensor& w13_sf_offsets,
+    const at::Tensor& g1_alpha,
+    const at::Tensor& a1_gscale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf_payload,
+    const at::Tensor& w2_sf_offsets,
+    const at::Tensor& g2_alpha,
+    const at::Tensor& a2_gscale,
+    const c10::optional<at::Tensor>& shared_out,
+    const c10::optional<at::Tensor>& shared_gate_w,
+    const c10::optional<at::Tensor>& out_opt,
+    int64_t top_k,
+    int64_t score_func,
+    bool renormalize,
+    double routed_scaling_factor,
+    bool pdl,
+    int64_t shared_event_handle);
+
+at::Tensor qf_persistent_hc_moe_with_shared_csf(
+    const at::Tensor& x,
+    const at::Tensor& gate_w,
+    const c10::optional<at::Tensor>& correction_bias,
+    const at::Tensor& w13,
+    const at::Tensor& w13_sf_payload,
+    const at::Tensor& w13_sf_offsets,
+    const at::Tensor& g1_alpha,
+    const at::Tensor& a1_gscale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf_payload,
+    const at::Tensor& w2_sf_offsets,
+    const at::Tensor& g2_alpha,
+    const at::Tensor& a2_gscale,
+    const at::Tensor& shared_gate_up_w,
+    const c10::optional<at::Tensor>& shared_gate_up_scale,
+    const at::Tensor& shared_down_w,
+    const c10::optional<at::Tensor>& shared_down_scale,
+    const c10::optional<at::Tensor>& shared_gate_w,
+    const c10::optional<at::Tensor>& out_opt,
+    int64_t top_k,
+    int64_t score_func,
+    bool renormalize,
+    double routed_scaling_factor,
+    bool pdl);
+
+at::Tensor mxfp4_moe_relu2_decode_csf(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_sf_payload,
+    const at::Tensor& w1_sf_offsets,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf_payload,
+    const at::Tensor& w2_sf_offsets,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight_opt,
+    double fc2_norm_eps,
+    int64_t variant);
+
+at::Tensor mxfp4_moe_relu2_prefill_csf(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_sf_payload,
+    const at::Tensor& w1_sf_offsets,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf_payload,
+    const at::Tensor& w2_sf_offsets,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    int64_t variant);
+
+std::tuple<at::Tensor, at::Tensor> qf_clamped_relu2_to_mxfp8_swizzled_sm120(
+    const at::Tensor& x,
+    double limit,
+    bool pdl);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -579,4 +985,222 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("softplus_beta") = 1.0, py::arg("softplus_threshold") = 20.0,
           py::arg("use_qk_l2norm") = true, py::arg("disable_state_update") = true,
           py::arg("round_beta_bf16") = false, py::arg("pdl") = true);
+    m.def("qf_moe_nvfp4_transposed_prealloc", &qf_moe_nvfp4_transposed_prealloc,
+          "Preallocate persistent workspace for SM120 transposed m16n8k64 NVFP4 decode MoE",
+          py::arg("like"), py::arg("max_m") = 32, py::arg("max_h") = 2560,
+          py::arg("max_i") = 640, py::arg("max_topk") = 10, py::arg("max_e") = 512);
+    m.def("qf_moe_nvfp4_transposed", &qf_moe_nvfp4_transposed,
+          "SM120 transposed m16n8k64 NVFP4 direct decode MoE (A=weight[16,64], B=act[8,64], 4-kernel PDL, BF16x2 scatter-add)",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"), py::arg("a1_gscale"),
+          py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gscale"),
+          py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("qf_fused_router_topk_prealloc", &qf_fused_router_topk_prealloc,
+          "Preallocate persistent workspace for SM120 single-launch PDL+DSMEM fused Router GEMV + Top-K",
+          py::arg("like"), py::arg("max_m") = 32, py::arg("max_experts") = 512,
+          py::arg("max_split_k") = 4);
+    m.def("qf_fused_router_topk", &qf_fused_router_topk,
+          "SM120 single-launch PDL+DSMEM cluster fused BF16 Router GEMV + Top-K (M<=32, E<=512, K<=16)",
+          py::arg("x"), py::arg("weight"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("top_k") = 8, py::arg("score_func") = 0,
+          py::arg("renormalize") = true, py::arg("routed_scaling_factor") = 1.0,
+          py::arg("pdl") = true, py::arg("cluster_size_override") = 0);
+    m.def("qf_bf12_csr_gemv", &qf_bf12_csr_gemv,
+          "SM120/SM121 AOT CUDA bit-exact lossless BF12 + CSR Tensor-Core GEMV (M=1..64, 256-bit evict_first, PDL)",
+          py::arg("x"), py::arg("packed_dense"), py::arg("csr_row_ptr"), py::arg("csr_col_val"),
+          py::arg("lut0"), py::arg("lut1"), py::arg("lut2"), py::arg("lut3"),
+          py::arg("out") = c10::nullopt, py::arg("out_fp32") = true,
+          py::arg("pdl") = true, py::arg("variant") = 0);
+    m.def("qf_rmsnorm_to_mxfp8", &qf_rmsnorm_to_mxfp8,
+          "SM120/SM121 Zero-BF16-intermediate fused RMSNorm (+ optional residual) -> MXFP8 (xq, xsf)",
+          py::arg("x"), py::arg("weight"), py::arg("eps") = 1e-6,
+          py::arg("residual") = c10::nullopt,
+          py::arg("xq_out") = c10::nullopt, py::arg("xsf_out") = c10::nullopt,
+          py::arg("residual_out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("qf_gated_rmsnorm_to_mxfp8", &qf_gated_rmsnorm_to_mxfp8,
+          "SM120/SM121 Zero-BF16-intermediate fused Gated RMSNorm (SiLU/Sigmoid, full or G in {64,128,256}) -> MXFP8 (xq, xsf)",
+          py::arg("x"), py::arg("z"), py::arg("weight"), py::arg("eps") = 1e-6,
+          py::arg("group_size") = 0, py::arg("sigmoid_gate") = false,
+          py::arg("xq_out") = c10::nullopt, py::arg("xsf_out") = c10::nullopt,
+          py::arg("pdl") = true);
+    m.def("mxfp8_gemm_preq", &mxfp8_gemm_preq,
+          "SM120/SM121 pre-quantized hardware mxf8f6f4 TC GEMM consuming (xq, xsf) directly",
+          py::arg("xq"), py::arg("xsf"), py::arg("weight"), py::arg("weight_scale_inv"),
+          py::arg("out") = c10::nullopt, py::arg("bias") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("variant") = 0, py::arg("clamp_limit") = 0.0);
+    m.def("sparse_mqa_indexer_ragged_topk_sm120", &sparse_mqa_indexer_ragged_topk_sm120,
+          "SM120/SM121 AOT FP8 TC Ragged Sparse-MQA Indexer with fused in-SMEM 10+10+6+6 exact Radix-TopK (zero dense HBM logits)",
+          py::arg("q"), py::arg("weights"), py::arg("k"), py::arg("k_scales"),
+          py::arg("starts"), py::arg("ends"),
+          py::arg("topk") = 2048, py::arg("num_heads") = 0,
+          py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("sparse_mqa_indexer_paged_topk_sm120", &sparse_mqa_indexer_paged_topk_sm120,
+          "SM120/SM121 AOT FP8 TC Paged Sparse-MQA Indexer with fused in-SMEM 10+10+6+6 exact Radix-TopK (zero dense HBM logits)",
+          py::arg("q"), py::arg("weights"), py::arg("k_cache"),
+          py::arg("block_table"), py::arg("context_lens"),
+          py::arg("topk") = 2048, py::arg("num_heads") = 0,
+          py::arg("row_to_req") = c10::nullopt,
+          py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("qf_persistent_shortcut_moe_prealloc", &qf_persistent_shortcut_moe_prealloc,
+          "Preallocate isolated sync header and L2-pinned workspace for GB202 persistent Shortcut MoE",
+          py::arg("like"), py::arg("max_m") = 16);
+    m.def("qf_persistent_shortcut_moe", &qf_persistent_shortcut_moe,
+          "GB202 3-CTA/SM persistent single-launch Shortcut MoE megakernel (NemoChonk-Nano, M=1..16, BF16/MXFP8 latent, Marlin MXFP4)",
+          py::arg("x"), py::arg("gate_w"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("fc1_latent_w"), py::arg("fc1_latent_scale") = c10::nullopt,
+          py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
+          py::arg("fc2_norm_w") = c10::nullopt,
+          py::arg("fc2_latent_w"), py::arg("fc2_latent_scale") = c10::nullopt,
+          py::arg("residual") = c10::nullopt, py::arg("out") = c10::nullopt,
+          py::arg("clamp_limit") = 16.0, py::arg("fc2_norm_eps") = 1e-6,
+          py::arg("renormalize") = true, py::arg("bias_on_logits") = false,
+          py::arg("routed_scale") = 1.0, py::arg("pdl") = true);
+    m.def("qf_persistent_hc_moe_prealloc", &qf_persistent_hc_moe_prealloc,
+          "Preallocate isolated sync header and L2-pinned workspace for GB202 persistent HC NVFP4 MoE",
+          py::arg("like"), py::arg("max_m") = 16, py::arg("max_h") = 2560,
+          py::arg("max_i") = 640, py::arg("max_e") = 512, py::arg("max_topk") = 10);
+    m.def("qf_persistent_hc_moe", &qf_persistent_hc_moe,
+          "GB202 3-CTA/SM persistent single-launch Post-Attn NVFP4 MoE megakernel (Qwen4-35B & Agent-Venus-125B, M=1..16)",
+          py::arg("x"), py::arg("gate_w"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"), py::arg("a1_gscale"),
+          py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gscale"),
+          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt,
+          py::arg("out") = c10::nullopt,
+          py::arg("top_k") = 8, py::arg("score_func") = 0,
+          py::arg("renormalize") = true, py::arg("routed_scaling_factor") = 1.0,
+          py::arg("pdl") = true, py::arg("shared_event") = 0);
+    m.def("qf_csf_encode_scales", &qf_csf_encode_scales,
+          "SM120/SM121 AOT GPU parallel 0-ULP lossless CSF expert scale encoder (csf_32x2_v1, group_size in {32, 64})",
+          py::arg("scales_u8"), py::arg("group_size") = 64);
+    m.def("qf_csf_decode_scales", &qf_csf_decode_scales,
+          "SM120/SM121 AOT GPU 0-ULP bit-exact CSF full scale decoder (zero-SMEM, CUDA-Graph safe, PDL)",
+          py::arg("payload_u8"), py::arg("group_offsets_i32"),
+          py::arg("num_rows"), py::arg("num_cols"),
+          py::arg("group_size") = 64,
+          py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true);
+    m.def("qf_csf_decode_experts_subset", &qf_csf_decode_experts_subset,
+          "SM120/SM121 AOT GPU 0-ULP bit-exact CSF active-expert subset decoder into L2-resident scratch (CUDA-Graph safe, PDL)",
+          py::arg("payload_u8"), py::arg("group_offsets_i32"),
+          py::arg("expert_ids_i32"), py::arg("num_experts"),
+          py::arg("expert_bytes"), py::arg("group_size") = 64,
+          py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true);
+    m.def("qf_csf_scatter_topk_experts_pair", &qf_csf_scatter_topk_experts_pair,
+          "SM120 0-ULP CSF direct GPU scatter-decode of (w13, w2) scales for topk_ids[M, K] into shared [E, ...] scratch",
+          py::arg("w13_payload_u8"), py::arg("w13_group_offsets_i32"), py::arg("w13_expert_bytes"),
+          py::arg("w2_payload_u8"), py::arg("w2_group_offsets_i32"), py::arg("w2_expert_bytes"),
+          py::arg("topk_ids_i32"), py::arg("num_experts"), py::arg("group_size"),
+          py::arg("w13_out_u8"), py::arg("w2_out_u8"), py::arg("pdl") = true);
+    m.def("qf_csf_scatter_topk_experts", &qf_csf_scatter_topk_experts,
+          "SM120 0-ULP CSF direct GPU scatter-decode of a single scale tensor for topk_ids[M, K] into [E, ...] scratch",
+          py::arg("payload_u8"), py::arg("group_offsets_i32"), py::arg("topk_ids_i32"),
+          py::arg("num_experts"), py::arg("expert_bytes"), py::arg("group_size"),
+          py::arg("out_u8"), py::arg("pdl") = true);
+    m.def("qf_mxfp8_prefill_prealloc", &qf_mxfp8_prefill_prealloc,
+          "Preallocate SM120 MXFP8 prefill Stream-K & quant scratch",
+          py::arg("like"), py::arg("max_m") = 8192, py::arg("max_k") = 9216);
+    m.def("qf_mxfp8_quantize_bf16_sm120", &qf_mxfp8_quantize_bf16_sm120,
+          "SM120 vectorized BF16 -> canonical MXFP8 (E4M3 + UE8M0 block-32)",
+          py::arg("x"), py::arg("xq_out") = c10::nullopt,
+          py::arg("xsf_out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("qf_mxfp8_prefill_gemm_preq_sm120", &qf_mxfp8_prefill_gemm_preq_sm120,
+          "SM120 mxf8f6f4 128x256/128x128 Hybrid DP+Stream-K prefill GEMM (pre-quantized input)",
+          py::arg("a_fp8"), py::arg("a_sf"), py::arg("w_fp8"), py::arg("w_sf"),
+          py::arg("out") = c10::nullopt, py::arg("bias") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("variant") = 0, py::arg("clamp_limit") = 0.0);
+    m.def("qf_mxfp8_prefill_gemm_sm120", &qf_mxfp8_prefill_gemm_sm120,
+          "SM120 mxf8f6f4 128x256/128x128 Hybrid DP+Stream-K prefill GEMM (BF16 input)",
+          py::arg("x"), py::arg("w_fp8"), py::arg("w_sf"),
+          py::arg("out") = c10::nullopt, py::arg("bias") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("variant") = 0, py::arg("clamp_limit") = 0.0);
+    m.def("qf_persistent_hc_moe_with_shared", &qf_persistent_hc_moe_with_shared,
+          "SM120/SM121 persistent decode megakernel for high-cardinality NVFP4 MoE + fused BF16/FP8 gated shared expert",
+          py::arg("x"), py::arg("gate_w"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"), py::arg("a1_gscale"),
+          py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gscale"),
+          py::arg("shared_gate_up_w"), py::arg("shared_gate_up_scale") = c10::nullopt,
+          py::arg("shared_down_w"), py::arg("shared_down_scale") = c10::nullopt,
+          py::arg("shared_gate_w") = c10::nullopt,
+          py::arg("out_opt") = c10::nullopt,
+          py::arg("top_k") = 8, py::arg("score_func") = 0,
+          py::arg("renormalize") = true, py::arg("routed_scaling_factor") = 1.0,
+          py::arg("pdl") = true);
+    m.def("qf_persistent_shortcut_moe_with_shared", &qf_persistent_shortcut_moe_with_shared,
+          "SM120/SM121 persistent decode megakernel for NemoChonk-Nano Shortcut MoE + fused BF16/MXFP8 shared expert",
+          py::arg("x"), py::arg("gate_w"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("fc1_latent_w"), py::arg("fc1_latent_scale") = c10::nullopt,
+          py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
+          py::arg("fc2_norm_w") = c10::nullopt,
+          py::arg("fc2_latent_w"), py::arg("fc2_latent_scale") = c10::nullopt,
+          py::arg("shared_x") = c10::nullopt,
+          py::arg("shared_up_w"), py::arg("shared_up_scale") = c10::nullopt,
+          py::arg("shared_down_w"), py::arg("shared_down_scale") = c10::nullopt,
+          py::arg("residual") = c10::nullopt, py::arg("out_opt") = c10::nullopt,
+          py::arg("clamp_limit") = 16.0, py::arg("shared_clamp_limit") = 16.0,
+          py::arg("fc2_norm_eps") = 1e-6, py::arg("renormalize") = true,
+          py::arg("bias_on_logits") = false, py::arg("routed_scale") = 1.0,
+          py::arg("pdl") = true);
+    m.def("qf_pack_sparse_mqa_nvfp4_kv_sm120", &qf_pack_sparse_mqa_nvfp4_kv_sm120,
+          "SM120 AOT PTX cvt.rn.satfinite.e2m1x2.f32 NVFP4 Sparse-MQA KV writer (288B/tok)",
+          py::arg("rows"), py::arg("loc"), py::arg("k"), py::arg("v"), py::arg("pdl") = true);
+    m.def("qf_csf_encode_nvfp4_16x4", &qf_csf_encode_nvfp4_16x4,
+          "SM120/SM121 AOT GPU fused 128x4 -> 16x4 MMA-tile NVFP4 G=64 CSF encoder (0-ULP lossless)",
+          py::arg("scales_128x4_u8"), py::arg("num_experts"), py::arg("n_rows"), py::arg("k_sf_cols"));
+    m.def("qf_csf_decode_nvfp4_16x4_to_128x4", &qf_csf_decode_nvfp4_16x4_to_128x4,
+          "SM120/SM121 AOT GPU 0-ULP decoder from 16x4 NVFP4 CSF back to 128x4 swizzled layout (PDL, CUDA-Graph safe)",
+          py::arg("payload_u8"), py::arg("group_offsets_i32"),
+          py::arg("num_experts"), py::arg("n_rows"), py::arg("k_sf_cols"),
+          py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("qf_persistent_hc_moe_csf", &qf_persistent_hc_moe_csf,
+          "GB202 3-CTA/SM persistent NVFP4 MoE megakernel with zero-overhead inline 16x4 CSF scale decompression",
+          py::arg("x"), py::arg("gate_w"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("w13"), py::arg("w13_sf_payload"), py::arg("w13_sf_offsets"),
+          py::arg("g1_alpha"), py::arg("a1_gscale"),
+          py::arg("w2"), py::arg("w2_sf_payload"), py::arg("w2_sf_offsets"),
+          py::arg("g2_alpha"), py::arg("a2_gscale"),
+          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt,
+          py::arg("out_opt") = c10::nullopt,
+          py::arg("top_k") = 8, py::arg("score_func") = 0,
+          py::arg("renormalize") = true, py::arg("routed_scaling_factor") = 1.0,
+          py::arg("pdl") = true, py::arg("shared_event") = 0);
+    m.def("qf_persistent_hc_moe_with_shared_csf", &qf_persistent_hc_moe_with_shared_csf,
+          "GB202 3-CTA/SM persistent NVFP4 MoE + fused shared expert with zero-overhead inline 16x4 CSF scale decompression",
+          py::arg("x"), py::arg("gate_w"),
+          py::arg("correction_bias") = c10::nullopt,
+          py::arg("w13"), py::arg("w13_sf_payload"), py::arg("w13_sf_offsets"),
+          py::arg("g1_alpha"), py::arg("a1_gscale"),
+          py::arg("w2"), py::arg("w2_sf_payload"), py::arg("w2_sf_offsets"),
+          py::arg("g2_alpha"), py::arg("a2_gscale"),
+          py::arg("shared_gate_up_w"), py::arg("shared_gate_up_scale") = c10::nullopt,
+          py::arg("shared_down_w"), py::arg("shared_down_scale") = c10::nullopt,
+          py::arg("shared_gate_w") = c10::nullopt,
+          py::arg("out_opt") = c10::nullopt,
+          py::arg("top_k") = 8, py::arg("score_func") = 0,
+          py::arg("renormalize") = true, py::arg("routed_scaling_factor") = 1.0,
+          py::arg("pdl") = true);
+    m.def("mxfp4_moe_relu2_decode_csf", &mxfp4_moe_relu2_decode_csf,
+          "SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 MoE (M=1..128, W4A8 + BF16) with zero-overhead inline G=64 CSF scale decompression",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w1"), py::arg("w1_sf_payload"), py::arg("w1_sf_offsets"),
+          py::arg("w2"), py::arg("w2_sf_payload"), py::arg("w2_sf_offsets"),
+          py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt, py::arg("pdl") = true,
+          py::arg("fc2_norm_weight") = c10::nullopt, py::arg("fc2_norm_eps") = 0.0,
+          py::arg("variant") = 0);
+    m.def("mxfp4_moe_relu2_prefill_csf", &mxfp4_moe_relu2_prefill_csf,
+          "SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 Prefill MoE (M>=129, W4A8 + BF16) with zero-overhead inline G=64 CSF scale decompression",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w1"), py::arg("w1_sf_payload"), py::arg("w1_sf_offsets"),
+          py::arg("w2"), py::arg("w2_sf_payload"), py::arg("w2_sf_offsets"),
+          py::arg("clamp_limit") = 16.0, py::arg("out") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("variant") = 0);
+    m.def("qf_clamped_relu2_to_mxfp8_swizzled_sm120", &qf_clamped_relu2_to_mxfp8_swizzled_sm120,
+          "SM120 AOT CUDA PDL fused clamped_relu2 -> FlashInfer 128x4 swizzled MXFP8 (a_fp8, a_sf)",
+          py::arg("x"), py::arg("limit"), py::arg("pdl") = true);
 }

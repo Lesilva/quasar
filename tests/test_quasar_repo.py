@@ -35,6 +35,14 @@ def test_csrc_present():
         "qf_moe.cu",
         "qf_moe_tc.cu",
         "qf_moe_zen_prefill.cu",
+        "qf_moe_nvfp4_transposed.cu",
+        "qf_fused_router_sm120.cu",
+        "qf_bf12_csr_gemv.cu",
+        "qf_persistent_sync_sm120.cuh",
+        "qf_persistent_shortcut_moe_sm120.cu",
+        "qf_persistent_hc_moe_sm120.cu",
+        "qf_csf_scales_sm120.cuh",
+        "qf_csf_scales_sm120.cu",
         "qf_gdn_prefill_conv_qkv.cu",
         "qf_gdn_verify_sm120.cu",
         "qsa_sm120_fp4_verify.cu",
@@ -43,6 +51,7 @@ def test_csrc_present():
         "sparse_mqa_sm120.cu",
         "sparse_mqa_indexer_sm120.cu",
         "qf_mxfp8_gemv.cu",
+        "qf_mxfp8_prefill_sm120.cu",
         "qf_moe_mxfp4_relu2.cu",
         "qf_moe_mxfp4_prefill.cu",
         "qf_moe_block_fp8.cu",
@@ -56,7 +65,7 @@ def test_csrc_present():
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 21 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 30 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -4183,6 +4192,97 @@ def test_v046_wave2_w4a8_decode_fp8tc_mtp_and_gdn_verify():
     print("[PASS] Verified W4A8 MXFP4 decode MoE, FP8-TC Block-FP8 MTP MoE, SM120 AOT GDN Verify (0042) & Cycle 3/4 SM120 upgrades")
 
 
+def test_p2_persistent_csf_bq64_and_mxfp8_prefill():
+    """Verify P2-B persistent MoE + fused shared, P2-C CSF scatter & 0047, P2-A BQ=64 indexer, and MXFP8 prefill GEMM (0048)."""
+    bind_cpp = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    for sym in (
+        "qf_csf_scatter_topk_experts_pair",
+        "qf_csf_scatter_topk_experts",
+        "qf_mxfp8_prefill_prealloc",
+        "qf_mxfp8_quantize_bf16_sm120",
+        "qf_mxfp8_prefill_gemm_preq_sm120",
+        "qf_mxfp8_prefill_gemm_sm120",
+        "qf_persistent_hc_moe_with_shared",
+        "qf_persistent_shortcut_moe_with_shared",
+        "qf_pack_sparse_mqa_nvfp4_kv_sm120",
+        "qf_csf_encode_nvfp4_16x4",
+        "qf_csf_decode_nvfp4_16x4_to_128x4",
+        "qf_persistent_hc_moe_csf",
+        "qf_persistent_hc_moe_with_shared_csf",
+        "mxfp4_moe_relu2_decode_csf",
+        "mxfp4_moe_relu2_prefill_csf",
+        "qf_clamped_relu2_to_mxfp8_swizzled_sm120",
+    ):
+        assert sym in bind_cpp, f"bind.cpp missing {sym}"
+
+    p47 = open(
+        os.path.join(REPO, "patches/sglang/0047-quasar-sm120-csf-scales-and-persistent-moe.patch"),
+        encoding="utf-8",
+    ).read()
+    for tok in (
+        "_quasar_persistent_hc_moe_output",
+        "_quasar_persistent_hc_moe_with_shared_output",
+        "try_quasar_persistent_hc_moe",
+        "try_quasar_persistent_hc_moe_with_shared",
+        "_maybe_prealloc_quasar_persistent_hc_moe",
+        "experts_backend.is_flashinfer_cutlass()",
+        "python/sglang/srt/models/qwen4_exp.py",
+        "maybe_compress_moe_layer_scales",
+        "materialize_csf_moe_scales",
+        "untyped_storage().resize_(0)",
+    ):
+        assert tok in p47, f"0047 missing {tok}"
+
+    p48 = open(
+        os.path.join(REPO, "patches/sglang/0048-quasar-sm120-mistral5-prefill-mxfp8-gemm.patch"),
+        encoding="utf-8",
+    ).read()
+    assert "mxfp8_prefill_sm120" in p48 and "maybe_quantize_mistral5_latent_mxfp8" in p48
+    assert "python/sglang/srt/layers/quantization/fp8.py" not in p48, "0048 must not hijack fp8.py"
+
+    bench_py = open(os.path.join(REPO, "quasar/runtime/bench.py"), encoding="utf-8").read()
+    idx_ant = bench_py.rindex('"anthropic_2turn_thinking"')
+    assert bench_py[max(0, idx_ant - 1400):idx_ant].count('"temperature": 0') >= 2
+
+    moe_py = open(os.path.join(REPO, "quasar/runtime/moe.py"), encoding="utf-8").read()
+    for tok in (
+        "resolve_persistent_hc_moe_m_range",
+        "resolve_persistent_hc_moe_with_shared_m_range",
+        "zen_prefill_prealloc_tokens",
+        "try_quasar_persistent_hc_moe",
+        "try_quasar_persistent_hc_moe_with_shared",
+        "QUASAR_PERSISTENT_HC_MOE_WITH_SHARED",
+        "_extract_shared_linear_weight",
+    ):
+        assert tok in moe_py, f"moe.py missing {tok}"
+
+    idx_cu = open(os.path.join(REPO, "quasar/csrc/sparse_mqa_indexer_sm120.cu"), encoding="utf-8").read()
+    assert "sparse_mqa_indexer_ragged_topk_bq64_kernel" in idx_cu and "sparse_mqa_indexer_merge_splits_kernel" in idx_cu
+
+    mxp_cu = open(os.path.join(REPO, "quasar/csrc/qf_mxfp8_prefill_sm120.cu"), encoding="utf-8").read()
+    assert "kind::mxf8f6f4" in mxp_cu and "qf_mxfp8_prefill_gemm_sm120" in mxp_cu
+
+    hc_cu = open(os.path.join(REPO, "quasar/csrc/qf_persistent_hc_moe_sm120.cu"), encoding="utf-8").read()
+    sc_cu = open(os.path.join(REPO, "quasar/csrc/qf_persistent_shortcut_moe_sm120.cu"), encoding="utf-8").read()
+    assert "qf_persistent_hc_moe_with_shared_csf" in hc_cu and "quant_bf16_row_to_dp4a_i8" in hc_cu
+    assert "bf16_round(sum)" not in hc_cu, "qf_persistent_hc_moe_sm120.cu must keep FP32 router logits"
+    assert "qf_persistent_shortcut_moe_with_shared" in sc_cu and "bf16_round" in sc_cu
+
+    mxfp4_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_relu2.cu"), encoding="utf-8").read()
+    assert "mxfp4_moe_relu2_decode_csf" in mxfp4_cu and "decode_group_warp_marlin_u64" in mxfp4_cu
+
+    prefill_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
+    assert "up_relu2_w4a8_bm128_prefill_kernel" in prefill_cu and "mxfp4_moe_relu2_prefill_csf" in prefill_cu
+
+    sc_pack_cu = open(os.path.join(REPO, "quasar/csrc/qf_shortcut_sm120.cu"), encoding="utf-8").read()
+    assert "qf_pack_sparse_mqa_nvfp4_kv_sm120" in sc_pack_cu and "cvt.rn.satfinite.e2m1x2.f32" in sc_pack_cu
+    assert "qf_clamped_relu2_to_mxfp8_swizzled_sm120" in sc_pack_cu
+
+    mqa_cu = open(os.path.join(REPO, "quasar/csrc/sparse_mqa_sm120.cu"), encoding="utf-8").read()
+    assert "sm120_l2_stream_for_rows" in mqa_cu
+    print("[PASS] Verified P2-B persistent MoE+shared+inline-CSF, P2-C Marlin decode+prefill inline CSF, fc2_latent MXFP8, fused ReLU2->MXFP8 & Sparse-MQA L2 reuse (0043..0048)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -4215,5 +4315,6 @@ if __name__ == "__main__":
     test_round9_w4a8_mxfp4_prefill_0038_qsa_and_pdl_gemv()
     test_v046_c1_fusions_block_fp8_mtp_and_pdl_57362()
     test_v046_wave2_w4a8_decode_fp8tc_mtp_and_gdn_verify()
+    test_p2_persistent_csf_bq64_and_mxfp8_prefill()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

@@ -38,6 +38,81 @@ constexpr int kFullRow = 288;   // 144B K + 144B V (18 * 16B)
 constexpr int kVT = 32;         // KV tokens per cp.async stage
 constexpr int kSlotRing = 2;    // 2-slot index ring for staggered K/V overlap
 constexpr float kLog2e = 1.44269504088896340736f;
+constexpr int kMaxDevices = 16;
+
+inline bool sm120_l2_stream_for_rows(int rows) {
+    const char* env = std::getenv("QUASAR_SM120_L2_STREAM");
+    if (env && env[0] != '\0') {
+        return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+    }
+    // Reuse-aware default: stream KV with L2::evict_first on decode/verify (rows <= 32)
+    // where each token is read once, but keep normal L2 residency on prefill (rows > 32,
+    // e.g. Q=4096 reusing the <=30 MiB 103K NVFP4 KV cache ~81x inside SM120's 128 MiB L2!).
+    return rows <= 32;
+}
+
+inline bool sm120_l2_persist_enabled() {
+    const char* env = std::getenv("QUASAR_SM120_L2_PERSIST");
+    if (!env || env[0] == '\0') return false;
+    return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+struct ScopedL2PersistWindow {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+
+    static int max_window_bytes(int dev) {
+        static int s_max_win[kMaxDevices] = {};
+        static int s_inited[kMaxDevices] = {};
+        if (dev >= 0 && dev < kMaxDevices && s_inited[dev]) return s_max_win[dev];
+        int win = 0, max_persist = 0;
+        cudaDeviceGetAttribute(&win, cudaDevAttrMaxAccessPolicyWindowSize, dev);
+        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev);
+        if (max_persist <= 0 || win <= 0) win = 0;
+        if (dev >= 0 && dev < kMaxDevices) {
+            s_max_win[dev] = win;
+            s_inited[dev] = 1;
+        }
+        return win;
+    }
+
+    ScopedL2PersistWindow(cudaStream_t s, int dev, const void* base_ptr, size_t num_bytes, bool enable) {
+        if (!enable || !base_ptr || num_bytes == 0) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap_status) != cudaSuccess ||
+            cap_status != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        int const max_win = max_window_bytes(dev);
+        if (max_win <= 0) return;
+        size_t const clamped = std::min<size_t>(num_bytes, static_cast<size_t>(max_win));
+        cudaStreamAttrValue attr = {};
+        attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+        attr.accessPolicyWindow.num_bytes = clamped;
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        if (cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
+            stream = s;
+            active = true;
+        } else {
+            cudaGetLastError();
+        }
+    }
+
+    ~ScopedL2PersistWindow() {
+        if (!active) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+            cudaStreamAttrValue attr = {};
+            attr.accessPolicyWindow.num_bytes = 0;
+            if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+                cudaGetLastError();
+            }
+        }
+    }
+};
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -55,13 +130,44 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
-__device__ __forceinline__ void cp_async16_pred_ca_l2_128b(void* smem, const void* gmem, int src_bytes) {
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16, %2;"
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_pred_cg_l2_128b(void* smem, const void* gmem, int src_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;"
                  :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_bytes) : "memory");
 #else
     (void)smem; (void)gmem; (void)src_bytes;
 #endif
+}
+
+// Compile-time reuse-aware KV cp.async:
+//   - L2_STREAM=true  (decode/verify): L2::evict_first avoids polluting L2 with single-use KV
+//     (20-bit SMEM mask avoids ptxas 13.x sm_120a uniform-SMEM + cache_hint mis-encoding).
+//   - L2_STREAM=false (prefill): L1-bypass cp.async.cg.L2::128B with normal L2 residency
+//     and zero createpolicy/branch overhead so 4096 query CTAs reuse KV in SM120's 128 MiB L2.
+template <bool L2_STREAM>
+__device__ __forceinline__ void cp_async16_pred_kv(
+    void* smem, const void* gmem, int src_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (L2_STREAM) {
+        const uint64_t policy = l2_evict_first_policy();
+        asm volatile(
+            "{ .reg .u32 sm; and.b32 sm, %0, 0x000fffff; "
+            "cp.async.cg.shared.global.L2::128B.L2::cache_hint [sm], [%1], 16, %2, %3; }"
+            :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_bytes), "l"(policy) : "memory");
+        return;
+    }
+#endif
+    cp_async16_pred_cg_l2_128b(smem, gmem, src_bytes);
 }
 
 __device__ __forceinline__ int32_t ld_global_cs_i32(const int32_t* p) {
@@ -212,7 +318,8 @@ struct SmemLayout {
     static_assert(TOTAL <= 25344, "SmemLayout::TOTAL must allow 4 CTAs/SM on SM120");
 };
 
-template <int N_SLICE, bool SINGLE_SPLIT, bool HAS_TOPK_LEN>
+// SPLIT_MODE: 0 = single-split direct store, 1 = workspace split-K.
+template <int N_SLICE, int SPLIT_MODE, bool HAS_TOPK_LEN, bool L2_STREAM>
 __global__ void __launch_bounds__(128, 4)
 sparse_mqa_sm120_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ q_ptr,
@@ -234,6 +341,7 @@ sparse_mqa_sm120_nvfp4_kernel(
     int index_topk,
     int num_splits,
     int heads_q) {
+    constexpr bool SINGLE_SPLIT = (SPLIT_MODE == 0);
     const int row   = blockIdx.x;
     const int split = SINGLE_SPLIT ? 0 : blockIdx.y;
 
@@ -356,11 +464,11 @@ sparse_mqa_sm120_nvfp4_kernel(
             for (int c = 0; c < 2; ++c) {
                 const int kv_row = cp_kv_row0 + c * 16;
                 const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
-                cp_async16_pred_ca_l2_128b(k_code_dst0 + c * 16 * kHalfRow, kv_rows + sl[kv_row] + cp_code_off, sz);
+                cp_async16_pred_kv<L2_STREAM>(k_code_dst0 + c * 16 * kHalfRow, kv_rows + sl[kv_row] + cp_code_off, sz);
             }
             if (tid < kVT) {
                 const int sz = ((vmask >> tid) & 1u) ? 16 : 0;
-                cp_async16_pred_ca_l2_128b(k_sc_dst, kv_rows + sl[tid] + 128, sz);
+                cp_async16_pred_kv<L2_STREAM>(k_sc_dst, kv_rows + sl[tid] + 128, sz);
             }
         }
         cp_async_commit();
@@ -375,11 +483,11 @@ sparse_mqa_sm120_nvfp4_kernel(
             for (int c = 0; c < 2; ++c) {
                 const int kv_row = cp_kv_row0 + c * 16;
                 const int sz     = ((vmask >> kv_row) & 1u) ? 16 : 0;
-                cp_async16_pred_ca_l2_128b(v_code_dst0 + voff + c * 16 * kHalfRow, kv_rows + sl[kv_row] + kHalfRow + cp_code_off, sz);
+                cp_async16_pred_kv<L2_STREAM>(v_code_dst0 + voff + c * 16 * kHalfRow, kv_rows + sl[kv_row] + kHalfRow + cp_code_off, sz);
             }
             if (tid < kVT) {
                 const int sz = ((vmask >> tid) & 1u) ? 16 : 0;
-                cp_async16_pred_ca_l2_128b(v_sc_dst + voff, kv_rows + sl[tid] + kHalfRow + 128, sz);
+                cp_async16_pred_kv<L2_STREAM>(v_sc_dst + voff, kv_rows + sl[tid] + kHalfRow + 128, sz);
             }
         }
         cp_async_commit();
@@ -776,7 +884,7 @@ sparse_mqa_sm120_nvfp4_kernel(
     }
     __syncthreads();
 
-    if constexpr (SINGLE_SPLIT) {
+    if constexpr (SPLIT_MODE == 0) {
         __nv_bfloat16* out_row_base = out_ptr + static_cast<int64_t>(row) * out_stride_row;
         for (int hl = 0; hl < heads_q; ++hl) {
             const float l_tot = ml_smem[2 * hl + 1];
@@ -976,6 +1084,7 @@ at::Tensor sparse_mqa_sm120_nvfp4_fwd(
 
     const bool has_tlen = topk_length.has_value();
     const int32_t* tlen_ptr = has_tlen ? topk_length->data_ptr<int32_t>() : nullptr;
+    const bool l2_stream = sparse_mqa_sm120::sm120_l2_stream_for_rows(rows);
 
     float* m_ptr = nullptr;
     float* l_ptr = nullptr;
@@ -989,15 +1098,21 @@ at::Tensor sparse_mqa_sm120_nvfp4_fwd(
     }
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    sparse_mqa_sm120::ScopedL2PersistWindow l2_win(
+        stream, q.get_device(), q.data_ptr(),
+        static_cast<size_t>(q.numel()) * sizeof(__nv_bfloat16),
+        sparse_mqa_sm120::sm120_l2_persist_enabled());
+
     const dim3 block(128);
     const dim3 grid = (num_splits == 1) ? dim3(rows, 1, 1) : dim3(rows, num_splits, 1);
 
-    auto launch_one = [&](auto n_slice_tag, auto single_tag, auto tlen_tag) {
+    auto launch_one = [&](auto n_slice_tag, auto split_tag, auto tlen_tag, auto l2_tag) {
         constexpr int NS = decltype(n_slice_tag)::value;
-        constexpr bool SS = decltype(single_tag)::value;
+        constexpr int SM = decltype(split_tag)::value;
         constexpr bool HT = decltype(tlen_tag)::value;
+        constexpr bool L2S = decltype(l2_tag)::value;
         constexpr size_t kSmem = sparse_mqa_sm120::SmemLayout<NS>::TOTAL;
-        auto fn = sparse_mqa_sm120::sparse_mqa_sm120_nvfp4_kernel<NS, SS, HT>;
+        auto fn = sparse_mqa_sm120::sparse_mqa_sm120_nvfp4_kernel<NS, SM, HT, L2S>;
         sparse_mqa_sm120::launch_pdl(
             stream, grid, block, kSmem, pdl, fn,
             reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()),
@@ -1019,18 +1134,25 @@ at::Tensor sparse_mqa_sm120_nvfp4_fwd(
             heads_q);
     };
 
-    auto dispatch_tlen = [&](auto n_slice_tag, auto single_tag) {
-        if (has_tlen) {
-            launch_one(n_slice_tag, single_tag, std::true_type{});
+    auto dispatch_l2 = [&](auto n_slice_tag, auto split_tag, auto tlen_tag) {
+        if (l2_stream) {
+            launch_one(n_slice_tag, split_tag, tlen_tag, std::true_type{});
         } else {
-            launch_one(n_slice_tag, single_tag, std::false_type{});
+            launch_one(n_slice_tag, split_tag, tlen_tag, std::false_type{});
+        }
+    };
+    auto dispatch_tlen = [&](auto n_slice_tag, auto split_tag) {
+        if (has_tlen) {
+            dispatch_l2(n_slice_tag, split_tag, std::true_type{});
+        } else {
+            dispatch_l2(n_slice_tag, split_tag, std::false_type{});
         }
     };
     auto dispatch_ss = [&](auto n_slice_tag) {
         if (num_splits == 1) {
-            dispatch_tlen(n_slice_tag, std::true_type{});
+            dispatch_tlen(n_slice_tag, std::integral_constant<int, 0>{});
         } else {
-            dispatch_tlen(n_slice_tag, std::false_type{});
+            dispatch_tlen(n_slice_tag, std::integral_constant<int, 1>{});
         }
     };
     if (heads_q <= 8) {

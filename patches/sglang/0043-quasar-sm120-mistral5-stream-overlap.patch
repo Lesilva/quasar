@@ -1,0 +1,349 @@
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index 57d29d2e..66fdbcc0 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -21,6 +21,7 @@ from __future__ import annotations
+ 
+ import functools
+ import logging
++import os
+ from typing import TYPE_CHECKING, Callable
+ 
+ import msgspec
+@@ -53,6 +54,29 @@ logger = logging.getLogger(__name__)
+ 
+ 
+ _MAX_SPARSE_FMHA_ROWS = 32768
++_QUASAR_STREAM_OVERLAP_OFF = frozenset(("0", "false", "no", "off"))
++
++
++def _mistral5_stream_overlap_enabled() -> bool:
++    return (
++        os.environ.get("QUASAR_MISTRAL5_STREAM_OVERLAP", "0").strip().lower()
++        not in _QUASAR_STREAM_OVERLAP_OFF
++    )
++
++
++def _mistral5_kv_overlap_enabled() -> bool:
++    raw = os.environ.get("QUASAR_MISTRAL5_KV_OVERLAP")
++    if raw is None:
++        return _mistral5_stream_overlap_enabled()
++    return raw.strip().lower() not in _QUASAR_STREAM_OVERLAP_OFF
++
++
++def _mistral5_stream_overlap_min_m() -> int:
++    raw = os.environ.get("QUASAR_MISTRAL5_STREAM_OVERLAP_MIN_M", "512").strip()
++    try:
++        return max(64, int(raw))
++    except ValueError:
++        return 512
+ 
+ 
+ def _dense_prefix_rows(kv_len: int, q_len: int, topk: int) -> int:
+@@ -201,6 +225,9 @@ class SparseMqaAttnBackend(AttentionBackend):
+ 
+         self._decode: SparseMqaDecodeMetadata | None = None
+         self._dense: tuple[torch.Tensor, torch.Tensor] | None = None
++        self._kv_overlap_stream = (
++            torch.cuda.Stream() if torch.cuda.is_available() else None
++        )
+ 
+     def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
+         # Verify lengths exclude the proposed tokens. Unknown host lengths
+@@ -358,11 +385,6 @@ class SparseMqaAttnBackend(AttentionBackend):
+         index_weights: torch.Tensor | None,
+     ) -> torch.Tensor:
+         num_rows = q.shape[0]
+-        if save_kv_cache:
+-            self._store(layer, forward_batch, k, v, index_k, index_norm)
+-        q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
+-        out = forward_batch._attn_output
+-        out = out.view_as(q) if out is not None else q.new_empty(q.shape)
+         # Only ordinary prefill has host lengths. Draft and verify replays must
+         # use device positions, which change on every graph invocation.
+         lengths = (
+@@ -378,7 +400,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+             max_len = None
+         # Bound dequantization to 256 MiB. A single long request has one
+         # contiguous dense prefix and one sparse tail, with no row repacking.
+-        if (
++        use_fmha = bool(
+             max_len
+             and (
+                 max_len <= self.index_topk
+@@ -395,7 +417,57 @@ class SparseMqaAttnBackend(AttentionBackend):
+             and forward_batch.batch_size * max_len <= 262144
+             and forward_batch.extend_seq_lens_cpu is not None
+             and sum(forward_batch.extend_seq_lens_cpu) == num_rows
+-        ):
++        )
++        # Prefill side-stream overlap (QUASAR_MISTRAL5_STREAM_OVERLAP=1 or
++        # QUASAR_MISTRAL5_KV_OVERLAP=1): overlap KV cache row writes & Q
++        # contiguous packing on a dedicated side stream with the DSA indexer
++        # (set_index_k_buffer + _topk_slots) on true prefill chunks (M >= 512).
++        use_kv_overlap = (
++            save_kv_cache
++            and not use_fmha
++            and num_rows >= _mistral5_stream_overlap_min_m()
++            and forward_batch.forward_mode == ForwardMode.EXTEND
++            and not self.deterministic
++            and self._kv_overlap_stream is not None
++            and q.is_cuda
++            and index_q is not None
++            and (max_len is None or max_len > self.index_topk)
++            and not torch.cuda.is_current_stream_capturing()
++            and not torch.compiler.is_compiling()
++            and _mistral5_kv_overlap_enabled()
++        )
++        kv_done_ev = None
++        q_packed = None
++        if use_kv_overlap:
++            main_stream = torch.cuda.current_stream()
++            kv_stream = self._kv_overlap_stream
++            loc = forward_batch.out_cache_loc
++            start_ev = main_stream.record_event()
++            kv_stream.wait_event(start_ev)
++            k.record_stream(kv_stream)
++            v.record_stream(kv_stream)
++            loc.record_stream(kv_stream)
++            q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
++            need_q_pack = (
++                self.kernels not in ("triton", "quasar_sm120_nvfp4")
++                and not q.is_contiguous()
++            )
++            if need_q_pack:
++                q.record_stream(kv_stream)
++            with torch.cuda.stream(kv_stream):
++                self.token_to_kv_pool.set_kv_rows(layer.layer_id, loc, k, v)
++                q_packed = q.contiguous() if need_q_pack else q
++                kv_done_ev = kv_stream.record_event()
++            self.token_to_kv_pool.set_index_k_buffer(
++                layer.layer_id, loc, index_k, index_norm
++            )
++        else:
++            if save_kv_cache:
++                self._store(layer, forward_batch, k, v, index_k, index_norm)
++            q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
++        out = forward_batch._attn_output
++        out = out.view_as(q) if out is not None else q.new_empty(q.shape)
++        if use_fmha:
+             return self._fmha_prefill(
+                 q, layer, forward_batch, max_len, index_q, index_weights, out
+             )
+@@ -432,8 +504,22 @@ class SparseMqaAttnBackend(AttentionBackend):
+             mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+         )
+         attend = self._triton if tiny and not self.deterministic else self._attend
++        if kv_done_ev is not None:
++            main_stream = torch.cuda.current_stream()
++            main_stream.wait_event(kv_done_ev)
++            if q_packed is not None and q_packed is not q:
++                q_packed.record_stream(main_stream)
++                q_in = q_packed
++            else:
++                q_in = q
++        else:
++            q_in = (
++                q
++                if tiny or self.kernels in ("triton", "quasar_sm120_nvfp4")
++                else q.contiguous()
++            )
+         attend(
+-            q if tiny or self.kernels in ("triton", "quasar_sm120_nvfp4") else q.contiguous(),
++            q_in,
+             self.token_to_kv_pool.get_kv_rows(layer.layer_id),
+             slots.unsqueeze(1),
+             layer.scaling,
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 9c859891..feb3e50f 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -153,6 +153,26 @@ def _quasar_env_flag(name: str, default: str = "1") -> bool:
+     return os.environ.get(name, default).strip().lower() not in _QUASAR_C1_OFF
+ 
+ 
++def _mistral5_stream_overlap_min_m() -> int:
++    raw = os.environ.get("QUASAR_MISTRAL5_STREAM_OVERLAP_MIN_M", "512").strip()
++    try:
++        return max(64, int(raw))
++    except ValueError:
++        return 512
++
++
++def _mistral5_stream_overlap_mode() -> str:
++    return (
++        os.environ.get("QUASAR_MISTRAL5_STREAM_OVERLAP_MODE", "gdp_kv")
++        .strip()
++        .lower()
++    )
++
++
++def _mistral5_stream_overlap_enabled() -> bool:
++    return _quasar_env_flag("QUASAR_MISTRAL5_STREAM_OVERLAP", "0")
++
++
+ def _try_mistral5_fused_mxfp8_up_clamped_relu2(
+     up_proj: ColumnParallelLinear,
+     x: torch.Tensor,
+@@ -1074,6 +1094,15 @@ class ShortcutMoELayer(nn.Module):
+             self.mixer = mixer
+         else:
+             self.self_attn = mixer
++        self._tp1_alt_stream = (
++            get_stream("mistral5_tp1_overlap")
++            if is_mistral_large_5_text_config(config)
++            and torch.cuda.is_available()
++            and not self.moe.reduce_routed
++            and not self.moe.gather_tokens
++            and get_moe_a2a_backend().is_none()
++            else None
++        )
+ 
+     def forward(
+         self, streams: torch.Tensor, forward_batch: ForwardBatch
+@@ -1081,8 +1110,41 @@ class ShortcutMoELayer(nn.Module):
+         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
+         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
+         mixer = self.mixer if self.uses_gdp else self.self_attn
++        mode = forward_batch.forward_mode
++        if (
++            self._tp1_alt_stream is not None
++            and not mode.is_idle()
++            and mode.is_extend()
++            and routed_input.shape[0] >= _mistral5_stream_overlap_min_m()
++            and not batch_invariant_or_deterministic()
++            and not is_in_breakable_cuda_graph()
++            and not torch.cuda.is_current_stream_capturing()
++            and not torch.compiler.is_compiling()
++            and _mistral5_stream_overlap_enabled()
++            and (
++                _mistral5_stream_overlap_mode() == "all"
++                or (
++                    _mistral5_stream_overlap_mode() == "gdp_kv"
++                    and self.uses_gdp
++                )
++            )
++        ):
++            extra, routed_done = _route_full_async(
++                self.moe, routed_input, self._tp1_alt_stream
++            )
++            streams = self.mixer_residual_connection.write(
++                streams, mixer(mixer_input, forward_batch)
++            )
++            shared_input = self.pre_moe_layernorm(
++                self.moe_residual_connection.read(streams)
++            )
++            shared_out = self.moe.shared_experts(shared_input)
++            main = torch.cuda.current_stream()
++            main.wait_event(routed_done)
++            extra.record_stream(main)
++            return self.moe_residual_connection.write(streams, extra + shared_out)
+         # An idle attention-DP rank has no tokens, but joins the MoE gather.
+-        if not forward_batch.forward_mode.is_idle():
++        if not mode.is_idle():
+             streams = self.mixer_residual_connection.write(
+                 streams, mixer(mixer_input, forward_batch)
+             )
+@@ -1093,6 +1155,46 @@ class ShortcutMoELayer(nn.Module):
+         return self.moe_residual_connection.write(streams, update)
+ 
+     def forward_wide(self, streams, first, routed, forward_batch, comm, alt):
++        # TP=1 SM120 prefill side-stream overlap (QUASAR_MISTRAL5_STREAM_OVERLAP=1):
++        # Overlap routed Shortcut MoE with GDP (where Stage B uses 96/188 SMs,
++        # leaving 92 SMs idle!) ONLY on true eager prefill (M >= 512, EXTEND,
++        # outside breakable CUDA graphs). Never fork post-mixer against
++        # shared_experts (which caused L2 thrashing & SM contention).
++        tp1_overlap_flag = (
++            comm is None
++            and not self.moe.reduce_routed
++            and _mistral5_stream_overlap_enabled()
++        )
++        if tp1_overlap_flag:
++            ov_mode = _mistral5_stream_overlap_mode()
++            layer_ok = (ov_mode == "all") or (
++                ov_mode == "gdp_kv" and self.uses_gdp
++            )
++            if (
++                not layer_ok
++                or first.shape[0] < _mistral5_stream_overlap_min_m()
++                or not forward_batch.forward_mode.is_extend()
++                or is_in_breakable_cuda_graph()
++                or torch.cuda.is_current_stream_capturing()
++            ):
++                alt = None
++        if tp1_overlap_flag and alt is not None:
++            extra, routed_done = _route_full_async(self.moe, routed, alt)
++            mixer = self.mixer if self.uses_gdp else self.self_attn
++            partial = mixer(first, forward_batch, skip_all_reduce=False)
++            shared, _ = _wide_step(
++                streams,
++                (self.moe_residual_connection.read_weight, self.pre_moe_layernorm),
++                comm=None,
++                update=partial,
++                connection=self.mixer_residual_connection,
++            )
++            update = self.moe.shared_experts(shared, skip_all_reduce=False)
++            main = torch.cuda.current_stream()
++            main.wait_event(routed_done)
++            extra.record_stream(main)
++            return update, extra
++
+         # A breakable graph can end a segment inside the mixer. Fork after
+         # that boundary so the reduction and both expert branches still overlap.
+         defer_route = alt is not None and is_in_breakable_cuda_graph()
+@@ -1184,6 +1286,36 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
+             if not mode.is_idle() and not is_in_breakable_cuda_graph()
+             else None
+         )
++        tp1_overlap_flag = (
++            not self.moe.reduce_routed and _mistral5_stream_overlap_enabled()
++        )
++        if tp1_overlap_flag:
++            if (
++                _mistral5_stream_overlap_mode() != "all"
++                or residual.shape[0] < _mistral5_stream_overlap_min_m()
++                or not mode.is_extend()
++                or is_in_breakable_cuda_graph()
++                or torch.cuda.is_current_stream_capturing()
++            ):
++                alt = None
++        if tp1_overlap_flag and alt is not None:
++            extra = routed_done = None
++            if routed_input is not None:
++                extra, routed_done = _route_full_async(self.moe, routed_input, alt)
++            if not mode.is_idle():
++                residual = residual + self.self_attn(
++                    self.input_layernorm(hidden_states),
++                    forward_batch,
++                    output_rows=output_rows,
++                )
++            shared = self.pre_moe_layernorm(residual)
++            if extra is None:
++                extra, routed_done = _route_full_async(self.moe, shared, alt)
++            update = self.moe.shared_experts(shared)
++            main = torch.cuda.current_stream()
++            main.wait_event(routed_done)
++            extra.record_stream(main)
++            return residual + (extra + update)
+         # Nano routes the pre-attention residual. Flash must wait for attention
+         # and can only overlap the two expert branches.
+         if alt is not None and routed_input is not None:
+@@ -1216,6 +1348,18 @@ def _route_async(moe, x, alt):
+         return moe.routed_local(x)
+ 
+ 
++def _route_full_async(moe, x, alt):
++    """Run routed_local + finish_routed on `alt` with explicit CUDA Graph-safe events."""
++    main = torch.cuda.current_stream()
++    start_ev = main.record_event()
++    alt.wait_event(start_ev)
++    x.record_stream(alt)
++    with torch.cuda.stream(alt):
++        extra = moe.finish_routed(moe.routed_local(x))
++        done_ev = alt.record_event()
++    return extra, done_ev
++
++
+ def _wide_step(
+     streams, next_layer, *, comm=None, update=None, connection=None, extra=None
+ ):

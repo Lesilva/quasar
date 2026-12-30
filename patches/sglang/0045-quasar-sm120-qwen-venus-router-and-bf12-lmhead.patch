@@ -1,0 +1,728 @@
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 0bf6830d..bcc4765c 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -16,6 +16,7 @@
+ import dataclasses
+ import functools
+ import logging
++import os
+ from contextlib import contextmanager
+ from enum import IntEnum
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+@@ -85,6 +86,7 @@ from sglang.srt.runtime_context import (
+     LoRABatchLayout,
+     get_exec,
+     get_forward,
++    get_model,
+     get_parallel,
+     get_spec,
+ )
+@@ -654,6 +656,54 @@ def lm_head_vp_max_rows_for_group(
+     return max(local_rows, group_rows)
+ 
+ 
++_QUASAR_BF12_MOD = None
++_QUASAR_BF12_TRIED = False
++
++
++def _get_quasar_bf12_mod():
++    global _QUASAR_BF12_MOD, _QUASAR_BF12_TRIED
++    if _QUASAR_BF12_TRIED:
++        return _QUASAR_BF12_MOD
++    _QUASAR_BF12_TRIED = True
++    try:
++        from quasar.kernels import bf12_csr_sm120 as mod
++
++        _QUASAR_BF12_MOD = mod
++    except ImportError:
++        _QUASAR_BF12_MOD = None
++    return _QUASAR_BF12_MOD
++
++
++def _quasar_bf12_lmhead_enabled() -> bool:
++    return os.environ.get("QUASAR_BF12_LMHEAD", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _quasar_bf12_lmhead_max_m(bf16_retained: bool) -> int:
++    raw = os.environ.get("QUASAR_BF12_LMHEAD_MAX_M", "").strip()
++    if raw:
++        try:
++            return max(0, int(raw))
++        except ValueError:
++            pass
++    return 32 if bf16_retained else 64
++
++
++def _quasar_bf12_spec_algo_name() -> str:
++    try:
++        algo = getattr(get_spec(), "speculative_algorithm", None)
++    except Exception:
++        return "UNKNOWN"
++    if algo is None:
++        return "NONE"
++    name = getattr(algo, "name", None)
++    return str(name if name is not None else algo).upper()
++
++
+ class LogitsProcessor(nn.Module):
+     # Override point: a subclass serving input candidate selectors names its
+     # InputLogprobProcessor subclass here.
+@@ -1096,24 +1146,31 @@ class LogitsProcessor(nn.Module):
+         backing: Optional[torch.Tensor],
+     ) -> Optional[torch.Tensor]:
+         """Borrow the graph's otherwise-unused full-vocabulary logits storage."""
++        bf12_w = getattr(lm_head, "_quasar_bf12_weight", None)
++        weight = getattr(lm_head, "weight", None)
+         if (
+             backing is None
+             or not backing.is_contiguous()
+             or backing.device != hidden_states.device
+-            or not hasattr(lm_head, "weight")
++            or (bf12_w is None and weight is None)
+         ):
+             return None
+         output_dtype = (
+             torch.float32
+             if self.use_fp32_lm_head or self.use_fp32_lm_head_output
+             else (
+-                hidden_states.dtype
+-                if lm_head.weight.dtype == torch.float8_e4m3fn
+-                else lm_head.weight.dtype
++                torch.bfloat16
++                if bf12_w is not None
++                else (
++                    hidden_states.dtype
++                    if weight.dtype == torch.float8_e4m3fn
++                    else weight.dtype
++                )
+             )
+         )
+         flat = backing.view(output_dtype).reshape(-1)
+-        shape = (hidden_states.shape[0], lm_head.weight.shape[0])
++        vocab_rows = bf12_w.out_features if bf12_w is not None else weight.shape[0]
++        shape = (hidden_states.shape[0], vocab_rows)
+         numel = shape[0] * shape[1]
+         if flat.numel() < numel:
+             return None
+@@ -1894,11 +1951,13 @@ class LogitsProcessor(nn.Module):
+         """(per call, per row) bytes ``_compute_lm_head`` allocates beside its
+         logits on the path it takes for these hidden states. A subclass that
+         overrides ``_compute_lm_head`` with other copies overrides this too."""
++        if getattr(lm_head, "_quasar_bf12_weight", None) is not None:
++            return 0, 0
+         quant_method = getattr(lm_head, "quant_method", None)
+         if (
+             (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+             or should_apply_lm_head_quant_method(lm_head, quant_method)
+-            or not hasattr(lm_head, "weight")
++            or getattr(lm_head, "weight", None) is None
+         ):
+             return 0, 0
+         weight = lm_head.weight
+@@ -1930,6 +1989,120 @@ class LogitsProcessor(nn.Module):
+             ),
+         )
+ 
++    def _maybe_get_quasar_bf12_lm_head(
++        self,
++        hidden_states: torch.Tensor,
++        lm_head: VocabParallelEmbedding,
++        embedding_bias: Optional[torch.Tensor],
++    ):
++        """Lazily pack an eligible BF16 target lm_head into 0-ULP lossless BF12 + CSR."""
++        bf12_w = getattr(lm_head, "_quasar_bf12_weight", None)
++        if bf12_w is not None:
++            return bf12_w
++        if (
++            self.is_draft
++            or self.do_tensor_parallel_all_gather
++            or self.rl_on_policy_target is not None
++            or embedding_bias is not None
++            or getattr(lm_head, "bias", None) is not None
++            or getattr(lm_head, "tp_size", 1) != 1
++            or getattr(lm_head, "_quasar_bf12_skip", False)
++            or not _quasar_bf12_lmhead_enabled()
++            or _quasar_bf12_lmhead_max_m(True) <= 0
++            or torch.compiler.is_compiling()
++            or is_batch_invariant_mode_enabled()
++            or not hidden_states.is_cuda
++            or hidden_states.dtype != torch.bfloat16
++            or torch.cuda.is_current_stream_capturing()
++        ):
++            return None
++
++        mod = _get_quasar_bf12_mod()
++        if mod is None or not mod.enabled():
++            return None
++
++        weight = getattr(lm_head, "weight", None)
++        if (
++            not isinstance(weight, torch.Tensor)
++            or not weight.is_cuda
++            or weight.dtype != torch.bfloat16
++            or weight.ndim != 2
++        ):
++            lm_head._quasar_bf12_skip = True
++            return None
++        n, k = int(weight.shape[0]), int(weight.shape[1])
++        if n < 65536 or (n % 16) != 0 or k < 128 or (k % 128) != 0 or k > 65535:
++            lm_head._quasar_bf12_skip = True
++            return None
++
++        try:
++            bf12_w = mod.pack_bf12_csr(weight)
++        except Exception as exc:
++            logger.warning("Quasar BF12+CSR lm_head packing failed; falling back to BF16: %s", exc)
++            lm_head._quasar_bf12_skip = True
++            return None
++
++        lm_head._quasar_bf12_weight = bf12_w
++
++        # Reclaim BF16 lm_head.weight (~250-320 MiB saved) ONLY when provably safe:
++        #   - Untied ParallelLMHead (never touch embed_tokens.weight when tie_word_embeddings=True)
++        #   - Not an embedding / joint-schema model or beam trie head
++        #   - Not DFLASH / DSPARK / UNO / DFLY / CLOVER / STANDALONE (whose draft init/sampler
++        #     reads target_model.lm_head.weight after tp_worker.init_cuda_graphs()).
++        #   - For NEXTN / EAGLE / EAGLE3 / FROZEN_KV_MTP (e.g. Agent-Venus NEXTN), draft init
++        #     already ran during alloc_memory_pool() -> init_lm_head() before init_cuda_graphs()
++        #     and either built a private NVFP4 copy or shares target_lm_head (which uses bf12_w).
++        text_cfg = getattr(self.config, "text_config", None)
++        is_tied = (
++            not isinstance(lm_head, ParallelLMHead)
++            or bool(getattr(lm_head, "_quasar_tied_weights", False))
++            or bool(getattr(self.config, "tie_word_embeddings", False))
++            or (text_cfg is not None and bool(getattr(text_cfg, "tie_word_embeddings", False)))
++        )
++        try:
++            is_embedding = bool(get_model().is_embedding)
++        except Exception:
++            is_embedding = True
++        spec_algo = _quasar_bf12_spec_algo_name()
++        keep_bf16 = os.environ.get("QUASAR_BF12_LMHEAD_KEEP_BF16", "0").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        )
++        can_release = (
++            not is_tied
++            and not is_embedding
++            and not keep_bf16
++            and self.beam_trie_output_head is None
++            and spec_algo in ("NONE", "NGRAM", "NEXTN", "EAGLE", "EAGLE3", "FROZEN_KV_MTP")
++        )
++        max_m = _quasar_bf12_lmhead_max_m(bf16_retained=not can_release)
++        lm_head._quasar_bf12_max_m = max_m
++        if can_release:
++            lm_head.register_parameter("weight", None)
++            lm_head._derived_weight_cache_error = (
++                "Online weight updates are not supported after Quasar BF12+CSR "
++                "lm_head released its BF16 weight tensor."
++            )
++            del weight
++            torch.cuda.empty_cache()
++
++        logger.info(
++            "Quasar: SM120/SM121 0-ULP lossless BF12+CSR lm_head active [%d, %d] "
++            "(BF16=%.1f MB -> BF12+CSR=%.1f MB, nnz=%d [%.3f%%], released_bf16=%s, max_m=%d, spec=%s)",
++            n,
++            k,
++            bf12_w.bf16_bytes / 1e6,
++            bf12_w.total_bytes / 1e6,
++            bf12_w.nnz,
++            bf12_w.outlier_fraction * 100.0,
++            can_release,
++            max_m,
++            spec_algo,
++        )
++        return bf12_w
++
+     def _compute_lm_head(
+         self,
+         hidden_states: torch.Tensor,
+@@ -1944,7 +2117,91 @@ class LogitsProcessor(nn.Module):
+             logits = lm_head(hidden_states)
+         elif should_apply_lm_head_quant_method(lm_head, quant_method):
+             logits = quant_method.apply(lm_head, hidden_states, embedding_bias)
+-        elif hasattr(lm_head, "weight"):
++        elif (
++            (bf12_w := self._maybe_get_quasar_bf12_lm_head(hidden_states, lm_head, embedding_bias))
++            is not None
++            and hidden_states.is_cuda
++            and hidden_states.shape[-1] == bf12_w.in_features
++            and (
++                (
++                    hidden_states.dtype == torch.bfloat16
++                    and embedding_bias is None
++                    and getattr(lm_head, "bias", None) is None
++                    and not torch.compiler.is_compiling()
++                    and not is_batch_invariant_mode_enabled()
++                    and (
++                        (hidden_states.numel() // bf12_w.in_features)
++                        <= getattr(lm_head, "_quasar_bf12_max_m", 32)
++                    )
++                )
++                or getattr(lm_head, "weight", None) is None
++            )
++        ):
++            mod = _get_quasar_bf12_mod()
++            out_dtype = (
++                torch.float32
++                if (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
++                else torch.bfloat16
++            )
++            x_bf16 = (
++                hidden_states
++                if hidden_states.dtype == torch.bfloat16
++                else hidden_states.to(torch.bfloat16)
++            )
++            out_arg = (
++                out
++                if (
++                    out is not None
++                    and out.device == x_bf16.device
++                    and out.dtype == out_dtype
++                    and out.is_contiguous()
++                    and tuple(out.shape) == (*x_bf16.shape[:-1], bf12_w.out_features)
++                )
++                else None
++            )
++            bf16_retained = getattr(lm_head, "weight", None) is not None
++            num_rows = x_bf16.numel() // bf12_w.in_features
++            max_m = getattr(lm_head, "_quasar_bf12_max_m", 32 if bf16_retained else 64)
++            if num_rows == 0:
++                logits = x_bf16.new_empty(
++                    (*x_bf16.shape[:-1], bf12_w.out_features), dtype=out_dtype
++                )
++            elif bf16_retained or num_rows <= max_m:
++                logits = mod.bf12_csr_gemv(
++                    x_bf16, bf12_w, out_dtype=out_dtype, out=out_arg
++                )
++            else:
++                chunk_m = max(1, min(64, max_m))
++                x_2d = (
++                    x_bf16
++                    if x_bf16.ndim == 2
++                    else x_bf16.reshape(num_rows, bf12_w.in_features)
++                )
++                if out_arg is not None:
++                    out_2d = (
++                        out_arg
++                        if out_arg.ndim == 2
++                        else out_arg.reshape(num_rows, bf12_w.out_features)
++                    )
++                else:
++                    out_2d = torch.empty(
++                        (num_rows, bf12_w.out_features),
++                        dtype=out_dtype,
++                        device=x_2d.device,
++                    )
++                for m0 in range(0, num_rows, chunk_m):
++                    m1 = min(m0 + chunk_m, num_rows)
++                    mod.bf12_csr_gemv(
++                        x_2d[m0:m1], bf12_w, out_dtype=out_dtype, out=out_2d[m0:m1]
++                    )
++                logits = (
++                    out_2d
++                    if x_bf16.ndim == 2
++                    else out_2d.view(*x_bf16.shape[:-1], bf12_w.out_features)
++                )
++            if embedding_bias is not None:
++                logits = logits + embedding_bias
++        elif getattr(lm_head, "weight", None) is not None:
+             # Normal linear layer
+             if out is not None and out.shape != (
+                 hidden_states.shape[0],
+@@ -2482,7 +2739,7 @@ def _lm_head_uses_mm_out_dtype(
+ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
+     if (
+         quant_method is None
+-        or not hasattr(lm_head, "weight")
++        or getattr(lm_head, "weight", None) is None
+         or not callable(getattr(quant_method, "apply", None))
+     ):
+         return False
+diff --git a/python/sglang/srt/layers/vocab_parallel_embedding.py b/python/sglang/srt/layers/vocab_parallel_embedding.py
+index 9db8bdfa..f619439d 100644
+--- a/python/sglang/srt/layers/vocab_parallel_embedding.py
++++ b/python/sglang/srt/layers/vocab_parallel_embedding.py
+@@ -634,6 +634,9 @@ class ParallelLMHead(VocabParallelEmbedding):
+             tp_group=tp_group,
+         )
+         self.quant_config = quant_config
++        self._quasar_tied_weights = False
++        self._quasar_bf12_weight = None
++        self._quasar_bf12_skip = False
+ 
+         # We only support pack LMHead if it's not quantized.
+         if _is_cpu and _is_cpu_amx_available:
+@@ -657,6 +660,11 @@ class ParallelLMHead(VocabParallelEmbedding):
+         else:
+             self.register_parameter("bias", None)
+ 
++    def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
++        self._quasar_bf12_weight = None
++        self._quasar_bf12_skip = False
++        return super().weight_loader(param, loaded_weight)
++
+     def tie_weights(self, embed_tokens: VocabParallelEmbedding):
+         """Tie the weights with word embeddings."""
+         # GGUF quantized embed_tokens.
+@@ -664,6 +672,8 @@ class ParallelLMHead(VocabParallelEmbedding):
+             return embed_tokens
+         else:
+             self.weight = embed_tokens.weight
++            self._quasar_tied_weights = True
++            self._quasar_bf12_weight = None
+             return self
+ 
+     def forward(self, input_):
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index df8691b3..7de6722e 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -19,6 +19,7 @@
+ """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
+ 
+ import logging
++import os
+ from contextlib import nullcontext
+ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+ 
+@@ -76,6 +77,8 @@ from sglang.srt.layers.moe.topk import (
+     TopK,
+     TopKOutputChecker,
+     TopKOutputFormat,
++    build_precomputed_topk_output,
++    can_postprocess_precomputed_topk,
+     capture_routed_experts_if_allowed,
+     is_expert_remapping_enabled,
+ )
+@@ -110,6 +113,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
+     check_cuda_graph_backend,
+ )
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
++from sglang.srt.model_executor.forward_context import (
++    get_forward_context,
++    has_forward_context,
++)
+ from sglang.srt.model_executor.runner import get_is_capture_mode
+ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+     is_in_breakable_cuda_graph,
+@@ -386,6 +393,182 @@ def _smallm_router_topk_output(block, hidden_states):
+     return StandardTopKOutput(out[0], out[1], None)
+ 
+ 
++_QUASAR_FUSED_ROUTER_MOD = None
++_QUASAR_FUSED_ROUTER_TRIED = False
++
++
++def _get_quasar_fused_router_mod():
++    global _QUASAR_FUSED_ROUTER_MOD, _QUASAR_FUSED_ROUTER_TRIED
++    if _QUASAR_FUSED_ROUTER_TRIED:
++        return _QUASAR_FUSED_ROUTER_MOD
++    _QUASAR_FUSED_ROUTER_TRIED = True
++    try:
++        from quasar.kernels import fused_router_sm120 as mod
++
++        _QUASAR_FUSED_ROUTER_MOD = mod
++    except ImportError:
++        _QUASAR_FUSED_ROUTER_MOD = None
++    return _QUASAR_FUSED_ROUTER_MOD
++
++
++def _quasar_fused_router_max_experts() -> int:
++    """Max expert count for automatic SM120 cluster fused router (default 256).
++
++    Keeps Qwen4-35B (E=256) on the fast single-launch cluster router while
++    keeping E=512 models (e.g. Agent-Venus-125B, 48 layers) on their fast PDL
++    router without inter-layer cluster-schedule drain bubbles.
++    """
++    raw = os.environ.get("QUASAR_FUSED_ROUTER_MAX_E", "256").strip()
++    try:
++        return max(0, int(raw))
++    except ValueError:
++        return 256
++
++
++def _maybe_prealloc_quasar_fused_router(weight: torch.Tensor) -> None:
++    """Preallocate tiny (~256 KB) SM120 fused router workspace before CUDA graph capture."""
++    if not (_is_cuda and not _is_hip):
++        return
++    if (
++        not isinstance(weight, torch.Tensor)
++        or not weight.is_cuda
++        or weight.ndim != 2
++        or weight.dtype != torch.bfloat16
++    ):
++        return
++    max_e = _quasar_fused_router_max_experts()
++    e, h = int(weight.shape[0]), int(weight.shape[1])
++    if e < 1 or e > min(512, max_e) or h < 64 or (h % 64) != 0:
++        return
++    mod = _get_quasar_fused_router_mod()
++    if mod is None or not mod.enabled():
++        return
++    if torch.cuda.is_current_stream_capturing():
++        return
++    try:
++        mod.prealloc(weight, max_m=32, max_experts=e, max_split_k=4)
++    except Exception:
++        pass
++
++
++def _quasar_fused_router_topk_output(
++    block, hidden_states: torch.Tensor
++) -> Optional[StandardTopKOutput]:
++    """Single-launch SM120 PDL + DSMEM cluster fused BF16 router GEMV + Top-K.
++
++    Exact math parity with ``self.gate(hidden_states) + self.topk(...)``:
++      - ``softmax`` (with ``correction_bias is None``): ``renormalize=True`` computes
++        exact top-k softmax over selected logits (global denominator cancels);
++        ``renormalize=False`` computes global softmax probabilities.
++      - ``sigmoid`` (optional fp32/bf16 ``correction_bias``): ranks on
++        ``sigmoid(logit) + bias`` and gathers bias-free ``sigmoid(logit)``.
++      - Ties broken by lowest expert id; outputs FP32 ``topk_weights`` and int32 ``topk_ids``.
++    """
++    if not (_is_cuda and not _is_hip):
++        return None
++    m = int(hidden_states.shape[0])
++    if m < 1 or m > 32 or torch.compiler.is_compiling():
++        return None
++    mod = _get_quasar_fused_router_mod()
++    if mod is None or not mod.enabled():
++        return None
++
++    cfg = block.topk.topk_config
++    ok = getattr(block, "_quasar_fused_router_ok", None)
++    if ok is None:
++        qm = getattr(block.gate, "quant_method", None)
++        qm_ok = qm is None or type(qm).__name__ == "UnquantizedLinearMethod"
++        w_init = getattr(block.gate, "weight", None)
++        max_e = _quasar_fused_router_max_experts()
++        e_ok = (
++            isinstance(w_init, torch.Tensor)
++            and w_init.ndim == 2
++            and 1 <= int(w_init.shape[0]) <= min(512, max_e)
++        )
++        score_ok = (
++            (cfg.scoring_func == "softmax" and cfg.correction_bias is None)
++            or cfg.scoring_func == "sigmoid"
++        )
++        ok = block._quasar_fused_router_ok = (
++            qm_ok
++            and e_ok
++            and getattr(block.gate, "bias", None) is None
++            and cfg.output_format == TopKOutputFormat.STANDARD
++            and not cfg.use_grouped_topk
++            and cfg.custom_routing_function is None
++            and cfg.num_shared_topk_slots == 0
++            and not block.topk.enable_waterfill
++            and score_ok
++            and can_postprocess_precomputed_topk(cfg)
++        )
++    if not ok:
++        return None
++
++    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++
++    if is_batch_invariant_mode_enabled():
++        return None
++
++    if has_forward_context():
++        get_dp_rows = get_forward_context().moe_dp_real_rows
++        if get_dp_rows is not None and get_dp_rows() is not None:
++            return None
++
++    num_token_non_padded, dispatch_info = block.topk.routing_inputs()
++    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm == "fake":
++        return None
++
++    w = getattr(block.gate, "weight", None)
++    if w is None or type(w.data) is not torch.Tensor:
++        return None
++    if not mod.can_use_fused_router_sm120(
++        hidden_states,
++        w,
++        cfg.top_k,
++        score_func=cfg.scoring_func,
++        correction_bias=cfg.correction_bias,
++    ):
++        return None
++
++    dev_idx = hidden_states.device.index if hidden_states.device.index is not None else 0
++    cap_m, cap_e = mod._PREALLOC_CAPS.get(dev_idx, (0, 0))
++    if cap_m < m or cap_e < int(w.shape[0]):
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        mod.prealloc(
++            hidden_states,
++            max_m=max(cap_m, 32),
++            max_experts=max(cap_e, int(w.shape[0])),
++            max_split_k=4,
++        )
++
++    eff_scale = (
++        float(cfg.routed_scaling_factor)
++        if (
++            cfg.apply_routed_scaling_factor_on_output
++            and cfg.routed_scaling_factor is not None
++        )
++        else 1.0
++    )
++    topk_weights, topk_ids, router_logits = mod.fused_router_topk_sm120(
++        hidden_states,
++        w,
++        cfg.top_k,
++        score_func=cfg.scoring_func,
++        correction_bias=cfg.correction_bias,
++        renormalize=cfg.renormalize,
++        routed_scaling_factor=eff_scale,
++    )
++    return build_precomputed_topk_output(
++        topk_weights,
++        topk_ids,
++        cfg,
++        block.layer_id,
++        num_token_non_padded=num_token_non_padded,
++        expert_location_dispatch_info=dispatch_info,
++    )._replace(router_logits=router_logits)
++
++
+ class Qwen2MoeSparseMoeBlock(nn.Module):
+     def __init__(
+         self,
+@@ -497,6 +680,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+                     self._pdl_router_slot_cls = _quasar_scratch_slot
+                 except ImportError:
+                     pass
++        _maybe_prealloc_quasar_fused_router(self.gate.weight)
+         # When enable_shared_expert_fusion, the shared expert runs inside the MoE kernel
+         # (via _append_shared_to_topk_output); a separate shared_expert MLP would
+         # double-count. If fusion is off (num_fused_shared_experts == 0), keep shared_expert.
+@@ -843,39 +1027,45 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             topk_output = _smallm_router_topk_output(self, hidden_states)
+             if topk_output is not None:
+                 return self.experts(hidden_states, topk_output)
+-        # router_logits: (num_tokens, n_experts)
+-        router_logits = None
+-        if (
+-            self._pdl_router_max_tokens > 0
+-            and 1 <= hidden_states.shape[0] <= self._pdl_router_max_tokens
+-            and hidden_states.is_cuda
+-            and hidden_states.dtype == torch.bfloat16
+-            and hidden_states.ndim == 2
+-            and hidden_states.is_contiguous()
+-            and hidden_states.shape[1] >= 64
+-            and (hidden_states.shape[1] & 63) == 0
+-            and (hidden_states.data_ptr() & 31) == 0
+-            and self.gate.weight.ndim == 2
+-            and self.gate.weight.shape[1] == hidden_states.shape[1]
+-            and self.gate.weight.dtype == torch.bfloat16
+-            and self.gate.weight.is_contiguous()
+-            and (self.gate.weight.data_ptr() & 31) == 0
+-            and getattr(self.gate, "bias", None) is None
+-        ):
+-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++        topk_output = None
++        if not defer_finalize:
++            topk_output = _quasar_fused_router_topk_output(self, hidden_states)
++        if topk_output is None:
++            # router_logits: (num_tokens, n_experts)
++            router_logits = None
++            if (
++                self._pdl_router_max_tokens > 0
++                and 1 <= hidden_states.shape[0] <= self._pdl_router_max_tokens
++                and hidden_states.is_cuda
++                and hidden_states.dtype == torch.bfloat16
++                and hidden_states.ndim == 2
++                and hidden_states.is_contiguous()
++                and hidden_states.shape[1] >= 64
++                and (hidden_states.shape[1] & 63) == 0
++                and (hidden_states.data_ptr() & 31) == 0
++                and self.gate.weight.ndim == 2
++                and self.gate.weight.shape[1] == hidden_states.shape[1]
++                and self.gate.weight.dtype == torch.bfloat16
++                and self.gate.weight.is_contiguous()
++                and (self.gate.weight.data_ptr() & 31) == 0
++                and getattr(self.gate, "bias", None) is None
++            ):
++                from sglang.srt.batch_invariant_ops import (
++                    is_batch_invariant_mode_enabled,
++                )
+ 
+-            if not is_batch_invariant_mode_enabled():
+-                try:
+-                    with self._pdl_router_slot_cls(1):
+-                        router_logits = self._pdl_router_fn(
+-                            hidden_states,
+-                            self.gate.weight,
+-                        )
+-                except RuntimeError:
+-                    router_logits = None
+-        if router_logits is None:
+-            router_logits, _ = self.gate(hidden_states)
+-        topk_output = self.topk(hidden_states, router_logits)
++                if not is_batch_invariant_mode_enabled():
++                    try:
++                        with self._pdl_router_slot_cls(1):
++                            router_logits = self._pdl_router_fn(
++                                hidden_states,
++                                self.gate.weight,
++                            )
++                    except RuntimeError:
++                        router_logits = None
++            if router_logits is None:
++                router_logits, _ = self.gate(hidden_states)
++            topk_output = self.topk(hidden_states, router_logits)
+         if defer_finalize:
+             if not self.supports_deferred_finalize:
+                 raise RuntimeError(
+diff --git a/python/sglang/srt/models/qwen3_moe.py b/python/sglang/srt/models/qwen3_moe.py
+index c43e38e3..1e50991b 100644
+--- a/python/sglang/srt/models/qwen3_moe.py
++++ b/python/sglang/srt/models/qwen3_moe.py
+@@ -65,8 +65,12 @@ from sglang.srt.model_loader.weight_utils import (
+     default_weight_loader,
+     maybe_remap_kv_scale_name,
+ )
+-from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
+-from sglang.srt.models.qwen2_moe import Qwen2MoeModel
++from sglang.srt.models.qwen2_moe import (
++    Qwen2MoeMLP as Qwen3MoeMLP,
++    Qwen2MoeModel,
++    _maybe_prealloc_quasar_fused_router,
++    _quasar_fused_router_topk_output,
++)
+ from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+ from sglang.srt.utils import (
+     LazyValue,
+@@ -287,6 +291,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
+             self.experts.runner_backend,
+             routing_method_type=self.experts.routing_method_type,
+         )
++        _maybe_prealloc_quasar_fused_router(self.gate.weight)
+ 
+         if is_deepep_class_backend():
+             # TODO: we will support tp < ep in the future
+@@ -339,9 +344,11 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
+         hidden_states = hidden_states.view(-1, hidden_dim)
+ 
+         if hidden_states.shape[0] > 0:
+-            # router_logits: (num_tokens, n_experts)
+-            router_logits, _ = self.gate(hidden_states)
+-            topk_output = self.topk(hidden_states, router_logits)
++            topk_output = _quasar_fused_router_topk_output(self, hidden_states)
++            if topk_output is None:
++                # router_logits: (num_tokens, n_experts)
++                router_logits, _ = self.gate(hidden_states)
++                topk_output = self.topk(hidden_states, router_logits)
+         else:
+             topk_output = self.topk.empty_topk_output(hidden_states.device)
+         final_hidden_states = self.experts(hidden_states, topk_output)

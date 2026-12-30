@@ -14,6 +14,8 @@ Environment controls:
   - ``QUASAR_MXFP4_MOE_MAX_M`` (default ``"128"``): max tokens routed to this kernel
     (clamped to ``[0, 128]``).
   - ``QUASAR_MXFP4_MOE_PDL`` (default ``"1"``): enable SM120 Programmatic Dependent Launch.
+  - ``QUASAR_MXFP4_INLINE_CSF`` (default ``"0"`` on >=90 GB GPUs; set ``"1"`` or ``"auto"``): enable inline Marlin
+    ``G=64`` CSF scale decompression for both decode and prefill (``0 B`` scratch, ``0-ULP``).
 """
 
 from __future__ import annotations
@@ -215,6 +217,31 @@ def prefill_enabled() -> bool:
     return ext is not None and hasattr(ext, "mxfp4_moe_relu2_prefill")
 
 
+def inline_csf_enabled() -> bool:
+    """Return True iff SM120 zero-overhead inline Marlin G=64 CSF MoE (decode + prefill) is enabled."""
+    if not _env_flag("QUASAR_CSF_SCALES", "1"):
+        return False
+    raw = os.environ.get("QUASAR_MXFP4_INLINE_CSF", "0").strip().lower()
+    if raw in ("0", "false", "no", "off", ""):
+        return False
+    if raw == "auto":
+        try:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if props.total_memory >= 90 * (1024**3):
+                return False
+        except Exception:
+            return False
+    if not enabled() or not prefill_enabled():
+        return False
+    ext = _get_ext()
+    return (
+        ext is not None
+        and hasattr(ext, "qf_csf_encode_scales")
+        and hasattr(ext, "mxfp4_moe_relu2_decode_csf")
+        and hasattr(ext, "mxfp4_moe_relu2_prefill_csf")
+    )
+
+
 def prealloc(
     like: torch.Tensor,
     *,
@@ -240,8 +267,8 @@ def can_use_mxfp4_moe_relu2_sm120(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
+    w1_scale: Optional[torch.Tensor],
+    w2_scale: Optional[torch.Tensor],
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
@@ -255,6 +282,10 @@ def can_use_mxfp4_moe_relu2_sm120(
     no_combine: bool = False,
     apply_router_weight_on_input: bool = False,
     paged_expert_info: Optional[object] = None,
+    w1_sf_payload: Optional[torch.Tensor] = None,
+    w1_sf_offsets: Optional[torch.Tensor] = None,
+    w2_sf_payload: Optional[torch.Tensor] = None,
+    w2_sf_offsets: Optional[torch.Tensor] = None,
 ) -> bool:
     if not enabled():
         return False
@@ -284,7 +315,8 @@ def can_use_mxfp4_moe_relu2_sm120(
     m, k = hidden_states.shape
     if m < 1 or k != SUPPORTED_HIDDEN:
         return False
-    if m > max_m():
+    is_prefill = m > max_m()
+    if is_prefill:
         if not prefill_enabled() or int(w1.shape[0]) > 2048:
             return False
     if (
@@ -313,8 +345,62 @@ def can_use_mxfp4_moe_relu2_sm120(
         or w1.shape[1] * 16 != SUPPORTED_HIDDEN
     ):
         return False
+
+    use_csf = (
+        w1_sf_payload is not None
+        or w1_sf_offsets is not None
+        or w2_sf_payload is not None
+        or w2_sf_offsets is not None
+    )
+    if use_csf:
+        ext = _get_ext()
+        req_sym = (
+            "mxfp4_moe_relu2_prefill_csf"
+            if is_prefill
+            else "mxfp4_moe_relu2_decode_csf"
+        )
+        if ext is None or not hasattr(ext, req_sym):
+            return False
+        num_experts = int(w1.shape[0])
+        w1_groups = num_experts * (SUPPORTED_HIDDEN // 32) * (SUPPORTED_INTER // 64)
+        w2_groups = num_experts * (SUPPORTED_INTER // 32) * (SUPPORTED_HIDDEN // 64)
+        if (
+            w1_sf_payload is None
+            or w1_sf_offsets is None
+            or w2_sf_payload is None
+            or w2_sf_offsets is None
+            or not w1_sf_payload.is_cuda
+            or not w1_sf_offsets.is_cuda
+            or not w2_sf_payload.is_cuda
+            or not w2_sf_offsets.is_cuda
+            or w1_sf_payload.device != hidden_states.device
+            or w1_sf_offsets.device != hidden_states.device
+            or w2_sf_payload.device != hidden_states.device
+            or w2_sf_offsets.device != hidden_states.device
+            or not w1_sf_payload.is_contiguous()
+            or not w1_sf_offsets.is_contiguous()
+            or not w2_sf_payload.is_contiguous()
+            or not w2_sf_offsets.is_contiguous()
+            or w1_sf_payload.ndim != 1
+            or w1_sf_offsets.ndim != 1
+            or w2_sf_payload.ndim != 1
+            or w2_sf_offsets.ndim != 1
+            or w1_sf_payload.dtype != torch.uint8
+            or w2_sf_payload.dtype != torch.uint8
+            or w1_sf_offsets.dtype != torch.int32
+            or w2_sf_offsets.dtype != torch.int32
+            or int(w1_sf_offsets.shape[0]) != w1_groups + 1
+            or int(w2_sf_offsets.shape[0]) != w2_groups + 1
+        ):
+            return False
+        return True
+
     if (
-        w1_scale.dtype not in _UE8M0_DTYPES
+        w1_scale is None
+        or w2_scale is None
+        or w1_scale.numel() == 0
+        or w2_scale.numel() == 0
+        or w1_scale.dtype not in _UE8M0_DTYPES
         or w2_scale.dtype not in _UE8M0_DTYPES
         or not w1_scale.is_contiguous()
         or not w2_scale.is_contiguous()
@@ -324,13 +410,20 @@ def can_use_mxfp4_moe_relu2_sm120(
     return True
 
 
-def _log_active_once(m: int, num_experts: int) -> None:
+def _log_active_once(m: int, num_experts: int, *, use_csf: bool = False) -> None:
     global _LOGGED_ACTIVE
+    if use_csf:
+        try:
+            from quasar.kernels.csf_scales_sm120 import log_inline_mxfp4_csf_summary
+
+            log_inline_mxfp4_csf_summary()
+        except Exception:
+            pass
     if not _LOGGED_ACTIVE:
         _LOGGED_ACTIVE = True
         logger.info(
             "Quasar: SM120/SM121 AOT PDL MXFP4 Clamped-ReLU^2 MoE active "
-            "(first=(M=%d, E=%d, H=%d, I=%d, top_k=%d), max_m=%d, pdl=%s)",
+            "(first=(M=%d, E=%d, H=%d, I=%d, top_k=%d), max_m=%d, pdl=%s, inline_csf=%s)",
             m,
             num_experts,
             SUPPORTED_HIDDEN,
@@ -338,6 +431,7 @@ def _log_active_once(m: int, num_experts: int) -> None:
             SUPPORTED_TOPK,
             max_m(),
             _default_pdl(),
+            use_csf,
         )
 
 
@@ -346,17 +440,25 @@ def mxfp4_moe_relu2_sm120(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     w1: torch.Tensor,
-    w1_scale: torch.Tensor,
+    w1_scale: Optional[torch.Tensor],
     w2: torch.Tensor,
-    w2_scale: torch.Tensor,
+    w2_scale: Optional[torch.Tensor],
     *,
     clamp_limit: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
     pdl: Optional[bool] = None,
     fc2_norm_weight: Optional[torch.Tensor] = None,
     fc2_norm_eps: float = 0.0,
+    w1_sf_payload: Optional[torch.Tensor] = None,
+    w1_sf_offsets: Optional[torch.Tensor] = None,
+    w2_sf_payload: Optional[torch.Tensor] = None,
+    w2_sf_offsets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused SM120 PDL MXFP4 non-gated clamped-ReLU^2 MoE over Marlin-repacked weights.
+
+    Supports both resident uncompressed UE8M0 scales and zero-overhead inline G=64 CSF
+    compressed scales (``w1_sf_payload/offsets``, ``w2_sf_payload/offsets``) for BOTH
+    decode (``M <= max_m()``) and prefill (``M > max_m()``).
 
     When ``fc2_norm_weight`` (``[768]`` BF16) is provided for decode ``M <= 128``,
     fuses exact FP32 RMSNorm (``eps = fc2_norm_eps``) directly into the Stage-4
@@ -368,6 +470,7 @@ def mxfp4_moe_relu2_sm120(
             "qfuse_ext.mxfp4_moe_relu2_decode is not compiled in this Quasar build"
         )
 
+    use_csf = w1_sf_payload is not None
     m = int(hidden_states.shape[0])
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
     clim = float(clamp_limit) if clamp_limit is not None else 0.0
@@ -376,11 +479,32 @@ def mxfp4_moe_relu2_sm120(
             raise ValueError(
                 "mxfp4_moe_relu2_sm120: fused fc2_norm_weight is only supported for M <= max_m()"
             )
-        if ext is None or not hasattr(ext, "mxfp4_moe_relu2_prefill"):
+        if use_csf:
+            if not hasattr(ext, "mxfp4_moe_relu2_prefill_csf"):
+                raise RuntimeError(
+                    "qfuse_ext.mxfp4_moe_relu2_prefill_csf is not compiled in this Quasar build"
+                )
+            _log_active_once(m, int(w1.shape[0]), use_csf=True)
+            return ext.mxfp4_moe_relu2_prefill_csf(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                w1,
+                w1_sf_payload,
+                w1_sf_offsets,
+                w2,
+                w2_sf_payload,
+                w2_sf_offsets,
+                clim,
+                out,
+                use_pdl,
+                _prefill_variant(),
+            )
+        if not hasattr(ext, "mxfp4_moe_relu2_prefill"):
             raise RuntimeError(
                 "qfuse_ext.mxfp4_moe_relu2_prefill is not compiled in this Quasar build"
             )
-        _log_active_once(m, int(w1.shape[0]))
+        _log_active_once(m, int(w1.shape[0]), use_csf=False)
         return ext.mxfp4_moe_relu2_prefill(
             hidden_states,
             topk_ids,
@@ -395,13 +519,36 @@ def mxfp4_moe_relu2_sm120(
             _prefill_variant(),
         )
 
-    _log_active_once(m, int(w1.shape[0]))
+    _log_active_once(m, int(w1.shape[0]), use_csf=use_csf)
 
     dev_idx = hidden_states.device.index or 0
     if dev_idx not in _PREALLOC_DEVICES and not torch.cuda.is_current_stream_capturing():
         prealloc(hidden_states)
 
     dec_variant = _decode_variant()
+    if use_csf:
+        if not hasattr(ext, "mxfp4_moe_relu2_decode_csf"):
+            raise RuntimeError(
+                "qfuse_ext.mxfp4_moe_relu2_decode_csf is not compiled in this Quasar build"
+            )
+        return ext.mxfp4_moe_relu2_decode_csf(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_sf_payload,
+            w1_sf_offsets,
+            w2,
+            w2_sf_payload,
+            w2_sf_offsets,
+            clim,
+            out,
+            use_pdl,
+            fc2_norm_weight,
+            float(fc2_norm_eps) if fc2_norm_weight is not None else 0.0,
+            dec_variant,
+        )
+
     has_variant = _decode_supports_variant(ext)
 
     if fc2_norm_weight is not None:

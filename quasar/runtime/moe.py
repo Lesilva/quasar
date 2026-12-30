@@ -24,7 +24,14 @@ _EXT = None
 _EXT_TRIED = False
 _PREALLOC_DP4A_DONE = False
 _PREALLOC_TC_CAP: tuple[int, int, int, int, int] | None = None
+_PREALLOC_TRANSPOSED_CAP: tuple[int, int, int, int, int] | None = None
 _PREALLOC_ZEN_CAP: tuple[int, int, int, int, int, int, bool] | None = None
+_NVFP4_TRANSPOSED_MOD = None
+_NVFP4_TRANSPOSED_TRIED = False
+_PERSISTENT_HC_MOD = None
+_PERSISTENT_HC_TRIED = False
+_PERSISTENT_HC_PREALLOC_DEVS: set[int] = set()
+_PERSISTENT_HC_SHARED_LOGGED: bool = False
 _ZEN_LOGGED_SHAPES: set[tuple[int, int, int, int]] = set()
 _SM12X_CACHE: dict[int, bool] = {}
 _ZEN_SUPPORTED_HI = frozenset(
@@ -159,6 +166,695 @@ def enabled() -> bool:
     return val.lower() in ("1", "true", "yes", "on")
 
 
+def moe_nvfp4_transposed_enabled() -> bool:
+    return os.environ.get("QUASAR_MOE_NVFP4_TRANSPOSED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _transposed_nvfp4_shape_eligible(H: int, I: int) -> bool:
+    """Selective SM120 transposed m16n8k64 NVFP4 decode MoE shape gate.
+
+    Cold-L2 RTX PRO 6000 benchmarks prove transposed m16n8k64 beats qf_moe_tc on
+    Agent-Venus (H=2560, I=640, E=512, K=10) at M=16..32 (-6.1 to -16.3 us/layer,
+    cos=0.9996, zero extra weight VRAM), while qf_moe DP4A still wins M<=5 and
+    qf_moe_tc still wins Qwen4 (H=2048, I=512) and Venus M=6..15, 33..128.
+    """
+    return H >= 2560 and (H % 256) == 0 and I >= 640 and (I % 128) == 0
+
+
+def _load_nvfp4_transposed_mod():
+    global _NVFP4_TRANSPOSED_MOD, _NVFP4_TRANSPOSED_TRIED
+    if _NVFP4_TRANSPOSED_TRIED:
+        return _NVFP4_TRANSPOSED_MOD
+    _NVFP4_TRANSPOSED_TRIED = True
+    try:
+        from quasar.kernels import nvfp4_decode_tc_sm120 as mod
+
+        _NVFP4_TRANSPOSED_MOD = mod
+    except Exception:
+        _NVFP4_TRANSPOSED_MOD = None
+    return _NVFP4_TRANSPOSED_MOD
+
+
+def _load_persistent_hc_mod():
+    global _PERSISTENT_HC_MOD, _PERSISTENT_HC_TRIED
+    if _PERSISTENT_HC_TRIED:
+        return _PERSISTENT_HC_MOD
+    _PERSISTENT_HC_TRIED = True
+    try:
+        from quasar.kernels import persistent_decode_sm120 as mod
+
+        _PERSISTENT_HC_MOD = mod
+    except Exception:
+        _PERSISTENT_HC_MOD = None
+    return _PERSISTENT_HC_MOD
+
+
+def persistent_hc_moe_enabled() -> bool:
+    """Return True if single-launch SM120 persistent Post-Attn HC NVFP4 MoE is enabled."""
+    if not enabled():
+        return False
+    if os.environ.get("QUASAR_PERSISTENT_HC_MOE", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return False
+    mod = _load_persistent_hc_mod()
+    return mod is not None and mod.persistent_hc_moe_enabled()
+
+
+def persistent_hc_moe_with_shared_enabled() -> bool:
+    """Return True if single-launch SM120 persistent HC NVFP4 MoE + fused Shared Expert is enabled."""
+    if not persistent_hc_moe_enabled():
+        return False
+    if os.environ.get("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return False
+    mod = _load_persistent_hc_mod()
+    return mod is not None and mod.persistent_hc_moe_with_shared_enabled()
+
+
+def persistent_hc_moe_is_preallocated(device: torch.device) -> bool:
+    """Return True if the per-device persistent HC MoE scratch arena is already allocated."""
+    dev_idx = device.index if device.index is not None else 0
+    return dev_idx in _PERSISTENT_HC_PREALLOC_DEVS
+
+
+def resolve_persistent_hc_moe_m_range(
+    H: int, I: int, E: int, topk: int
+) -> tuple[int, int]:
+    """Resolve silicon-proven (min_m, max_m) window for `qf_persistent_hc_moe_sm120`.
+
+    Cold-L2 RTX PRO 6000 benchmarks (5/5 CUDA-Graph bit-exact):
+      - Agent-Venus-125B (H=2560, I=640, E=512, K=10): wins at M=8..16
+        (1.03x at M=8, 1.23x / -3.14 ms/48L at M=16).
+      - Qwen4-35B (H=2048, I=512, E=256, K=8): wins at M=16 (1.04x).
+    Override via `QUASAR_PERSISTENT_HC_MOE_MIN_M` / `QUASAR_PERSISTENT_HC_MOE_MAX_M`
+    (e.g. `MIN_M=1` once M=1..4 DP4A persistent specialization is active).
+    """
+    shape = (int(H), int(I), int(E), int(topk))
+    if shape == (2560, 640, 512, 10):
+        default_min, default_max = 8, 16
+    elif shape == (2048, 512, 256, 8):
+        default_min, default_max = 16, 16
+    else:
+        return 1, 0
+
+    raw_min = os.environ.get("QUASAR_PERSISTENT_HC_MOE_MIN_M", "").strip().lower()
+    raw_max = os.environ.get("QUASAR_PERSISTENT_HC_MOE_MAX_M", "").strip().lower()
+    try:
+        min_m = int(raw_min) if raw_min and raw_min != "auto" else default_min
+    except ValueError:
+        min_m = default_min
+    try:
+        max_m = int(raw_max) if raw_max and raw_max != "auto" else default_max
+    except ValueError:
+        max_m = default_max
+
+    min_m = max(1, min(16, min_m))
+    max_m = max(0, min(16, max_m))
+    return min_m, max_m
+
+
+def resolve_persistent_hc_moe_with_shared_m_range(
+    H: int, I: int, E: int, topk: int
+) -> tuple[int, int]:
+    """Resolve silicon-proven (min_m, max_m) window for `qf_persistent_hc_moe_with_shared`.
+
+    Cold-L2 RTX PRO 6000 benchmarks (FP32 router parity cos>=0.99995, 5/5 CUDA-Graph bit-exact):
+      - Qwen4-35B-A3B (H=2048, I=512, E=256, K=8): wins across ALL M=1..16 (1.39x at M=1).
+      - Agent-Venus-125B (H=2560, I=640, E=512, K=10): wins across ALL M=1..16
+        (1.20x at M=1, 1.09-1.13x at M=2..8, 1.30x / -4.18 ms/48L at M=16).
+    Override via `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MIN_M` /
+    `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M`.
+    """
+    shape = (int(H), int(I), int(E), int(topk))
+    if shape not in ((2560, 640, 512, 10), (2048, 512, 256, 8)):
+        return 1, 0
+
+    default_min, default_max = 1, 16
+    raw_min = (
+        os.environ.get("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MIN_M", "")
+        .strip()
+        .lower()
+    )
+    raw_max = (
+        os.environ.get("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M", "")
+        .strip()
+        .lower()
+    )
+    try:
+        min_m = int(raw_min) if raw_min and raw_min != "auto" else default_min
+    except ValueError:
+        min_m = default_min
+    try:
+        max_m = int(raw_max) if raw_max and raw_max != "auto" else default_max
+    except ValueError:
+        max_m = default_max
+
+    min_m = max(1, min(16, min_m))
+    max_m = max(0, min(16, max_m))
+    return min_m, max_m
+
+
+def maybe_prealloc_persistent_hc_moe(
+    like: torch.Tensor,
+    *,
+    H: int,
+    I: int,
+    E: int,
+    topk: int,
+) -> bool:
+    """Preallocate tiny (~2.28 MiB) L2-pinned workspace for persistent HC MoE before capture."""
+    if (
+        not isinstance(like, torch.Tensor)
+        or not like.is_cuda
+        or not _is_sm12x(like.device)
+        or not persistent_hc_moe_enabled()
+    ):
+        return False
+    b_min, b_max = resolve_persistent_hc_moe_m_range(H, I, E, topk)
+    s_min, s_max = resolve_persistent_hc_moe_with_shared_m_range(H, I, E, topk)
+    base_ok = b_max >= b_min
+    shared_ok = persistent_hc_moe_with_shared_enabled() and (s_max >= s_min)
+    if not base_ok and not shared_ok:
+        return False
+    max_m = max(b_max if base_ok else 0, s_max if shared_ok else 0)
+    dev_idx = like.device.index if like.device.index is not None else 0
+    if dev_idx in _PERSISTENT_HC_PREALLOC_DEVS:
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    mod = _load_persistent_hc_mod()
+    if mod is None:
+        return False
+    ok = mod.persistent_hc_moe_prealloc(
+        like, max_m=max_m, max_h=H, max_i=I, max_e=E, max_topk=topk
+    )
+    if ok:
+        _PERSISTENT_HC_PREALLOC_DEVS.add(dev_idx)
+    return ok
+
+
+def _extract_nvfp4_experts_tensors(
+    experts, device: torch.device
+) -> Optional[
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]
+]:
+    """Validate and extract resident FlashInfer CUTLASS NVFP4 routed-expert tensors."""
+    # Skip when CSF scale compression is active on this layer (requires topk_ids before MoE).
+    if getattr(experts, "_quasar_csf_w13_sf", None) is not None:
+        return None
+    if getattr(experts, "is_draft", False):
+        return None
+    if getattr(experts, "moe_tp_size", 1) != 1 or getattr(experts, "moe_ep_size", 1) != 1:
+        return None
+
+    cfg = getattr(experts, "moe_runner_config", None)
+    if (
+        cfg is None
+        or cfg.activation != "silu"
+        or not cfg.is_gated
+        or cfg.no_combine
+        or cfg.apply_router_weight_on_input
+        or cfg.gemm1_clamp_limit is not None
+        or cfg.swiglu_limit is not None
+    ):
+        return None
+
+    slot = getattr(experts, "_nvfp4_layout_slot", None)
+    if slot is not None and slot[0].is_pair:
+        return None
+
+    w13 = getattr(experts, "w13_weight", None)
+    w2 = getattr(experts, "w2_weight", None)
+    w13_sf = getattr(experts, "w13_blockscale_swizzled", None)
+    w2_sf = getattr(experts, "w2_blockscale_swizzled", None)
+    if w13_sf is None or w2_sf is None:
+        # CompressedTensorsW4A4Nvfp4MoE swizzles w13_weight_scale / w2_weight_scale in-place
+        # (and loads W13 in [up; gate] CUTLASS order when not TRT-LLM).
+        qm_scheme = getattr(getattr(experts, "quant_method", None), "scheme", None)
+        if (
+            qm_scheme is not None
+            and type(qm_scheme).__name__ == "CompressedTensorsW4A4Nvfp4MoE"
+            and not getattr(qm_scheme, "use_flashinfer_trtllm", False)
+        ):
+            w13_sf = getattr(experts, "w13_weight_scale", None)
+            w2_sf = getattr(experts, "w2_weight_scale", None)
+    g1_alpha = getattr(experts, "g1_alphas", None)
+    g2_alpha = getattr(experts, "g2_alphas", None)
+    a1_gscale = getattr(experts, "w13_input_scale_quant", None)
+    a2_gscale = getattr(experts, "w2_input_scale_quant", None)
+    if (
+        w13 is None
+        or w2 is None
+        or w13_sf is None
+        or w2_sf is None
+        or g1_alpha is None
+        or g2_alpha is None
+        or a1_gscale is None
+        or a2_gscale is None
+        or not w13.is_cuda
+        or not w2.is_cuda
+        or not w13_sf.is_cuda
+        or not w2_sf.is_cuda
+        or not g1_alpha.is_cuda
+        or not g2_alpha.is_cuda
+        or not a1_gscale.is_cuda
+        or not a2_gscale.is_cuda
+        or w13.device != device
+        or w2.device != device
+        or w13_sf.device != device
+        or w2_sf.device != device
+        or g1_alpha.device != device
+        or g2_alpha.device != device
+        or a1_gscale.device != device
+        or a2_gscale.device != device
+        or w13.dtype != torch.uint8
+        or w2.dtype != torch.uint8
+        or w13.ndim != 3
+        or w2.ndim != 3
+        or not w13.is_contiguous()
+        or not w2.is_contiguous()
+        or not w13_sf.is_contiguous()
+        or not w2_sf.is_contiguous()
+        or w13_sf.element_size() != 1
+        or w2_sf.element_size() != 1
+        or g1_alpha.dtype != torch.float32
+        or g2_alpha.dtype != torch.float32
+        or a1_gscale.dtype != torch.float32
+        or a2_gscale.dtype != torch.float32
+        or not g1_alpha.is_contiguous()
+        or not g2_alpha.is_contiguous()
+        or not a1_gscale.is_contiguous()
+        or not a2_gscale.is_contiguous()
+    ):
+        return None
+    E = int(w13.shape[0])
+    if (
+        g1_alpha.numel() != E
+        or g2_alpha.numel() != E
+        or a1_gscale.numel() not in (1, E)
+        or a2_gscale.numel() not in (1, E)
+    ):
+        return None
+    return w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale
+
+
+def _extract_shared_linear_weight(
+    proj, out_dim: int, in_dim: int, device: torch.device
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Extract zero-copy C-contiguous ``[out_dim, in_dim]`` BF16 or Rowwise-FP8 weight & scale.
+
+    Handles both:
+      - Plain BF16 ``UnquantizedLinearMethod`` (C-contiguous ``[N, K]``, ``scale=None``).
+      - Online Rowwise-FP8 ``QuasarOnlineRowwiseFp8LinearMethod`` / non-block ``Fp8LinearMethod``:
+        ``Fp8LinearMethod.process_weights_after_loading()`` stores ``layer.weight`` Fortran-
+        contiguous ``[K, N]`` (``float8_e4m3fn``) with ``layer.weight_scale`` ``(1, N)`` or ``(N,)``
+        (``float32``), so ``layer.weight.t()`` is ALREADY zero-copy C-contiguous ``[N, K]`` and
+        ``layer.weight_scale.reshape(-1)`` is zero-copy C-contiguous ``[N]``.
+    Returns ``None`` for NVFP4, Block-FP8, MXFP8, LoRA, biased, or TP-sharded projections.
+    """
+    if proj is None:
+        return None
+    if getattr(proj, "bias", None) is not None:
+        return None
+    if hasattr(proj, "apply_lora"):
+        return None
+    if getattr(proj, "tp_size", 1) != 1:
+        return None
+
+    w = getattr(proj, "weight", None)
+    if (
+        not isinstance(w, torch.Tensor)
+        or type(w.data) is not torch.Tensor
+        or not w.is_cuda
+        or w.device != device
+        or w.ndim != 2
+    ):
+        return None
+
+    qm = getattr(proj, "quant_method", None)
+    if w.dtype == torch.bfloat16:
+        if qm is not None and type(qm).__name__ != "UnquantizedLinearMethod":
+            return None
+        if tuple(w.shape) != (out_dim, in_dim) or not w.is_contiguous():
+            return None
+        return w, None
+
+    if w.dtype == torch.float8_e4m3fn:
+        if (
+            qm is None
+            or getattr(qm, "block_quant", False)
+            or getattr(qm, "use_marlin", False)
+            or getattr(qm, "use_mxfp8", False)
+            or getattr(proj, "weight_scale_inv", None) is not None
+            or getattr(proj, "input_scale", None) is not None
+        ):
+            return None
+        s = getattr(proj, "weight_scale", None)
+        if (
+            not isinstance(s, torch.Tensor)
+            or not s.is_cuda
+            or s.device != device
+            or s.dtype != torch.float32
+            or s.numel() not in (1, out_dim)
+        ):
+            return None
+        # For Qwen4/Venus, (out_dim, in_dim) is (2*I, H) or (H, I) — never square!
+        if tuple(w.shape) == (in_dim, out_dim):
+            w_nk = w.t()
+        elif tuple(w.shape) == (out_dim, in_dim):
+            w_nk = w
+        else:
+            return None
+        if not w_nk.is_contiguous():
+            return None
+        s_1d = s.reshape(-1)
+        if not s_1d.is_contiguous():
+            return None
+        return w_nk, s_1d
+
+    return None
+
+
+def try_quasar_persistent_hc_moe_with_shared(
+    *,
+    x: torch.Tensor,
+    gate_w: torch.Tensor,
+    experts,
+    shared_expert,
+    shared_expert_gate=None,
+    top_k: int,
+    score_func: str = "softmax",
+    correction_bias: Optional[torch.Tensor] = None,
+    renormalize: bool = True,
+    routed_scaling_factor: float = 1.0,
+) -> Optional[torch.Tensor]:
+    """Attempt single-launch GB202 persistent Post-Attn NVFP4 MoE + Fused Shared Expert.
+
+    Fuses Router + Top-K + Quant + SharedGate + Shared Expert (`gate_up + SwiGLU + down`,
+    BF16 or Rowwise-FP8) + Routed NVFP4 FC1/SwiGLU/FC2 + Canonical Top-K Sum +
+    `sigmoid(shared_gate) * shared_out` add in ONE persistent launch across `M=1..16`,
+    eliminating `alt_stream` forks, event syncs, and separate shared-expert kernel launches.
+    Returns `None` to fall back cleanly.
+    """
+    global _PERSISTENT_HC_SHARED_LOGGED
+    if (
+        not persistent_hc_moe_with_shared_enabled()
+        or shared_expert is None
+        or torch.compiler.is_compiling()
+        or not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or not _is_sm12x(x.device)
+    ):
+        return None
+
+    if getattr(shared_expert, "_enable_silu_fp4_quant_fusion", False):
+        return None
+    act_fn = getattr(shared_expert, "act_fn", None)
+    if act_fn is None or type(act_fn).__name__ != "SiluAndMul":
+        return None
+    gu_proj = getattr(shared_expert, "gate_up_proj", None)
+    dn_proj = getattr(shared_expert, "down_proj", None)
+    if gu_proj is None or dn_proj is None:
+        return None
+
+    ext_tensors = _extract_nvfp4_experts_tensors(experts, x.device)
+    if ext_tensors is None:
+        return None
+    w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+
+    M, H = int(x.shape[0]), int(x.shape[1])
+    E = int(w13.shape[0])
+    I = int(w2.shape[2]) * 2
+    K = int(top_k)
+
+    min_m, max_m = resolve_persistent_hc_moe_with_shared_m_range(H, I, E, K)
+    if max_m < min_m:
+        return None
+
+    # Eagerly prealloc before CUDA-Graph capture even if first call is M=4096 prefill warmup!
+    dev_idx = x.device.index if x.device.index is not None else 0
+    if dev_idx not in _PERSISTENT_HC_PREALLOC_DEVS:
+        if not maybe_prealloc_persistent_hc_moe(x, H=H, I=I, E=E, topk=K):
+            return None
+
+    if M < min_m or M > max_m:
+        return None
+
+    if (
+        int(w13.shape[1]) != 2 * I
+        or int(w13.shape[2]) != H // 2
+        or int(w2.shape[0]) != E
+        or int(w2.shape[1]) != H
+        or w13_sf.numel() != E * (2 * I) * (H // 16)
+        or w2_sf.numel() != E * H * (I // 16)
+    ):
+        return None
+
+    gu_res = _extract_shared_linear_weight(gu_proj, 2 * I, H, x.device)
+    if gu_res is None:
+        return None
+    dn_res = _extract_shared_linear_weight(dn_proj, H, I, x.device)
+    if dn_res is None:
+        return None
+    sh_gu_w, sh_gu_s = gu_res
+    sh_dn_w, sh_dn_s = dn_res
+    if (sh_gu_s is not None) != (sh_dn_s is not None):
+        return None
+
+    sgw: Optional[torch.Tensor] = None
+    if shared_expert_gate is not None:
+        if (
+            getattr(shared_expert_gate, "bias", None) is not None
+            or hasattr(shared_expert_gate, "apply_lora")
+        ):
+            return None
+        sg_qm = getattr(shared_expert_gate, "quant_method", None)
+        if sg_qm is not None and type(sg_qm).__name__ != "UnquantizedLinearMethod":
+            return None
+        sgw_raw = getattr(shared_expert_gate, "weight", None)
+        if (
+            not isinstance(sgw_raw, torch.Tensor)
+            or type(sgw_raw.data) is not torch.Tensor
+            or not sgw_raw.is_cuda
+            or sgw_raw.device != x.device
+            or sgw_raw.dtype != torch.bfloat16
+            or sgw_raw.numel() != H
+            or not sgw_raw.is_contiguous()
+        ):
+            return None
+        sgw = sgw_raw.reshape(H)
+
+    mod = _load_persistent_hc_mod()
+    if mod is None:
+        return None
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if not mod.can_use_persistent_hc_moe_with_shared(
+        x_c,
+        gate_w,
+        w13,
+        w13_sf,
+        w2,
+        w2_sf,
+        sh_gu_w,
+        sh_dn_w,
+        K,
+        shared_gate_up_scale=sh_gu_s,
+        shared_down_scale=sh_dn_s,
+        shared_gate_w=sgw,
+        score_func=score_func,
+    ):
+        return None
+
+    if not _PERSISTENT_HC_SHARED_LOGGED:
+        _PERSISTENT_HC_SHARED_LOGGED = True
+        sh_kind = "rowwise-FP8" if sh_gu_s is not None else "BF16"
+        logger.info(
+            "Quasar: GB202 persistent HC NVFP4 MoE + fused %s shared expert active "
+            "(first=(M=%d, H=%d, I=%d, E=%d, K=%d), M=%d..%d, pdl=%s)",
+            sh_kind,
+            M,
+            H,
+            I,
+            E,
+            K,
+            min_m,
+            max_m,
+            mod._default_pdl(),
+        )
+
+    return mod.persistent_hc_moe_with_shared_sm120(
+        x_c,
+        gate_w,
+        w13,
+        w13_sf,
+        g1_alpha,
+        a1_gscale,
+        w2,
+        w2_sf,
+        g2_alpha,
+        a2_gscale,
+        sh_gu_w,
+        sh_dn_w,
+        top_k=K,
+        correction_bias=correction_bias,
+        shared_gate_up_scale=sh_gu_s,
+        shared_down_scale=sh_dn_s,
+        shared_gate_w=sgw,
+        score_func=score_func,
+        renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+    )
+
+
+def try_quasar_persistent_hc_moe(
+    *,
+    x: torch.Tensor,
+    gate_w: torch.Tensor,
+    experts,
+    top_k: int,
+    score_func: str = "softmax",
+    correction_bias: Optional[torch.Tensor] = None,
+    renormalize: bool = True,
+    routed_scaling_factor: float = 1.0,
+) -> Optional[torch.Tensor]:
+    """Attempt single-launch GB202 persistent Post-Attn NVFP4 MoE (Router + MoE + SharedGate).
+
+    Consumes resident NVFP4 weights & 128x4 swizzled scales in-place (0 B extra weight VRAM)
+    and optionally fuses staged `(shared_out, shared_gate_w, shared_event)` into the canonical
+    FP32 Top-K sum epilogue. Returns `None` to fall back cleanly to standard router + experts.
+    """
+    global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED
+    if (
+        not persistent_hc_moe_enabled()
+        or torch.compiler.is_compiling()
+        or not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or not _is_sm12x(x.device)
+    ):
+        return None
+
+    ext_tensors = _extract_nvfp4_experts_tensors(experts, x.device)
+    if ext_tensors is None:
+        return None
+    w13, w13_sf, g1_alpha, a1_gscale, w2, w2_sf, g2_alpha, a2_gscale = ext_tensors
+
+    M, H = int(x.shape[0]), int(x.shape[1])
+    E = int(w13.shape[0])
+    I = int(w2.shape[2]) * 2
+    K = int(top_k)
+
+    # Prealloc before graph capture even on M=1 warmup calls so M=8..16 graph captures succeed!
+    min_m, max_m = resolve_persistent_hc_moe_m_range(H, I, E, K)
+    if max_m < min_m:
+        return None
+    dev_idx = x.device.index if x.device.index is not None else 0
+    if dev_idx not in _PERSISTENT_HC_PREALLOC_DEVS:
+        if not maybe_prealloc_persistent_hc_moe(x, H=H, I=I, E=E, topk=K):
+            return None
+
+    if M < min_m or M > max_m:
+        return None
+
+    if (
+        int(w13.shape[1]) != 2 * I
+        or int(w13.shape[2]) != H // 2
+        or int(w2.shape[0]) != E
+        or int(w2.shape[1]) != H
+        or w13_sf.numel() != E * (2 * I) * (H // 16)
+        or w2_sf.numel() != E * H * (I // 16)
+    ):
+        return None
+
+    mod = _load_persistent_hc_mod()
+    if mod is None:
+        return None
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if not mod.can_use_persistent_hc_moe(
+        x_c, gate_w, w13, w13_sf, w2, w2_sf, K, score_func=score_func
+    ):
+        return None
+
+    # Consume optional staged shared-expert gate-add ONLY when already on the same stream
+    # (sev is None). In dual-stream mode (sev is not None), qf_persistent_hc_moe would have
+    # to wait_event(sev) BEFORE launching its single persistent kernel, serializing the whole
+    # routed MoE behind shared_expert (~25 us/layer). Leaving staged unconsumed lets routed
+    # MoE overlap fully with shared_expert on alt_stream and finishes with the ~4 us
+    # fused_gate_sigmoid_mul_add after join.
+    so_arg = None
+    sgw_arg = None
+    staged = _STAGED_SHARED_GATE
+    if staged is not None:
+        so, sgw, sev = staged
+        if (
+            sev is None
+            and so is not None
+            and sgw is not None
+            and so.is_cuda
+            and sgw.is_cuda
+            and so.device == x_c.device
+            and sgw.device == x_c.device
+            and so.dtype == torch.bfloat16
+            and sgw.dtype == torch.bfloat16
+            and so.dim() == 2
+            and so.shape[0] == M
+            and so.shape[1] == H
+            and sgw.numel() == H
+        ):
+            so_arg = so.contiguous()
+            sgw_arg = sgw.contiguous()
+
+    out_t = mod.persistent_hc_moe_sm120(
+        x_c,
+        gate_w,
+        w13,
+        w13_sf,
+        g1_alpha,
+        a1_gscale,
+        w2,
+        w2_sf,
+        g2_alpha,
+        a2_gscale,
+        top_k=K,
+        correction_bias=correction_bias,
+        shared_out=so_arg,
+        shared_gate_w=sgw_arg,
+        score_func=score_func,
+        renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+        shared_event=0,
+    )
+    if so_arg is not None:
+        _STAGED_SHARED_CONSUMED = True
+        _STAGED_SHARED_GATE = None
+    return out_t
+
+
 def zen_prefill_mode() -> int:
     """Return ZenMoE-SM120 prefill mode: 0=off, 1=W4A4-1L (auto BM64/128), 2=ZenMargin W4A4-2L."""
     raw = os.environ.get("QUASAR_ZEN_PREFILL_MOE", "1").strip().lower()
@@ -175,6 +871,19 @@ def zen_prefill_min_tokens() -> int:
         return max(65, int(raw))
     except ValueError:
         return 129
+
+
+def zen_prefill_prealloc_tokens() -> int:
+    """Initial ZenMoE prefill workspace token capacity (default 4096 matching chunked prefill).
+
+    Saves ~20.1 MiB on Agent-Venus-125B vs 8192 while still growing dynamically outside
+    CUDA graph capture if a prefill chunk ever exceeds 4096 tokens.
+    """
+    raw = os.environ.get("QUASAR_ZEN_PREFILL_PREALLOC_T", "4096").strip()
+    try:
+        return max(512, int(raw))
+    except ValueError:
+        return 4096
 
 
 def zen_prefill_handles_layer(layer) -> bool:
@@ -217,12 +926,13 @@ def zen_prefill_handles_layer(layer) -> bool:
         global _PREALLOC_ZEN_CAP
         dev_idx = w1.device.index if w1.device.index is not None else 0
         two_limb = zen_prefill_mode() == 2
+        default_zen_t = zen_prefill_prealloc_tokens()
         if (
             not torch.cuda.is_current_stream_capturing()
             and (
                 _PREALLOC_ZEN_CAP is None
                 or _PREALLOC_ZEN_CAP[0] != dev_idx
-                or _PREALLOC_ZEN_CAP[1] < 8192
+                or _PREALLOC_ZEN_CAP[1] < default_zen_t
                 or _PREALLOC_ZEN_CAP[2] < shape[0]
                 or _PREALLOC_ZEN_CAP[3] < shape[1]
                 or _PREALLOC_ZEN_CAP[4] < shape[2]
@@ -231,7 +941,7 @@ def zen_prefill_handles_layer(layer) -> bool:
             )
         ):
             same_dev = _PREALLOC_ZEN_CAP is not None and _PREALLOC_ZEN_CAP[0] == dev_idx
-            req_t = max(8192, _PREALLOC_ZEN_CAP[1] if same_dev else 0)
+            req_t = max(default_zen_t, _PREALLOC_ZEN_CAP[1] if same_dev else 0)
             req_e = max(shape[0], _PREALLOC_ZEN_CAP[2] if same_dev else shape[0])
             req_k = max(shape[1], _PREALLOC_ZEN_CAP[3] if same_dev else shape[1])
             req_h = max(shape[2], _PREALLOC_ZEN_CAP[4] if same_dev else shape[2])
@@ -337,7 +1047,7 @@ def try_quasar_gated_fp4_moe(
     moe_tp_size: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
     """Attempt Quasar SM12x native gated SiLU NVFP4 MoE; return None to fall back."""
-    global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_ZEN_CAP
+    global _PREALLOC_DP4A_DONE, _PREALLOC_TC_CAP, _PREALLOC_TRANSPOSED_CAP, _PREALLOC_ZEN_CAP
     global _STAGED_SHARED_GATE, _STAGED_SHARED_CONSUMED, _EXT_HAS_SHARED_FUSE, _EXT_HAS_ZEN_SHARED_FUSE
     global _EXT_HAS_ZEN_DEFER_DOWNSTREAM, _DEFERRED_SHARED_DOWNSTREAM
     if (
@@ -415,7 +1125,8 @@ def try_quasar_gated_fp4_moe(
         )
         if need_zen_prealloc:
             if not torch.cuda.is_current_stream_capturing():
-                req_t = max(T, 8192, _PREALLOC_ZEN_CAP[1] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else 0)
+                default_zen_t = zen_prefill_prealloc_tokens()
+                req_t = max(T, default_zen_t, _PREALLOC_ZEN_CAP[1] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else 0)
                 req_e = max(E, _PREALLOC_ZEN_CAP[2] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else E)
                 req_k = max(topk, _PREALLOC_ZEN_CAP[3] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else topk)
                 req_h = max(H, _PREALLOC_ZEN_CAP[4] if (_PREALLOC_ZEN_CAP and _PREALLOC_ZEN_CAP[0] == dev_idx) else H)
@@ -536,6 +1247,44 @@ def try_quasar_gated_fp4_moe(
         elif use_tc:
             return None
 
+    transposed_shape_ok = (
+        _STAGED_SHARED_GATE is None
+        and moe_nvfp4_transposed_enabled()
+        and _transposed_nvfp4_shape_eligible(H, I)
+        and hasattr(ext, "qf_moe_nvfp4_transposed")
+    )
+    transposed_ready = False
+    if transposed_shape_ok:
+        need_transposed_prealloc = (
+            _PREALLOC_TRANSPOSED_CAP is None
+            or _PREALLOC_TRANSPOSED_CAP[0] != dev_idx
+            or _PREALLOC_TRANSPOSED_CAP[1] < H
+            or _PREALLOC_TRANSPOSED_CAP[2] < I
+            or _PREALLOC_TRANSPOSED_CAP[3] < topk
+            or _PREALLOC_TRANSPOSED_CAP[4] < E
+        )
+        if need_transposed_prealloc:
+            if not torch.cuda.is_current_stream_capturing():
+                t_mod = _load_nvfp4_transposed_mod()
+                if t_mod is not None and t_mod.enabled():
+                    same_dev = _PREALLOC_TRANSPOSED_CAP is not None and _PREALLOC_TRANSPOSED_CAP[0] == dev_idx
+                    req_h = max(H, _PREALLOC_TRANSPOSED_CAP[1]) if same_dev else H
+                    req_i = max(I, _PREALLOC_TRANSPOSED_CAP[2]) if same_dev else I
+                    req_k = max(topk, _PREALLOC_TRANSPOSED_CAP[3]) if same_dev else topk
+                    req_e = max(E, _PREALLOC_TRANSPOSED_CAP[4]) if same_dev else E
+                    if t_mod.prealloc(
+                        x,
+                        max_m_cap=min(32, t_mod.max_m()),
+                        hidden=req_h,
+                        inter=req_i,
+                        top_k=req_k,
+                        num_experts=req_e,
+                    ):
+                        _PREALLOC_TRANSPOSED_CAP = (dev_idx, req_h, req_i, req_k, req_e)
+                        transposed_ready = True
+        else:
+            transposed_ready = True
+
     qs = quant_info.quant_scales
     x_c = x.contiguous()
     ids_i32 = topk_ids.to(torch.int32).contiguous()
@@ -587,6 +1336,35 @@ def try_quasar_gated_fp4_moe(
         )
     if use_tc:
         staged = _STAGED_SHARED_GATE
+        # Only dispatch transposed m16n8k64 when no shared-expert gate-add is staged
+        # (so we never lose qf_moe_tc's in-kernel event wait + fused shared gate-add).
+        if staged is None and transposed_ready and 16 <= T <= 32:
+            t_mod = _load_nvfp4_transposed_mod()
+            if t_mod is not None:
+                w13_sf_u8 = qs[1].view(torch.uint8)
+                w2_sf_u8 = qs[4].view(torch.uint8)
+                if t_mod.can_use_nvfp4_decode_tc_sm120(
+                    x_c,
+                    ids_i32,
+                    w_f32,
+                    quant_info.w13_weight,
+                    w13_sf_u8,
+                    quant_info.w2_weight,
+                    w2_sf_u8,
+                ):
+                    return t_mod.nvfp4_decode_tc_sm120(
+                        x_c,
+                        ids_i32,
+                        w_f32,
+                        quant_info.w13_weight,
+                        w13_sf_u8,
+                        qs[2],
+                        qs[0],
+                        quant_info.w2_weight,
+                        w2_sf_u8,
+                        qs[5],
+                        qs[3],
+                    )
         if staged is not None and _EXT_HAS_SHARED_FUSE is not False:
             so, sgw, sev = staged
             if (

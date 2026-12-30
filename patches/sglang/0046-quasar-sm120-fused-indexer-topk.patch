@@ -1,0 +1,88 @@
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index 66fdbcc..cddec7d 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -164,14 +164,21 @@ class SparseMqaAttnBackend(AttentionBackend):
+         self.index_head_dim = text_config.index_head_dim
+         try:
+             from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                fused_topk_enabled,
+                 sparse_mqa_indexer_sm120_enabled,
+             )
+ 
+             self._use_sm120_indexer = sparse_mqa_indexer_sm120_enabled(
+                 n_heads=self.index_n_heads, head_dim=self.index_head_dim
+             )
++            self._use_sm120_fused_topk = fused_topk_enabled(
++                n_heads=self.index_n_heads,
++                head_dim=self.index_head_dim,
++                topk=self.index_topk,
++            )
+         except ImportError:
+             self._use_sm120_indexer = False
++            self._use_sm120_fused_topk = False
+         # FlashMLA's sparse kernels tile top-k slots by 128.
+         if self.index_topk % 128 != 0:
+             raise ValueError(
+@@ -695,6 +702,61 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 starts = torch.zeros_like(rows.context_lens)
+ 
+         num_rows = rows.requests.numel()
++        if (
++            self._use_sm120_fused_topk
++            and num_rows >= 64
++            and max_len is not None
++            and max_len > self.index_topk
++            and not self.ordered
++            and decode is None
++        ):
++            from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                packed_topk_to_slots_sm120,
++                sparse_mqa_indexer_paged_topk_sm120,
++                sparse_mqa_indexer_ragged_topk_sm120,
++            )
++
++            if packed:
++                raw_idx = sparse_mqa_indexer_ragged_topk_sm120(
++                    index_q,
++                    kv,
++                    index_weights,
++                    starts,
++                    ends,
++                    topk=self.index_topk,
++                    num_heads=self.index_n_heads,
++                )
++                slots = packed_topk_to_slots_sm120(
++                    raw_idx,
++                    None if fmha else page_table,
++                    starts=starts,
++                    row_to_batch=rows.requests,
++                    out=raw_idx,
++                    page_size=INDEX_PAGE,
++                )
++            else:
++                raw_idx = sparse_mqa_indexer_paged_topk_sm120(
++                    index_q,
++                    index_weights,
++                    index_keys,
++                    page_table,
++                    rows.context_lens,
++                    topk=self.index_topk,
++                    num_heads=self.index_n_heads,
++                    row_to_req=rows.requests,
++                )
++                slots = packed_topk_to_slots_sm120(
++                    raw_idx,
++                    None if fmha else page_table,
++                    starts=None,
++                    row_to_batch=rows.requests,
++                    out=raw_idx,
++                    page_size=INDEX_PAGE,
++                )
++            if fmha:
++                return torch.stack((slots, slots), dim=1)
++            return slots
++
+         slots = rows.requests.new_empty((num_rows, self.index_topk))
+         chunk = _score_chunk_size(width)
+         for start in range(0, num_rows, chunk):

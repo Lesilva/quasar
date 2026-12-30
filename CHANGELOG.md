@@ -4,6 +4,44 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.47.0] - 2026-12-30
+
+### Highlights
+- **Single-Launch GB202 Persistent NVFP4 MoE + Fused Shared Expert Megakernel (`qf_persistent_hc_moe_sm120.cu`, `qf_persistent_sync_sm120.cuh`, `persistent_decode_sm120.py`, `0047`) — New `Agent-Venus-125B` & `Qwen4-35B` Records + `+122 MiB` Extra Free VRAM**:
+  - Added a `3 CTAs/SM × 128 thr` GB202 persistent decode megakernel fusing FP32 Router, Top-K routing, routed NVFP4 MoE (256-bit `L2::evict_first` DP4A for `M=1..4`; transposed `m16n8k64` Tensor-Core MMA for `M=5..16`), and BF16/Rowwise-FP8 gated Shared Expert (`gate_up` + SwiGLU + `down` + sigmoid gate) into a single CUDA-Graph-safe launch (`1.38×–1.47×` Cold-L2 on `Qwen4-35B` `M=1`; `1.19×–1.29×` on `Agent-Venus-125B` `M=1/M=16`, saving up to `-4.10 ms/48L`; `5/5` bit-exact CUDA-Graph replay).
+  - Right-sized `ZenMoE` default prefill preallocation (`4096` tokens) and hardened `lm_head` BF16 storage release (`untyped_storage().resize_(0)`), pushing live **`Agent-Venus-125B` (`512K YaRN`, `--enable-mixed-chunk`)** to new all-time records: **`det_c1 384.3 tok/s` (`prose 287.0` @ `3.48 ms` TPOT)**, **`C4 T=0.0 606.0 tok/s` (`+17.1%` vs `v0.46.0`)**, **`C8/C16 T=0.7 806.7 / 1,110.9 tok/s`**, **`128K` needle `17,638.2 tok/s` (`7.25 s`)**, and **`2,107 MiB` free VRAM (`+122 MiB` over `v0.46.0`)** (`5/5 PASS`, `0` errors).
+  - Lifted live **`Qwen4-35B-A3B-NVFP4` (`8.0M` NVFP4 + DFlash2)** to **`C1 T=0.0 534.8–606.7 agg / 609.1–702.5 decode` (`1.42–1.64 ms` TPOT)**, **`det_c1 coding 746.7 tok/s` (`1.34 ms` TPOT)**, **`C2 624.1`**, **`C4 T=0.7 1,047.1`**, **`C16 TPOT 5.93 ms`**, and **`19,169 MiB` free VRAM** (`5/5 PASS`).
+- **AOT SM120 PTX `e2m1x2` NVFP4 KV Pack, Fused `clamped_relu2 → 128×4` Swizzled MXFP8, Reuse-Aware Sparse-MQA L2 Residency & `NemoChonk-Nano-95B` All-Time Decode Records (`qf_shortcut_sm120.cu`, `sparse_mqa_sm120.cu`, `qf_moe_mxfp4_prefill.cu`, `mxfp8_prefill_sm120.py`, `0043–0048`)**:
+  - Replaced Triton software NVFP4 KV packing with an AOT SM120 PTX kernel (`qf_pack_sparse_mqa_nvfp4_kv_sm120`, hardware `cvt.rn.satfinite.e2m1x2.f32`, `0/1,184,256` mismatched bytes, `1.14×–1.50×` Cold-L2).
+  - Added a fused prefill `clamped_relu2 → FlashInfer 128×4 swizzled MXFP8` kernel (`qf_clamped_relu2_to_mxfp8_swizzled_sm120`, `1.39×–2.01×` standalone, `1.04×–1.12×` E2E with `down_proj`, `cos=1.000000`, eliminating intermediate BF16 HBM round-trips on `M > 64` prefill), plus reuse-aware L2 caching in `sparse_mqa_sm120.cu` (`L2::evict_first` for decode `rows <= 32`, normal L2 residency for prefill `rows > 32`: **`1.11×` faster at `Q=4096, K=2048, L=103K`**, `cos=1.000000`), and `BM=64` hot-expert MXFP4 prefill MoE tiling for `M >= 6144` (`+5%–+8%` at `M=8192`).
+  - Pushed live **`NemoChonk-Nano-95B` (`6.50M` NVFP4 KV)** to new all-time records: **`C1 T=0.0 357.7 agg / 387.5 decode` (`2.58 ms` TPOT, `+12.6%` vs `v0.46.0`!)**, **`C4 T=0.0 800.0`**, **`C8 T=0.0 1,182.9–1,201.6`**, **`C16 T=0.0 1,726.8 tok/s`** (first `>1,700 tok/s`!), **`C8 T=0.7 1,090.8` (`+9.1%`)**, **`16K` Agent `C8 T3 1,233.9 tok/s`**, **`103K` prefill `20,419.8 tok/s` (`20,508 tok/s` at `chunk=8192`)**, and **`3,689 MiB` free VRAM** (`5/5 PASS`, `0` errors).
+- **0-ULP Lossless `CSF` Expert Scale Compression, Lossless `BF12+CSR` `lm_head`, Single-Launch DSMEM Router & Deterministic Anthropic Thinking Gate (`qf_csf_scales_sm120.{cuh,cu}`, `qf_bf12_csr_gemv.cu`, `qf_fused_router_sm120.cu`, `bench.py`, `0044–0047`)**:
+  - Added 0-ULP bit-exact lossless `CSF` (`csf_32x2_v1`) GPU scale compression across NVFP4 and Marlin MXFP4 MoE layers (`QUASAR_CSF_MOE_SCALES=1` / `auto` on `<90 GB` GPUs; live **`Agent-Venus-125B`** verified `5/5 PASS` bit-exact with **`+2,725.1 MiB` (`-39.9%`) compressed across 48 layers** and **`4,563 MiB` live free VRAM**, **`+2,558 MiB` more headroom**; inline Marlin `G=64` CSF in `qf_moe_mxfp4_relu2.cu` saves **`+2,058 MiB` (`-73.9%`)** with `0 B` scratch and `-2.4%` faster `M=16` decode, opt-in via `QUASAR_MXFP4_INLINE_CSF=1`).
+  - Added 0-ULP lossless `BF12+CSR` `lm_head` GEMV (`0045`), single-launch PDL+DSMEM Router+TopK for `E <= 256` (`qf_fused_router_sm120.cu`), zero-BF16 `RMSNorm → MXFP8` (`0044`), opt-in `128×256` Hybrid DP+Stream-K `mxf8f6f4` prefill GEMM (`qf_mxfp8_prefill_sm120.cu`), and opt-in fused SMEM Radix-TopK DSA indexer (`0046`).
+  - Fixed `quasar bench` `anthropic_2turn_thinking` to pin `"temperature": 0` on both turns for deterministic protocol gate verification.
+
+### Live `v0.46.0 → v0.47.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.46.0` | **`v0.47.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.5M** `C1 T=0.0` Decode (`TPOT`) | `344.2` (`2.91 ms`) | **`387.5 tok/s` (`2.58 ms`)** | **`+12.6%` — ALL-TIME RECORD!** |
+| **`NemoChonk-Nano-95B` 6.5M** `C16 T=0.0` / `C8 T=0.7` Agg | `1,685.7` / `1,000.0` | **`1,726.8` / `1,090.8 tok/s`** | **First `>1,700` `C16` · `+9.1%` `C8 T=0.7`** |
+| **`NemoChonk-Nano-95B` 6.5M** `16K` Agent `C8 T3` / `103K` Prefill | `1,225.6` / `20,365.0` | **`1,233.9` / `20,419.8 tok/s`** | **All-time Agent `C8 T3` & `4K` prefill records** |
+| **`Agent-Venus-125B` 512K** `det_c1` Avg (`prose`) / `C4 T=0.0` | `377.2` (`265.5`) / `517.7` | **`384.3` (`287.0`) / `606.0 tok/s`** | **All-time `det_c1` & `+17.1%` `C4 T=0.0`!** |
+| **`Agent-Venus-125B` 512K** `128K` Prefill / Free VRAM (`CSF=0` / `CSF=1`) | `17,506.2` / `1,985 MiB` | **`17,638.2 tok/s` / `2,107 MiB` (`4,563 MiB` CSF)** | **`+122 MiB` default · `+2,578 MiB` opt-in 0-ULP CSF!** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `C1 T=0.0` / `det_c1` coding / `C16 TPOT` | `409.7` / `683` / `6.04 ms` | **`534.8–606.7` / `746.7` / `5.93 ms`** | **`+30.5%` `C1` · `+9.3%` coding (`1.34 ms` TPOT)** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.47.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.46.0] - 2026-12-29
 
 ### Highlights

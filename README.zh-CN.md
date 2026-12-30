@@ -113,7 +113,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.46.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.47.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -124,7 +124,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 同一张显卡、同一套真 SSE 流式压测（`5/5` 功能/视觉/Anthropic 门禁全通且 `0` 报错，完整明细见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
 
-| 核心指标（`Qwen4-35B-A3B-NVFP4`，真 SSE） | 纯净原生 SGLang `main` (`0bcaed99`, `fp8`+`NEXTN`) | Basalt `v0.12.0` `d5f512f9` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.46.0`** (`8.0M` NVFP4 + DFlash2 + `4K`) | Quasar vs 原生 SGLang | Quasar vs Basalt `v0.12.0` |
+| 核心指标（`Qwen4-35B-A3B-NVFP4`，真 SSE） | 纯净原生 SGLang `main` (`0bcaed99`, `fp8`+`NEXTN`) | Basalt `v0.12.0` `d5f512f9` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.47.0`** (`8.0M` NVFP4 + DFlash2 + `4K`) | Quasar vs 原生 SGLang | Quasar vs Basalt `v0.12.0` |
 |---|---:|---:|---:|---:|---|
 | **GPU KV 池 / 压测后空闲显存** | `3.75M` / `2.74 GB` | `13.26M` / `7.92M` 弹性（**`2–3 s` API 就绪**） | **`8.00M` / 余 `19.27 GB`** | **KV `2.13×` · 空闲显存 `7.03×`** | 原生 HF + GPU PLE · Basalt 冷启极快 |
 | **128K 非重复大海捞针预填充** (`TTFT`) | `22,847 tok/s`（`5.61 s`） | `33,726`（`3.80 s`）/ `30,763`（`4.16 s`） | **`38,248 tok/s`（`3.35 s`）** 🏆 | **预填充快 `1.67×`（省 `2.26 s`！）** | **反超 `nvfp4` `+13.4%` · 超 `int8` `+24.3%`！** |
@@ -134,14 +134,14 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **C16 `T=0.0` 聚合 / TTFT / ITL95** | `1,571.5`（`265 / 18.3 ms`） | `1,941–1,947`（`467–470 / 14.9 ms`） | **`2,302.8 tok/s`（`136 / 12.66 ms`）** 🏆 | **`+46.5%`（ITL95 `-31%`）** | **`+18.3%`（TTFT 快 `3.42×` · ITL95 `-15%`）** |
 | **C16 `T=0.7` 聚合 / TTFT / ITL95** | `1,742.0`（`98 / 18.8 ms`） | `1,907–1,938`（`453–456 / 14.8 ms`） | **`2,433.6 tok/s`（`128 / 12.71 ms`）** 🏆 | **`+39.7%`（ITL95 `-33%`）** | **`+25.6%`（TTFT 快 `3.55×` · 最低尾延迟！）** |
 
-| 核心指标（`NemoChonk-Nano-95B` 与 `Agent-Venus-125B`，真 SSE） | 纯净原生 SGLang `main` (`0bcaed99`/`e605`) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.46.0`** | Quasar 实测优势 |
+| 核心指标（`NemoChonk-Nano-95B` 与 `Agent-Venus-125B`，真 SSE） | 纯净原生 SGLang `main` (`0bcaed99`/`e605`) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.47.0`** | Quasar 实测优势 |
 |---|---:|---:|---:|---|
-| **`NemoChonk-Nano-95B` · 103K / 67K 预填充** | SM12x 无法启动 | `18,566` / `19,070 tok/s` | **`20,365.0` / `20,790.5 tok/s`** 🏆 | **反超 Basalt `+9.7% / +9.0%`**（`eval-kl 98.18%`） |
-| **`NemoChonk-Nano-95B` · C8 / C16 (`T=0.0`) / C16 (`T=0.7`)** | SM12x 无法启动 | `1,095.6` / `1,394.0` / `1,293.1` | **`1,147.9` / `1,685.7` / `1,480.0 tok/s`** 🏆 | **领先 Basalt `+4.8%` / `+20.9%` / `+14.5%`**（余 `3.6 GB`！） |
-| **`NemoChonk-Nano-95B` · 16K Agent `C4 T3` / `C8 T2` / `C8 T3`** | SM12x 无法启动 | `687.1` / `807.1` / `885.0` | **`799.5` / `1,004.1` / `1,225.6 tok/s`** 🏆 | **全 6/6 轮横扫（C4 `+16.4%` / C8 `+38.5%` · TTFT `2.50×`！）** |
-| **`Agent-Venus-125B` (512K) · C16 `T=0.0` / `T=0.7` / `131K`** | `275.5` / `250.5` / `5,839` | — | **`1,202.0` / `1,194.4` / `18,506.8 tok/s`** 🏆 | **领先原生 SGLang `4.36×` / `4.77×` / `3.17×`！**（余 `2.0 GB`） |
+| **`NemoChonk-Nano-95B` · 103K / 67K 预填充** | SM12x 无法启动 | `18,566` / `19,070 tok/s` | **`20,419.8` / `20,790.5 tok/s`** 🏆 | **反超 Basalt `+10.0% / +9.0%`**（`eval-kl 98.18%`） |
+| **`NemoChonk-Nano-95B` · C1 解码 / C8 / C16 (`T=0.0`)** | SM12x 无法启动 | `474.5` / `1,095.6` / `1,394.0` | **`387.5` / `1,201.6` / `1,726.8 tok/s`** 🏆 | **领先 Basalt `C8 +9.7%` / `C16 +23.9%`**（余 `3.69 GB`！） |
+| **`NemoChonk-Nano-95B` · 16K Agent `C4 T3` / `C8 T2` / `C8 T3`** | SM12x 无法启动 | `687.1` / `807.1` / `885.0` | **`799.5` / `1,004.1` / `1,233.9 tok/s`** 🏆 | **全 6/6 轮横扫（C4 `+16.4%` / C8 `+39.4%` · TTFT `2.50×`！）** |
+| **`Agent-Venus-125B` (512K) · `det_c1` / `C4` / `C16` / `128K`** | `—` / `272.4` / `275.5` / `5,839` | — | **`384.3` / `606.0` / `1,202.0` / `17,638 tok/s`** 🏆 | **领先原生 `C4 2.22×` / `C16 4.36×` / `128K 3.02×`！**（余 `2.11 GB`，可选 0-ULP CSF 余 `4.56 GB`！） |
 
-> **客观小结**：在同机面对最新 **Basalt `v0.12.0`（`d5f512f9`）** 与 **纯净未打补丁原生 SGLang `main`（`0bcaed99` / `e605cff8`）** 时，**`Quasar v0.46.0`** 在三大旗舰模型的 **长上下文预填充、高并发吞吐与多轮 Coding Agent** 全线领跑：`Qwen4-35B` 达到 **`38,248 tok/s` `128K`、`2,433.6 tok/s` `C16 T=0.7` 与 `1,645.4 tok/s` `C8 T3` Agent**；`NemoChonk-Nano-95B` 达到 **`20,365–20,791 tok/s` 预填充、`1,685.7 tok/s` `C16`（首次 `<20 ms` ITL50）** 并全 6/6 轮横扫 `16K` Agent（`C8 T3 +38.5%`，纯净原生 SGLang 在 SM12x 仍无法启动）；`Agent-Venus-125B` 512K 创下 **`1,194.4 tok/s` `C16 T=0.7`（原生 `4.77×`）、`18,507 tok/s` `131K`（原生 `3.17×`）与 `934.0 tok/s` `C8 T3` Agent**。**Basalt `v0.12.0`** 则在**极速冷启（`2–3 s` API）**、**单路 C1（Qwen4 `858–940` vs `733`；NemoChonk `475` vs `328`）**与**内存 PLE 弹性 KV 上限**保持优势。完整实测与版本日志见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+> **客观小结**：在同机面对 **Basalt `v0.12.0`（`d5f512f9`）**、**Hyperflare `v0.8.0`**（`NemoChonk-Nano-95B`）与 **纯净原生 SGLang `main`（`0bcaed99` / `e605cff8`）** 时，**`Quasar v0.47.0`** 在三大旗舰模型的 **多 Agent 并发与长上下文综合能力** 全线领跑：`NemoChonk-Nano-95B` 创下 **`C1 387.5 tok/s`（`2.58 ms` TPOT，领先 Hyperflare `+92%`）、`C8 1,201.6`、`C16 1,726.8`（领先 Hyperflare `+45%` / Basalt `+23.9%`）与 `16K` Agent `C8 T3 1,233.9`（Hyperflare `2.0×` / Basalt `+39.4%`）**；`Agent-Venus-125B` 512K 创下 **`det_c1 384.3`、`C4 606.0`、`128K 17,638`、`2,107 MiB` 空闲显存（开启可选 0-ULP CSF 实测省 `+2,725 MiB`、空闲达 `4,563 MiB`）**；`Qwen4-35B` 达到 **`38,248 tok/s` `128K`、`C1 534.8–606.7` 与 `1,645.4` `C8 T3`**。**Hyperflare `v0.8.0`** 在 `NemoChonk` 单流冷预填充（`21,882 / 22,154` vs `20,420–20,791`）与冷 TTFT 保持小幅领先，**Basalt `v0.12.0`** 在极速冷启与单路 C1 保持优势。完整对比见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，96K FR-Spec + NVFP4 草稿头 + FP8 Draft Ring）
 
@@ -167,21 +167,21 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ### C. `Agent-Venus-125BA6B-NVFP4`（原生 256K / 实测无损 512K YaRN，SM120 AOT 块量化 FP8 MTP 或跨模型 `DFlash2`）
 
-| 指标 | 实测成绩（`v0.46.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.47.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **单路与并发解码 (`T=0` / `T=0.7`)** | **SM120 AOT 块量化 FP8 MTP**：**det_c1 `377.2`（`struct_json 446.1`、`TPOT 2.24 ms`）**、**C4 `T=0.7 559.1`**、**C8 `T=0.7 809.0`**、**C16 `1,202.0 tok/s` (`T=0`、`25.75 ms` ITL50) / `1,194.4 tok/s` (`T=0.7`，历史新高 — 原生 `4.77×`!)** | SM120 AOT PDL Block-FP8 MTP MoE + 流水线 `MAXT=4` DP4A NVFP4 MoE + `o_proj`/`in_proj_ba`/`index_q_proj`/`mtp_fc` `wide_gemm` 调优 + QSA `COMPACT12` + 单发射 NVFP4 KV 写入（`3.08×`） |
-| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `607.1 tok/s`**（**`7.30×` 缓存**，**`4.59 ms` TPOT**）· **C8 T3 `934.0 tok/s`**（**`5.47×` 缓存**，**原生 `3.54×` — 历史新高!**） | 4 桶 `[512..4096]` Prefill CUDA Graph + QSA `union_attn_fp8` Prefill + 单遍 CUDA GDN 预填充 + `qwen3_coder` / `qwen3` 解析 |
-| **超长上下文检索 (`128K` / `131K` / `386K` / `474K` YaRN)** | **128K `17,506.2 tok/s`（`7.32 s`，`2.29 ms` TPOT）** · **131K `18,506.8 tok/s`（`7.09 s`，`2.30 ms` TPOT — 原生 `3.17×`！）** · **386K `16,316 tok/s`** · **474K (`477K`) `15,848 tok/s`（全部 HIT）** | QSA `union_attn_fp8`（`+45%`）+ `ZenMoE-SM120` 预填充 + HC Quad Prefill + 单遍 CUDA GDN 预填充（`1.59×`） |
-| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN vs 256K PASS）** · **5/5 PASS** · **`1.48M` KV（mixed-chunk 余 `1,985 MiB` — 较 `v0.45` 多 `+486 MiB`！）** | QSA 解码工作区优化省 `-128 MiB` + 草稿头加固（`0033`）+ `0` Triton 3.9 回退警告 |
+| **单路与并发解码 (`T=0` / `T=0.7`)** | **GB202 持久 MoE+Shared (`M=1..16`) + 块量化 FP8 MTP**：**det_c1 `384.3`★（`prose 287.0` / `coding 423.6` / `json 447.6`）**、**C4 `T=0.0 606.0`★**、**C8 `T=0.7 806.7`★**、**C16 `1,202.0` (`T=0`) / `1,194.4 tok/s` (`T=0.7`，原生 `4.77×`!)** | 单发射 GB202 持久 NVFP4 MoE + 融合 Rowwise-FP8 Shared Expert（`M=16 1.29×`）+ SM120 AOT PDL Block-FP8 MTP MoE + QSA `COMPACT12` + 单发射 NVFP4 KV 写入 |
+| **16K 多轮 Coding Agent (`C4 / C8`)** | **C4 T3 `607.1 tok/s`**（**`7.30×` 缓存**，**`4.59 ms` TPOT**）· **C8 T1 `457.8`★ / T3 `891.2–934.0 tok/s`**（原生 `3.54×`） | 4 桶 `[512..4096]` Prefill CUDA Graph + QSA `union_attn_fp8` Prefill + 单遍 CUDA GDN 预填充 + `qwen3_coder` / `qwen3` 解析 |
+| **超长上下文检索 (`128K` / `131K` / `386K` / `474K` YaRN)** | **128K `17,638.2 tok/s`★（`7.25 s`）** · **131K `18,506.8 tok/s`（`7.09 s` — 原生 `3.17×`！）** · **386K `16,316 tok/s`** · **474K (`477K`) `15,848 tok/s`（全部 HIT）** | QSA `union_attn_fp8`（`+45%`）+ `ZenMoE-SM120` 预填充 + HC Quad Prefill + 单遍 CUDA GDN 预填充（`1.59×`） |
+| **精度门禁、多模态 & 显存余量** | **`eval-kl 98.44%` Top-1（`Mean Sym-KL 0.0139`，512K YaRN PASS）** · **5/5 PASS** · **`1.48M` KV（默认余 `2,107 MiB` · 可选 0-ULP `CSF` 余 `4,563 MiB`，48 层净省 `+2,725 MiB`！）** | `ZenMoE` 预分配瘦身 + 0-ULP `CSF` 无损专家 Scale 压缩（`QUASAR_CSF_MOE_SCALES=1`）+ `0` 报错 |
 
 ### D. `NemoChonk-Nano-95B-A7B-Preview`（`--profile auto | mistral5-nano`，原生 1M 上下文，SM120 `mxf8f6f4` MXFP8 TC + W4A8 MXFP4 预填充/解码 MoE + WY-GDP + NVFP4 `288B` Sparse-MQA）
 
-| 指标 | 实测成绩（`v0.46.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
+| 指标 | 实测成绩（`v0.47.0`，1× RTX PRO 6000 · 350 W） | 核心引擎特性 |
 |---|---:|---|
-| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `6.75M` (`0.945`) GPU KV**（较 FP8 `4.57M` 扩容 **`+42%–+48%`**！）· **余 `3,631 MiB` 显存（压测后 — 较 `v0.45` 多 `+722 MiB`！）** | 原生 SM120 AOT PTX Tensor-Core NVFP4 Sparse-MQA（`288 B/tok`，0 溢出）+ 原地复用 Marlin 权重（0 额外显存）+ W4A8 临时显存降 `-159 MB` |
-| **流式并发解码 (`T=0.0` / `T=0.7`, C1 – C16)** | **C1 `327.7`（`prose 336.7`、`TPOT 2.97 ms`）** · **C2 `527.3`** · **C4 `766.4`** · **C8 `1,147.9`（超 Basalt `v0.12.0` `+4.8%`!）** · **C16 `1,685.7 tok/s`（`T=0.0`、`19.94 ms` ITL50，超 Basalt `+20.9%`!）/ `1,480.0 tok/s`（`T=0.7`，超 Basalt `+14.5%`!）** | 原生 SM120 `mxf8f6f4` 预量化 MXFP8 TC GEMM + MXFP8/ReLU² 与 MoE/`fc2_norm` 融合 + 单 CTA 路由 + `262K` Rowwise-FP8 `lm_head` + SMEM 融合 GDP |
-| **`16K` Agent 与超长预填充 (`67K`–`103K`–`327K`)** | **`16K` Agent `C4 T1 917.9 ms` / `T2 701.6` / `T3 799.5 tok/s`（`4.00 ms` TPOT）** · **`C8 T1 1,029.7 ms` / `T2 1,004.1` / `T3 1,225.6 tok/s`（`133.1 ms` TTFT — 全 6/6 轮横扫 Basalt `v0.12.0`，`C8 T3 +38.5%`！）** · **`103K 20,365.0 tok/s`（`5.07 s`）/ `67K 20,790.5 tok/s`（`3.22 s`）— 反超 Basalt `+9.0%–+9.7%`！** | 原生 SM120 块缩放 W4A8 MXFP4 Prefill MoE（`1,083 TFLOP/s`、`2.0×–2.5×` vs Marlin）+ AOT CUDA 2 阶段 WY-GDP Prefill（`3.17×`）+ `--hybrid-cache-checkpoints-level 3` + `BQ=64` FP8 TC Indexer |
-| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 98.18%` Top-1（`377/384`，`Mean Sym-KL 0.005479`，`6/6 PASS`）** · **5/5 PASS**（双色 VL + Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容 |
+| **GPU NVFP4 KV 池 (`mamba=80`, `C16`)** | **`6.50M` (`mem=0.935`) / `7.47M`（可选 Marlin 内联 CSF 净省 `+2,058 MiB`！）** · **默认余 `3,689 MiB` 显存** | AOT PTX `e2m1x2` NVFP4 KV 写入器（`1.14×–1.50×`、0 字节误差）+ L2 复用感知 Sparse-MQA（`103K 1.11×`）+ 原地复用 Marlin 权重 |
+| **流式并发解码 (`T=0.0` / `T=0.7`, C1 – C16)** | **C1 `357.7` 聚合 / `387.5` 解码★（`2.58 ms` TPOT！）** · **C4 `800.0`** · **C8 `1,182.9–1,201.6`★** · **C16 `1,726.8 tok/s`★（`T=0.0`，超 Basalt `+23.9%` / 超 Hyperflare `+45.5%`!）/ `1,556.6–1,580.3 tok/s`（`T=0.7`）** | 原生 SM120 `mxf8f6f4` 预量化 MXFP8 TC GEMM + MXFP8/ReLU² 与 MoE/`fc2_norm` 融合 + `262K` Rowwise-FP8 `lm_head` + SMEM 融合 GDP |
+| **`16K` Agent 与超长预填充 (`67K`–`103K`–`313K`)** | **`16K` Agent `C4 T3 781.9–799.5`** · **`C8 T3 1,233.9 tok/s`★（Hyperflare `2.0×` / Basalt `+39.4%`！）** · **`103K 20,419.8 tok/s`（`8K chunk 20,508`）/ `67K 20,790.5 tok/s` / `313K 17,785 tok/s`** | 融合 `clamped_relu2 → 128×4` MXFP8（`1.39×–2.01×`）+ L2 复用 Sparse-MQA（`1.11×`）+ W4A8 MXFP4 Prefill MoE（`>=6K BM=64`）+ AOT WY-GDP 预填充 |
+| **精度门禁、视觉、工具与 Anthropic** | **`eval-kl 98.18%` Top-1（`377/384`，`Mean Sym-KL 0.005479`，`6/6 PASS`）** · **5/5 PASS**（双色 VL + 确定性 Anthropic `200`） | 自动识别 `mistral` 工具/思考解析器 + Pixtral 视觉兼容 |
 
 ---
 

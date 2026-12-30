@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace rowwise_fp8_gemv {
 
@@ -45,6 +46,80 @@ using bf16 = __nv_bfloat16;
 
 constexpr int kMaxRows = 16;
 constexpr int kSmCountHint = 188;  // RTX PRO 6000 Blackwell (SM120)
+constexpr int kMaxDevices = 16;
+
+inline bool sm120_l2_stream_enabled() {
+    const char* env = std::getenv("QUASAR_SM120_L2_STREAM");
+    if (!env || env[0] == '\0') return true;
+    return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+inline bool sm120_l2_persist_enabled() {
+    const char* env = std::getenv("QUASAR_SM120_L2_PERSIST");
+    if (!env || env[0] == '\0') return false;
+    return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+// Lightweight stream-level cudaAccessPolicyWindow RAII helper:
+// clamps to cudaDevAttrMaxAccessPolicyWindowSize, skips cleanly during CUDA Graph capture,
+// and resets num_bytes = 0 on exit so no L2 residency policy leaks to downstream kernels.
+struct ScopedL2PersistWindow {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+
+    static int max_window_bytes(int dev) {
+        static int s_max_win[kMaxDevices] = {};
+        static int s_inited[kMaxDevices] = {};
+        if (dev >= 0 && dev < kMaxDevices && s_inited[dev]) return s_max_win[dev];
+        int win = 0;
+        int max_persist = 0;
+        cudaDeviceGetAttribute(&win, cudaDevAttrMaxAccessPolicyWindowSize, dev);
+        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev);
+        if (max_persist <= 0 || win <= 0) win = 0;
+        if (dev >= 0 && dev < kMaxDevices) {
+            s_max_win[dev] = win;
+            s_inited[dev] = 1;
+        }
+        return win;
+    }
+
+    ScopedL2PersistWindow(cudaStream_t s, int dev, const void* base_ptr, size_t num_bytes, bool enable) {
+        if (!enable || !base_ptr || num_bytes == 0) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap_status) != cudaSuccess ||
+            cap_status != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        int const max_win = max_window_bytes(dev);
+        if (max_win <= 0) return;
+        size_t const clamped = std::min<size_t>(num_bytes, static_cast<size_t>(max_win));
+        cudaStreamAttrValue attr = {};
+        attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+        attr.accessPolicyWindow.num_bytes = clamped;
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        if (cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
+            stream = s;
+            active = true;
+        } else {
+            cudaGetLastError();
+        }
+    }
+
+    ~ScopedL2PersistWindow() {
+        if (!active) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+            cudaStreamAttrValue attr = {};
+            attr.accessPolicyWindow.num_bytes = 0;
+            if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+                cudaGetLastError();
+            }
+        }
+    }
+};
 
 inline int single_wave_cta_limit(int threads_per_cta) {
     int const ctas_per_sm = (threads_per_cta <= 160) ? 4 : ((threads_per_cta <= 320) ? 2 : 1);
@@ -99,25 +174,15 @@ __device__ __forceinline__ void pdl_trigger(bool enable) {
                  : "memory")
 #endif
 
-__device__ __forceinline__ u32x8 load_u32x8_now(void const* ptr) {
-    u32x8 r;
-    QF_RWF8_LOAD32(".L1::no_allocate.L2::256B", r, ptr);
-    return r;
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
 }
-
-__device__ __forceinline__ u32x8 load_u32x8_nc(void const* ptr) {
-    u32x8 r;
-    QF_RWF8_LOAD32(".nc.L1::no_allocate.L2::256B", r, ptr);
-    return r;
-}
-
-__device__ __forceinline__ u32x8 load_u32x8(void const* ptr) {
-    u32x8 r;
-    QF_RWF8_LOAD32("", r, ptr);
-    return r;
-}
-
-#undef QF_RWF8_LOAD32
 
 __device__ __forceinline__ uint4 load_u32x4(void const* ptr) {
     uint4 r;
@@ -128,23 +193,109 @@ __device__ __forceinline__ uint4 load_u32x4(void const* ptr) {
     return r;
 }
 
+template <bool L2_STREAM = true>
 __device__ __forceinline__ uint4 load_u32x4_now(void const* ptr) {
     uint4 r;
-    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr)
-                 : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (L2_STREAM) {
+        uint64_t const policy = l2_evict_first_policy();
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(policy)
+                     : "memory");
+    } else
+#endif
+    {
+        asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
     return r;
 }
 
+template <bool L2_STREAM = true>
 __device__ __forceinline__ uint4 load_u32x4_nc(void const* ptr) {
     uint4 r;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr)
-                 : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (L2_STREAM) {
+        uint64_t const policy = l2_evict_first_policy();
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(policy)
+                     : "memory");
+    } else
+#endif
+    {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
     return r;
 }
+
+template <bool L2_STREAM = true, bool ALIGN32 = true>
+__device__ __forceinline__ u32x8 load_u32x8_now(void const* ptr) {
+    u32x8 r;
+    if constexpr (!ALIGN32) {
+        uint4 const lo = load_u32x4_now<L2_STREAM>(ptr);
+        uint4 const hi = load_u32x4_now<L2_STREAM>(reinterpret_cast<uint8_t const*>(ptr) + 16);
+        r.v[0] = lo.x; r.v[1] = lo.y; r.v[2] = lo.z; r.v[3] = lo.w;
+        r.v[4] = hi.x; r.v[5] = hi.y; r.v[6] = hi.z; r.v[7] = hi.w;
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && CUDA_VERSION >= 12090
+        if constexpr (L2_STREAM) {
+            asm volatile(
+                "ld.global.L1::no_allocate.L2::evict_first.v8.b32 "
+                "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                  "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+                : "l"(ptr)
+                : "memory");
+        } else
+#endif
+        {
+            QF_RWF8_LOAD32(".L1::no_allocate.L2::256B", r, ptr);
+        }
+    }
+    return r;
+}
+
+template <bool L2_STREAM = true, bool ALIGN32 = true>
+__device__ __forceinline__ u32x8 load_u32x8_nc(void const* ptr) {
+    u32x8 r;
+    if constexpr (!ALIGN32) {
+        uint4 const lo = load_u32x4_nc<L2_STREAM>(ptr);
+        uint4 const hi = load_u32x4_nc<L2_STREAM>(reinterpret_cast<uint8_t const*>(ptr) + 16);
+        r.v[0] = lo.x; r.v[1] = lo.y; r.v[2] = lo.z; r.v[3] = lo.w;
+        r.v[4] = hi.x; r.v[5] = hi.y; r.v[6] = hi.z; r.v[7] = hi.w;
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && CUDA_VERSION >= 12090
+        if constexpr (L2_STREAM) {
+            asm volatile(
+                "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 "
+                "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                  "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+                : "l"(ptr)
+                : "memory");
+        } else
+#endif
+        {
+            QF_RWF8_LOAD32(".nc.L1::no_allocate.L2::256B", r, ptr);
+        }
+    }
+    return r;
+}
+
+__device__ __forceinline__ u32x8 load_u32x8(void const* ptr) {
+    u32x8 r;
+    QF_RWF8_LOAD32("", r, ptr);
+    return r;
+}
+
+#undef QF_RWF8_LOAD32
 
 __device__ __forceinline__ float low_bf16(uint32_t pair) {
     return __uint_as_float(pair << 16);
@@ -304,7 +455,7 @@ inline void launch_pdl(
 // streams prefetched in parallel + 32B/lane `u32x8` L1-cached BF16 X loads + 1-op
 // `cvt.rn.f16x2.e4m3x2` unpack reused across all M_CAP rows + dual FP32 accumulators.
 // Zero SMEM, zero __syncthreads(), zero local spills!
-template <int M_CAP, int WARPS_PER_CTA, int ROWS_PER_WARP>
+template <int M_CAP, int WARPS_PER_CTA, int ROWS_PER_WARP, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_fma_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -341,7 +492,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_fma_kerne
 #pragma unroll
         for (int m = 0; m < M_CAP; ++m) acc[r][m] = 0.0f;
         w_cur[r] = (row_ok[r] && col0 < k)
-                       ? load_u32x4_now(w_row0 + static_cast<int64_t>(r) * w_stride + col0)
+                       ? load_u32x4_now<L2_STREAM>(w_row0 + static_cast<int64_t>(r) * w_stride + col0)
                        : zero_uint4();
     }
 
@@ -358,7 +509,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_fma_kerne
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
                 w_nxt[r] = row_ok[r]
-                               ? load_u32x4_nc(w_row0 + static_cast<int64_t>(r) * w_stride + col_next)
+                               ? load_u32x4_nc<L2_STREAM>(w_row0 + static_cast<int64_t>(r) * w_stride + col_next)
                                : zero_uint4();
             }
         }
@@ -502,7 +653,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_fma_kerne
 //     reuses across all `M_CAP` rows via 16B L1-cached `uint4` loads.
 //   - Vectorized `STG.128` (`float4` FP32) / `STG.64` (`bf16x4` BF16) stores for RPW=4,
 //     and `STG.64` (`float2`) / `STG.32` (`bf16x2`) for RPW=2.
-template <int M_CAP, int WARPS_PER_CTA, int ROWS_PER_WARP>
+template <int M_CAP, int WARPS_PER_CTA, int ROWS_PER_WARP, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_vec32_fma_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -546,7 +697,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_vec32_fma
 
     // Coherent pre-wait streaming prefetch for (r = 0, col = col0) BEFORE griddepcontrol.wait.
     bool const col0_ok = (col0 < k);
-    u32x8 w_cur = (row_ok[0] && col0_ok) ? load_u32x8_now(w_row0 + col0) : zero_u32x8();
+    u32x8 w_cur = (row_ok[0] && col0_ok) ? load_u32x8_now<L2_STREAM>(w_row0 + col0) : zero_u32x8();
 
     if (early_trigger) pdl_trigger(pdl);
     pdl_wait(pdl);
@@ -572,14 +723,14 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_vec32_fma
                 if constexpr (ROWS_PER_WARP > 1) {
                     if (r + 1 < ROWS_PER_WARP) {
                         if (row_ok[r + 1] && col_ok) {
-                            w_nxt = load_u32x8_nc(
+                            w_nxt = load_u32x8_nc<L2_STREAM>(
                                 w_row0 + static_cast<int64_t>(r + 1) * w_stride + col);
                         }
                     } else if (has_next && row_ok[0]) {
-                        w_nxt = load_u32x8_nc(w_row0 + col_next);
+                        w_nxt = load_u32x8_nc<L2_STREAM>(w_row0 + col_next);
                     }
                 } else if (has_next && row_ok[0]) {
-                    w_nxt = load_u32x8_nc(w_row0 + col_next);
+                    w_nxt = load_u32x8_nc<L2_STREAM>(w_row0 + col_next);
                 }
 
                 if (row_ok[r] && col_ok) {
@@ -623,14 +774,14 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_vec32_fma
                 if constexpr (ROWS_PER_WARP > 1) {
                     if (r + 1 < ROWS_PER_WARP) {
                         if (row_ok[r + 1] && col_ok) {
-                            w_nxt = load_u32x8_nc(
+                            w_nxt = load_u32x8_nc<L2_STREAM>(
                                 w_row0 + static_cast<int64_t>(r + 1) * w_stride + col);
                         }
                     } else if (has_next && row_ok[0]) {
-                        w_nxt = load_u32x8_nc(w_row0 + col_next);
+                        w_nxt = load_u32x8_nc<L2_STREAM>(w_row0 + col_next);
                     }
                 } else if (has_next && row_ok[0]) {
-                    w_nxt = load_u32x8_nc(w_row0 + col_next);
+                    w_nxt = load_u32x8_nc<L2_STREAM>(w_row0 + col_next);
                 }
 
                 if (row_ok[r] && col_ok) {
@@ -759,7 +910,7 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32) rowwise_fp8_gemv_vec32_fma
 // 100% of weights prefetched BEFORE `griddepcontrol.wait;` (zero K-loop, zero `w_nxt` regs),
 // 32B `u32x8` X loads + 1-op `cvt.rn.f16x2.e4m3x2` + native FP16 MMA + deterministic single-barrier
 // SMEM reduction (M_PAD=4 halves SMEM & epilogue work for M=1..4!) + vectorized `STG.64`/`STG.128`.
-template <int WARPS_K, int M_PAD, bool HALF_N>
+template <int WARPS_K, int M_PAD, bool HALF_N, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_tc_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -793,12 +944,12 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_tc_kerne
     int64_t const k_col = static_cast<int64_t>(warp) * 128 + quarter * 32;
 
     u32x8 const wl = (r_lo < n)
-                         ? load_u32x8_now(w + static_cast<int64_t>(r_lo) * w_stride + k_col)
+                         ? load_u32x8_now<L2_STREAM>(w + static_cast<int64_t>(r_lo) * w_stride + k_col)
                          : zero_u32x8();
     u32x8 wh = zero_u32x8();
     if constexpr (!HALF_N) {
         if (r_hi < n) {
-            wh = load_u32x8_now(w + static_cast<int64_t>(r_hi) * w_stride + k_col);
+            wh = load_u32x8_now<L2_STREAM>(w + static_cast<int64_t>(r_hi) * w_stride + k_col);
         }
     }
 
@@ -953,7 +1104,7 @@ __device__ __forceinline__ void mma_step_fp8_k128(
     }
 }
 
-template <int WARPS_K, int KC, int RN, int M_PAD, bool HALF_N>
+template <int WARPS_K, int KC, int RN, int M_PAD, bool HALF_N, bool L2_STREAM = true>
 __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_multi_tc_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -992,11 +1143,11 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_multi_tc
     int64_t const w_step = static_cast<int64_t>(TW) * w_stride;
 
     // Pre-wait streaming weight prefetch of static model weights ONLY (strict PDL coherence).
-    u32x8 wl_cur = (r_lo0 < n) ? load_u32x8_now(w_lo0 + static_cast<int64_t>(warp) * 128) : zero_u32x8();
+    u32x8 wl_cur = (r_lo0 < n) ? load_u32x8_now<L2_STREAM>(w_lo0 + static_cast<int64_t>(warp) * 128) : zero_u32x8();
     u32x8 wh_cur = zero_u32x8();
     if constexpr (!HALF_N) {
         if (r_hi0 < n) {
-            wh_cur = load_u32x8_now(w_hi0 + static_cast<int64_t>(warp) * 128);
+            wh_cur = load_u32x8_now<L2_STREAM>(w_hi0 + static_cast<int64_t>(warp) * 128);
         }
     }
 
@@ -1035,14 +1186,14 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_multi_tc
         u32x8 wl_nxt = zero_u32x8();
         u32x8 wh_nxt = zero_u32x8();
         if constexpr (RN > 1) {
-            wl_nxt = ((r_lo0 + TW) < n) ? load_u32x8_nc(w_lo0 + w_step + k_off) : zero_u32x8();
+            wl_nxt = ((r_lo0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + w_step + k_off) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = ((r_hi0 + TW) < n) ? load_u32x8_nc(w_hi0 + w_step + k_off) : zero_u32x8();
+                wh_nxt = ((r_hi0 + TW) < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + w_step + k_off) : zero_u32x8();
             }
         } else if (has_next) {
-            wl_nxt = (r_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            wl_nxt = (r_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
             if constexpr (!HALF_N) {
-                wh_nxt = (r_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                wh_nxt = (r_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
             }
         }
 
@@ -1065,17 +1216,17 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_multi_tc
             u32x8 wh_n = zero_u32x8();
             if (r + 1 < RN) {
                 wl_n = ((r_lo0 + (r + 1) * TW) < n)
-                           ? load_u32x8_nc(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                           ? load_u32x8_nc<L2_STREAM>(w_lo0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                            : zero_u32x8();
                 if constexpr (!HALF_N) {
                     wh_n = ((r_hi0 + (r + 1) * TW) < n)
-                               ? load_u32x8_nc(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
+                               ? load_u32x8_nc<L2_STREAM>(w_hi0 + static_cast<int64_t>(r + 1) * w_step + k_off)
                                : zero_u32x8();
                 }
             } else if (has_next) {
-                wl_n = (r_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+                wl_n = (r_lo0 < n) ? load_u32x8_nc<L2_STREAM>(w_lo0 + k_off_next) : zero_u32x8();
                 if constexpr (!HALF_N) {
-                    wh_n = (r_hi0 < n) ? load_u32x8_nc(w_hi0 + k_off_next) : zero_u32x8();
+                    wh_n = (r_hi0 < n) ? load_u32x8_nc<L2_STREAM>(w_hi0 + k_off_next) : zero_u32x8();
                 }
             }
             mma_step_fp8_k128<NB, HALF_N>(acc[r], wl_cur, wh_cur, x_lo, x_hi);
@@ -1149,7 +1300,7 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_exactk_multi_tc
 // ============================================================================
 // KERNEL 3: GENERAL LOW-REG ZERO-W-SMEM MULTI-WARP-K FP16-TC (ANY K % 128 == 0)
 // ============================================================================
-template <int WARPS_K, int RN, int NB, bool HALF_N>
+template <int WARPS_K, int RN, int NB, bool HALF_N, bool L2_STREAM = true, bool ALIGN32 = true>
 __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_lowreg_tc_kernel(
         bf16 const* __restrict__ x,
         uint8_t const* __restrict__ w,
@@ -1188,12 +1339,12 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_lowreg_tc_kerne
     int64_t const w_step = static_cast<int64_t>(TW) * w_stride;
 
     u32x8 wl_cur = (r_lo0 < n && warp < num_c128)
-                       ? load_u32x8_now(w_lo0 + static_cast<int64_t>(warp) * 128)
+                       ? load_u32x8_now<L2_STREAM, ALIGN32>(w_lo0 + static_cast<int64_t>(warp) * 128)
                        : zero_u32x8();
     u32x8 wh_cur = zero_u32x8();
     if constexpr (!HALF_N) {
         if (r_hi0 < n && warp < num_c128) {
-            wh_cur = load_u32x8_now(w_hi0 + static_cast<int64_t>(warp) * 128);
+            wh_cur = load_u32x8_now<L2_STREAM, ALIGN32>(w_hi0 + static_cast<int64_t>(warp) * 128);
         }
     }
 
@@ -1218,10 +1369,10 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_lowreg_tc_kerne
         int64_t const k_off_next = static_cast<int64_t>(c_next) * 128;
 
         if constexpr (RN == 1) {
-            u32x8 wl_nxt = (has_next && r_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            u32x8 wl_nxt = (has_next && r_lo0 < n) ? load_u32x8_nc<L2_STREAM, ALIGN32>(w_lo0 + k_off_next) : zero_u32x8();
             u32x8 wh_nxt = zero_u32x8();
             if constexpr (!HALF_N) {
-                if (has_next && r_hi0 < n) wh_nxt = load_u32x8_nc(w_hi0 + k_off_next);
+                if (has_next && r_hi0 < n) wh_nxt = load_u32x8_nc<L2_STREAM, ALIGN32>(w_hi0 + k_off_next);
             }
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -1254,15 +1405,15 @@ __global__ void __launch_bounds__(WARPS_K * 32) rowwise_fp8_gemv_lowreg_tc_kerne
             wl_cur = wl_nxt;
             if constexpr (!HALF_N) wh_cur = wh_nxt;
         } else {
-            u32x8 wl_r1 = ((r_lo0 + TW) < n) ? load_u32x8_nc(w_lo0 + w_step + k_off) : zero_u32x8();
+            u32x8 wl_r1 = ((r_lo0 + TW) < n) ? load_u32x8_nc<L2_STREAM, ALIGN32>(w_lo0 + w_step + k_off) : zero_u32x8();
             u32x8 wh_r1 = zero_u32x8();
             if constexpr (!HALF_N) {
-                if ((r_hi0 + TW) < n) wh_r1 = load_u32x8_nc(w_hi0 + w_step + k_off);
+                if ((r_hi0 + TW) < n) wh_r1 = load_u32x8_nc<L2_STREAM, ALIGN32>(w_hi0 + w_step + k_off);
             }
-            u32x8 wl_nxt = (has_next && r_lo0 < n) ? load_u32x8_nc(w_lo0 + k_off_next) : zero_u32x8();
+            u32x8 wl_nxt = (has_next && r_lo0 < n) ? load_u32x8_nc<L2_STREAM, ALIGN32>(w_lo0 + k_off_next) : zero_u32x8();
             u32x8 wh_nxt = zero_u32x8();
             if constexpr (!HALF_N) {
-                if (has_next && r_hi0 < n) wh_nxt = load_u32x8_nc(w_hi0 + k_off_next);
+                if (has_next && r_hi0 < n) wh_nxt = load_u32x8_nc<L2_STREAM, ALIGN32>(w_hi0 + k_off_next);
             }
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -1397,10 +1548,17 @@ inline void launch_fma(
         int m, int n, int k, bool per_channel, bool bias_fp32, bool pdl, bool out_fp32) {
     int const blocks = (n + WARPS * RPW - 1) / (WARPS * RPW);
     bool const et = (blocks <= single_wave_cta_limit(WARPS * 32));
-    launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
-               rowwise_fp8_gemv_fma_kernel<M_CAP, WARPS, RPW>,
-               x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k,
-               per_channel, bias_fp32, pdl, et, out_fp32);
+    if (sm120_l2_stream_enabled()) {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   rowwise_fp8_gemv_fma_kernel<M_CAP, WARPS, RPW, true>,
+                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k,
+                   per_channel, bias_fp32, pdl, et, out_fp32);
+    } else {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   rowwise_fp8_gemv_fma_kernel<M_CAP, WARPS, RPW, false>,
+                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k,
+                   per_channel, bias_fp32, pdl, et, out_fp32);
+    }
 }
 
 template <int WARPS, int RPW>
@@ -1421,10 +1579,17 @@ inline void launch_vec32_fma(
         int m, int n, int k, bool per_channel, bool bias_fp32, bool pdl, bool out_fp32) {
     int const blocks = (n + WARPS * RPW - 1) / (WARPS * RPW);
     bool const et = (blocks <= single_wave_cta_limit(WARPS * 32));
-    launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
-               rowwise_fp8_gemv_vec32_fma_kernel<M_CAP, WARPS, RPW>,
-               x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k,
-               per_channel, bias_fp32, pdl, et, out_fp32);
+    if (sm120_l2_stream_enabled()) {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   rowwise_fp8_gemv_vec32_fma_kernel<M_CAP, WARPS, RPW, true>,
+                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k,
+                   per_channel, bias_fp32, pdl, et, out_fp32);
+    } else {
+        launch_pdl(stream, dim3(blocks), dim3(WARPS * 32), pdl,
+                   rowwise_fp8_gemv_vec32_fma_kernel<M_CAP, WARPS, RPW, false>,
+                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k,
+                   per_channel, bias_fp32, pdl, et, out_fp32);
+    }
 }
 
 template <int WARPS, int RPW>
@@ -1445,22 +1610,28 @@ inline void launch_exactk_tc(
     constexpr int TW = HALF_N ? 8 : 16;
     int const blocks = (n + TW - 1) / TW;
     bool const et = (blocks <= single_wave_cta_limit(WARPS_K * 32));
-    if (m <= 4) {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_exactk_tc_kernel<WARPS_K, 4, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    } else if (m <= 8) {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_exactk_tc_kernel<WARPS_K, 8, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    } else {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_exactk_tc_kernel<WARPS_K, 16, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    }
+    bool const l2s = sm120_l2_stream_enabled();
+    auto dispatch_m = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (m <= 4) {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_exactk_tc_kernel<WARPS_K, 4, HALF_N, L2S>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        } else if (m <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_exactk_tc_kernel<WARPS_K, 8, HALF_N, L2S>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_exactk_tc_kernel<WARPS_K, 16, HALF_N, L2S>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        }
+    };
+    if (l2s) dispatch_m(std::true_type{});
+    else dispatch_m(std::false_type{});
 }
 
 template <int WARPS_K, int KC, int RN, bool HALF_N>
@@ -1472,25 +1643,31 @@ inline void launch_exactk_multi_tc(
     constexpr int kTileN = RN * TW;
     int const blocks = (n + kTileN - 1) / kTileN;
     bool const et = (blocks <= single_wave_cta_limit(WARPS_K * 32));
-    if (m <= 4) {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_exactk_multi_tc_kernel<WARPS_K, KC, RN, 4, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    } else if (m <= 8) {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_exactk_multi_tc_kernel<WARPS_K, KC, RN, 8, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    } else {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_exactk_multi_tc_kernel<WARPS_K, KC, RN, 16, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    }
+    bool const l2s = sm120_l2_stream_enabled();
+    auto dispatch_m = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (m <= 4) {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_exactk_multi_tc_kernel<WARPS_K, KC, RN, 4, HALF_N, L2S>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        } else if (m <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_exactk_multi_tc_kernel<WARPS_K, KC, RN, 8, HALF_N, L2S>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_exactk_multi_tc_kernel<WARPS_K, KC, RN, 16, HALF_N, L2S>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        }
+    };
+    if (l2s) dispatch_m(std::true_type{});
+    else dispatch_m(std::false_type{});
 }
 
-template <int WARPS_K, int RN, bool HALF_N>
+template <int WARPS_K, int RN, bool HALF_N, bool ALIGN32 = true>
 inline void launch_lowreg_tc(
         cudaStream_t stream, bf16 const* x_ptr, uint8_t const* w_ptr, float const* s_ptr,
         void const* bias_ptr, void* out_ptr, int64_t xs, int64_t ws, int64_t os,
@@ -1499,17 +1676,23 @@ inline void launch_lowreg_tc(
     constexpr int kTileN = RN * TW;
     int const blocks = (n + kTileN - 1) / kTileN;
     bool const et = (blocks <= single_wave_cta_limit(WARPS_K * 32));
-    if (m <= 8) {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_lowreg_tc_kernel<WARPS_K, RN, 1, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, num_c128,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    } else {
-        launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
-                   rowwise_fp8_gemv_lowreg_tc_kernel<WARPS_K, RN, 2, HALF_N>,
-                   x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, num_c128,
-                   per_channel, bias_fp32, pdl, et, out_fp32);
-    }
+    bool const l2s = sm120_l2_stream_enabled();
+    auto dispatch_m = [&](auto l2_tag) {
+        constexpr bool L2S = decltype(l2_tag)::value;
+        if (m <= 8) {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_lowreg_tc_kernel<WARPS_K, RN, 1, HALF_N, L2S, ALIGN32>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, num_c128,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        } else {
+            launch_pdl(stream, dim3(blocks), dim3(WARPS_K * 32), pdl,
+                       rowwise_fp8_gemv_lowreg_tc_kernel<WARPS_K, RN, 2, HALF_N, L2S, ALIGN32>,
+                       x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, num_c128,
+                       per_channel, bias_fp32, pdl, et, out_fp32);
+        }
+    };
+    if (l2s) dispatch_m(std::true_type{});
+    else dispatch_m(std::false_type{});
 }
 
 }  // namespace rowwise_fp8_gemv
@@ -1568,11 +1751,14 @@ at::Tensor rowwise_fp8_w8a16_gemv(
     TORCH_CHECK(k >= 128 && (k % 128 == 0), "rowwise_fp8_w8a16_gemv: K must be a positive multiple of 128");
     TORCH_CHECK(n >= 1, "rowwise_fp8_w8a16_gemv: N must be positive");
     TORCH_CHECK(scale.numel() == 1 || scale.numel() == n, "rowwise_fp8_w8a16_gemv: scale numel must be 1 or N");
-    TORCH_CHECK((x.stride(0) % 16 == 0) && (weight.stride(0) % 32 == 0),
-                "rowwise_fp8_w8a16_gemv: row strides must satisfy x%16==0, w%32==0");
+    TORCH_CHECK((x.stride(0) % 16 == 0) && (weight.stride(0) % 16 == 0),
+                "rowwise_fp8_w8a16_gemv: row strides must satisfy x%16==0, w%16==0");
     TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 31u) == 0u &&
-                    (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 31u) == 0u,
-                "rowwise_fp8_w8a16_gemv: x(32B) and weight(32B) alignment required");
+                    (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15u) == 0u,
+                "rowwise_fp8_w8a16_gemv: x(32B) and weight(16B) alignment required");
+    bool const w_aligned32 =
+        ((weight.stride(0) & 31) == 0) &&
+        ((reinterpret_cast<uintptr_t>(weight.data_ptr()) & 31u) == 0u);
 
     void const* bias_ptr = nullptr;
     bool bias_fp32 = false;
@@ -1601,6 +1787,29 @@ at::Tensor rowwise_fp8_w8a16_gemv(
     int const num_c128 = k / 128;
 
     using namespace rowwise_fp8_gemv;
+
+    ScopedL2PersistWindow l2_win(
+        stream,
+        x.get_device(),
+        x.data_ptr(),
+        static_cast<size_t>(m) * static_cast<size_t>(xs) * sizeof(bf16),
+        sm120_l2_persist_enabled());
+
+    // 16-byte aligned weight fallback (avoids 256-bit v8.b32 misaligned address fault).
+    if (!w_aligned32) {
+        if (m <= 4) {
+            if (n <= 4096) {
+                launch_fma_any_m<4, 1>(stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, bias_fp32, pdl, out_fp32);
+            } else {
+                launch_fma_any_m<4, 2>(stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, bias_fp32, pdl, out_fp32);
+            }
+        } else if (n <= 4096) {
+            launch_lowreg_tc<8, 1, true, false>(stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, num_c128, per_channel, bias_fp32, pdl, out_fp32);
+        } else {
+            launch_lowreg_tc<4, 2, false, false>(stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, num_c128, per_channel, bias_fp32, pdl, out_fp32);
+        }
+        return y;
+    }
 
     if (variant == 1 && m <= 4) {
         launch_fma_any_m<4, 1>(stream, x_ptr, w_ptr, s_ptr, bias_ptr, out_ptr, xs, ws, os, m, n, k, per_channel, bias_fp32, pdl, out_fp32);

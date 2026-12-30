@@ -14,6 +14,7 @@ unlocking ~7.2M-7.5M GPU KV tokens on 1x RTX PRO 6000 96GB!).
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 
@@ -29,16 +30,51 @@ _HEAD_DIM = 256
 _BLOCK = 16
 _NUM_BLOCKS = _HEAD_DIM // _BLOCK  # 16
 
+_OFF_VALUES = frozenset(("0", "false", "no", "off"))
 _LOGGED_ACTIVE = False
+_LOGGED_PACK_CUDA = False
+_PACK_EXT_TRIED = False
+_PACK_EXT_FN = None
 
 
 def sparse_mqa_nvfp4_enabled() -> bool:
-    return os.environ.get("QUASAR_SPARSE_MQA_NVFP4", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    return os.environ.get("QUASAR_SPARSE_MQA_NVFP4", "1").strip().lower() not in _OFF_VALUES
+
+
+def sparse_mqa_kv_pack_cuda_enabled() -> bool:
+    """Return True iff SM120 AOT PTX `qf_pack_sparse_mqa_nvfp4_kv_sm120` is enabled."""
+    return (
+        os.environ.get("QUASAR_SPARSE_MQA_KV_PACK_CUDA", "1").strip().lower()
+        not in _OFF_VALUES
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _is_sm12x_device() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major == 12 and minor in (0, 1)
+
+
+def _get_pack_cuda_fn():
+    global _PACK_EXT_TRIED, _PACK_EXT_FN
+    if not _PACK_EXT_TRIED:
+        _PACK_EXT_TRIED = True
+        try:
+            from quasar.runtime.moe import _load_ext
+
+            ext = _load_ext()
+            if ext is not None:
+                _PACK_EXT_FN = getattr(ext, "qf_pack_sparse_mqa_nvfp4_kv_sm120", None)
+        except Exception:
+            _PACK_EXT_FN = None
+    return _PACK_EXT_FN
+
+
+def _pdl_enabled() -> bool:
+    raw = os.environ.get("QUASAR_SPARSE_MQA_KV_PACK_PDL", "1")
+    return raw.strip().lower() not in _OFF_VALUES
 
 
 @triton.jit
@@ -118,13 +154,13 @@ def _fused_store_nvfp4_kv_block16(
     tl.store(dst_base + 128 + tl.arange(0, 16), sc_e4m3.to(tl.uint8, bitcast=True))
 
 
-def store_sparse_mqa_kv_nvfp4(
+def store_sparse_mqa_kv_nvfp4_triton(
     rows: torch.Tensor,
     loc: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
 ) -> None:
-    """Quantize BF16 K [T, 256] and V [T, 256] into 288B NVFP4 Sparse-MQA rows."""
+    """Reference Triton NVFP4 Sparse-MQA KV writer (288B/tok, block-16 E2M1 + E4M3)."""
     k_2d = k.view(-1, _HEAD_DIM)
     v_2d = v.view(-1, _HEAD_DIM)
     rows_2d = rows.view(-1, NVFP4_ROW_BYTES)
@@ -143,6 +179,61 @@ def store_sparse_mqa_kv_nvfp4(
         rows_2d.stride(0),
         num_warps=4,
     )
+
+
+def store_sparse_mqa_kv_nvfp4(
+    rows: torch.Tensor,
+    loc: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> None:
+    """Quantize BF16 K [T, 256] and V [T, 256] into 288B NVFP4 Sparse-MQA rows.
+
+    Uses SM120 AOT PTX ``qf_pack_sparse_mqa_nvfp4_kv_sm120`` (hardware
+    ``cvt.rn.satfinite.e2m1x2.f32`` + ``cvt.rn.satfinite.e4m3x2.f32`` + 128-bit
+    ``st.global.cs.v4.u32`` + PDL) by default when ``QUASAR_SPARSE_MQA_KV_PACK_CUDA=1``,
+    falling back to Triton ``_fused_store_nvfp4_kv_block16`` on non-SM12x or unaligned inputs.
+    """
+    global _LOGGED_PACK_CUDA
+    k_2d = k.view(-1, _HEAD_DIM)
+    v_2d = v.view(-1, _HEAD_DIM)
+    rows_2d = rows.view(-1, NVFP4_ROW_BYTES)
+    assert k_2d.stride(-1) == 1 and v_2d.stride(-1) == 1
+    assert rows_2d.dtype == torch.uint8 and rows_2d.stride(0) == NVFP4_ROW_BYTES
+    n_tok = int(loc.numel())
+    if n_tok == 0:
+        return
+
+    if sparse_mqa_kv_pack_cuda_enabled() and _is_sm12x_device():
+        fn = _get_pack_cuda_fn()
+        if (
+            fn is not None
+            and k_2d.is_cuda
+            and v_2d.is_cuda
+            and rows_2d.is_cuda
+            and loc.is_cuda
+            and k_2d.dtype == torch.bfloat16
+            and v_2d.dtype == torch.bfloat16
+            and loc.dtype in (torch.int32, torch.int64)
+            and k_2d.shape[0] == n_tok
+            and v_2d.shape[0] == n_tok
+            and (k_2d.stride(0) & 7) == 0
+            and (v_2d.stride(0) & 7) == 0
+            and (k_2d.data_ptr() & 15) == 0
+            and (v_2d.data_ptr() & 15) == 0
+            and (rows_2d.data_ptr() & 15) == 0
+        ):
+            if not _LOGGED_PACK_CUDA:
+                _LOGGED_PACK_CUDA = True
+                logger.info(
+                    "Quasar: SM120 AOT PTX NVFP4 Sparse-MQA KV writer active "
+                    "(cvt.rn.satfinite.e2m1x2.f32, 288B/tok, pdl=%s)",
+                    _pdl_enabled(),
+                )
+            fn(rows_2d, loc.contiguous(), k_2d, v_2d, _pdl_enabled())
+            return
+
+    store_sparse_mqa_kv_nvfp4_triton(rows_2d, loc, k_2d, v_2d)
 
 
 def sparse_mqa_sm120_nvfp4_fwd(
@@ -183,3 +274,98 @@ def sparse_mqa_sm120_nvfp4_fwd(
         True,
     )
     return res, None, None
+
+
+def verify_and_benchmark_kv_pack(
+    *,
+    bench_ts: tuple[int, ...] = (1, 16, 256, 1024, 4096, 8192),
+    warmup: int = 5,
+    iters: int = 30,
+    seed: int = 42,
+) -> dict:
+    """Verify bit-exactness & 256 MiB Cold-L2 speedup of AOT PTX KV pack vs Triton."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("verify_and_benchmark_kv_pack requires a CUDA GPU")
+    fn = _get_pack_cuda_fn()
+    if fn is None:
+        raise RuntimeError("qf_pack_sparse_mqa_nvfp4_kv_sm120 is not compiled in qfuse_ext")
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+
+    results: dict = {"verify": [], "benchmark": []}
+    print("[verify] SM120 AOT PTX `qf_pack_sparse_mqa_nvfp4_kv_sm120` vs Triton reference")
+    for name, n_tok, loc_dtype, strided_qkv in (
+        ("c1_i32", 1, torch.int32, False),
+        ("m17_i64_strided", 17, torch.int64, True),
+        ("prefill_4096_i32_strided", 4096, torch.int32, True),
+    ):
+        slots = n_tok + 16
+        if strided_qkv:
+            qkv = (torch.randn((n_tok, 4608), device=device, dtype=torch.float32, generator=gen) * 2.5).to(torch.bfloat16)
+            k = qkv[:, 4096:4352]
+            v = qkv[:, 4352:4608]
+        else:
+            k = (torch.randn((n_tok, 256), device=device, dtype=torch.float32, generator=gen) * 2.5).to(torch.bfloat16)
+            v = (torch.randn((n_tok, 256), device=device, dtype=torch.float32, generator=gen) * 2.5).to(torch.bfloat16)
+        if n_tok >= 4:
+            k[0, :16] = 0.0
+            v[1, 16:32] = -1e-6
+            k[2, 32:48] = 3000.0  # saturate E4M3 scale at 448.0
+        loc = torch.arange(n_tok, device=device, dtype=loc_dtype)
+        if n_tok >= 8:
+            loc[3] = -1  # negative slot must be skipped
+
+        rows_tri = torch.full((slots, NVFP4_ROW_BYTES), 0xA5, dtype=torch.uint8, device=device)
+        rows_cu = rows_tri.clone()
+        store_sparse_mqa_kv_nvfp4_triton(rows_tri, loc, k, v)
+        fn(rows_cu, loc, k, v, True)
+
+        mismatches = int((rows_tri != rows_cu).sum().item())
+        rec = {"name": name, "T": n_tok, "mismatched_bytes": mismatches, "total_bytes": rows_tri.numel()}
+        results["verify"].append(rec)
+        print(f"  {name:26s} | mismatched_bytes={mismatches}/{rows_tri.numel()}")
+        assert mismatches == 0, f"Bit-exact mismatch on {name}: {mismatches} bytes differ"
+
+    l2_flush = torch.empty((256 << 20) // 4, device=device, dtype=torch.int32)
+
+    def _time_cold_us(call) -> float:
+        for _ in range(warmup):
+            call()
+        torch.cuda.synchronize()
+        vals = []
+        for _ in range(iters):
+            l2_flush.zero_()
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            call()
+            e1.record()
+            torch.cuda.synchronize()
+            vals.append(e0.elapsed_time(e1) * 1000.0)
+        vals.sort()
+        return vals[len(vals) // 2]
+
+    print("\n[benchmark] 256 MiB Cold-L2 Latency (us): AOT PTX vs Triton NVFP4 KV Pack")
+    print(f"  {'T':>6s} | {'Triton us':>10s} | {'PTX CUDA us':>11s} | {'Speedup':>8s} | {'Eff BW GB/s':>11s}")
+    for n_tok in bench_ts:
+        qkv = torch.randn((n_tok, 4608), device=device, dtype=torch.bfloat16)
+        k = qkv[:, 4096:4352]
+        v = qkv[:, 4352:4608]
+        loc = torch.arange(n_tok, device=device, dtype=torch.int32)
+        rows = torch.empty((n_tok, NVFP4_ROW_BYTES), dtype=torch.uint8, device=device)
+
+        t_tri = _time_cold_us(lambda: store_sparse_mqa_kv_nvfp4_triton(rows, loc, k, v))
+        t_cu = _time_cold_us(lambda: fn(rows, loc, k, v, True))
+        bw = (n_tok * (512 + 512 + NVFP4_ROW_BYTES)) / (t_cu * 1e3)
+        spd = t_tri / max(t_cu, 1e-3)
+        results["benchmark"].append(
+            {"T": n_tok, "triton_us": t_tri, "cuda_us": t_cu, "speedup": spd, "bw_gbs": bw}
+        )
+        print(f"  {n_tok:6d} | {t_tri:10.2f} | {t_cu:11.2f} | {spd:7.2f}x | {bw:11.1f}")
+    return results
+
+
+if __name__ == "__main__":
+    verify_and_benchmark_kv_pack()
