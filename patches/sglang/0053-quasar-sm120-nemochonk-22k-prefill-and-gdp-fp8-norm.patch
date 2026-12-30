@@ -1,0 +1,98 @@
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 9e2207db..44767192 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -181,11 +181,24 @@ except ImportError:
+ try:
+     from quasar.kernels.shortcut_sm120 import (
+         can_use_wide_residual_norm_mxfp8_swizzled_sm120 as _can_use_quasar_wide_norm_mxfp8,
++        can_use_wide_residual_norm_rowwise_fp8_sm120 as _can_use_quasar_wide_norm_rowwise_fp8,
+         wide_residual_norm_mxfp8_swizzled_sm120 as _quasar_wide_norm_mxfp8,
++        wide_residual_norm_rowwise_fp8_sm120 as _quasar_wide_norm_rowwise_fp8,
+     )
+ except ImportError:
+     _can_use_quasar_wide_norm_mxfp8 = None
++    _can_use_quasar_wide_norm_rowwise_fp8 = None
+     _quasar_wide_norm_mxfp8 = None
++    _quasar_wide_norm_rowwise_fp8 = None
++
++try:
++    from quasar.kernels.mistral5_gdp_fp8 import (
++        PreQuantRowwiseFp8 as _QuasarPreQuantRowwiseFp8,
++        accepts_rowwise_fp8_input as _quasar_accepts_rowwise_fp8_input,
++    )
++except ImportError:
++    _QuasarPreQuantRowwiseFp8 = None
++    _quasar_accepts_rowwise_fp8_input = None
+ 
+ 
+ class _WideAttnMxfp8Input(NamedTuple):
+@@ -1881,6 +1894,7 @@ def _wide_step(
+     read2 = norm2 = None
+     eps2 = 0.0
+     mxfp8_target = None
++    rowwise_fp8_target = None
+     need_bf16 = False
+     if isinstance(next_layer, ShortcutMoELayer):
+         read = next_layer.mixer_residual_connection.read_weight
+@@ -1891,11 +1905,15 @@ def _wide_step(
+         if not next_layer.uses_gdp:
+             mxfp8_target = next_layer.self_attn.qkv_proj
+             need_bf16 = next_layer.self_attn.indexer is not None
++        else:
++            rowwise_fp8_target = next_layer.mixer.in_proj
+     elif isinstance(next_layer, NemotronShortcutSingleBranchLayer):
+         read = next_layer.residual_connection.read_weight
+         norm = next_layer.input_layernorm
+         if next_layer.is_mlp:
+             mxfp8_target = next_layer.mlp.up_proj
++        else:
++            rowwise_fp8_target = next_layer.mixer.in_proj
+     elif len(next_layer) == 3:
+         read, norm, mxfp8_target = next_layer
+     else:
+@@ -1959,6 +1977,44 @@ def _wide_step(
+         if isinstance(next_layer, ShortcutMoELayer):
+             return _WideAttnMxfp8Input(mx_in, out1_bf16, a_fp8.shape), out2_bf16
+         return mx_in, out2_bf16
++    if (
++        rowwise_fp8_target is not None
++        and _can_use_quasar_wide_norm_rowwise_fp8 is not None
++        and _quasar_wide_norm_rowwise_fp8 is not None
++        and _QuasarPreQuantRowwiseFp8 is not None
++        and _quasar_accepts_rowwise_fp8_input is not None
++        and streams.shape[0] >= 1024
++        and not batch_invariant_or_deterministic()
++        and not torch.compiler.is_compiling()
++        and not get_forward().sp_active
++        and _quasar_accepts_rowwise_fp8_input(rowwise_fp8_target)
++        and _can_use_quasar_wide_norm_rowwise_fp8(
++            streams,
++            read,
++            norm.weight,
++            update=update,
++            extra=extra,
++            write=connection.write_scale if connection is not None else None,
++            retain=connection.retention if connection is not None else None,
++            read2=read2,
++            norm2=norm2,
++        )
++    ):
++        a_fp8, a_scale, _, out2_bf16 = _quasar_wide_norm_rowwise_fp8(
++            streams,
++            read,
++            norm.weight,
++            norm.variance_epsilon,
++            update=update,
++            extra=extra,
++            write=connection.write_scale if connection is not None else None,
++            retain=connection.retention if connection is not None else None,
++            read2=read2,
++            norm2=norm2,
++            eps2=eps2,
++            return_bf16=False,
++        )
++        return _QuasarPreQuantRowwiseFp8(a_fp8, a_scale), out2_bf16
+     return wide_residual_norm(
+         streams,
+         read,

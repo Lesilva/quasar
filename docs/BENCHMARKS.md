@@ -6,6 +6,37 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Multi-Model Head-to-Head (`Quasar v0.49.0` vs `Hyperflare v0.8.0` vs `Penny Royal v3.5.3` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-30`)
+
+**Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):
+- **Quasar `v0.49.0`** (`56/56` sequential SGLang patches + `3` FlashInfer SM120 TMA fence patches on `bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`, 31 AOT SM12x CUDA/C++ sources):
+  - `NemoChonk-Nano-95B`: `mistral5-nano` (`6.96M` NVFP4 KV default or `4.71M` via `--kv-cache-dtype fp8` with native SM120 AOT PTX FP8 Sparse-MQA `528 B/tok, 4 CTAs/SM`; `80 MiB` L2-resident BF16 Indexer `-579 µs/layer @ 103K`; 32L fused `wide_residual_norm → Rowwise-FP8`; `PrefillScratchCache`; short-prefill CUDA graph `[64, 128, 256, 4096]`; 0-KLD `DRAFT_EXTEND_V2` consumed-row pruning `4× → 1×`; optional `[THINK]` before JSON; cached Triton prewarm `60–65 s` warm boot).
+  - `Agent-Venus-125B`: `agent-venus-125b-512k` (`1.48M` NVFP4 KV default or `790K` via `--kv-cache-dtype fp8` with native SM120 AOT PTX FP8 QSA verify/decode `4 CTAs/SM`; short-prefill CUDA graph `[64, 128, 256, 4096]`; Bernstein-tightened Screened Verify `lm_head`; Persistent HC MoE `M=1..16` default, opt-in up to `64`).
+  - `Qwen4-35B-A3B-NVFP4`: `qwen4-35b-8m` (`8.00M` NVFP4 KV default or `4.50M` via `--kv-cache-dtype fp8` with native SM120 AOT PTX FP8 QSA verify/decode; Persistent HC MoE `M=1..64` default; DFlash2 `4,6,8` + `0.08 GB` FP8 Ring; cached Triton prewarm `45–57 s` warm boot).
+
+### A. `NemoChonk-Nano-95B-A7B-Preview` (`Quasar v0.49.0` NVFP4 & Native FP8-KV vs Peers)
+
+| Metric (`NemoChonk-Nano-95B`, True SSE) | Hyperflare `v0.8.0` (`5.86M` FP8) | Penny Royal `v3.5.3` (`5.05M` FP8) | Basalt `v0.12.0` (`131K` FP8) | **Quasar `v0.49.0` NVFP4** (`6.96M`) | **Quasar `v0.49.0` Native FP8-KV** (`4.71M`) |
+|---|---:|---:|---:|---:|---:|
+| **Warm Boot / Free VRAM** | `11 s` (after `412 s` export) | — | `2 s` API | **`61–65 s` / `3,117 MiB`** | **`61 s` / `3,197 MiB`** |
+| **C1 Cold TTFT / Decode (`det_c1` coding)** | `20–23 ms` / `201.4` | `—` / `245.9` (98K coding) | `—` / `474.5` | **`35.0 ms` (`-36%`) / `275.0` (`313.5` coding)** | **`35.2 ms` / `274.2`** |
+| **C4 / C8 / C16 `T=0.0` Agg** | `— / 746.9 / 1,187.2` | `— / 961.9 / 1,261` | `— / 1,095.6 / 1,394.0` | **`817.5 / 1,148.7 / 1,759.7 tok/s`** 🏆 | **`809.8 / 1,175.2 / 1,683.4 tok/s`** |
+| **C8 / C16 `T=0.7` Agg** | — | — | `— / 1,293.1` | **`1,130.5 / 1,546.5 tok/s`** | **`1,019.4 / 1,604.3 tok/s`** 🏆 |
+| **103.4K / 82.9K Cold Prefill (`HIT`)** | **`21,882` / `22,154`** | `14,510` (490K) | `18,566` / `19,070` | **`21,142.7` (`4.893 s`) / `21,349.1 tok/s`** | **`20,778.6` (`4.979 s`) / `20,953.4 tok/s`** |
+| **16K Agent `C4 T3` / `C8 T3` (`TTFT`)** | `—` / `615.0` | — | `687.1` / `885.0` | **`818.6` (`70.2 ms`, `12.77×`) / `1,156.5`** 🏆 | — |
+
+### B. `Qwen4-35B-A3B` (`8M`) & `Agent-Venus-125B` (`512K`) — `Quasar v0.49.0` Full Matrix (`5/5 PASS`, `0` Errors)
+
+| Model & Precision (`Quasar v0.49.0`) | Warm Boot | KV Pool | C1 Cold TTFT | C1 Decode / Agg | C4 / C8 `T=0.0` | C16 `T=0.0` / `T=0.7` | `128K` Needle Prefill |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Qwen4-35B-8M` DFlash2 NVFP4 (`M=1..64`)** | **`57 s`** | `8.00M` | `55.8–57.5 ms` | **`620.7` (`645.0` code) / `548.1`** | **`1,108.8` / `1,579.9`** | **`2,620.8`★ / `2,406–2,512`** | **`38,218.9 tok/s` (`3.36 s`)** |
+| **`Qwen4-35B-8M` NEXTN NVFP4** | `78 s` | `8.00M` | `59.3 ms` | `421.2 / 384.9` | `977.6 / 1,474.2` | `2,400.4 / 2,170.8` | `35,831.1 tok/s` (`3.57 s`) |
+| **`Qwen4-35B-8M` NEXTN Native FP8-KV** | **`45 s`** | `4.50M` | `61.9 ms` | **`433.2 / 393.2`** (`+2.8%`) | `912.2 / 1,478.5` | `2,258.8 / 2,180.3` | `32,991.8 tok/s` (`3.88 s`) |
+| **`Agent-Venus-125B` 512K NVFP4** | `130 s` | `1.48M` | **`48.5–49.3 ms`** | **`246.9–280.3`** (`327.6` code) | `552.1 / 845.9` | `1,182.6 / 1,118.1` | `17,517.6 tok/s` (`7.31 s`) |
+| **`Agent-Venus-125B` 512K Native FP8-KV** | `132 s` | `790K` | **`44.1 ms`** | `241.5 / 232.6` | **`577.1`** / `795.3` | **`1,189.3`** / `1,093.8` | `16,982.5 tok/s` (`7.54 s`) |
+
+---
+
 ## Verified Multi-Model Head-to-Head (`Quasar v0.48.0` vs `Hyperflare v0.8.0` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-30`)
 
 **Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):

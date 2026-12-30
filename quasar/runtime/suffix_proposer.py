@@ -17,17 +17,18 @@ How it works:
     generation remains **100% mathematically lossless** (`0.000000` KLD).
 
 Environment controls:
-  - ``QUASAR_SUFFIX_PROPOSER`` (default ``"0"``; set ``"1"`` to enable).
+  - ``QUASAR_SUFFIX_PROPOSER`` (default ``"auto"``; set ``"0"`` to disable).
   - ``QUASAR_SUFFIX_MIN_N`` (default ``"3"``): minimum suffix n-gram order.
   - ``QUASAR_SUFFIX_MAX_DRAFT`` (default ``"16"``): max draft tokens per proposal.
+  - ``QUASAR_SUFFIX_MIN_DRAFT`` (default ``"0"`` = full draft width): minimum unanimous match length to skip neural draft.
   - ``QUASAR_SUFFIX_UNANIMOUS`` (default ``"1"``): require unanimous next-token match.
 """
 
 from __future__ import annotations
 
 import os
-from collections import defaultdict
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from collections import OrderedDict, defaultdict
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 def _env_flag(name: str, default: str = "0") -> bool:
@@ -51,7 +52,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def suffix_proposer_enabled() -> bool:
-    return _env_flag("QUASAR_SUFFIX_PROPOSER", "0")
+    return _env_flag("QUASAR_SUFFIX_PROPOSER", "auto")
 
 
 class _RequestSuffixState:
@@ -66,6 +67,8 @@ class _RequestSuffixState:
         "max_n",
         "unanimous_only",
         "_base_offset",
+        "prompt_seen",
+        "output_seen",
     )
 
     def __init__(
@@ -85,6 +88,48 @@ class _RequestSuffixState:
         self.max_n = max(self.min_n, int(max_n))
         self.unanimous_only = bool(unanimous_only)
         self._base_offset = 0
+        self.prompt_seen = 0
+        self.output_seen = 0
+
+    def reset(self) -> None:
+        self.tokens.clear()
+        self.index.clear()
+        self._base_offset = 0
+        self.prompt_seen = 0
+        self.output_seen = 0
+
+    def sync_tokens(
+        self,
+        prompt_tokens: Sequence[int],
+        output_tokens: Sequence[int],
+    ) -> None:
+        """Incrementally ingest unseen prompt and output tokens in O(delta) time."""
+        p_len = len(prompt_tokens)
+        o_len = len(output_tokens)
+        if p_len < self.prompt_seen or o_len < self.output_seen:
+            self.reset()
+        if self.prompt_seen == 0 and p_len > 0:
+            # Cap initial prompt ingest to the recent max_history window so
+            # 100K-1M prompts never stall CPU prefill latency.
+            if p_len > self.max_history:
+                self.append_tokens(prompt_tokens[-self.max_history :])
+            else:
+                self.append_tokens(prompt_tokens)
+            self.prompt_seen = p_len
+        elif p_len > self.prompt_seen and self.output_seen == 0:
+            delta_p = p_len - self.prompt_seen
+            if delta_p > self.max_history:
+                self.append_tokens(prompt_tokens[-self.max_history :])
+            else:
+                self.append_tokens(prompt_tokens[self.prompt_seen : p_len])
+            self.prompt_seen = p_len
+        if o_len > self.output_seen:
+            delta_o = o_len - self.output_seen
+            if delta_o > self.max_history:
+                self.append_tokens(output_tokens[-self.max_history :])
+            else:
+                self.append_tokens(output_tokens[self.output_seen : o_len])
+            self.output_seen = o_len
 
     def _compact_if_needed(self) -> None:
         if len(self.tokens) <= self.max_history:
@@ -202,6 +247,7 @@ class UnanimousSuffixProposer:
         *,
         max_history: int = 32768,
         max_postings: int = 16,
+        max_requests: int = 64,
         min_n: Optional[int] = None,
         max_n: int = 8,
         max_draft: Optional[int] = None,
@@ -209,6 +255,7 @@ class UnanimousSuffixProposer:
     ) -> None:
         self.max_history = max_history
         self.max_postings = max_postings
+        self.max_requests = max(4, int(max_requests))
         self.min_n = _env_int("QUASAR_SUFFIX_MIN_N", 3) if min_n is None else int(min_n)
         self.max_n = max(self.min_n, int(max_n))
         self.max_draft = (
@@ -219,11 +266,13 @@ class UnanimousSuffixProposer:
             if unanimous_only is None
             else bool(unanimous_only)
         )
-        self._states: Dict[str, _RequestSuffixState] = {}
+        self._states: "OrderedDict[str, _RequestSuffixState]" = OrderedDict()
 
     def _get_or_create(self, req_id: str) -> _RequestSuffixState:
         st = self._states.get(req_id)
         if st is None:
+            while len(self._states) >= self.max_requests:
+                self._states.popitem(last=False)
             st = _RequestSuffixState(
                 max_history=self.max_history,
                 max_postings=self.max_postings,
@@ -232,6 +281,8 @@ class UnanimousSuffixProposer:
                 unanimous_only=self.unanimous_only,
             )
             self._states[req_id] = st
+        else:
+            self._states.move_to_end(req_id)
         return st
 
     def observe(self, req_id: str, tokens: Sequence[int]) -> None:
@@ -239,6 +290,17 @@ class UnanimousSuffixProposer:
         if not tokens:
             return
         self._get_or_create(req_id).append_tokens(tokens)
+
+    def sync_request(
+        self,
+        req_id: str,
+        prompt_tokens: Sequence[int],
+        output_tokens: Sequence[int] = (),
+    ) -> None:
+        """Idempotently observe prompt and newly accepted output tokens for ``req_id``."""
+        if not prompt_tokens and not output_tokens:
+            return
+        self._get_or_create(req_id).sync_tokens(prompt_tokens, output_tokens)
 
     def propose(self, req_id: str, *, max_draft: Optional[int] = None) -> List[int]:
         """Propose up to ``max_draft`` unanimous suffix continuation tokens for ``req_id``."""
@@ -280,6 +342,8 @@ class UnanimousSuffixProposer:
         """Release suffix state when a request finishes."""
         self._states.pop(req_id, None)
 
+    free = evict
+
     def evict_missing(self, active_req_ids: Iterable[str]) -> None:
         active = set(active_req_ids)
         for rid in list(self._states.keys()):
@@ -288,6 +352,220 @@ class UnanimousSuffixProposer:
 
     def clear(self) -> None:
         self._states.clear()
+
+
+class SuffixOverlapTracker:
+    """Zero-GPU-sync overlap-safe adapter wiring ``UnanimousSuffixProposer`` into
+    SGLang speculative workers (DFlash2 & NEXTN/Eagle).
+
+    Strictly limited to single-stream (``bs == 1``) greedy decoding where target
+    verification checks every drafted token against exact target logits, guaranteeing
+    0.000000 KLD while skipping the neural draft forward pass on unanimous suffix hits.
+
+    Under SGLang 1-step overlap scheduling (``req.inflight_steps == 2``), avoids any
+    blocking GPU->CPU sync by uploading the candidate suffix span (``needed + max_accept``)
+    and indexing it on-device using the previous step's GPU ``accept_lens`` scalar.
+    """
+
+    _BUF_CAP = 64
+
+    def __init__(self, proposer: Optional[UnanimousSuffixProposer] = None) -> None:
+        self.proposer = proposer if proposer is not None else UnanimousSuffixProposer()
+        self._prev_rid: Optional[str] = None
+        self._prev_output_len: int = -1
+        self._prev_is_prefill: bool = False
+        self._prev_max_accept: int = 0
+        self._prev_accept_lens: Any = None
+        self._cand_cpu: Any = None
+        self._cand_gpu: Any = None
+        self._offsets_gpu: Any = None
+        self._buf_device: Any = None
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def reset_prev(self) -> None:
+        self._prev_rid = None
+        self._prev_output_len = -1
+        self._prev_is_prefill = False
+        self._prev_max_accept = 0
+        self._prev_accept_lens = None
+
+    def free(self, req_id: str) -> None:
+        self.proposer.free(req_id)
+        if self._prev_rid == req_id:
+            self.reset_prev()
+
+    @staticmethod
+    def _req_prompt_ids(req: Any) -> Optional[Sequence[int]]:
+        if getattr(req, "multimodal_inputs", None):
+            return None
+        ids = getattr(req, "origin_input_ids_unpadded", None)
+        if ids is None:
+            ids = getattr(req, "origin_input_ids", None)
+        return ids
+
+    def observe_prefill(self, reqs: Sequence[Any]) -> None:
+        if not suffix_proposer_enabled() or not reqs:
+            self.reset_prev()
+            return
+        for req in reqs:
+            rid = getattr(req, "rid", None)
+            if rid is None:
+                continue
+            prompt = self._req_prompt_ids(req)
+            if prompt is None:
+                self.proposer.free(rid)
+                continue
+            out_ids = getattr(req, "output_ids", ())
+            self.proposer.sync_request(rid, prompt, out_ids)
+        if len(reqs) == 1:
+            req0 = reqs[0]
+            rid0 = getattr(req0, "rid", None)
+            if rid0 is not None and self._req_prompt_ids(req0) is not None:
+                self._prev_rid = rid0
+                self._prev_output_len = len(getattr(req0, "output_ids", ()))
+                self._prev_is_prefill = True
+                self._prev_max_accept = 1
+                self._prev_accept_lens = None
+                return
+        self.reset_prev()
+
+    def record_decode_step(
+        self,
+        reqs: Sequence[Any],
+        accept_lens: Any,
+        verify_width: int,
+    ) -> None:
+        if not suffix_proposer_enabled():
+            self.reset_prev()
+            return
+        for req in reqs:
+            if callable(getattr(req, "finished", None)) and req.finished():
+                rid = getattr(req, "rid", None)
+                if rid is not None:
+                    self.proposer.free(rid)
+        if len(reqs) == 1:
+            req0 = reqs[0]
+            rid0 = getattr(req0, "rid", None)
+            if rid0 is not None and not (
+                callable(getattr(req0, "finished", None)) and req0.finished()
+            ):
+                self._prev_rid = rid0
+                self._prev_output_len = len(getattr(req0, "output_ids", ()))
+                self._prev_is_prefill = False
+                self._prev_max_accept = max(1, int(verify_width))
+                self._prev_accept_lens = accept_lens
+                return
+        self.reset_prev()
+
+    def _ensure_buffers(self, device: Any, min_cap: int) -> None:
+        import torch
+
+        need = max(self._BUF_CAP, int(min_cap))
+        if (
+            self._cand_gpu is not None
+            and self._buf_device == device
+            and self._cand_gpu.numel() >= need
+        ):
+            return
+        try:
+            self._cand_cpu = torch.empty((need,), dtype=torch.int64, pin_memory=True)
+        except Exception:
+            self._cand_cpu = torch.empty((need,), dtype=torch.int64)
+        self._cand_gpu = torch.empty((need,), dtype=torch.int64, device=device)
+        self._offsets_gpu = torch.arange(need, dtype=torch.int64, device=device)
+        self._buf_device = device
+
+    def try_propose_cuda(
+        self,
+        req: Any,
+        *,
+        needed: int,
+        vocab_size: int,
+        device: Any,
+        min_draft: Optional[int] = None,
+    ) -> Any:
+        """Attempt a zero-GPU-sync unanimous suffix proposal for one greedy request.
+
+        Returns a ``[1, needed]`` ``torch.int64`` tensor on ``device`` when the
+        unanimous suffix covers all ``needed`` slots (or ``min_draft`` if set);
+        returns ``None`` to fall through to the normal neural draft forward.
+        """
+        if not suffix_proposer_enabled() or needed <= 0:
+            return None
+        rid = getattr(req, "rid", None)
+        if rid is None:
+            return None
+        prompt = self._req_prompt_ids(req)
+        if prompt is None:
+            return None
+        out_ids = getattr(req, "output_ids", ())
+        self.proposer.sync_request(rid, prompt, out_ids)
+
+        inflight = int(getattr(req, "inflight_steps", 1))
+        need_offset_gpu = False
+        const_offset = 0
+        max_extra = 0
+        if inflight <= 1:
+            pass
+        elif inflight == 2 and self._prev_rid == rid:
+            if len(out_ids) > self._prev_output_len:
+                # Early-emit already appended the previous step's tokens to req.output_ids.
+                pass
+            elif self._prev_is_prefill:
+                const_offset = 1
+                max_extra = 1
+            elif self._prev_accept_lens is not None and self._prev_max_accept > 0:
+                need_offset_gpu = True
+                max_extra = self._prev_max_accept
+            else:
+                self.misses += 1
+                return None
+        else:
+            self.misses += 1
+            return None
+
+        env_min = _env_int("QUASAR_SUFFIX_MIN_DRAFT", 0)
+        eff_min = needed if (min_draft is None and env_min <= 0) else max(
+            1, min(needed, int(min_draft if min_draft is not None else env_min))
+        )
+        req_total = max(needed, eff_min) + max_extra
+        cand = self.proposer.propose(rid, max_draft=req_total)
+        if len(cand) < req_total:
+            self.misses += 1
+            return None
+        if vocab_size > 0 and any(t < 0 or t >= vocab_size for t in cand):
+            self.misses += 1
+            return None
+
+        import torch
+
+        self._ensure_buffers(device, len(cand))
+        if not need_offset_gpu:
+            picked = cand[const_offset : const_offset + needed]
+            cpu_slice = self._cand_cpu[:needed]
+            for i, tok in enumerate(picked):
+                cpu_slice[i] = tok
+            out = torch.empty((1, needed), dtype=torch.int64, device=device)
+            out[0].copy_(cpu_slice, non_blocking=True)
+            self.hits += 1
+            return out
+
+        n_cand = len(cand)
+        cpu_slice = self._cand_cpu[:n_cand]
+        for i, tok in enumerate(cand):
+            cpu_slice[i] = tok
+        gpu_slice = self._cand_gpu[:n_cand]
+        gpu_slice.copy_(cpu_slice, non_blocking=True)
+        off = (
+            self._prev_accept_lens.reshape(-1)[0]
+            .to(torch.int64)
+            .clamp(min=0, max=n_cand - needed)
+        )
+        idx = off + self._offsets_gpu[:needed]
+        out = gpu_slice.index_select(0, idx).view(1, needed)
+        self.hits += 1
+        return out
 
 
 _GLOBAL_PROPOSER: Optional[UnanimousSuffixProposer] = None

@@ -1,0 +1,290 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index 07e8567c..461347c1 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import math
+ import os
+ from typing import Optional, Tuple
+ 
+@@ -56,6 +57,44 @@ _USE_QUASAR_MC_TOPK = os.environ.get("QUASAR_MC_TOPK", "0").strip().lower() in (
+     "yes",
+     "on",
+ )
++_QSA_BF16_ONES_CACHE: dict[int, torch.Tensor] = {}
++_QSA_BF16_WEIGHTS_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
++
++
++def _qsa_bf16_indexer_enabled() -> bool:
++    return os.environ.get("QUASAR_QSA_BF16_INDEXER", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
++def _get_qsa_bf16_ones_f32(device: torch.device, size: int) -> torch.Tensor:
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    buf = _QSA_BF16_ONES_CACHE.get(dev_idx)
++    if buf is not None and buf.numel() >= size:
++        return buf[:size]
++    if torch.cuda.is_current_stream_capturing():
++        return torch.ones((size,), dtype=torch.float32, device=device)
++    alloc = max(size, 4096)
++    buf = torch.ones((alloc,), dtype=torch.float32, device=device)
++    _QSA_BF16_ONES_CACHE[dev_idx] = buf
++    return buf[:size]
++
++
++def _get_qsa_bf16_const_weights(
++    device: torch.device, heads: int, head_dim: int
++) -> torch.Tensor:
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    key = (dev_idx, heads, head_dim)
++    row = _QSA_BF16_WEIGHTS_CACHE.get(key)
++    if row is None:
++        val = 1.0 / math.sqrt(float(head_dim))
++        row = torch.full((1, heads), val, dtype=torch.float32, device=device)
++        if not torch.cuda.is_current_stream_capturing():
++            _QSA_BF16_WEIGHTS_CACHE[key] = row
++    return row
+ 
+ # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
+ # top-k is per row, so tiling rows does not change the selection.
+@@ -641,6 +680,87 @@ class QSAIndexer(MultiPlatformOp):
+         if rows == 0:
+             return output
+ 
++        if (
++            _qsa_bf16_indexer_enabled()
++            and not _is_npu
++            and q.is_cuda
++            and compressed_keys.is_cuda
++            and compressed_keys.shape[0] > 0
++            and q.dtype == torch.float8_e4m3fn
++            and compressed_keys.dtype == torch.float8_e4m3fn
++            and q.shape[1] in (4, 8, 16)
++            and q.shape[2] == 128
++            and 0 < self.block_topk <= 2048
++            and not is_batch_invariant_mode_enabled()
++        ):
++            try:
++                from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                    bf16_indexer_topk_enabled,
++                    sparse_mqa_indexer_ragged_bf16_topk_slots_sm120,
++                )
++
++                if bf16_indexer_topk_enabled(
++                    n_heads=int(q.shape[1]),
++                    head_dim=128,
++                    topk=self.block_topk,
++                ):
++                    q_in = (
++                        q
++                        if (q.stride(2) == 1 and (q.data_ptr() & 3) == 0)
++                        else q.contiguous()
++                    )
++                    k_2d = compressed_keys[:, 0]
++                    if (
++                        k_2d.stride(1) != 1
++                        or (k_2d.data_ptr() & 15) != 0
++                        or (k_2d.shape[0] > 1 and (k_2d.stride(0) & 15) != 0)
++                    ):
++                        k_2d = k_2d.contiguous()
++                    k_scales = _get_qsa_bf16_ones_f32(q.device, int(k_2d.shape[0]))
++                    weights = _get_qsa_bf16_const_weights(
++                        q.device, int(q_in.shape[1]), 128
++                    ).expand(rows, int(q_in.shape[1]))
++                    starts_i32 = (
++                        row_starts
++                        if (
++                            row_starts.device == q.device
++                            and row_starts.dtype == torch.int32
++                            and row_starts.is_contiguous()
++                        )
++                        else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
++                    )
++                    ends_i32 = (
++                        row_ends
++                        if (
++                            row_ends.device == q.device
++                            and row_ends.dtype == torch.int32
++                            and row_ends.is_contiguous()
++                        )
++                        else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
++                    )
++                    block_indices = sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
++                        q_in,
++                        (k_2d, k_scales),
++                        weights,
++                        starts_i32,
++                        ends_i32,
++                        page_table=None,
++                        row_to_batch=None,
++                        topk=self.block_topk,
++                        num_heads=int(q_in.shape[1]),
++                    )
++                    if defer_expansion:
++                        return block_indices
++                    return expand_qsa_block_indices(
++                        block_indices,
++                        query_positions,
++                        sequence_lengths_for_rows,
++                        compress_ratio=self.compress_ratio,
++                        token_topk=self.token_topk,
++                    )
++            except ImportError:
++                pass
++
+         relative = (
+             not _is_npu
+             and max_row_keys is not None
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index e1ad2d0d..d2513a1a 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -3431,6 +3431,47 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 return output.reshape(q.shape[0], -1)
+             except ImportError:
+                 pass
++        if (
++            _sm120_fp4_sparse_decode()
++            and kv_scales is None
++            and k_buffer.dtype == torch.float8_e4m3fn
++            and v_buffer.dtype == torch.float8_e4m3fn
++            and q.dtype == torch.bfloat16
++            and k_buffer.dim() == 3
++            and q.shape[0] <= 128
++        ):
++            try:
++                from quasar.kernels.qsa_fp4_sparse_decode import (
++                    qsa_fp8_sparse_decode as _quasar_qsa_fp8_decode,
++                )
++                from sglang.srt.batch_invariant_ops import (
++                    is_batch_invariant_mode_enabled,
++                )
++
++                row_requests = metadata.row_req_pool_indices
++                if row_requests is None:
++                    row_requests = forward_batch.req_pool_indices
++                k_sc = getattr(layer, "k_scale", None)
++                v_sc = getattr(layer, "v_scale", None)
++                output = _quasar_qsa_fp8_decode(
++                    q,
++                    k_buffer,
++                    v_buffer,
++                    self.req_to_token_pool.req_to_token,
++                    row_requests,
++                    topk_indices,
++                    metadata.sequence_lengths,
++                    layer.scaling,
++                    k_scale=k_sc if isinstance(k_sc, torch.Tensor) else None,
++                    v_scale=v_sc if isinstance(v_sc, torch.Tensor) else None,
++                    batch_invariant=is_batch_invariant_mode_enabled(),
++                    output_gate=output_gate,
++                    gate_applied=gate_applied,
++                )
++                if output is not None:
++                    return output.reshape(q.shape[0], -1)
++            except ImportError:
++                pass
+         if (
+             _sm120_fp4_sparse_decode()
+             # One request's rows (a decode token or its verify tokens); larger
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index 86e330ba..cff20614 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -229,13 +229,35 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 else sparse_mqa_sm120_nvfp4_fwd
+             )
+         else:
+-            self.kernels = "triton" if self.deterministic else _select_kernels()
+-            self._triton = _attention_kernel(kernels="triton", fp8=pool.is_fp8)
+-            if self.deterministic:
+-                # Keep the reduction tree independent of batch size and forward mode.
+-                self._attend = functools.partial(self._triton, num_splits=1)
++            _use_quasar_fp8 = False
++            if getattr(pool, "is_fp8", False):
++                try:
++                    from quasar.kernels.sparse_mqa_nvfp4 import (
++                        sparse_mqa_fp8_enabled,
++                        sparse_mqa_sm120_fp8_fwd,
++                    )
++
++                    _use_quasar_fp8 = sparse_mqa_fp8_enabled()
++                except ImportError:
++                    _use_quasar_fp8 = False
++            if _use_quasar_fp8:
++                self.kernels = "quasar_sm120_fp8"
++                self._triton = sparse_mqa_sm120_fp8_fwd
++                self._attend = (
++                    functools.partial(sparse_mqa_sm120_fp8_fwd, num_splits=1)
++                    if self.deterministic
++                    else sparse_mqa_sm120_fp8_fwd
++                )
+             else:
+-                self._attend = _attention_kernel(kernels=self.kernels, fp8=pool.is_fp8)
++                self.kernels = "triton" if self.deterministic else _select_kernels()
++                self._triton = _attention_kernel(kernels="triton", fp8=pool.is_fp8)
++                if self.deterministic:
++                    # Keep the reduction tree independent of batch size and forward mode.
++                    self._attend = functools.partial(self._triton, num_splits=1)
++                else:
++                    self._attend = _attention_kernel(
++                        kernels=self.kernels, fp8=pool.is_fp8
++                    )
+ 
+         self._decode: SparseMqaDecodeMetadata | None = None
+         self._dense: tuple[torch.Tensor, torch.Tensor] | None = None
+@@ -304,7 +326,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+             )
+ 
+     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+-        if getattr(self.token_to_kv_pool, "is_nvfp4", False):
++        if self.kernels in ("quasar_sm120_nvfp4", "quasar_sm120_fp8"):
+             from quasar.runtime.moe import _load_ext
+ 
+             ext = _load_ext()
+@@ -463,7 +485,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+             loc.record_stream(kv_stream)
+             q = q.reshape(num_rows, layer.tp_q_head_num, SPARSE_MQA_HEAD_DIM)
+             need_q_pack = (
+-                self.kernels not in ("triton", "quasar_sm120_nvfp4")
++                self.kernels not in ("triton", "quasar_sm120_nvfp4", "quasar_sm120_fp8")
+                 and not q.is_contiguous()
+             )
+             if need_q_pack:
+@@ -529,7 +551,9 @@ class SparseMqaAttnBackend(AttentionBackend):
+         else:
+             q_in = (
+                 q
+-                if tiny or self.kernels in ("triton", "quasar_sm120_nvfp4")
++                if tiny
++                or self.kernels
++                in ("triton", "quasar_sm120_nvfp4", "quasar_sm120_fp8")
+                 else q.contiguous()
+             )
+         attend(
+diff --git a/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py b/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py
+index 56ab0dd1..030b9854 100644
+--- a/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py
++++ b/python/sglang/srt/mem_cache/sparse_mqa_kv_pool.py
+@@ -134,6 +134,13 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
+             store_sparse_mqa_kv_nvfp4(self.get_kv_rows(layer_id), loc, k, v)
+             return
+         if self.is_fp8:
++            try:
++                from quasar.kernels.sparse_mqa_nvfp4 import store_sparse_mqa_kv_fp8
++
++                if store_sparse_mqa_kv_fp8(self.get_kv_rows(layer_id), loc, k, v):
++                    return
++            except ImportError:
++                pass
+             store_sparse_mqa_kv(self.get_kv_rows(layer_id), loc, k, v)
+             return
+         kv = torch.cat(

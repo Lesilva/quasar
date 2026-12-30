@@ -954,14 +954,14 @@ def _apply_kv_cache_plan_adjustments(
                 new_note = f"{new_note} [auto-scaled for {eff_kv}: max_total_tokens={new_max_tot:,}, mem<={new_mem}]"
             new_warnings.append(
                 f"KV cache dtype={eff_kv} on {plan.profile}: higher 8-bit KV fidelity with a smaller KV pool "
-                f"(auto-scaled max_total_tokens {plan.max_total_tokens:,} -> {new_max_tot:,}, mem={new_mem}) "
-                "and Triton/FP8 fallback on QSA paged prefill instead of the SM120 NVFP4 fast path."
+                f"(auto-scaled max_total_tokens {plan.max_total_tokens:,} -> {new_max_tot:,}, mem={new_mem}); "
+                "using SM120 AOT PTX FP8 Tensor-Core fast path for QSA decode/verify and Triton FP8 for paged prefill."
             )
         else:
             new_note = new_note.replace("NVFP4/BF16", f"{eff_kv}/BF16").replace("NVFP4 KV", f"FP8 ({eff_kv}) KV")
             new_warnings.append(
-                f"KV cache dtype={eff_kv} on {plan.profile}: higher 8-bit KV fidelity with a smaller KV pool "
-                "and Triton/FP8 fallback on QSA paged prefill instead of the SM120 NVFP4 fast path."
+                f"KV cache dtype={eff_kv} on {plan.profile}: higher 8-bit KV fidelity with a smaller KV pool; "
+                "using SM120 AOT PTX FP8 Tensor-Core fast path for QSA decode/verify and Triton FP8 for paged prefill."
             )
     elif is_qsa and is_bf16:
         if new_max_tot > 0:
@@ -991,8 +991,8 @@ def _apply_kv_cache_plan_adjustments(
         elif eff_vram >= 90.0:
             if is_fp8:
                 new_note = (
-                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.57M FP8 Sparse-MQA KV "
-                    "(8-bit KV fidelity, Triton fallback) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
+                    "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~4.71M FP8 Sparse-MQA KV "
+                    "(8-bit KV fidelity, SM120 AOT PTX FP8 TC) on 96 GB PRO 6000 / 128 GB UMA + 80 GDP slots (full C16) "
                     "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (FP8 draft KV)"
                 )
             elif is_bf16:
@@ -1020,8 +1020,8 @@ def _apply_kv_cache_plan_adjustments(
                 )
         if is_fp8:
             new_warnings.append(
-                f"KV cache dtype={eff_kv} on mistral5-nano: higher 8-bit KV fidelity (~4.57M FP8 vs ~6.50M NVFP4 on 96 GB), "
-                "using Triton FP8 fallback on Sparse-MQA instead of the SM120 NVFP4 PTX TC fast path."
+                f"KV cache dtype={eff_kv} on mistral5-nano: higher 8-bit KV fidelity (~4.71M FP8 vs ~6.96M NVFP4 on 96 GB), "
+                "using the native SM120 AOT PTX FP8 Tensor-Core Sparse-MQA fast path (528B/tok, 4 CTAs/SM)."
             )
 
     return dataclasses.replace(

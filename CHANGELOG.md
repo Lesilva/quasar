@@ -4,6 +4,48 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.49.0] - 2026-12-30
+
+### Highlights
+- **Native SM120 AOT PTX FP8-KV Tensor-Core Attention Kernels (`sparse_mqa_sm120.cu`, `qsa_sm120_fp4_verify.cu`, `0055`) — Closing the FP8 vs. NVFP4 KV Performance Gap Across All 3 Flagships**:
+  - Added dedicated SM120 AOT PTX Tensor-Core FP8-KV attention kernels and a 0-ULP AOT PTX packer (`qf_pack_sparse_mqa_fp8_kv_sm120`: `0 / 1,081,344` mismatched bytes; `sparse_mqa_sm120_fp8_fwd`: `528 B/tok`, `kVT=16`, **4 CTAs/SM**, `min_cos = 0.999998`; `qsa_sm120_fp8_verify_fwd`: `COMPACT12`, **4 CTAs/SM**, fused `sigmoid(gate)`, Cold-L2 **`18.4 µs`**, `cos = 0.999999`).
+  - Choosing `--kv-cache-dtype fp8` for higher 8-bit KV fidelity now runs at near-parity with (or faster than) NVFP4 across all three models (`5/5 PASS`, `0` errors): **NemoChonk-Nano-95B** **`103.5K 20,778.6 tok/s` (`4.979 s`) / `C16 T=0.7 1,604.3` (`4.71M` FP8 KV)**, **Agent-Venus-125B** **`C16 T=0.0 1,189.3` / `128K 16,982.5` (`790K` FP8 KV, `44.1 ms` TTFT)**, and **Qwen4-35B-A3B (`8M` NEXTN)** **`C1 433.2 dec` (`+2.8%` vs NVFP4) / `C8 1,478.5` / `128K 32,991.8` (`4.50M` FP8 KV)**.
+- **NemoChonk-Nano-95B New `103K` (`21,143 tok/s`) / `83K` (`21,349 tok/s`) / `C16` (`1,760 tok/s`) Records & Structured JSON Reasoning (`sparse_mqa_indexer_sm120.cu`, `qf_shortcut_sm120.cu`, `qf_moe_mxfp4_prefill.cu`, `0053`, `0056`)**:
+  - Tuned the BF16-Score Indexer to an **80 MiB L2-resident K-table chunk** (`stream_store` threshold `88 MiB`), cutting Cold-L2 latency at `65K` (`1,253.4 → 969.7 µs`) and `103.4K` (`2,338.8 → 1,759.5 µs`, **`1.33×` faster / `-579.3 µs/layer`**).
+  - Added **32-layer fused `wide_residual_norm → Rowwise-FP8`** (`245.8 → 227.3 µs` at `T=4096`, `0.0` error) and `PrefillScratchCache` (eliminating `196` `at::empty` calls/chunk), pushing live **`103.4K` cold prefill to `21,142.7 tok/s` (`4.893 s`)** and **`82.9K` to `21,349.1 tok/s` (`3.885 s`)**.
+  - Enabled **0-KLD `DRAFT_EXTEND_V2` consumed-row pruning (`4×bs → 1×bs` post-attention)** in `nemotron_shortcut_mtp.py` across the full `262K` vocabulary (`o_proj`, 512-expert MXFP4 MoE, shared experts, `final_layernorm`, and compact `lm_head` via `rows_already_pruned=True`), lifting live **`C16 T=0.0` to `1,759.7 tok/s` (all-time record)**, **`C8 T=0.7` to `1,130.5` (`+6.0%`)**, **`C16 T=0.7` to `1,546.5` (`+2.5%`)**, and cutting long-context needle TPOT by **`-8.0%` to `-11.9%`** (`2.10–2.14 ms`).
+  - Enabled **optional `[THINK]...[/THINK]` reasoning before JSON structured outputs** (`json_schema` / `json_object`) when strict thinking / explicit budget is unset — live-verified on arithmetic reasoning with both `json_schema` and `json_object` returning valid JSON + exact answer (`401`).
+- **Qwen4-35B Persistent HC MoE Extended to `M=1..64` (`qf_persistent_hc_moe_sm120.cu`, `moe.py`) — New `C16` `2,621 tok/s` Record**:
+  - Extended the single-launch GB202 persistent NVFP4 MoE + fused Shared Expert megakernel from `M=16` to `M=64` with tiled `kHcTileM=16` accumulation (`<= 12 MiB` workspace, zero extra register/SMEM pressure) and promoted `M=1..64` to default on `Qwen4-35B-A3B` (`H=2048, I=512, E=256, K=8`; opt-in up to `64` on `Agent-Venus-125B` via `QUASAR_PERSISTENT_HC_MOE_MAX_M=64`).
+  - Live `Qwen4-35B-8M DFlash2` gains: **`C2 +17.0%` (`716.3 → 838.3`)**, **`C4 +12.6%` (`984.7 → 1,108.8`)**, **`C8 T=0.7 +2.5%` (`1,632.2`)**, and **`C16 T=0.0 +5.5%` (`2,483.0 → 2,620.8 tok/s` all-time record)**.
+- **Short-Prefill CUDA Graphs (`-19.7 ms` Cold TTFT), Warm-Boot Prewarm Caching (`45–65 s` Ready), Zero-Sync `SuffixOverlapTracker` & CLI Hardening (`cli.py`, `wide_gemm.py`, `suffix_proposer.py`, `0054`)**:
+  - Added short-prefill CUDA graph ladder `[64, 128, 256, 4096]` on `mistral5-nano` and `agent-venus-125b*` plus pruned decode ladder `[1, 2, 4, 8, 16]`, slashing live **NemoChonk Cold TTFT from `54.7 ms → 35.0 ms` (`-19.7 ms / -36%`)** and **Agent-Venus Cold TTFT to `44.1–49.3 ms`**.
+  - Added versioned `/cache/quasar_prewarm_*.ok` markers skipping redundant Triton prewarm on warm restarts — live boot ready in **`45 s`** (`Qwen4-35B`), **`57–63 s`** (`Qwen4-35B DFlash2`), and **`60–65 s`** (`NemoChonk-Nano-95B`).
+  - Wired zero-GPU-sync 0-KLD `SuffixOverlapTracker` into `dflash_worker_v2` and `eagle_worker_v2`, genuinely wired `--host-mlock` via `quasar.runtime.memlock.mlock_tensor`, and added clear no-op warnings for upstream-ignored legacy flags (`--session-pin-ttl`, `--reasoning-effort-kv-budget`).
+
+### Live `v0.48.0 → v0.49.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.48.0` | **`v0.49.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.96M** Cold TTFT / Warm Boot | `54.7 ms` / `~88 s` | **`35.0 ms` / `60–65 s`** | **`-19.7 ms` (`-36%`) TTFT · `-25 s` warm boot!** |
+| **`NemoChonk-Nano-95B` 6.96M** `103.4K` / `82.9K` Cold Prefill | `20,870.2` / `21,056.3` | **`21,142.7` (`4.893 s`) / `21,349.1 tok/s`** | **`+272.5 / +292.8 tok/s` · `<4.90 s` `103K`!** |
+| **`NemoChonk-Nano-95B` 6.96M** `C16 T=0.0` / `C8 T=0.7` / `C16 T=0.7` | `1,748.4` / `1,066.9` / `1,508.1` | **`1,759.7` / `1,130.5` / `1,546.5 tok/s`** | **All-time `C16` record · `+6.0%` `C8 T=0.7`!** |
+| **`NemoChonk-Nano-95B` Native FP8-KV** (`4.71M` KV) `103.5K` / `C16 T=0.7` | Triton fallback | **`20,778.6 tok/s` (`4.98 s`) / `1,604.3 tok/s`** | **Native SM120 PTX FP8-KV matches NVFP4!** |
+| **`Agent-Venus-125B` Native FP8-KV** (`790K` KV) TTFT / `C16` / `128K` | Triton fallback | **`44.1 ms` / `1,189.3` / `16,982.5 tok/s`** | **Native SM120 PTX FP8-KV matches NVFP4 `C16`!** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `C2` / `C4` / `C16 T=0.0` (`M=1..64`) | `716.3` / `984.7` / `2,483.0` | **`838.3` / `1,108.8` / `2,620.8 tok/s`** | **`+17.0%` `C2` · `+12.6%` `C4` · `+5.5%` `C16`!** |
+| **`Qwen4-35B-A3B` Native FP8-KV** (`4.50M` KV, NEXTN) Boot / `C1` / `128K` | Triton fallback | **`45 s` / `433.2 dec` / `32,991.8 tok/s`** | **Native FP8-KV beats NVFP4 on `C1` (`+2.8%`)!** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.49.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.48.0] - 2026-12-30
 
 ### Highlights

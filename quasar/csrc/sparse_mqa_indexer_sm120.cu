@@ -7456,9 +7456,11 @@ void dispatch_ragged_bf16_impl(
   const int num_k_tiles = std::max(1, (args.num_keys + 63) / 64);
   const int64_t out_bytes =
       static_cast<int64_t>(args.num_rows) * static_cast<int64_t>(args.width) * static_cast<int64_t>(sizeof(uint16_t));
-  // Stream scores with L2::evict_first once output exceeds half of SM120's L2 cache so K stays
-  // L2-resident across all Q-blocks; keep small slices (<= 64 MiB) L2-resident for Kernel 5B.
-  const bool stream_store = out_bytes > (64LL << 20);
+  // Stream scores with L2::evict_first once output exceeds 88 MiB so K stays
+  // L2-resident on oversized slices; keep L2-resident Q-chunks (<= 88 MiB, e.g.
+  // 80 MiB default leaving ~48 MiB of SM120's 128 MiB L2 for the ~13.7 MiB FP8
+  // K-table) cached in L2 so PDL-chained Kernel 5B consumes them straight from L2.
+  const bool stream_store = out_bytes > (88LL << 20);
 
   if constexpr (kHeads == 4) {
     const int grid_x = (args.num_rows + 31) / 32;
@@ -7888,20 +7890,22 @@ sparse_mqa_bf16_radix_topk_slots_kernel(const __grid_constant__ Bf16RadixTopkArg
 
 inline int bf16_indexer_chunk_mb() {
   const char* env = std::getenv("QUASAR_BF16_INDEXER_CHUNK_MB");
-  if (!env || env[0] == '\0') return 1024;
+  if (!env || env[0] == '\0') return 80;
   return std::atoi(env);
 }
 
-// Coarse power-of-2 / 256 MiB bucket sizing for the BF16 score scratch buffer so
-// PyTorch's CUDACachingAllocator reuses the exact same device block across layers and
-// growing prefill chunks with zero cudaMalloc churn and zero permanent VRAM pinning.
+// Coarse bucket sizing for the BF16 score scratch buffer so PyTorch's
+// CUDACachingAllocator reuses the exact same device block across layers and
+// growing prefill chunks with zero cudaMalloc churn and zero permanent VRAM
+// pinning. Uses 16 MiB buckets in (16 MiB, 128 MiB] so the default 80 MiB
+// L2-resident score slice buckets cleanly to 80 MiB without over-allocating.
 inline int64_t bf16_scratch_bucket_bytes(int64_t need_bytes, int64_t cap_bytes) {
   int64_t rounded = need_bytes;
   if (need_bytes > (128LL << 20)) {
     constexpr int64_t kGran = 256LL << 20;
     rounded = ((need_bytes + kGran - 1) / kGran) * kGran;
   } else if (need_bytes > (16LL << 20)) {
-    constexpr int64_t kGran = 32LL << 20;
+    constexpr int64_t kGran = 16LL << 20;
     rounded = ((need_bytes + kGran - 1) / kGran) * kGran;
   } else if (need_bytes > (4LL << 20)) {
     constexpr int64_t kGran = 4LL << 20;
@@ -8260,6 +8264,9 @@ at::Tensor sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
   }
 
   const int64_t k_bytes = K * k.stride(0);
+  const int64_t total_q_blocks = (M + (128 / eff_heads) - 1) / (128 / eff_heads);
+  const bool k_l2_stream =
+      sm120_l2_stream_enabled() && (k_bytes > (48LL << 20) || total_q_blocks <= 16);
   const auto* q_base = reinterpret_cast<const uint8_t*>(q.data_ptr());
   const float* w_base = weights.data_ptr<float>();
   const int32_t* s_base = starts.data_ptr<int32_t>();
@@ -8270,7 +8277,6 @@ at::Tensor sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
 
   for (int64_t r0 = 0; r0 < M; r0 += chunk_q) {
     const int64_t cur_m = std::min<int64_t>(chunk_q, M - r0);
-    const int64_t q_blocks = (cur_m + (128 / eff_heads) - 1) / (128 / eff_heads);
 
     RaggedBf16IndexerArgs sargs;
     sargs.q = q_base + r0 * q.stride(0);
@@ -8289,7 +8295,7 @@ at::Tensor sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
     sargs.num_keys = static_cast<int32_t>(K);
     sargs.width = static_cast<int32_t>(aligned_width);
     sargs.use_pdl = pdl;
-    sargs.l2_stream = sm120_l2_stream_enabled() && (k_bytes > (48LL << 20) || q_blocks <= 16);
+    sargs.l2_stream = k_l2_stream;
 
     if (eff_heads == 4) {
       dispatch_ragged_bf16_impl<4, false>(sargs, sm_count, stream);

@@ -3605,7 +3605,7 @@ def test_agent_venus_profiles_and_mixed_precision():
             assert "--mem-fraction-static 0.968" in out_256k, out_256k
             assert "--context-length 262144" in out_256k, out_256k
             assert "--json-model-override-args" not in out_256k, out_256k
-            assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_256k, out_256k
+            assert "--cuda-graph-bs-prefill 64 128 256 4096" in out_256k, out_256k
             assert "--tool-call-parser qwen3_coder" in out_256k, out_256k
             assert "--reasoning-parser qwen3" in out_256k, out_256k
 
@@ -3730,7 +3730,7 @@ def test_mistral5_nano_profiles_and_params_json():
             assert "--page-size 64" in out_96g, out_96g
             assert "--mamba-ssm-dtype float32" in out_96g, out_96g
             assert "--disable-flashinfer-autotune" in out_96g, out_96g
-            assert "--cuda-graph-bs-prefill 512 1024 2048 4096" in out_96g, out_96g
+            assert "--cuda-graph-bs-prefill 64 128 256 4096" in out_96g, out_96g
             assert "--weight-loader-drop-cache-after-load" in out_96g, out_96g
             assert "--speculative-draft-model-quantization unquant" not in out_96g, out_96g
             assert "--qsa-indexer-dtype" not in out_96g, out_96g
@@ -4472,8 +4472,8 @@ def test_kv_cache_dtype_selection_and_scaling():
         p_m5_fp8 = recommend_profile_plan("mistral5-nano", hw96, kv_cache_dtype="fp8")
         p_m5_bf16 = recommend_profile_plan("mistral5-nano", hw96, kv_cache_dtype="bf16")
         assert p_m5_fp4.kv_cache_dtype == "fp4_e4m3_block16" and p_m5_fp4.max_total_tokens == 0 and "~6.50M NVFP4" in p_m5_fp4.estimated_kv_note, p_m5_fp4
-        assert p_m5_fp8.kv_cache_dtype == "fp8_e4m3" and p_m5_fp8.max_total_tokens == 0 and "~4.57M FP8" in p_m5_fp8.estimated_kv_note, p_m5_fp8
-        assert any("Triton FP8 fallback" in w for w in p_m5_fp8.warnings), p_m5_fp8.warnings
+        assert p_m5_fp8.kv_cache_dtype == "fp8_e4m3" and p_m5_fp8.max_total_tokens == 0 and "~4.71M FP8" in p_m5_fp8.estimated_kv_note, p_m5_fp8
+        assert any("SM120 AOT PTX FP8 Tensor-Core Sparse-MQA" in w for w in p_m5_fp8.warnings), p_m5_fp8.warnings
         assert p_m5_bf16.kv_cache_dtype == "bfloat16" and p_m5_bf16.max_total_tokens == 0 and "~2.2M BF16" in p_m5_bf16.estimated_kv_note, p_m5_bf16
     finally:
         if REPO in sys.path:
@@ -4646,6 +4646,55 @@ def test_issue4_fixes():
     print("[PASS] Verified Issue #4 fixes: API key redaction, 0052 stray </think> strip, /cache symlink & script cleanup")
 
 
+def test_v049_all_three_phases():
+    """Verify v0.49.0 all-front integration: 0053..0055, L2 Indexer 80 MiB, 32L GDP norm->FP8, suffix proposer, short prefill, native FP8-KV & HC MoE M=64."""
+    for p in (
+        "patches/sglang/0053-quasar-sm120-nemochonk-22k-prefill-and-gdp-fp8-norm.patch",
+        "patches/sglang/0054-quasar-suffix-proposer-short-prefill-and-boot-opt.patch",
+        "patches/sglang/0055-quasar-sm120-native-fp8-kv-and-qsa-bf16-radix.patch",
+    ):
+        assert os.path.isfile(os.path.join(REPO, p)), f"Missing {p}"
+
+    bind_txt = open(os.path.join(REPO, "quasar", "csrc", "bind.cpp"), encoding="utf-8").read()
+    for sym in (
+        "qf_wide_residual_norm_rowwise_fp8_sm120",
+        "qsa_sm120_fp8_verify_fwd",
+        "sparse_mqa_sm120_fp8_fwd",
+        "qf_pack_sparse_mqa_fp8_kv_sm120",
+    ):
+        assert sym in bind_txt, f"Missing {sym} in bind.cpp"
+
+    idx_txt = open(os.path.join(REPO, "quasar", "csrc", "sparse_mqa_indexer_sm120.cu"), encoding="utf-8").read()
+    assert "return 80;" in idx_txt, "BF16 Indexer chunk default should be 80 MiB"
+    moe_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
+    assert "PrefillScratchCache" in moe_txt, "Missing PrefillScratchCache in qf_moe_mxfp4_prefill.cu"
+    hc_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_persistent_hc_moe_sm120.cu"), encoding="utf-8").read()
+    assert "kHcMaxM = 64" in hc_txt, "Missing kHcMaxM = 64 in qf_persistent_hc_moe_sm120.cu"
+
+    p56 = os.path.join(REPO, "patches", "sglang", "0056-quasar-sm120-draft-extend-prune-and-json-reasoning.patch")
+    assert os.path.isfile(p56), "Missing 0056 patch"
+    p56_txt = open(p56, encoding="utf-8").read()
+    assert "QUASAR_MISTRAL5_DRAFT_PRUNE" in p56_txt and "rows_already_pruned = True" in p56_txt
+    assert 'key[0] == "json"' in p56_txt and "obj.enable_token_filter = True" in p56_txt
+
+    moe_py_txt = open(os.path.join(REPO, "quasar", "runtime", "moe.py"), encoding="utf-8").read()
+    assert "if shape == (2048, 512, 256, 8):\n        default_min, default_max = 1, 64" in moe_py_txt
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+    # Verify stderr warning for no-op --session-pin-ttl / --reasoning-effort-kv-budget
+    r_warn = subprocess.run(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "qwen4-35b-8m", "--gpu-tier", "96g", "--model-path", "/models/q4",
+            "--session-pin-ttl", "120", "--dry-run",
+        ],
+        env=env, text=True, capture_output=True,
+    )
+    assert r_warn.returncode == 0 and "no-op" in r_warn.stderr, (r_warn.returncode, r_warn.stderr)
+    assert "--cuda-graph-bs-decode 1 2 4 8 16" in r_warn.stdout, r_warn.stdout
+    print("[PASS] Verified v0.49.0 all-front integration (0053..0056, L2 Indexer 80 MiB, GDP norm->FP8, suffix proposer, short prefill, native FP8-KV, HC MoE M=64 & draft pruning)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -4682,5 +4731,6 @@ if __name__ == "__main__":
     test_v048_full_front_integration()
     test_kv_cache_dtype_selection_and_scaling()
     test_issue4_fixes()
+    test_v049_all_three_phases()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

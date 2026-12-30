@@ -213,6 +213,7 @@ def _qsa_fp4_merge_kernel(
 
 _PTX_PREALLOC_CAP: tuple[int, int, int, int] | None = None
 _PTX_LOGGED = False
+_PTX_FP8_LOGGED = False
 _SM12X_CACHE: dict[int, bool] = {}
 _QFUSE_EXT = None
 _QFUSE_EXT_LOADED = False
@@ -223,6 +224,18 @@ def _ptx_verify_enabled() -> bool:
         if os.environ.get(var, "1").strip().lower() in ("0", "false", "no", "off"):
             return False
     return True
+
+
+def qsa_fp8_verify_enabled() -> bool:
+    """Return True iff native SM120 AOT PTX FP8-KV QSA decode/verify is enabled."""
+    if not _ptx_verify_enabled():
+        return False
+    return os.environ.get("QUASAR_QSA_FP8_VERIFY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _get_sm120_verify_ext(device: torch.device):
@@ -472,4 +485,163 @@ def qsa_fp4_sparse_decode(
         launch_pdl=PDL,
         num_warps=4,
     )
+    return out
+
+
+def qsa_fp8_sparse_decode(
+    q: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    req_to_token: torch.Tensor,
+    row_requests: torch.Tensor,
+    topk_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+    *,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    batch_invariant: bool = False,
+    output_gate: torch.Tensor | None = None,
+    gate_applied: list[bool] | None = None,
+    is_block_indices: bool = False,
+    num_splits: int = 0,
+) -> torch.Tensor | None:
+    """In-place SM120 AOT PTX FP8-KV QSA decode/verify attention (zero scratch copy).
+
+    Consumes ``k_buffer, v_buffer: [slots, HKV, 256] float8_e4m3fn`` directly with
+    optional scalar ``k_scale`` / ``v_scale`` (``None`` -> ``1.0f``) and optional
+    fused ``sigmoid(output_gate)``. Returns ``None`` if ineligible so callers fall
+    back cleanly.
+    """
+    global _PTX_PREALLOC_CAP, _PTX_FP8_LOGGED
+    if (
+        batch_invariant
+        or not qsa_fp8_verify_enabled()
+        or not q.is_cuda
+        or q.dtype != torch.bfloat16
+        or q.ndim != 3
+    ):
+        return None
+    rows, heads_q, dim = q.shape
+    if rows == 0:
+        if gate_applied is not None and output_gate is not None:
+            gate_applied[0] = True
+        return torch.empty_like(q)
+    if (
+        dim != 256
+        or not k_buffer.is_cuda
+        or not v_buffer.is_cuda
+        or k_buffer.ndim != 3
+        or v_buffer.ndim != 3
+        or k_buffer.dtype != torch.float8_e4m3fn
+        or v_buffer.dtype != torch.float8_e4m3fn
+        or k_buffer.shape[2] != 256
+        or v_buffer.shape[2] != 256
+        or k_buffer.stride(2) != 1
+        or v_buffer.stride(2) != 1
+        or (k_buffer.stride(0) & 15) != 0
+        or (k_buffer.stride(1) & 15) != 0
+        or (v_buffer.stride(0) & 15) != 0
+        or (v_buffer.stride(1) & 15) != 0
+        or (k_buffer.data_ptr() & 15) != 0
+        or (v_buffer.data_ptr() & 15) != 0
+    ):
+        return None
+    heads_kv = int(k_buffer.shape[1])
+    if heads_kv <= 0 or int(v_buffer.shape[1]) != heads_kv or (heads_q % heads_kv) != 0:
+        return None
+    group = heads_q // heads_kv
+    if group <= 0 or group > 16:
+        return None
+    if output_gate is not None and (not output_gate.is_cuda or output_gate.dtype != torch.bfloat16):
+        return None
+
+    # Validate optional scalar float32 CUDA k_scale / v_scale.
+    if k_scale is not None and (
+        not isinstance(k_scale, torch.Tensor)
+        or not k_scale.is_cuda
+        or k_scale.dtype != torch.float32
+        or k_scale.numel() != 1
+    ):
+        return None
+    if v_scale is not None and (
+        not isinstance(v_scale, torch.Tensor)
+        or not v_scale.is_cuda
+        or v_scale.dtype != torch.float32
+        or v_scale.numel() != 1
+    ):
+        return None
+
+    ext = _get_sm120_verify_ext(q.device)
+    if ext is None or not hasattr(ext, "qsa_sm120_fp8_verify_fwd"):
+        return None
+
+    dev_idx = q.device.index if q.device.index is not None else 0
+    need_prealloc = (
+        _PTX_PREALLOC_CAP is None
+        or _PTX_PREALLOC_CAP[0] != dev_idx
+        or _PTX_PREALLOC_CAP[1] < rows
+        or _PTX_PREALLOC_CAP[2] < heads_q
+    )
+    if need_prealloc:
+        if not torch.cuda.is_current_stream_capturing():
+            req_rows = max(
+                rows,
+                256,
+                _PTX_PREALLOC_CAP[1]
+                if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx)
+                else 0,
+            )
+            req_hq = max(
+                heads_q,
+                32,
+                _PTX_PREALLOC_CAP[2]
+                if (_PTX_PREALLOC_CAP and _PTX_PREALLOC_CAP[0] == dev_idx)
+                else 0,
+            )
+            ext.qsa_sm120_fp4_verify_prealloc(q, req_rows, req_hq, 8)
+            _PTX_PREALLOC_CAP = (dev_idx, req_rows, req_hq, 8)
+        else:
+            return None
+
+    if not _PTX_FP8_LOGGED:
+        _PTX_FP8_LOGGED = True
+        logging.getLogger(__name__).info(
+            "Quasar: SM120 PTX FP8-KV Tensor-Core QSA verify/decode attention active "
+            "(kVT=16, 4 CTAs/SM, G=%d, fused_gate=%s)",
+            group,
+            output_gate is not None,
+        )
+
+    if q.stride(2) != 1:
+        q = q.contiguous()
+    if output_gate is not None and output_gate.stride(-1) != 1:
+        output_gate = output_gate.contiguous()
+    if req_to_token.dtype != torch.int32:
+        req_to_token = req_to_token.to(torch.int32)
+    if row_requests.dtype != torch.int32:
+        row_requests = row_requests.to(torch.int32)
+    if topk_indices.dtype != torch.int32:
+        topk_indices = topk_indices.to(torch.int32)
+    if seq_lens.dtype != torch.int32:
+        seq_lens = seq_lens.to(torch.int32)
+
+    out = ext.qsa_sm120_fp8_verify_fwd(
+        q,
+        k_buffer,
+        v_buffer,
+        k_scale,
+        v_scale,
+        req_to_token,
+        row_requests,
+        topk_indices,
+        seq_lens,
+        float(scale),
+        output_gate,
+        int(num_splits) if num_splits and num_splits > 0 else 0,
+        bool(is_block_indices),
+        PDL,
+    )
+    if gate_applied is not None and output_gate is not None:
+        gate_applied[0] = True
     return out

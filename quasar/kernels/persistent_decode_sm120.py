@@ -45,6 +45,7 @@ import torch.nn.functional as F
 logger = logging.getLogger(__name__)
 
 MAX_PERSISTENT_M = 16
+MAX_PERSISTENT_HC_M_CAP = 64
 SHORTCUT_MODEL_H = 3072
 SHORTCUT_LATENT_H = 768
 SHORTCUT_INTER = 4096
@@ -565,10 +566,20 @@ def persistent_hc_boundary_fuse_enabled() -> bool:
     return ext is not None and hasattr(ext, "qf_persistent_hc_moe_with_shared_boundary")
 
 
+def persistent_hc_moe_max_m() -> int:
+    """Return configured max M for GB202 Persistent HC MoE (default 16, cap 64)."""
+    raw = os.environ.get("QUASAR_PERSISTENT_HC_MOE_MAX_M", "16").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 16
+    return max(1, min(MAX_PERSISTENT_HC_M_CAP, val))
+
+
 def persistent_hc_moe_prealloc(
     like: torch.Tensor,
     *,
-    max_m: int = MAX_PERSISTENT_M,
+    max_m: int = MAX_PERSISTENT_HC_M_CAP,
     max_h: int = 2560,
     max_i: int = 640,
     max_e: int = 512,
@@ -580,7 +591,7 @@ def persistent_hc_moe_prealloc(
     ok = bool(
         ext.qf_persistent_hc_moe_prealloc(
             like,
-            min(int(max_m), MAX_PERSISTENT_M),
+            min(int(max_m), MAX_PERSISTENT_HC_M_CAP),
             int(max_h),
             int(max_i),
             int(max_e),
@@ -615,7 +626,7 @@ def can_use_persistent_hc_moe(
     ):
         return False
     m, hidden = int(x.shape[0]), int(x.shape[1])
-    if m < 1 or m > MAX_PERSISTENT_M:
+    if m < 1 or m > persistent_hc_moe_max_m():
         return False
     if (
         w13.ndim != 3
@@ -840,7 +851,7 @@ def persistent_hc_moe_with_shared_sm120(
     if dev_idx not in _HC_PREALLOC_DEVS and not torch.cuda.is_current_stream_capturing():
         persistent_hc_moe_prealloc(
             x_c,
-            max_m=MAX_PERSISTENT_M,
+            max_m=MAX_PERSISTENT_HC_M_CAP,
             max_h=int(x_c.shape[1]),
             max_i=int(w2.shape[2]) * 2,
             max_e=int(w13.shape[0]),
@@ -915,7 +926,7 @@ def can_use_persistent_hc_moe_with_shared_boundary(
     ):
         return False
     m, width = int(hc_x.shape[0]), int(hc_x.shape[1])
-    if m < 1 or m > MAX_PERSISTENT_M or (width % 4) != 0:
+    if m < 1 or m > persistent_hc_moe_max_m() or (width % 4) != 0:
         return False
     hidden = width // 4
     rank = hidden // 8
@@ -1122,7 +1133,7 @@ def persistent_hc_moe_with_shared_boundary_sm120(
     if dev_idx not in _HC_PREALLOC_DEVS and not torch.cuda.is_current_stream_capturing():
         persistent_hc_moe_prealloc(
             hc_x_c,
-            max_m=MAX_PERSISTENT_M,
+            max_m=MAX_PERSISTENT_HC_M_CAP,
             max_h=hidden,
             max_i=int(w2.shape[2]) * 2,
             max_e=int(w13.shape[0]),
@@ -1252,7 +1263,7 @@ def try_persistent_hc_moe_with_shared_boundary(
         return None
 
     m = int(hidden_states.shape[0])
-    if m < 1 or m > MAX_PERSISTENT_M:
+    if m < 1 or m > persistent_hc_moe_max_m():
         return None
 
     if not getattr(getattr(mlp_hc, "config", None), "hc_per_branch_norm", False):
@@ -1648,7 +1659,7 @@ def _measure_cold_l2_us(
 
 def verify_and_benchmark(
     *,
-    m_values: tuple[int, ...] = (1, 2, 4, 8, 16),
+    m_values: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64),
     warmup: int = 10,
     iters: int = 50,
     graph_replays: int = 5,
@@ -1656,7 +1667,7 @@ def verify_and_benchmark(
 ) -> dict[str, list[dict[str, float | int | str | bool]]]:
     """Verify numerical accuracy, 5/5 CUDA-Graph replay stability, and Cold-L2 speedup.
 
-    Tests BOTH base MoE and MoE+FusedSharedExpert across M=1, 2, 4, 8, 16.
+    Tests BOTH base MoE and MoE+FusedSharedExpert across M=1..16 (Shortcut) and M=1..64 (HC).
     """
     device = torch.device("cuda")
     ext = _get_ext()
@@ -1691,6 +1702,8 @@ def verify_and_benchmark(
             if run_base:
                 print(f"\n=== NemoChonk-Nano-95B Persistent Shortcut MoE ({latent_mode}) ===")
                 for m in m_values:
+                    if m > MAX_PERSISTENT_M:
+                        continue
                     gen = torch.Generator(device=device)
                     gen.manual_seed(500 + m)
                     x = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
@@ -1772,6 +1785,8 @@ def verify_and_benchmark(
             if run_shared and hasattr(ext, "qf_persistent_shortcut_moe_with_shared"):
                 print(f"\n=== NemoChonk-Nano-95B Persistent Shortcut MoE + Fused Shared ({latent_mode}) ===")
                 for m in m_values:
+                    if m > MAX_PERSISTENT_M:
+                        continue
                     gen = torch.Generator(device=device)
                     gen.manual_seed(600 + m)
                     x = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
@@ -1870,17 +1885,18 @@ def verify_and_benchmark(
             ("Qwen4-35B", 2048, 512, 256, 8),
             ("Agent-Venus-125B", 2560, 640, 512, 10),
         )
+        hc_max_m = min(MAX_PERSISTENT_HC_M_CAP, max(m_values, default=16))
         for name, hidden, inter, num_experts, top_k in hc_shapes:
             b = _make_synthetic_nvfp4_bundle(
                 num_experts=num_experts, hidden=hidden, inter=inter, device=device, seed=2026
             )
-            persistent_hc_moe_prealloc(b["w13"], max_m=16, max_h=hidden, max_i=inter, max_e=num_experts, max_topk=top_k)
+            persistent_hc_moe_prealloc(b["w13"], max_m=hc_max_m, max_h=hidden, max_i=inter, max_e=num_experts, max_topk=top_k)
             if hasattr(ext, "qf_fused_router_topk_prealloc"):
-                ext.qf_fused_router_topk_prealloc(b["gate_w"], 16, num_experts, 4)
+                ext.qf_fused_router_topk_prealloc(b["gate_w"], min(hc_max_m, 32), num_experts, 4)
             if hasattr(ext, "nvfp4_moe_prealloc"):
-                ext.nvfp4_moe_prealloc(b["w13"], 16)
+                ext.nvfp4_moe_prealloc(b["w13"], hc_max_m)
             if hasattr(ext, "qf_moe_nvfp4_transposed_prealloc"):
-                ext.qf_moe_nvfp4_transposed_prealloc(b["w13"], 16, hidden, inter, top_k, num_experts)
+                ext.qf_moe_nvfp4_transposed_prealloc(b["w13"], hc_max_m, hidden, inter, top_k, num_experts)
 
             if run_base:
                 print(f"\n=== {name} Persistent HC NVFP4 MoE (H={hidden}, I={inter}, E={num_experts}, K={top_k}) ===")
@@ -2083,7 +2099,7 @@ def _main() -> None:
         default="all",
         choices=("all", "base", "shared", "hc", "shortcut"),
     )
-    parser.add_argument("--m", type=str, default="1,2,4,8,16")
+    parser.add_argument("--m", type=str, default="1,2,4,8,16,32,64")
     args = parser.parse_args()
     m_vals = tuple(int(x.strip()) for x in args.m.split(",") if x.strip())
     verify_and_benchmark(

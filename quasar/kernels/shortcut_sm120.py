@@ -9,6 +9,8 @@ zero-allocation, PDL-overlapped AOT SM120 CUDA kernels.
 
 Environment controls:
   - ``QUASAR_WIDE_RESIDUAL_SM120`` (default ``"1"``): set ``"0"`` to fall back to Triton.
+  - ``QUASAR_WIDE_RESIDUAL_GDP_FP8`` (default ``"1"``): fuse ``wide_residual_norm`` ->
+    per-token Rowwise-FP8 directly for GDP ``in_proj`` when ``tokens >= 1024``.
   - ``QUASAR_CLAMPED_RELU2_SM120`` (default ``"1"``): set ``"0"`` to fall back to Triton.
   - ``QUASAR_SHORTCUT_PDL`` (default ``"1"``): enable SM120 PDL overlap.
 """
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 _LOGGED_WIDE_RESIDUAL = False
 _LOGGED_WIDE_RESIDUAL_MXFP8 = False
+_LOGGED_WIDE_RESIDUAL_ROWWISE_FP8 = False
 _LOGGED_CLAMPED_RELU2 = False
 
 
@@ -73,6 +76,15 @@ def wide_residual_mxfp8_enabled() -> bool:
         return False
     ext = _get_ext()
     return ext is not None and hasattr(ext, "qf_wide_residual_norm_mxfp8_swizzled_sm120")
+
+
+def wide_residual_rowwise_fp8_enabled() -> bool:
+    if not _env_flag("QUASAR_WIDE_RESIDUAL_GDP_FP8", "1"):
+        return False
+    if not _is_sm12x_device():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "qf_wide_residual_norm_rowwise_fp8_sm120")
 
 
 def clamped_relu2_enabled() -> bool:
@@ -439,6 +451,193 @@ def wide_residual_norm_mxfp8_swizzled_sm120(
         use_pdl,
     )
     return ext.qf_wide_residual_norm_mxfp8_swizzled_sm120(
+        streams,
+        read,
+        norm,
+        float(eps),
+        update,
+        extra,
+        write,
+        retain,
+        read2,
+        norm2,
+        float(eps2),
+        bool(return_bf16),
+        use_pdl,
+    )
+
+
+def can_use_wide_residual_norm_rowwise_fp8_sm120(
+    streams: torch.Tensor,
+    read: torch.Tensor,
+    norm: torch.Tensor,
+    *,
+    update: Optional[torch.Tensor] = None,
+    extra: Optional[torch.Tensor] = None,
+    write: Optional[torch.Tensor] = None,
+    retain: Optional[torch.Tensor] = None,
+    read2: Optional[torch.Tensor] = None,
+    norm2: Optional[torch.Tensor] = None,
+    min_tokens: int = 1024,
+) -> bool:
+    if not wide_residual_rowwise_fp8_enabled():
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    if (
+        not streams.is_cuda
+        or streams.dtype != torch.float32
+        or streams.ndim != 2
+        or streams.stride(1) != 1
+        or (streams.data_ptr() & 15) != 0
+        or (streams.stride(0) & 3) != 0
+    ):
+        return False
+    dev = streams.device
+    tokens = streams.shape[0]
+    if tokens < min_tokens:
+        return False
+    hidden = norm.numel()
+    if hidden < 16 or hidden > 4096 or (hidden & 15) != 0:
+        return False
+    if streams.shape[1] != 3 * hidden:
+        return False
+    if (
+        not norm.is_cuda
+        or norm.device != dev
+        or norm.dtype != torch.bfloat16
+        or not norm.is_contiguous()
+        or (norm.data_ptr() & 7) != 0
+    ):
+        return False
+    if (
+        not read.is_cuda
+        or read.device != dev
+        or read.dtype != torch.float32
+        or not read.is_contiguous()
+        or read.numel() != 3
+    ):
+        return False
+    if update is not None:
+        if write is None or retain is None:
+            return False
+        if (
+            not update.is_cuda
+            or update.device != dev
+            or update.dtype != torch.bfloat16
+            or update.ndim != 2
+            or update.shape[0] != tokens
+            or update.shape[1] != hidden
+            or update.stride(1) != 1
+            or (update.data_ptr() & 7) != 0
+            or (update.stride(0) & 3) != 0
+            or not write.is_cuda
+            or write.device != dev
+            or write.dtype != torch.float32
+            or not write.is_contiguous()
+            or write.numel() != 3
+            or not retain.is_cuda
+            or retain.device != dev
+            or retain.dtype != torch.float32
+            or not retain.is_contiguous()
+            or retain.numel() != 3
+        ):
+            return False
+    elif extra is not None:
+        return False
+    if extra is not None:
+        if (
+            not extra.is_cuda
+            or extra.device != dev
+            or extra.dtype != torch.bfloat16
+            or extra.ndim != 2
+            or extra.shape[0] != tokens
+            or extra.shape[1] != hidden
+            or extra.stride(1) != 1
+            or (extra.data_ptr() & 7) != 0
+            or (extra.stride(0) & 3) != 0
+        ):
+            return False
+    if read2 is not None:
+        if (
+            norm2 is None
+            or not read2.is_cuda
+            or read2.device != dev
+            or read2.dtype != torch.float32
+            or not read2.is_contiguous()
+            or read2.numel() != 3
+            or not norm2.is_cuda
+            or norm2.device != dev
+            or norm2.dtype != torch.bfloat16
+            or not norm2.is_contiguous()
+            or norm2.numel() != hidden
+            or (norm2.data_ptr() & 7) != 0
+        ):
+            return False
+    return True
+
+
+def _log_wide_residual_rowwise_fp8_once(
+    tokens: int,
+    hidden: int,
+    do_write: bool,
+    has_extra: bool,
+    do_read2: bool,
+    return_bf16: bool,
+    pdl: bool,
+) -> None:
+    global _LOGGED_WIDE_RESIDUAL_ROWWISE_FP8
+    if not _LOGGED_WIDE_RESIDUAL_ROWWISE_FP8:
+        _LOGGED_WIDE_RESIDUAL_ROWWISE_FP8 = True
+        logger.info(
+            "Quasar: SM120 AOT PDL fused wide_residual_norm -> Rowwise-FP8 active "
+            "(first=(T=%d, H=%d, write=%s, extra=%s, read2=%s, bf16=%s), pdl=%s)",
+            tokens,
+            hidden,
+            do_write,
+            has_extra,
+            do_read2,
+            return_bf16,
+            pdl,
+        )
+
+
+def wide_residual_norm_rowwise_fp8_sm120(
+    streams: torch.Tensor,
+    read: torch.Tensor,
+    norm: torch.Tensor,
+    eps: float,
+    *,
+    update: Optional[torch.Tensor] = None,
+    extra: Optional[torch.Tensor] = None,
+    write: Optional[torch.Tensor] = None,
+    retain: Optional[torch.Tensor] = None,
+    read2: Optional[torch.Tensor] = None,
+    norm2: Optional[torch.Tensor] = None,
+    eps2: float = 0.0,
+    return_bf16: bool = False,
+    pdl: Optional[bool] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Fused single-pass wide-residual stream update + RMSNorm -> per-token Rowwise-FP8.
+
+    Returns ``(out1_fp8, out1_scale, out1_bf16_or_None, out2_bf16_or_None)``.
+    """
+    ext = _get_ext()
+    if ext is None or not hasattr(ext, "qf_wide_residual_norm_rowwise_fp8_sm120"):
+        raise RuntimeError(
+            "qfuse_ext.qf_wide_residual_norm_rowwise_fp8_sm120 is not compiled in this Quasar build"
+        )
+    use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    _log_wide_residual_rowwise_fp8_once(
+        int(streams.shape[0]),
+        int(norm.numel()),
+        update is not None,
+        extra is not None,
+        read2 is not None,
+        bool(return_bf16),
+        use_pdl,
+    )
+    return ext.qf_wide_residual_norm_rowwise_fp8_sm120(
         streams,
         read,
         norm,

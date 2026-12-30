@@ -1,0 +1,513 @@
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index 549d8a50..5b37ecfa 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -3809,17 +3809,42 @@ def prewarm_quasar_sm120_prefill_and_wide_kernels(model: torch.nn.Module) -> Non
+         prewarm_pf = getattr(mod_pf, "prewarm", None) if mod_pf is not None else None
+         if prewarm_pf is not None:
+             try:
+-                warmed_pf = prewarm_pf(
+-                    dev,
+-                    hidden_size=hidden_size if has_any_fp8_linear else 0,
+-                    num_v_heads=num_v_heads if has_gdn_fp8 else 0,
+-                    head_v_dim=head_v_dim,
+-                    shared_inter=shared_inter if has_shared_fp8 else 0,
+-                    activation=gdn_activation,
+-                    norm_before_gate=norm_before_gate,
+-                    weight_shared=weight_shared,
+-                    weight_dtype=weight_dtype,
++                _wg_cache = None
++                try:
++                    from quasar.kernels import wide_gemm as _wg_cache
++                except ImportError:
++                    _wg_cache = None
++                _pf_tag = f"prefill_fp8_hs{hidden_size}"
++                _pf_fp = (
++                    f"hs={hidden_size if has_any_fp8_linear else 0}"
++                    f"|nv={num_v_heads if has_gdn_fp8 else 0}|hv={head_v_dim}"
++                    f"|si={shared_inter if has_shared_fp8 else 0}"
++                    f"|act={gdn_activation}|nbg={int(norm_before_gate)}"
++                    f"|ws={int(weight_shared)}|dt={weight_dtype}"
+                 )
++                if _wg_cache is not None and _wg_cache.is_prewarm_cache_valid(
++                    dev, _pf_tag, fingerprint=_pf_fp
++                ):
++                    logger.info(
++                        "Quasar: skipped cached prefill_fp8_fusion Triton prewarm (hs=%d)",
++                        hidden_size,
++                    )
++                else:
++                    warmed_pf = prewarm_pf(
++                        dev,
++                        hidden_size=hidden_size if has_any_fp8_linear else 0,
++                        num_v_heads=num_v_heads if has_gdn_fp8 else 0,
++                        head_v_dim=head_v_dim,
++                        shared_inter=shared_inter if has_shared_fp8 else 0,
++                        activation=gdn_activation,
++                        norm_before_gate=norm_before_gate,
++                        weight_shared=weight_shared,
++                        weight_dtype=weight_dtype,
++                    )
++                    if warmed_pf and _wg_cache is not None:
++                        _wg_cache.mark_prewarm_cache_valid(
++                            dev, _pf_tag, fingerprint=_pf_fp
++                        )
+             except Exception as exc:
+                 logger.warning("Quasar: prefill_fp8_fusion prewarm skipped: %s", exc)
+ 
+diff --git a/python/sglang/srt/mem_cache/pool_host/common.py b/python/sglang/srt/mem_cache/pool_host/common.py
+index e1427976..7d79c9af 100644
+--- a/python/sglang/srt/mem_cache/pool_host/common.py
++++ b/python/sglang/srt/mem_cache/pool_host/common.py
+@@ -544,6 +544,16 @@ def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+     return buffer
+ 
+ 
++def _maybe_quasar_mlock_host_buffer(buffer: torch.Tensor, label: str) -> None:
++    try:
++        from quasar.runtime.memlock import host_mlock_enabled, mlock_tensor
++
++        if host_mlock_enabled():
++            mlock_tensor(buffer, label=label)
++    except Exception:
++        pass
++
++
+ def alloc_with_host_register(
+     dims: tuple,
+     dtype: torch.dtype,
+@@ -564,6 +574,8 @@ def alloc_with_host_register(
+     buffer = allocator.allocate(dims, dtype=dtype, device=device)
+     if pin_memory:
+         _cuda_host_register(buffer, registration_granularity_bytes)
++    else:
++        _maybe_quasar_mlock_host_buffer(buffer, "hicache_host_pool")
+     return buffer
+ 
+ 
+@@ -579,6 +591,8 @@ def alloc_with_pin_memory(
+     Allocate tensor using PyTorch's built-in pin_memory flag.
+     """
+     buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
++    if not pin_memory:
++        _maybe_quasar_mlock_host_buffer(buffer, "hicache_host_pool")
+     return buffer
+ 
+ 
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 58bfbe5d..35c1f5e6 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1599,6 +1599,22 @@ class ModelRunner:
+ 
+             device = torch.device("cuda")
+             tp_size = max(1, int(getattr(self, "tp_size", 1)))
++            _wg_cache = None
++            _m5_tag = f"m5_short_prefill_tp{tp_size}"
++            _m5_fp = f"tp={tp_size}|h={int(text_cfg.hidden_size)}|nh={int(text_cfg.gdp_num_heads)}"
++            try:
++                from quasar.kernels import wide_gemm as _wg_cache
++
++                if _wg_cache.is_prewarm_cache_valid(
++                    device, _m5_tag, fingerprint=_m5_fp
++                ):
++                    logger.info(
++                        "Quasar: skipped cached Mistral 5 short-prefill Triton prewarm (tp=%d)",
++                        tp_size,
++                    )
++                    return
++            except ImportError:
++                _wg_cache = None
+             H = int(text_cfg.gdp_num_heads) // tp_size
+             K = int(text_cfg.gdp_key_head_dim)
+             V = int(text_cfg.gdp_head_dim)
+@@ -1769,6 +1785,10 @@ class ModelRunner:
+                 fc1_w,
+             )
+             torch.cuda.synchronize()
++            if _wg_cache is not None:
++                _wg_cache.mark_prewarm_cache_valid(
++                    device, _m5_tag, fingerprint=_m5_fp
++                )
+             logger.info("Quasar: Mistral 5 short-prefill prewarm complete.")
+         except Exception as exc:
+             logger.debug("Quasar Mistral 5 short-prefill prewarm skipped: %s", exc)
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 84726ef1..facd6fed 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1339,6 +1339,16 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         )
+         # CUDA prefill gathers may stage file-backed rows on the host.
+         table_path = getattr(host_table, "_sglang_ple_file_path", None)
++        if table_path is not None:
++            try:
++                from quasar.runtime.memlock import host_mlock_enabled, mlock_tensor
++
++                if host_mlock_enabled():
++                    mlock_tensor(
++                        host_table, label=f"ple_file:{os.path.basename(table_path)}"
++                    )
++            except Exception:
++                pass
+         self._stages_on_host = (
+             not _is_npu
+             and table_path is not None
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 0b2f9dc3..4beaa8c9 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -856,6 +856,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+     _aux_pending: bool = False
+     _split_accept_group = None
+     _selector_sampler_cls = _SelectorDraftSampler
++    _suffix_tracker: Optional[Any] = None
+ 
+     @property
+     def has_bound_runtime(self) -> bool:
+@@ -4043,6 +4044,58 @@ class DFlashWorkerV2(BaseSpecWorker):
+             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
+             self._aux_pending = False
+ 
++    def _get_suffix_tracker(self):
++        if self._suffix_tracker is not None:
++            return self._suffix_tracker
++        try:
++            from quasar.runtime.suffix_proposer import (
++                SuffixOverlapTracker,
++                suffix_proposer_enabled,
++            )
++
++            if not suffix_proposer_enabled():
++                return None
++            self._suffix_tracker = SuffixOverlapTracker()
++            return self._suffix_tracker
++        except Exception:
++            return None
++
++    def _try_suffix_draft_next(
++        self,
++        *,
++        batch: ScheduleBatch,
++        bs: int,
++        block_size: int,
++    ) -> Optional[torch.Tensor]:
++        """Try 0-KLD unanimous 3-gram suffix drafting for bs==1 greedy decode."""
++        if (
++            bs != 1
++            or block_size < 2
++            or not batch.reqs
++            or len(batch.reqs) != 1
++            or not batch.sampling_info.facts.all_greedy
++            or batch.return_logprob
++            or batch.has_grammar
++            or SIMULATE_ACC_LEN > 0
++            or self.corrector is not None
++            or self._verify_planner is not None
++            or self._megakernel_dflash_runtime is not None
++            or get_parallel().attn_dp_enabled
++            or get_parallel().tp_group.world_size != 1
++            or get_parallel().pp_size != 1
++        ):
++            return None
++        tracker = self._get_suffix_tracker()
++        if tracker is None:
++            return None
++        vocab_size = int(getattr(self.model_runner.model_config, "vocab_size", 0) or 0)
++        return tracker.try_propose_cuda(
++            batch.reqs[0],
++            needed=block_size - 1,
++            vocab_size=vocab_size,
++            device=self.device,
++        )
++
+     def _should_skip_draft_forward(self, batch: ScheduleBatch) -> bool:
+         """Skip the draft forward when every request needs at most one final token."""
+         if (
+@@ -4716,6 +4769,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+             self._note_non_decode_step()
++            if not batch.forward_mode.is_idle():
++                _st = self._get_suffix_tracker()
++                if _st is not None:
++                    _st.observe_prefill(batch.reqs)
+             if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
+                 self.draft_model.update_hot_vocab_from_reqs(batch.reqs, is_extend=True)
+             self._wait_for_fused_hicache_load(batch)
+@@ -5227,6 +5284,15 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         self._join_aux()
+         skip_draft_forward = self._should_skip_draft_forward(batch)
++        suffix_draft_next = None
++        if not skip_draft_forward:
++            suffix_draft_next = self._try_suffix_draft_next(
++                batch=batch,
++                bs=bs,
++                block_size=block_size,
++            )
++            if suffix_draft_next is not None:
++                skip_draft_forward = True
+         if skip_draft_forward:
+             draft_out = None
+             draft_logits_output = None
+@@ -5238,7 +5304,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 draft_out = self.draft_model_runner.forward(forward_batch)
+             draft_logits_output = draft_out.logits_output
+ 
+-        if skip_draft_forward:
++        if suffix_draft_next is not None:
++            draft_next = suffix_draft_next
++        elif skip_draft_forward:
+             draft_next = block_ids[:, :1].expand(bs, int(self.block_size) - 1)
+         elif (
+             self.corrector is not None
+@@ -5789,6 +5857,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+             bonus_tokens=accept.bonus_tokens,
+             new_seq_lens=accept.new_seq_lens,
+         )
++        if self._suffix_tracker is not None:
++            self._suffix_tracker.record_decode_step(
++                batch.reqs, accept.accept_lens, verify_width
++            )
+ 
+         return GenerationBatchResult(
+             logits_output=logits_output,
+@@ -5837,6 +5909,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+         self._info_dumper.note_non_decode_step()
+         if self._verify_planner is not None:
+             self._verify_planner.note_non_decode_step()
++        if self._suffix_tracker is not None:
++            self._suffix_tracker.reset_prev()
+ 
+     def _select_adaptive_verify_width(self, *, batch: ScheduleBatch, bs: int) -> int:
+         full_width = int(self.block_size)
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 77435fe1..6d51caa9 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -203,6 +203,7 @@ class EagleDraftWorker:
+     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+     cuda_graph_runner: Optional[BaseRunner] = None
+     cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
++    _suffix_tracker = None
+ 
+     # Always-present draft dispatch. init_attention_backends resolves it before
+     # graph capture; the class default keeps __new__-based test harnesses on stock.
+@@ -855,6 +856,61 @@ class EagleDraftWorker:
+                 f"avail mem={capture.after_mem_gb:.2f} GB.",
+             )
+ 
++    def _get_suffix_tracker(self):
++        if self._suffix_tracker is not None:
++            return self._suffix_tracker
++        try:
++            from quasar.runtime.suffix_proposer import (
++                SuffixOverlapTracker,
++                suffix_proposer_enabled,
++            )
++
++            if not suffix_proposer_enabled():
++                return None
++            self._suffix_tracker = SuffixOverlapTracker()
++            return self._suffix_tracker
++        except Exception:
++            return None
++
++    def _try_suffix_draft_tokens(
++        self, batch: ScheduleBatch
++    ) -> Optional[torch.Tensor]:
++        """Try 0-KLD unanimous 3-gram suffix drafting for bs==1 greedy NEXTN/Eagle.
++
++        Draft KV stays 100% in sync because ``_draft_extend_for_decode`` still runs
++        after full target verification on every decode step.
++        """
++        if (
++            self.topk != 1
++            or self.speculative_num_steps <= 1
++            or self.speculative_num_draft_tokens != self.speculative_num_steps + 1
++            or self._topk1_parents_prealloc is None
++            or self._topk1_score_indices_prealloc is None
++            or self.draft_runtime is not eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
++            or self.draft_runner.canary_manager is not None
++            or batch.forward_mode.is_idle()
++            or not batch.reqs
++            or len(batch.reqs) != 1
++            or len(batch.seq_lens) != 1
++            or not batch.sampling_info.facts.all_greedy
++            or batch.return_logprob
++            or batch.has_grammar
++            or get_parallel().attn_dp_enabled
++            or get_parallel().tp_group.world_size != 1
++            or get_parallel().pp_size != 1
++        ):
++            return None
++        tracker = self._get_suffix_tracker()
++        if tracker is None:
++            return None
++        vocab_size = int(getattr(self.target_worker.model_config, "vocab_size", 0) or 0)
++        return tracker.try_propose_cuda(
++            batch.reqs[0],
++            needed=self.speculative_num_steps,
++            vocab_size=vocab_size,
++            device=self.device,
++        )
++
+     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
+         draft_input: EagleDraftInput = batch.spec_info
+         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
+@@ -868,63 +924,71 @@ class EagleDraftWorker:
+             target_translator=self.target_worker.model_runner.runner_ids,
+             num_draft_tokens=self.speculative_num_draft_tokens,
+         )
+-        # A rank-local eager fallback can deadlock draft MoE collectives
+-        # across attention-DP ranks.
+-        if (
+-            can_run_decode_cuda_graph
+-            and not forward_batch.forward_mode.is_idle()
+-            and self.seed_dsa_topk_from_draft_extend
+-            and draft_input.dsa_topk_indices is None
+-            and not get_parallel().attn_dp_enabled
+-        ):
+-            can_run_decode_cuda_graph = False
+-        self.draft_runtime.begin_draft_round(
+-            runner=self.cuda_graph_runner,
+-            batch=batch,
+-            draft_input=draft_input,
+-            active=(
+-                can_run_decode_cuda_graph and not forward_batch.forward_mode.is_idle()
+-            ),
+-        )
+-
+-        n_inner = self.speculative_num_steps - 1
+-        canary_outside_ctx = (
+-            c.with_ops_outside_graph(
+-                single_forward_indices=list(range(n_inner)),
+-                maybe_inaccurate_forward_batch=forward_batch,
++        suffix_draft_tokens = self._try_suffix_draft_tokens(batch)
++        if suffix_draft_tokens is not None:
++            parent_list = self._topk1_parents_prealloc[:1]
++            top_scores_index = self._topk1_score_indices_prealloc[:1]
++            draft_tokens = suffix_draft_tokens
++            draft_probs = None
++        else:
++            # A rank-local eager fallback can deadlock draft MoE collectives
++            # across attention-DP ranks.
++            if (
++                can_run_decode_cuda_graph
++                and not forward_batch.forward_mode.is_idle()
++                and self.seed_dsa_topk_from_draft_extend
++                and draft_input.dsa_topk_indices is None
++                and not get_parallel().attn_dp_enabled
++            ):
++                can_run_decode_cuda_graph = False
++            self.draft_runtime.begin_draft_round(
++                runner=self.cuda_graph_runner,
++                batch=batch,
++                draft_input=draft_input,
++                active=(
++                    can_run_decode_cuda_graph
++                    and not forward_batch.forward_mode.is_idle()
++                ),
+             )
+-            if (c := self.draft_runner.canary_manager) is not None
+-            else contextlib.nullcontext()
+-        )
+ 
+-        with canary_outside_ctx:
+-            # Run draft
+-            if can_run_decode_cuda_graph:
+-                parent_list, top_scores_index, draft_tokens, draft_probs = (
+-                    self.cuda_graph_runner.execute(forward_batch)
++            n_inner = self.speculative_num_steps - 1
++            canary_outside_ctx = (
++                c.with_ops_outside_graph(
++                    single_forward_indices=list(range(n_inner)),
++                    maybe_inaccurate_forward_batch=forward_batch,
+                 )
+-                if draft_probs is not None:
+-                    # draft_probs is the one graph output read after the target
+-                    # forward rather than by it, and it points into the graph's
+-                    # private memory pool. The pool recycles that block in the
+-                    # meantime -- in practice the DSA top-k mask lands there and
+-                    # eagle_sample sees -inf. Copy out at the boundary.
+-                    draft_probs = draft_probs.clone()
+-            else:
+-                if (
+-                    not forward_batch.forward_mode.is_idle()
+-                    and self.speculative_num_steps > 1
+-                ):
+-                    # Skip attention backend init for 1-step draft,
+-                    # `draft_forward` only does sample in this case.
+-                    self.draft_attn_backend.init_forward_metadata(forward_batch)
+-                    forward_batch.mark_forward_metadata_ready()
+-                parent_list, top_scores_index, draft_tokens, draft_probs = (
+-                    self.draft_forward(
+-                        forward_batch,
+-                        greedy=forward_batch.sampling_info.facts.all_greedy,
++                if (c := self.draft_runner.canary_manager) is not None
++                else contextlib.nullcontext()
++            )
++
++            with canary_outside_ctx:
++                # Run draft
++                if can_run_decode_cuda_graph:
++                    parent_list, top_scores_index, draft_tokens, draft_probs = (
++                        self.cuda_graph_runner.execute(forward_batch)
++                    )
++                    if draft_probs is not None:
++                        # draft_probs is the one graph output read after the target
++                        # forward rather than by it, and it points into the graph's
++                        # private memory pool. The pool recycles that block in the
++                        # meantime -- in practice the DSA top-k mask lands there and
++                        # eagle_sample sees -inf. Copy out at the boundary.
++                        draft_probs = draft_probs.clone()
++                else:
++                    if (
++                        not forward_batch.forward_mode.is_idle()
++                        and self.speculative_num_steps > 1
++                    ):
++                        # Skip attention backend init for 1-step draft,
++                        # `draft_forward` only does sample in this case.
++                        self.draft_attn_backend.init_forward_metadata(forward_batch)
++                        forward_batch.mark_forward_metadata_ready()
++                    parent_list, top_scores_index, draft_tokens, draft_probs = (
++                        self.draft_forward(
++                            forward_batch,
++                            greedy=forward_batch.sampling_info.facts.all_greedy,
++                        )
+                     )
+-                )
+ 
+         verify_input = build_eagle_verify_input(
+             batch,
+@@ -1975,6 +2039,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
+             assert verify_input.is_verify_input()
+             batch.spec_info = verify_input
+             batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
++            if (
++                self._draft_worker is not None
++                and self._draft_worker._suffix_tracker is not None
++            ):
++                if batch.forward_mode.is_idle() or self.speculative_num_steps == 0:
++                    self._draft_worker._suffix_tracker.reset_prev()
++                else:
++                    self._draft_worker._suffix_tracker.record_decode_step(
++                        batch.reqs,
++                        batch_output.accept_lens,
++                        self.speculative_num_draft_tokens,
++                    )
+             # Publish before draft_extend so the fence is at verify-end.
+             if on_publish is not None:
+                 on_publish(batch_output.new_seq_lens)
+@@ -2064,6 +2140,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
+         # the last stage) forwards the target's proxy tensors and stops here.
+         if self._draft_worker is None:
+             return batch_output
++        if not batch.forward_mode.is_idle():
++            _st = self._draft_worker._get_suffix_tracker()
++            if _st is not None:
++                _st.observe_prefill(batch.reqs)
+ 
+         if coordination_plan is not None:
+             coordination_plan.apply(

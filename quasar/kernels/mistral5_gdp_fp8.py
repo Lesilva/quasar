@@ -80,6 +80,59 @@ _ROWWISE_FP8_EXT_TRIED: bool = False
 _ROWWISE_FP8_GEMV_FN = None
 
 
+class PreQuantRowwiseFp8:
+    """Lightweight carrier for pre-quantized per-token Rowwise-FP8 activations.
+
+    Allows fused norm+quant producers (e.g. ``wide_residual_norm_rowwise_fp8_sm120``)
+    to pass ``(x_fp8 [T, H], x_scale [T, 1])`` straight into GDP ``in_proj``
+    ``torch._scaled_mm``, skipping ``per_token_fp8_quant_1pass`` and eliminating
+    the intermediate BF16 activation round-trip across all 32 GDP layers.
+    """
+
+    __slots__ = ("x_fp8", "x_scale", "shape", "dtype", "device", "ndim")
+
+    def __init__(self, x_fp8: torch.Tensor, x_scale: torch.Tensor) -> None:
+        self.x_fp8 = x_fp8
+        self.x_scale = x_scale
+        self.shape = x_fp8.shape
+        self.dtype = x_fp8.dtype
+        self.device = x_fp8.device
+        self.ndim = x_fp8.ndim
+
+    @property
+    def is_cuda(self) -> bool:
+        return self.x_fp8.is_cuda
+
+
+_PreQuantRowwiseFp8 = PreQuantRowwiseFp8
+
+
+def accepts_rowwise_fp8_input(linear: torch.nn.Module) -> bool:
+    """Return True if ``linear`` accepts ``PreQuantRowwiseFp8`` via SM120 ``_scaled_mm``."""
+    qmethod = getattr(linear, "quant_method", None)
+    if qmethod is None or not getattr(qmethod, "accepts_prequant_rowwise_fp8", False):
+        return False
+    if getattr(linear, "gather_output", False):
+        return False
+    w = getattr(linear, "weight", None)
+    ws = getattr(linear, "weight_scale", None)
+    if (
+        not isinstance(w, torch.Tensor)
+        or not isinstance(ws, torch.Tensor)
+        or not w.is_cuda
+        or w.dtype != torch.float8_e4m3fn
+        or w.dim() != 2
+        or w.stride(1) != 1
+    ):
+        return False
+    n, k = int(w.shape[0]), int(w.shape[1])
+    if (n % 16) != 0 or (k % 16) != 0:
+        return False
+    from quasar.kernels import wide_gemm as _wide_gemm
+
+    return _wide_gemm.fp8tc_enabled()
+
+
 def _env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default).strip().lower() not in _OFF_VALUES
 
@@ -366,6 +419,60 @@ def _can_write_out_gemv(out: Optional[torch.Tensor]) -> bool:
     )
 
 
+def _launch_prefill_fp8tc_preq(
+    qx: torch.Tensor,
+    xs: torch.Tensor,
+    w_nk: torch.Tensor,
+    ws_col: torch.Tensor,
+    *,
+    out_2d: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """SM120 cuBLASLt FP8xFP8 Tensor Core (`_scaled_mm`) on pre-quantized `(qx, xs)`."""
+    if qx.stride(1) != 1:
+        qx = qx.contiguous()
+    if xs.ndim == 1:
+        xs = xs.view(-1, 1)
+    if not xs.is_contiguous():
+        xs = xs.contiguous()
+    m = int(qx.shape[0])
+    pad = (-m) % 16
+    scale_b = ws_col.view(1, -1)
+    w_t = w_nk.t()
+    if pad == 0:
+        if _can_write_out_bf16(out_2d):
+            return torch._scaled_mm(
+                qx,
+                w_t,
+                scale_a=xs,
+                scale_b=scale_b,
+                out_dtype=torch.bfloat16,
+                out=out_2d,
+            )
+        return torch._scaled_mm(
+            qx,
+            w_t,
+            scale_a=xs,
+            scale_b=scale_b,
+            out_dtype=torch.bfloat16,
+        )
+    qx_pad = torch.empty((m + pad, int(qx.shape[1])), dtype=qx.dtype, device=qx.device)
+    qx_pad[:m].copy_(qx)
+    qx_pad[m:].zero_()
+    xs_pad = torch.ones((m + pad, 1), dtype=xs.dtype, device=xs.device)
+    xs_pad[:m].copy_(xs)
+    res = torch._scaled_mm(
+        qx_pad,
+        w_t,
+        scale_a=xs_pad,
+        scale_b=scale_b,
+        out_dtype=torch.bfloat16,
+    )[:m]
+    if out_2d is not None:
+        out_2d.copy_(res)
+        return out_2d
+    return res
+
+
 def _launch_prefill_fp8tc(
     x_2d: torch.Tensor,
     w_nk: torch.Tensor,
@@ -447,13 +554,48 @@ def _dequant_mm_fallback(
 
 def _apply_rowwise_fp8(
     layer: torch.nn.Module,
-    x: torch.Tensor,
+    x: torch.Tensor | PreQuantRowwiseFp8,
     bias: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     w_nk: torch.Tensor = layer.weight
     ws_col: torch.Tensor = layer.weight_scale
     n, k = int(w_nk.shape[0]), int(w_nk.shape[1])
+
+    if isinstance(x, PreQuantRowwiseFp8):
+        qx_raw = x.x_fp8
+        xs_raw = x.x_scale
+        orig_shape = qx_raw.shape[:-1]
+        qx_2d = qx_raw if qx_raw.ndim == 2 else qx_raw.reshape(-1, k)
+        xs_2d = xs_raw.reshape(-1, 1)
+        m = int(qx_2d.shape[0])
+        if m == 0:
+            if out is not None:
+                return out
+            return torch.empty((*orig_shape, n), dtype=torch.bfloat16, device=qx_2d.device)
+        out_2d = out.reshape(m, n) if (out is not None and out.ndim != 2) else out
+        if (
+            qx_2d.is_cuda
+            and w_nk.is_cuda
+            and qx_2d.dtype == torch.float8_e4m3fn
+            and w_nk.dtype == torch.float8_e4m3fn
+            and w_nk.stride(1) == 1
+            and (n % 16 == 0)
+            and (k % 16 == 0)
+        ):
+            direct_out = out_2d if bias is None else None
+            res = _launch_prefill_fp8tc_preq(
+                qx_2d, xs_2d, w_nk, ws_col, out_2d=direct_out
+            )
+            if bias is not None:
+                res = res + bias
+            if out_2d is not None and res is not out_2d:
+                out_2d.copy_(res)
+                res = out_2d
+            return res if out is not None else res.reshape(*orig_shape, n)
+        x_deq = (qx_2d.float() * xs_2d).to(torch.bfloat16)
+        res = _dequant_mm_fallback(x_deq, w_nk, ws_col, bias=bias, out_2d=out_2d)
+        return res if out is not None else res.reshape(*orig_shape, n)
 
     orig_shape = x.shape[:-1]
     x_2d = x if x.ndim == 2 else x.reshape(-1, k)
@@ -541,6 +683,8 @@ class Mistral5RowwiseFp8LinearMethod(_LinearMethodBase):
     contract (`apply` and `apply_into`, `bias`, TP all-reduce/all-gather, and
     idempotent `process_weights_after_loading`).
     """
+
+    accepts_prequant_rowwise_fp8: bool = True
 
     def create_weights(
         self,

@@ -815,6 +815,55 @@ qf_wide_residual_norm_mxfp8_swizzled_sm120(
     bool return_bf16,
     bool pdl);
 
+std::tuple<at::Tensor, at::Tensor, c10::optional<at::Tensor>, c10::optional<at::Tensor>>
+qf_wide_residual_norm_rowwise_fp8_sm120(
+    const at::Tensor& streams,
+    const at::Tensor& read1,
+    const at::Tensor& norm1,
+    double eps1,
+    const c10::optional<at::Tensor>& update,
+    const c10::optional<at::Tensor>& extra,
+    const c10::optional<at::Tensor>& write_scale,
+    const c10::optional<at::Tensor>& retain,
+    const c10::optional<at::Tensor>& read2,
+    const c10::optional<at::Tensor>& norm2,
+    double eps2,
+    bool return_bf16,
+    bool pdl);
+
+at::Tensor qsa_sm120_fp8_verify_fwd(
+    const at::Tensor& q,
+    const at::Tensor& k_buffer,
+    const at::Tensor& v_buffer,
+    const c10::optional<at::Tensor>& k_scale,
+    const c10::optional<at::Tensor>& v_scale,
+    const at::Tensor& req_to_token,
+    const at::Tensor& row_requests,
+    const at::Tensor& topk_indices,
+    const at::Tensor& seq_lens,
+    double scale,
+    const c10::optional<at::Tensor>& output_gate,
+    int64_t num_splits_override,
+    bool is_block_indices,
+    bool pdl);
+
+at::Tensor sparse_mqa_sm120_fp8_fwd(
+    const at::Tensor& q,
+    const at::Tensor& kv_rows,
+    const at::Tensor& indices,
+    const c10::optional<at::Tensor>& topk_length,
+    double scale,
+    const c10::optional<at::Tensor>& out_opt,
+    int64_t num_splits_override,
+    bool pdl);
+
+void qf_pack_sparse_mqa_fp8_kv_sm120(
+    const at::Tensor& rows,
+    const at::Tensor& loc,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    bool pdl);
+
 // v0.48.0 Track 3 & Track 4: Persistent HC Boundary Fusion, CSF-FW4, & Lossless Screened Verify lm_head
 at::Tensor qf_persistent_hc_moe_csf_fw4(
     const at::Tensor& x,
@@ -1538,6 +1587,36 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("write_scale") = c10::nullopt, py::arg("retain") = c10::nullopt,
           py::arg("read2") = c10::nullopt, py::arg("norm2") = c10::nullopt,
           py::arg("eps2") = 0.0, py::arg("return_bf16") = false, py::arg("pdl") = true);
+    m.def("qf_wide_residual_norm_rowwise_fp8_sm120", &qf_wide_residual_norm_rowwise_fp8_sm120,
+          "SM120/SM121 AOT PDL fused wide_residual_norm -> per-token Rowwise-FP8 (+ optional BF16 & read2)",
+          py::arg("streams"), py::arg("read1"), py::arg("norm1"), py::arg("eps1"),
+          py::arg("update") = c10::nullopt, py::arg("extra") = c10::nullopt,
+          py::arg("write_scale") = c10::nullopt, py::arg("retain") = c10::nullopt,
+          py::arg("read2") = c10::nullopt, py::arg("norm2") = c10::nullopt,
+          py::arg("eps2") = 0.0, py::arg("return_bf16") = false, py::arg("pdl") = true);
+    m.def("qsa_sm120_fp8_verify_fwd", &qsa_sm120_fp8_verify_fwd,
+          "SM120 PTX FP8-KV Tensor-Core QSA sparse decode/verify attention + optional fused output gate",
+          py::arg("q"), py::arg("k_buffer"), py::arg("v_buffer"),
+          py::arg("k_scale") = c10::nullopt,
+          py::arg("v_scale") = c10::nullopt,
+          py::arg("req_to_token"), py::arg("row_requests"),
+          py::arg("topk_indices"), py::arg("seq_lens"),
+          py::arg("scale"),
+          py::arg("output_gate") = c10::nullopt,
+          py::arg("num_splits") = 0,
+          py::arg("is_block_indices") = false,
+          py::arg("pdl") = true);
+    m.def("sparse_mqa_sm120_fp8_fwd", &sparse_mqa_sm120_fp8_fwd,
+          "SM120 PTX FP8 Tensor-Core Sparse-MQA attention over 528B/tok [K|V|scales] rows",
+          py::arg("q"), py::arg("kv_rows"), py::arg("indices"),
+          py::arg("topk_length") = c10::nullopt,
+          py::arg("scale") = 0.0625,
+          py::arg("out") = c10::nullopt,
+          py::arg("num_splits") = 0,
+          py::arg("pdl") = true);
+    m.def("qf_pack_sparse_mqa_fp8_kv_sm120", &qf_pack_sparse_mqa_fp8_kv_sm120,
+          "SM120 AOT PTX cvt.rn.satfinite.e4m3x2.f32 FP8 Sparse-MQA KV writer (528B/tok, 0-ULP vs Triton)",
+          py::arg("rows"), py::arg("loc"), py::arg("k"), py::arg("v"), py::arg("pdl") = true);
     m.def("qf_persistent_hc_moe_csf_fw4", &qf_persistent_hc_moe_csf_fw4,
           "GB202 3-CTA/SM persistent NVFP4 MoE with zero-SMEM inline fixed-36B CSF-FW4 scale decompression",
           py::arg("x"), py::arg("gate_w"),

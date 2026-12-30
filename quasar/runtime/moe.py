@@ -281,8 +281,8 @@ def resolve_persistent_hc_moe_m_range(
     except ValueError:
         max_m = default_max
 
-    min_m = max(1, min(16, min_m))
-    max_m = max(0, min(16, max_m))
+    min_m = max(1, min(64, min_m))
+    max_m = max(0, min(64, max_m))
     return min_m, max_m
 
 
@@ -291,18 +291,22 @@ def resolve_persistent_hc_moe_with_shared_m_range(
 ) -> tuple[int, int]:
     """Resolve silicon-proven (min_m, max_m) window for `qf_persistent_hc_moe_with_shared`.
 
-    Cold-L2 RTX PRO 6000 benchmarks (FP32 router parity cos>=0.99995, 5/5 CUDA-Graph bit-exact):
-      - Qwen4-35B-A3B (H=2048, I=512, E=256, K=8): wins across ALL M=1..16 (1.39x at M=1).
-      - Agent-Venus-125B (H=2560, I=640, E=512, K=10): wins across ALL M=1..16
-        (1.20x at M=1, 1.09-1.13x at M=2..8, 1.30x / -4.18 ms/48L at M=16).
+    Cold-L2 + live RTX PRO 6000 benchmarks (FP32 router parity cos>=0.99995, 5/5 CUDA-Graph bit-exact):
+      - Qwen4-35B-A3B (H=2048, I=512, E=256, K=8): wins across M=1..64
+        (1.39x at M=1; live DFlash2 +17.0% C2, +12.6% C4, +5.5% C16 -> 2,621 tok/s).
+      - Agent-Venus-125B (H=2560, I=640, E=512, K=10): wins across M=1..16
+        (1.20x at M=1, 1.09-1.13x at M=2..8, 1.30x / -4.18 ms/48L at M=16);
+        overridable up to 64 via `QUASAR_PERSISTENT_HC_MOE_MAX_M`.
     Override via `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MIN_M` /
-    `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M`.
+    `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M` (or `QUASAR_PERSISTENT_HC_MOE_MAX_M`).
     """
     shape = (int(H), int(I), int(E), int(topk))
-    if shape not in ((2560, 640, 512, 10), (2048, 512, 256, 8)):
+    if shape == (2048, 512, 256, 8):
+        default_min, default_max = 1, 64
+    elif shape == (2560, 640, 512, 10):
+        default_min, default_max = 1, 16
+    else:
         return 1, 0
-
-    default_min, default_max = 1, 16
     raw_min = (
         os.environ.get("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MIN_M", "")
         .strip()
@@ -312,7 +316,7 @@ def resolve_persistent_hc_moe_with_shared_m_range(
         os.environ.get("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M", "")
         .strip()
         .lower()
-    )
+    ) or os.environ.get("QUASAR_PERSISTENT_HC_MOE_MAX_M", "").strip().lower()
     try:
         min_m = int(raw_min) if raw_min and raw_min != "auto" else default_min
     except ValueError:
@@ -322,8 +326,8 @@ def resolve_persistent_hc_moe_with_shared_m_range(
     except ValueError:
         max_m = default_max
 
-    min_m = max(1, min(16, min_m))
-    max_m = max(0, min(16, max_m))
+    min_m = max(1, min(64, min_m))
+    max_m = max(0, min(64, max_m))
     return min_m, max_m
 
 

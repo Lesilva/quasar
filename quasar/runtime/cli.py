@@ -407,7 +407,8 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_ONLINE_FP8": "1" if is_sm120 else "0",
         "QUASAR_DRAFT_LM_HEAD_DTYPE": "auto",
         "QUASAR_PLE_FILE_REUSE": "1",
-        "QUASAR_SESSION_PIN_TTL_S": "300",
+        "QUASAR_SUFFIX_PROPOSER": "auto",
+        "QUASAR_SKIP_CACHED_PREWARM": "1",
         "QUASAR_WIDE_LMHEAD": "1" if is_sm120 else "0",
         "QUASAR_WIDE_FP8LIN": "1" if is_sm120 else "0",
         "QUASAR_HC_WIDE": "1" if is_sm120 else "0",
@@ -712,7 +713,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"ple_offload={ple_offload}, token_embed_offload={ple_offload_token_embedding}, "
         f"hicache_gb={hicache_size or 0}{f', hicache_nvme={hicache_nvme}' if hicache_nvme else ''})"
     )
-    decode_bs = [str(b) for b in (1, 2, 4, 6, 8, 12, 16) if b <= max_running_requests]
+    decode_bs = [str(b) for b in (1, 2, 4, 8, 16) if b <= max_running_requests]
     if str(max_running_requests) not in decode_bs:
         decode_bs.append(str(max_running_requests))
     runtime_env = _build_native_runtime_env(hw)
@@ -776,7 +777,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
             profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
             and resolved_chunked_prefill == 4096
         ):
-            resolved_prefill_graph_bs = [512, 1024, 2048, 4096]
+            # Cover 100% of 1..256 cold prompts with <=2x padding (zero eager Python fallback -> <28ms TTFT)
+            # plus full 4096 chunked-prefill chunks in the same 4-bucket budget.
+            resolved_prefill_graph_bs = [64, 128, 256, 4096]
+        elif (
+            profile in _qwen4_35b_4k_profiles
+            and resolved_chunked_prefill == 4096
+            and runtime_env.get("QUASAR_QWEN4_SHORT_PREFILL_GRAPH", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        ):
+            resolved_prefill_graph_bs = [64, 4096]
         else:
             resolved_prefill_graph_bs = [resolved_chunked_prefill]
     else:
@@ -1012,10 +1022,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
         parse_reasoning_effort_kv_budget(str(args.reasoning_effort_kv_budget))
         runtime_env["QUASAR_REASONING_EFFORT_KV_BUDGET"] = str(args.reasoning_effort_kv_budget)
+        print(
+            "[quasar] WARN: --reasoning-effort-kv-budget is currently a no-op on upstream SGLang bc47ea1a (kept for CLI compatibility).",
+            file=sys.stderr,
+        )
     if getattr(args, "draft_lm_head_dtype", None):
         runtime_env["QUASAR_DRAFT_LM_HEAD_DTYPE"] = str(args.draft_lm_head_dtype)
     if getattr(args, "session_pin_ttl", None) is not None:
         runtime_env["QUASAR_SESSION_PIN_TTL_S"] = str(args.session_pin_ttl)
+        print(
+            "[quasar] WARN: --session-pin-ttl is currently a no-op on upstream SGLang bc47ea1a (kept for CLI compatibility).",
+            file=sys.stderr,
+        )
     if getattr(args, "b12x_moe_min_tokens", None) is not None:
         runtime_env["SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS"] = str(args.b12x_moe_min_tokens)
     if use_dflash_ring:
@@ -1457,7 +1475,7 @@ def main(argv: list[str] | None = None) -> int:
         "--session-pin-ttl",
         type=float,
         default=None,
-        help="TTL in seconds for agent session-affinity Radix/Mamba soft pinning via x-claude-code-session-id / x-session-id (default: 300; 0 to disable).",
+        help="(Currently a no-op on upstream SGLang bc47ea1a; kept for CLI compatibility) TTL in seconds for agent session-affinity pinning.",
     )
     p_serve.add_argument("--trust-remote-code", action="store_true", default=False)
     p_serve.add_argument(
@@ -1487,7 +1505,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument(
         "--reasoning-effort-kv-budget",
         default=None,
-        help="Optional opt-in per-tier KV quota caps for multi-agent fairness, e.g. 'high=0.35,medium=0.65' (sets QUASAR_REASONING_EFFORT_KV_BUDGET; anti-starvation guaranteed).",
+        help="(Currently a no-op on upstream SGLang bc47ea1a; kept for CLI compatibility) Optional per-tier KV quota caps, e.g. 'high=0.35,medium=0.65'.",
     )
     p_serve.add_argument(
         "--b12x-moe-min-tokens",

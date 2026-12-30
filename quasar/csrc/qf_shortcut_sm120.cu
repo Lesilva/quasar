@@ -277,6 +277,15 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
+}
+
 template <typename Kernel, typename... Args>
 inline void launch_with_pdl(
     Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, bool pdl, Args... args) {
@@ -2228,6 +2237,661 @@ inline void dispatch_wide_residual_mxfp8_vec8_flags(
     }
 }
 
+// ============================================================================
+// Kernel 6: Fused Wide-Residual Write/Read + RMSNorm -> Per-Token Rowwise-FP8
+//
+// Eliminates the intermediate BF16 activation round-trip and separate
+// `per_token_fp8_quant_1pass` launch before all 32 GDP `in_proj` projections
+// during prefill (`T >= 1024`). Computes the exact same 3-stream FP32 update +
+// BF16-rounded RMSNorm as `wide_residual_norm_sm120`, reduces per-row `amax`
+// across the CTA, computes `scale = max(amax / 448.0f, 1e-12f)` and
+// `inv_scale = 1.0f / scale` (bit-exact with `per_token_fp8_quant_1pass`), and
+// writes `(out1_fp8 [T, H] float8_e4m3fn, out1_scale [T, 1] float32,
+// out1_bf16_or_None, out2_bf16_or_None)`.
+// ============================================================================
+template <int kChunks, bool kExact, bool kDoWrite, bool kHasExtra, bool kDoRead2, bool kPdl>
+__global__ void __launch_bounds__(256) wide_residual_norm_rowwise_fp8_kernel(
+    float* __restrict__ streams,
+    const bf16* __restrict__ update,
+    const bf16* __restrict__ extra,
+    const float* __restrict__ write_scale,
+    const float* __restrict__ retain,
+    const float* __restrict__ read1,
+    const bf16* __restrict__ norm1,
+    uint8_t* __restrict__ out1_q,
+    float* __restrict__ out1_scale,
+    bf16* __restrict__ out1_bf16,
+    const float* __restrict__ read2,
+    const bf16* __restrict__ norm2,
+    bf16* __restrict__ out2_bf16,
+    int64_t streams_row_stride,
+    int64_t update_row_stride,
+    int64_t extra_row_stride,
+    int hidden,
+    float eps1,
+    float eps2,
+    bool early_pdl_trigger) {
+    constexpr int kBlockThreads = 256;
+    constexpr int kChunkElems = kBlockThreads * 4;
+    constexpr int kWarps = kBlockThreads / 32;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+
+    // Pre-load scalar stream weights and BF16 norm weights BEFORE pdl_wait!
+    const float r1_0 = load_f32_nc_now(read1 + 0);
+    const float r1_1 = load_f32_nc_now(read1 + 1);
+    const float r1_2 = load_f32_nc_now(read1 + 2);
+
+    float ws_0 = 0.0f, ws_1 = 0.0f, ws_2 = 0.0f;
+    float ret_0 = 0.0f, ret_1 = 0.0f, ret_2 = 0.0f;
+    if constexpr (kDoWrite) {
+        ws_0 = load_f32_nc_now(write_scale + 0);
+        ws_1 = load_f32_nc_now(write_scale + 1);
+        ws_2 = load_f32_nc_now(write_scale + 2);
+        ret_0 = load_f32_nc_now(retain + 0);
+        ret_1 = load_f32_nc_now(retain + 1);
+        ret_2 = load_f32_nc_now(retain + 2);
+    }
+
+    float r2_0 = 0.0f, r2_1 = 0.0f, r2_2 = 0.0f;
+    if constexpr (kDoRead2) {
+        r2_0 = load_f32_nc_now(read2 + 0);
+        r2_1 = load_f32_nc_now(read2 + 1);
+        r2_2 = load_f32_nc_now(read2 + 2);
+    }
+
+    uint2 w1_reg[kChunks];
+    uint2 w2_reg[kChunks];
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 4;
+        if constexpr (kExact) {
+            w1_reg[c] = load_u2_nc_now(norm1 + col);
+            if constexpr (kDoRead2) {
+                w2_reg[c] = load_u2_nc_now(norm2 + col);
+            }
+        } else {
+            if (col < hidden) {
+                w1_reg[c] = load_u2_nc_now(norm1 + col);
+                if constexpr (kDoRead2) {
+                    w2_reg[c] = load_u2_nc_now(norm2 + col);
+                }
+            }
+        }
+    }
+
+    pdl_wait(kPdl);
+    if constexpr (kPdl) {
+        if (early_pdl_trigger) {
+            pdl_trigger(true);
+        }
+    }
+
+    const uint64_t l2_ef_pol = l2_evict_first_policy();
+    float* __restrict__ s_row = streams + row * streams_row_stride;
+    const bf16* __restrict__ u_row = kDoWrite ? (update + row * update_row_stride) : nullptr;
+    const bf16* __restrict__ e_row = kHasExtra ? (extra + row * extra_row_stride) : nullptr;
+
+    uint2 y1_reg[kChunks];
+    uint2 y2_reg[kChunks];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 4;
+        if constexpr (!kExact) {
+            if (col >= hidden) continue;
+        }
+
+        uint2 u_raw = {0u, 0u};
+        uint2 e_raw = {0u, 0u};
+        if constexpr (kDoWrite) {
+            u_raw = load_u2_na_efl2(u_row + col, l2_ef_pol);
+            if constexpr (kHasExtra) {
+                e_raw = load_u2_na_efl2(e_row + col, l2_ef_pol);
+            }
+        }
+        float4 x0 = load_f4_na_efl2(s_row + col, l2_ef_pol);
+        float4 x1 = load_f4_na_efl2(s_row + hidden + col, l2_ef_pol);
+        float4 x2 = load_f4_na_efl2(s_row + 2 * hidden + col, l2_ef_pol);
+
+        if constexpr (kDoWrite) {
+            if constexpr (kHasExtra) {
+                u_raw.x = bf16x2_add(u_raw.x, e_raw.x);
+                u_raw.y = bf16x2_add(u_raw.y, e_raw.y);
+            }
+            const float2 u01 = bf16x2_to_f2(u_raw.x);
+            const float2 u23 = bf16x2_to_f2(u_raw.y);
+            const float4 u_f = make_float4(u01.x, u01.y, u23.x, u23.y);
+
+            x0.x = fmaf(u_f.x, ws_0, x0.x * ret_0);
+            x0.y = fmaf(u_f.y, ws_0, x0.y * ret_0);
+            x0.z = fmaf(u_f.z, ws_0, x0.z * ret_0);
+            x0.w = fmaf(u_f.w, ws_0, x0.w * ret_0);
+            store_f4_na_efl2(s_row + col, x0, l2_ef_pol);
+
+            x1.x = fmaf(u_f.x, ws_1, x1.x * ret_1);
+            x1.y = fmaf(u_f.y, ws_1, x1.y * ret_1);
+            x1.z = fmaf(u_f.z, ws_1, x1.z * ret_1);
+            x1.w = fmaf(u_f.w, ws_1, x1.w * ret_1);
+            store_f4_na_efl2(s_row + hidden + col, x1, l2_ef_pol);
+
+            x2.x = fmaf(u_f.x, ws_2, x2.x * ret_2);
+            x2.y = fmaf(u_f.y, ws_2, x2.y * ret_2);
+            x2.z = fmaf(u_f.z, ws_2, x2.z * ret_2);
+            x2.w = fmaf(u_f.w, ws_2, x2.w * ret_2);
+            store_f4_na_efl2(s_row + 2 * hidden + col, x2, l2_ef_pol);
+        }
+
+        float4 m1;
+        m1.x = fmaf(r1_2, x2.x, fmaf(r1_1, x1.x, r1_0 * x0.x));
+        m1.y = fmaf(r1_2, x2.y, fmaf(r1_1, x1.y, r1_0 * x0.y));
+        m1.z = fmaf(r1_2, x2.z, fmaf(r1_1, x1.z, r1_0 * x0.z));
+        m1.w = fmaf(r1_2, x2.w, fmaf(r1_1, x1.w, r1_0 * x0.w));
+
+        uint2 p1;
+        p1.x = f2_to_bf16x2(m1.x, m1.y);
+        p1.y = f2_to_bf16x2(m1.z, m1.w);
+        y1_reg[c] = p1;
+        const float2 y1_01 = bf16x2_to_f2(p1.x);
+        const float2 y1_23 = bf16x2_to_f2(p1.y);
+        sq1 = fmaf(y1_01.x, y1_01.x, sq1);
+        sq1 = fmaf(y1_01.y, y1_01.y, sq1);
+        sq1 = fmaf(y1_23.x, y1_23.x, sq1);
+        sq1 = fmaf(y1_23.y, y1_23.y, sq1);
+
+        if constexpr (kDoRead2) {
+            float4 m2;
+            m2.x = fmaf(r2_2, x2.x, fmaf(r2_1, x1.x, r2_0 * x0.x));
+            m2.y = fmaf(r2_2, x2.y, fmaf(r2_1, x1.y, r2_0 * x0.y));
+            m2.z = fmaf(r2_2, x2.z, fmaf(r2_1, x1.z, r2_0 * x0.z));
+            m2.w = fmaf(r2_2, x2.w, fmaf(r2_1, x1.w, r2_0 * x0.w));
+
+            uint2 p2;
+            p2.x = f2_to_bf16x2(m2.x, m2.y);
+            p2.y = f2_to_bf16x2(m2.z, m2.w);
+            y2_reg[c] = p2;
+            const float2 y2_01 = bf16x2_to_f2(p2.x);
+            const float2 y2_23 = bf16x2_to_f2(p2.y);
+            sq2 = fmaf(y2_01.x, y2_01.x, sq2);
+            sq2 = fmaf(y2_01.y, y2_01.y, sq2);
+            sq2 = fmaf(y2_23.x, y2_23.x, sq2);
+            sq2 = fmaf(y2_23.y, y2_23.y, sq2);
+        }
+    }
+
+    __shared__ float smem[2 * kWarps];
+    __shared__ float smem_max[kWarps];
+    sq1 = warp_sum(sq1);
+    if constexpr (kDoRead2) {
+        sq2 = warp_sum(sq2);
+    }
+    if (lane == 0) {
+        smem[warp] = sq1;
+        if constexpr (kDoRead2) {
+            smem[kWarps + warp] = sq2;
+        }
+    }
+    __syncthreads();
+
+    float sum1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+        sum1 += smem[w];
+    }
+    const float rstd1 = rsqrtf(__fdiv_rn(sum1, static_cast<float>(hidden)) + eps1);
+
+    float rstd2 = 0.0f;
+    if constexpr (kDoRead2) {
+        float sum2 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            sum2 += smem[kWarps + w];
+        }
+        rstd2 = rsqrtf(__fdiv_rn(sum2, static_cast<float>(hidden)) + eps2);
+    }
+
+    if constexpr (kPdl) {
+        if (!early_pdl_trigger) {
+            pdl_trigger(true);
+        }
+    }
+
+    const int64_t out_offset = row * static_cast<int64_t>(hidden);
+    uint8_t* __restrict__ q1_row = out1_q + out_offset;
+    bf16* __restrict__ o1_row = (out1_bf16 != nullptr) ? (out1_bf16 + out_offset) : nullptr;
+    bf16* __restrict__ o2_row = kDoRead2 ? (out2_bf16 + out_offset) : nullptr;
+
+    // Phase 2: normalize in-place into y1_reg[c], write optional BF16 outputs, track thread amax.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t max_bf16 = 0u;
+#else
+    float lmax = 0.0f;
+#endif
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 4;
+        if constexpr (!kExact) {
+            if (col >= hidden) continue;
+        }
+        {
+            const float2 y01 = bf16x2_to_f2(y1_reg[c].x);
+            const float2 y23 = bf16x2_to_f2(y1_reg[c].y);
+            const float2 w01 = bf16x2_to_f2(w1_reg[c].x);
+            const float2 w23 = bf16x2_to_f2(w1_reg[c].y);
+            uint2 o1;
+            o1.x = f2_to_bf16x2((y01.x * rstd1) * w01.x, (y01.y * rstd1) * w01.y);
+            o1.y = f2_to_bf16x2((y23.x * rstd1) * w23.x, (y23.y * rstd1) * w23.y);
+            y1_reg[c] = o1;
+            if (o1_row != nullptr) {
+                store_u2(o1_row + col, o1);
+            }
+            const uint32_t a0 = o1.x & 0x7fff7fffu;
+            const uint32_t a1 = o1.y & 0x7fff7fffu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint32_t m01;
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m01) : "r"(a0), "r"(a1));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(max_bf16) : "r"(max_bf16), "r"(m01));
+#else
+            const float2 fa0 = bf16x2_to_f2(a0);
+            const float2 fa1 = bf16x2_to_f2(a1);
+            lmax = fmaxf(lmax, fmaxf(fmaxf(fa0.x, fa0.y), fmaxf(fa1.x, fa1.y)));
+#endif
+        }
+        if constexpr (kDoRead2) {
+            const float2 y01 = bf16x2_to_f2(y2_reg[c].x);
+            const float2 y23 = bf16x2_to_f2(y2_reg[c].y);
+            const float2 w01 = bf16x2_to_f2(w2_reg[c].x);
+            const float2 w23 = bf16x2_to_f2(w2_reg[c].y);
+            uint2 o2;
+            o2.x = f2_to_bf16x2((y01.x * rstd2) * w01.x, (y01.y * rstd2) * w01.y);
+            o2.y = f2_to_bf16x2((y23.x * rstd2) * w23.x, (y23.y * rstd2) * w23.y);
+            store_u2(o2_row + col, o2);
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float2 mf = bf16x2_to_f2(max_bf16);
+    float lmax = fmaxf(mf.x, mf.y);
+#endif
+    lmax = warp_max(lmax);
+    if (lane == 0) {
+        smem_max[warp] = lmax;
+    }
+    __syncthreads();
+
+    float amax = smem_max[0];
+#pragma unroll
+    for (int w = 1; w < kWarps; ++w) {
+        amax = fmaxf(amax, smem_max[w]);
+    }
+    const float scale = fmaxf(__fdiv_rn(amax, 448.0f), 1e-12f);
+    const float inv_scale = __fdiv_rn(1.0f, scale);
+    if (tid == 0) {
+        out1_scale[row] = scale;
+    }
+
+    // Phase 3: quantize register-resident normalized BF16 -> E4M3FN and store coalesced.
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 4;
+        if constexpr (!kExact) {
+            if (col >= hidden) continue;
+        }
+        const float2 d0 = bf16x2_to_f2(y1_reg[c].x);
+        const float2 d1 = bf16x2_to_f2(y1_reg[c].y);
+        const uint16_t e01 = cvt_f32x2_to_e4m3x2(d0.x * inv_scale, d0.y * inv_scale);
+        const uint16_t e23 = cvt_f32x2_to_e4m3x2(d1.x * inv_scale, d1.y * inv_scale);
+        const uint32_t q4 = static_cast<uint32_t>(e01) | (static_cast<uint32_t>(e23) << 16);
+        *reinterpret_cast<uint32_t*>(q1_row + col) = q4;
+    }
+}
+
+struct WideResidualRowwiseFp8Args {
+    float* streams;
+    const bf16* update;
+    const bf16* extra;
+    const float* write_scale;
+    const float* retain;
+    const float* read1;
+    const bf16* norm1;
+    uint8_t* out1_q;
+    float* out1_scale;
+    bf16* out1_bf16;
+    const float* read2;
+    const bf16* norm2;
+    bf16* out2_bf16;
+    int64_t streams_row_stride;
+    int64_t update_row_stride;
+    int64_t extra_row_stride;
+    int tokens;
+    int hidden;
+    float eps1;
+    float eps2;
+    bool early_pdl_trigger;
+    cudaStream_t stream;
+};
+
+template <int kChunks, bool kExact, bool kPdl>
+inline void dispatch_wide_residual_rowwise_fp8_flags(
+    const WideResidualRowwiseFp8Args& p, bool do_write, bool has_extra, bool do_read2) {
+    const dim3 grid(static_cast<unsigned>(p.tokens));
+    const dim3 block(256);
+    auto run = [&](auto kfn) {
+        launch_with_pdl(
+            kfn, grid, block, p.stream, kPdl,
+            p.streams, p.update, p.extra, p.write_scale, p.retain,
+            p.read1, p.norm1, p.out1_q, p.out1_scale, p.out1_bf16,
+            p.read2, p.norm2, p.out2_bf16,
+            p.streams_row_stride, p.update_row_stride, p.extra_row_stride,
+            p.hidden, p.eps1, p.eps2, p.early_pdl_trigger);
+    };
+    if (!do_write) {
+        if (!do_read2) run(wide_residual_norm_rowwise_fp8_kernel<kChunks, kExact, false, false, false, kPdl>);
+        else           run(wide_residual_norm_rowwise_fp8_kernel<kChunks, kExact, false, false, true, kPdl>);
+    } else if (!has_extra) {
+        if (!do_read2) run(wide_residual_norm_rowwise_fp8_kernel<kChunks, kExact, true, false, false, kPdl>);
+        else           run(wide_residual_norm_rowwise_fp8_kernel<kChunks, kExact, true, false, true, kPdl>);
+    } else {
+        if (!do_read2) run(wide_residual_norm_rowwise_fp8_kernel<kChunks, kExact, true, true, false, kPdl>);
+        else           run(wide_residual_norm_rowwise_fp8_kernel<kChunks, kExact, true, true, true, kPdl>);
+    }
+}
+
+// SM120 256-bit prefill fast path for H==3072 fused wide_residual_norm -> Rowwise-FP8:
+//   - 128 threads/CTA (4 warps) x 8 elems/chunk x 3 chunks = 3072.
+//   - Native LDG.E.NA.EFL2.256 / STG.E.NA.EFL2.256 on 151 MB streams keeps the 12.6 MB
+//     FP8 output L2-warm for the immediately following GDP `in_proj` `_scaled_mm`!
+//   - Overwrites `y1_reg[3]` in-place during Phase 2 -> zero extra registers, zero spills!
+//   - 64-bit coalesced `STG.E.64` (`store_u2`) on `out1_q` (256 B/warp).
+template <bool kDoWrite, bool kHasExtra, bool kDoRead2, bool kPdl>
+__global__ void __launch_bounds__(128) wide_residual_norm_rowwise_fp8_vec8_kernel(
+    float* __restrict__ streams,
+    const bf16* __restrict__ update,
+    const bf16* __restrict__ extra,
+    const float* __restrict__ write_scale,
+    const float* __restrict__ retain,
+    const float* __restrict__ read1,
+    const bf16* __restrict__ norm1,
+    uint8_t* __restrict__ out1_q,
+    float* __restrict__ out1_scale,
+    bf16* __restrict__ out1_bf16,
+    const float* __restrict__ read2,
+    const bf16* __restrict__ norm2,
+    bf16* __restrict__ out2_bf16,
+    int64_t streams_row_stride,
+    int64_t update_row_stride,
+    int64_t extra_row_stride,
+    int hidden,
+    float eps1,
+    float eps2,
+    bool early_pdl_trigger) {
+    constexpr int kBlockThreads = 128;
+    constexpr int kChunkElems = kBlockThreads * 8;  // 1024
+    constexpr int kChunks = 3;                      // 3072
+    constexpr int kWarps = 4;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+
+    const float r1_0 = load_f32_nc_now(read1 + 0);
+    const float r1_1 = load_f32_nc_now(read1 + 1);
+    const float r1_2 = load_f32_nc_now(read1 + 2);
+
+    float ws_0 = 0.0f, ws_1 = 0.0f, ws_2 = 0.0f;
+    float ret_0 = 0.0f, ret_1 = 0.0f, ret_2 = 0.0f;
+    if constexpr (kDoWrite) {
+        ws_0 = load_f32_nc_now(write_scale + 0);
+        ws_1 = load_f32_nc_now(write_scale + 1);
+        ws_2 = load_f32_nc_now(write_scale + 2);
+        ret_0 = load_f32_nc_now(retain + 0);
+        ret_1 = load_f32_nc_now(retain + 1);
+        ret_2 = load_f32_nc_now(retain + 2);
+    }
+
+    float r2_0 = 0.0f, r2_1 = 0.0f, r2_2 = 0.0f;
+    if constexpr (kDoRead2) {
+        r2_0 = load_f32_nc_now(read2 + 0);
+        r2_1 = load_f32_nc_now(read2 + 1);
+        r2_2 = load_f32_nc_now(read2 + 2);
+    }
+
+    pdl_wait(kPdl);
+    if constexpr (kPdl) {
+        if (early_pdl_trigger) pdl_trigger(true);
+    }
+
+    const uint64_t l2_ef_pol = l2_evict_first_policy();
+    float* __restrict__ s_row = streams + row * streams_row_stride;
+    const bf16* __restrict__ u_row = kDoWrite ? (update + row * update_row_stride) : nullptr;
+    const bf16* __restrict__ e_row = kHasExtra ? (extra + row * extra_row_stride) : nullptr;
+
+    uint4 y1_reg[kChunks];
+    uint4 y2_reg[kChunks];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+
+    auto upd4 = [](float4& x, float4 u, float ws, float ret) {
+        x.x = fmaf(u.x, ws, x.x * ret);
+        x.y = fmaf(u.y, ws, x.y * ret);
+        x.z = fmaf(u.z, ws, x.z * ret);
+        x.w = fmaf(u.w, ws, x.w * ret);
+    };
+    auto mix_and_sq = [](float4 x0, float4 x1, float4 x2, float r0, float r1, float r2, float& sq) -> uint2 {
+        float4 m;
+        m.x = fmaf(r2, x2.x, fmaf(r1, x1.x, r0 * x0.x));
+        m.y = fmaf(r2, x2.y, fmaf(r1, x1.y, r0 * x0.y));
+        m.z = fmaf(r2, x2.z, fmaf(r1, x1.z, r0 * x0.z));
+        m.w = fmaf(r2, x2.w, fmaf(r1, x1.w, r0 * x0.w));
+        uint2 p;
+        p.x = f2_to_bf16x2(m.x, m.y);
+        p.y = f2_to_bf16x2(m.z, m.w);
+        const float2 f01 = bf16x2_to_f2(p.x);
+        const float2 f23 = bf16x2_to_f2(p.y);
+        sq = fmaf(f01.x, f01.x, sq);
+        sq = fmaf(f01.y, f01.y, sq);
+        sq = fmaf(f23.x, f23.x, sq);
+        sq = fmaf(f23.y, f23.y, sq);
+        return p;
+    };
+
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 8;
+        uint4 u_raw = {0u, 0u, 0u, 0u};
+        uint4 e_raw = {0u, 0u, 0u, 0u};
+        if constexpr (kDoWrite) {
+            u_raw = load_u4_na_efl2(u_row + col, l2_ef_pol);
+            if constexpr (kHasExtra) {
+                e_raw = load_u4_na_efl2(e_row + col, l2_ef_pol);
+            }
+        }
+        Float8 x0 = load_f8_na_efl2(s_row + col);
+        Float8 x1 = load_f8_na_efl2(s_row + hidden + col);
+        Float8 x2 = load_f8_na_efl2(s_row + 2 * hidden + col);
+
+        if constexpr (kDoWrite) {
+            if constexpr (kHasExtra) {
+                u_raw.x = bf16x2_add(u_raw.x, e_raw.x);
+                u_raw.y = bf16x2_add(u_raw.y, e_raw.y);
+                u_raw.z = bf16x2_add(u_raw.z, e_raw.z);
+                u_raw.w = bf16x2_add(u_raw.w, e_raw.w);
+            }
+            const float2 u01 = bf16x2_to_f2(u_raw.x);
+            const float2 u23 = bf16x2_to_f2(u_raw.y);
+            const float2 u45 = bf16x2_to_f2(u_raw.z);
+            const float2 u67 = bf16x2_to_f2(u_raw.w);
+            const float4 ulo = make_float4(u01.x, u01.y, u23.x, u23.y);
+            const float4 uhi = make_float4(u45.x, u45.y, u67.x, u67.y);
+
+            upd4(x0.lo, ulo, ws_0, ret_0);
+            upd4(x0.hi, uhi, ws_0, ret_0);
+            store_f8_na_efl2(s_row + col, x0);
+
+            upd4(x1.lo, ulo, ws_1, ret_1);
+            upd4(x1.hi, uhi, ws_1, ret_1);
+            store_f8_na_efl2(s_row + hidden + col, x1);
+
+            upd4(x2.lo, ulo, ws_2, ret_2);
+            upd4(x2.hi, uhi, ws_2, ret_2);
+            store_f8_na_efl2(s_row + 2 * hidden + col, x2);
+        }
+
+        const uint2 p1_lo = mix_and_sq(x0.lo, x1.lo, x2.lo, r1_0, r1_1, r1_2, sq1);
+        const uint2 p1_hi = mix_and_sq(x0.hi, x1.hi, x2.hi, r1_0, r1_1, r1_2, sq1);
+        y1_reg[c] = make_uint4(p1_lo.x, p1_lo.y, p1_hi.x, p1_hi.y);
+
+        if constexpr (kDoRead2) {
+            const uint2 p2_lo = mix_and_sq(x0.lo, x1.lo, x2.lo, r2_0, r2_1, r2_2, sq2);
+            const uint2 p2_hi = mix_and_sq(x0.hi, x1.hi, x2.hi, r2_0, r2_1, r2_2, sq2);
+            y2_reg[c] = make_uint4(p2_lo.x, p2_lo.y, p2_hi.x, p2_hi.y);
+        }
+    }
+
+    __shared__ float smem[2 * kWarps];
+    __shared__ float smem_max[kWarps];
+    sq1 = warp_sum(sq1);
+    if constexpr (kDoRead2) sq2 = warp_sum(sq2);
+    if (lane == 0) {
+        smem[warp] = sq1;
+        if constexpr (kDoRead2) smem[kWarps + warp] = sq2;
+    }
+    __syncthreads();
+
+    const float sum1 = (smem[0] + smem[1]) + (smem[2] + smem[3]);
+    const float rstd1 = rsqrtf(__fdiv_rn(sum1, static_cast<float>(hidden)) + eps1);
+    float rstd2 = 0.0f;
+    if constexpr (kDoRead2) {
+        const float sum2 = (smem[4] + smem[5]) + (smem[6] + smem[7]);
+        rstd2 = rsqrtf(__fdiv_rn(sum2, static_cast<float>(hidden)) + eps2);
+    }
+
+    if constexpr (kPdl) {
+        if (!early_pdl_trigger) pdl_trigger(true);
+    }
+
+    const int64_t out_offset = row * static_cast<int64_t>(hidden);
+    uint8_t* __restrict__ q1_row = out1_q + out_offset;
+    bf16* __restrict__ o1_row = (out1_bf16 != nullptr) ? (out1_bf16 + out_offset) : nullptr;
+    bf16* __restrict__ o2_row = kDoRead2 ? (out2_bf16 + out_offset) : nullptr;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t max_bf16 = 0u;
+#else
+    float lmax = 0.0f;
+#endif
+
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 8;
+        const uint4 w1 = load_u4_nc(norm1 + col);
+        const float2 y0 = bf16x2_to_f2(y1_reg[c].x), y1 = bf16x2_to_f2(y1_reg[c].y);
+        const float2 y2 = bf16x2_to_f2(y1_reg[c].z), y3 = bf16x2_to_f2(y1_reg[c].w);
+        const float2 w0 = bf16x2_to_f2(w1.x), w1_ = bf16x2_to_f2(w1.y);
+        const float2 w2 = bf16x2_to_f2(w1.z), w3 = bf16x2_to_f2(w1.w);
+        uint4 o1;
+        o1.x = f2_to_bf16x2((y0.x * rstd1) * w0.x, (y0.y * rstd1) * w0.y);
+        o1.y = f2_to_bf16x2((y1.x * rstd1) * w1_.x, (y1.y * rstd1) * w1_.y);
+        o1.z = f2_to_bf16x2((y2.x * rstd1) * w2.x, (y2.y * rstd1) * w2.y);
+        o1.w = f2_to_bf16x2((y3.x * rstd1) * w3.x, (y3.y * rstd1) * w3.y);
+        y1_reg[c] = o1;
+        if (o1_row != nullptr) {
+            store_u4(o1_row + col, o1);
+        }
+
+        const uint32_t a0 = o1.x & 0x7fff7fffu, a1 = o1.y & 0x7fff7fffu;
+        const uint32_t a2 = o1.z & 0x7fff7fffu, a3 = o1.w & 0x7fff7fffu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint32_t m01, m23, mall;
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(m01) : "r"(a0), "r"(a1));
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(m23) : "r"(a2), "r"(a3));
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(mall) : "r"(m01), "r"(m23));
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(max_bf16) : "r"(max_bf16), "r"(mall));
+#else
+        const float2 fa0 = bf16x2_to_f2(a0), fa1 = bf16x2_to_f2(a1);
+        const float2 fa2 = bf16x2_to_f2(a2), fa3 = bf16x2_to_f2(a3);
+        lmax = fmaxf(lmax, fmaxf(fmaxf(fmaxf(fa0.x, fa0.y), fmaxf(fa1.x, fa1.y)),
+                                 fmaxf(fmaxf(fa2.x, fa2.y), fmaxf(fa3.x, fa3.y))));
+#endif
+
+        if constexpr (kDoRead2) {
+            const uint4 w2 = load_u4_nc(norm2 + col);
+            const float2 z0 = bf16x2_to_f2(y2_reg[c].x), z1 = bf16x2_to_f2(y2_reg[c].y);
+            const float2 z2 = bf16x2_to_f2(y2_reg[c].z), z3 = bf16x2_to_f2(y2_reg[c].w);
+            const float2 v0 = bf16x2_to_f2(w2.x), v1 = bf16x2_to_f2(w2.y);
+            const float2 v2 = bf16x2_to_f2(w2.z), v3 = bf16x2_to_f2(w2.w);
+            const uint4 o2 = make_uint4(
+                f2_to_bf16x2((z0.x * rstd2) * v0.x, (z0.y * rstd2) * v0.y),
+                f2_to_bf16x2((z1.x * rstd2) * v1.x, (z1.y * rstd2) * v1.y),
+                f2_to_bf16x2((z2.x * rstd2) * v2.x, (z2.y * rstd2) * v2.y),
+                f2_to_bf16x2((z3.x * rstd2) * v3.x, (z3.y * rstd2) * v3.y));
+            store_u4(o2_row + col, o2);
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float2 mf = bf16x2_to_f2(max_bf16);
+    float lmax = fmaxf(mf.x, mf.y);
+#endif
+    lmax = warp_max(lmax);
+    if (lane == 0) {
+        smem_max[warp] = lmax;
+    }
+    __syncthreads();
+
+    const float amax = fmaxf(fmaxf(smem_max[0], smem_max[1]), fmaxf(smem_max[2], smem_max[3]));
+    const float scale = fmaxf(__fdiv_rn(amax, 448.0f), 1e-12f);
+    const float inv_scale = __fdiv_rn(1.0f, scale);
+    if (tid == 0) {
+        out1_scale[row] = scale;
+    }
+
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const int col = c * kChunkElems + tid * 8;
+        const float2 d0 = bf16x2_to_f2(y1_reg[c].x), d1 = bf16x2_to_f2(y1_reg[c].y);
+        const float2 d2 = bf16x2_to_f2(y1_reg[c].z), d3 = bf16x2_to_f2(y1_reg[c].w);
+        const uint16_t e01 = cvt_f32x2_to_e4m3x2(d0.x * inv_scale, d0.y * inv_scale);
+        const uint16_t e23 = cvt_f32x2_to_e4m3x2(d1.x * inv_scale, d1.y * inv_scale);
+        const uint16_t e45 = cvt_f32x2_to_e4m3x2(d2.x * inv_scale, d2.y * inv_scale);
+        const uint16_t e67 = cvt_f32x2_to_e4m3x2(d3.x * inv_scale, d3.y * inv_scale);
+        const uint2 q8 = make_uint2(
+            static_cast<uint32_t>(e01) | (static_cast<uint32_t>(e23) << 16),
+            static_cast<uint32_t>(e45) | (static_cast<uint32_t>(e67) << 16));
+        store_u2(q1_row + col, q8);
+    }
+}
+
+template <bool kPdl>
+inline void dispatch_wide_residual_rowwise_fp8_vec8_flags(
+    const WideResidualRowwiseFp8Args& p, bool do_write, bool has_extra, bool do_read2) {
+    const dim3 grid(static_cast<unsigned>(p.tokens));
+    const dim3 block(128);
+    auto run = [&](auto kfn) {
+        launch_with_pdl(
+            kfn, grid, block, p.stream, kPdl,
+            p.streams, p.update, p.extra, p.write_scale, p.retain,
+            p.read1, p.norm1, p.out1_q, p.out1_scale, p.out1_bf16,
+            p.read2, p.norm2, p.out2_bf16,
+            p.streams_row_stride, p.update_row_stride, p.extra_row_stride,
+            p.hidden, p.eps1, p.eps2, p.early_pdl_trigger);
+    };
+    if (!do_write) {
+        if (!do_read2) run(wide_residual_norm_rowwise_fp8_vec8_kernel<false, false, false, kPdl>);
+        else           run(wide_residual_norm_rowwise_fp8_vec8_kernel<false, false, true, kPdl>);
+    } else if (!has_extra) {
+        if (!do_read2) run(wide_residual_norm_rowwise_fp8_vec8_kernel<true, false, false, kPdl>);
+        else           run(wide_residual_norm_rowwise_fp8_vec8_kernel<true, false, true, kPdl>);
+    } else {
+        if (!do_read2) run(wide_residual_norm_rowwise_fp8_vec8_kernel<true, true, false, kPdl>);
+        else           run(wide_residual_norm_rowwise_fp8_vec8_kernel<true, true, true, kPdl>);
+    }
+}
+
 }  // namespace qf_shortcut_sm120
 
 std::tuple<at::Tensor, c10::optional<at::Tensor>> wide_residual_norm_sm120(
@@ -2818,4 +3482,169 @@ qf_wide_residual_norm_mxfp8_swizzled_sm120(
     }
 
     return std::make_tuple(out1_fp8, out1_sf, out1_bf16_opt, out2_bf16_opt);
+}
+
+std::tuple<at::Tensor, at::Tensor, c10::optional<at::Tensor>, c10::optional<at::Tensor>>
+qf_wide_residual_norm_rowwise_fp8_sm120(
+    const at::Tensor& streams,
+    const at::Tensor& read1,
+    const at::Tensor& norm1,
+    double eps1,
+    const c10::optional<at::Tensor>& update,
+    const c10::optional<at::Tensor>& extra,
+    const c10::optional<at::Tensor>& write_scale,
+    const c10::optional<at::Tensor>& retain,
+    const c10::optional<at::Tensor>& read2,
+    const c10::optional<at::Tensor>& norm2,
+    double eps2,
+    bool return_bf16,
+    bool pdl) {
+    using namespace qf_shortcut_sm120;
+
+    TORCH_CHECK(
+        streams.is_cuda() && streams.dtype() == torch::kFloat32 && streams.dim() == 2 &&
+            streams.stride(1) == 1 &&
+            ((reinterpret_cast<uintptr_t>(streams.data_ptr()) & 15) == 0) &&
+            ((streams.stride(0) & 3) == 0),
+        "qf_wide_residual_norm_rowwise_fp8_sm120: streams must be 16B-aligned [T, 3*H] fp32");
+
+    const int64_t tokens64 = streams.size(0);
+    const int64_t hidden64 = norm1.numel();
+    TORCH_CHECK(
+        hidden64 >= 16 && hidden64 <= kMaxHidden && (hidden64 & 15) == 0,
+        "qf_wide_residual_norm_rowwise_fp8_sm120: hidden must be in [16, 4096] and divisible by 16");
+    TORCH_CHECK(
+        streams.size(1) == kNumStreams * hidden64,
+        "qf_wide_residual_norm_rowwise_fp8_sm120: streams.size(1) must equal 3 * hidden");
+    TORCH_CHECK(
+        norm1.is_cuda() && norm1.dtype() == torch::kBFloat16 && norm1.is_contiguous() &&
+            ((reinterpret_cast<uintptr_t>(norm1.data_ptr()) & 7) == 0),
+        "qf_wide_residual_norm_rowwise_fp8_sm120: norm1 must be 8B-aligned contiguous bf16");
+    TORCH_CHECK(
+        read1.is_cuda() && read1.dtype() == torch::kFloat32 && read1.is_contiguous() &&
+            read1.numel() == kNumStreams,
+        "qf_wide_residual_norm_rowwise_fp8_sm120: read1 must be contiguous [3] fp32");
+
+    const bool do_write = update.has_value() && update->defined();
+    const bool has_extra = extra.has_value() && extra->defined();
+    const bool do_read2 = read2.has_value() && read2->defined();
+    TORCH_CHECK(!has_extra || do_write, "qf_wide_residual_norm_rowwise_fp8_sm120: extra requires update");
+
+    c10::cuda::CUDAGuard guard(streams.device());
+    const int hidden = static_cast<int>(hidden64);
+
+    at::Tensor out1_fp8 = at::empty({tokens64, hidden64}, norm1.options().dtype(torch::kFloat8_e4m3fn));
+    at::Tensor out1_scale = at::empty({tokens64, 1}, norm1.options().dtype(torch::kFloat32));
+    c10::optional<at::Tensor> out1_bf16_opt = c10::nullopt;
+    if (return_bf16) {
+        out1_bf16_opt = at::empty({tokens64, hidden64}, norm1.options());
+    }
+    c10::optional<at::Tensor> out2_bf16_opt = c10::nullopt;
+    if (do_read2) {
+        TORCH_CHECK(
+            norm2.has_value() && norm2->is_cuda() && norm2->dtype() == torch::kBFloat16 &&
+                norm2->is_contiguous() && norm2->numel() == hidden64 &&
+                ((reinterpret_cast<uintptr_t>(norm2->data_ptr()) & 7) == 0),
+            "qf_wide_residual_norm_rowwise_fp8_sm120: norm2 must be 8B-aligned contiguous [H] bf16");
+        TORCH_CHECK(
+            read2->is_cuda() && read2->dtype() == torch::kFloat32 && read2->is_contiguous() &&
+                read2->numel() == kNumStreams,
+            "qf_wide_residual_norm_rowwise_fp8_sm120: read2 must be contiguous [3] fp32");
+        out2_bf16_opt = at::empty({tokens64, hidden64}, norm1.options());
+    }
+
+    if (tokens64 == 0) {
+        return std::make_tuple(out1_fp8, out1_scale, out1_bf16_opt, out2_bf16_opt);
+    }
+
+    WideResidualRowwiseFp8Args p = {};
+    p.streams = streams.data_ptr<float>();
+    p.read1 = read1.data_ptr<float>();
+    p.norm1 = reinterpret_cast<const bf16*>(norm1.data_ptr());
+    p.out1_q = reinterpret_cast<uint8_t*>(out1_fp8.data_ptr());
+    p.out1_scale = out1_scale.data_ptr<float>();
+    p.out1_bf16 = return_bf16 ? reinterpret_cast<bf16*>(out1_bf16_opt->data_ptr()) : nullptr;
+    p.streams_row_stride = streams.stride(0);
+    p.tokens = static_cast<int>(tokens64);
+    p.hidden = hidden;
+    p.eps1 = static_cast<float>(eps1);
+    p.eps2 = static_cast<float>(eps2);
+    p.early_pdl_trigger = (tokens64 <= 64);
+    p.stream = at::cuda::getCurrentCUDAStream(streams.device().index()).stream();
+
+    if (do_write) {
+        const auto& u = update.value();
+        TORCH_CHECK(
+            u.is_cuda() && u.dtype() == torch::kBFloat16 && u.dim() == 2 &&
+                u.size(0) == tokens64 && u.size(1) == hidden64 && u.stride(1) == 1 &&
+                ((reinterpret_cast<uintptr_t>(u.data_ptr()) & 7) == 0) &&
+                ((u.stride(0) & 3) == 0),
+            "qf_wide_residual_norm_rowwise_fp8_sm120: update must be 8B-aligned [T, H] bf16");
+        TORCH_CHECK(
+            write_scale.has_value() && write_scale->is_cuda() &&
+                write_scale->dtype() == torch::kFloat32 && write_scale->is_contiguous() &&
+                write_scale->numel() == kNumStreams,
+            "qf_wide_residual_norm_rowwise_fp8_sm120: write_scale must be contiguous [3] fp32");
+        TORCH_CHECK(
+            retain.has_value() && retain->is_cuda() && retain->dtype() == torch::kFloat32 &&
+                retain->is_contiguous() && retain->numel() == kNumStreams,
+            "qf_wide_residual_norm_rowwise_fp8_sm120: retain must be contiguous [3] fp32");
+        p.update = reinterpret_cast<const bf16*>(u.data_ptr());
+        p.update_row_stride = u.stride(0);
+        p.write_scale = write_scale->data_ptr<float>();
+        p.retain = retain->data_ptr<float>();
+    }
+
+    if (has_extra) {
+        const auto& e = extra.value();
+        TORCH_CHECK(
+            e.is_cuda() && e.dtype() == torch::kBFloat16 && e.dim() == 2 &&
+                e.size(0) == tokens64 && e.size(1) == hidden64 && e.stride(1) == 1 &&
+                ((reinterpret_cast<uintptr_t>(e.data_ptr()) & 7) == 0) &&
+                ((e.stride(0) & 3) == 0),
+            "qf_wide_residual_norm_rowwise_fp8_sm120: extra must be 8B-aligned [T, H] bf16");
+        p.extra = reinterpret_cast<const bf16*>(e.data_ptr());
+        p.extra_row_stride = e.stride(0);
+    }
+
+    if (do_read2) {
+        p.read2 = read2->data_ptr<float>();
+        p.norm2 = reinterpret_cast<const bf16*>(norm2->data_ptr());
+        p.out2_bf16 = reinterpret_cast<bf16*>(out2_bf16_opt->data_ptr());
+    }
+
+    if (p.hidden == 3072) {
+        const bool aligned_vec8 =
+            (p.tokens > 128) &&
+            ((reinterpret_cast<uintptr_t>(p.streams) & 31) == 0) &&
+            ((p.streams_row_stride & 7) == 0) &&
+            ((reinterpret_cast<uintptr_t>(p.norm1) & 15) == 0) &&
+            ((reinterpret_cast<uintptr_t>(p.out1_q) & 7) == 0) &&
+            (!return_bf16 || ((reinterpret_cast<uintptr_t>(p.out1_bf16) & 15) == 0)) &&
+            (!do_write || (((reinterpret_cast<uintptr_t>(p.update) & 15) == 0) &&
+                           ((p.update_row_stride & 7) == 0))) &&
+            (!has_extra || (((reinterpret_cast<uintptr_t>(p.extra) & 15) == 0) &&
+                            ((p.extra_row_stride & 7) == 0))) &&
+            (!do_read2 || (((reinterpret_cast<uintptr_t>(p.norm2) & 15) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(p.out2_bf16) & 15) == 0)));
+        if (aligned_vec8) {
+            if (pdl) {
+                dispatch_wide_residual_rowwise_fp8_vec8_flags<true>(p, do_write, has_extra, do_read2);
+            } else {
+                dispatch_wide_residual_rowwise_fp8_vec8_flags<false>(p, do_write, has_extra, do_read2);
+            }
+        } else if (pdl) {
+            dispatch_wide_residual_rowwise_fp8_flags<3, true, true>(p, do_write, has_extra, do_read2);
+        } else {
+            dispatch_wide_residual_rowwise_fp8_flags<3, true, false>(p, do_write, has_extra, do_read2);
+        }
+    } else {
+        if (pdl) {
+            dispatch_wide_residual_rowwise_fp8_flags<4, false, true>(p, do_write, has_extra, do_read2);
+        } else {
+            dispatch_wide_residual_rowwise_fp8_flags<4, false, false>(p, do_write, has_extra, do_read2);
+        }
+    }
+
+    return std::make_tuple(out1_fp8, out1_scale, out1_bf16_opt, out2_bf16_opt);
 }

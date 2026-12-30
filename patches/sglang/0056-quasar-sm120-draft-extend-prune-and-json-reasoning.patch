@@ -1,0 +1,103 @@
+diff --git a/python/sglang/srt/constrained/reasoner_grammar_backend.py b/python/sglang/srt/constrained/reasoner_grammar_backend.py
+index 896d007c..0d36bcd0 100644
+--- a/python/sglang/srt/constrained/reasoner_grammar_backend.py
++++ b/python/sglang/srt/constrained/reasoner_grammar_backend.py
+@@ -843,7 +843,17 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+             and self._answer_frame.owns_turn(key[1])
+         ):
+             return ret
+-        return self._make_grammar_object(ret, reasoning)
++        obj = self._make_grammar_object(ret, reasoning)
++        if (
++            key[0] == "json"
++            and self.think_start_id is not None
++            and self._token_filter_fn is not None
++        ):
++            # Allow optional native reasoning opener (e.g. [THINK]...[/THINK])
++            # before JSON answers when strict thinking / explicit budget is off.
++            obj.enable_token_filter = True
++            obj.maybe_init_reasoning(reasoning)
++        return obj
+ 
+     def _frame_answer(
+         self, grammar: BaseGrammarObject, variant: str
+diff --git a/python/sglang/srt/models/nemotron_shortcut_mtp.py b/python/sglang/srt/models/nemotron_shortcut_mtp.py
+index e0b8aa1d..5631333b 100644
+--- a/python/sglang/srt/models/nemotron_shortcut_mtp.py
++++ b/python/sglang/srt/models/nemotron_shortcut_mtp.py
+@@ -22,6 +22,8 @@ Mistral 5 serves its own sparse MQA indexer. Nemotron Shortcut uses dense attent
+ 
+ from __future__ import annotations
+ 
++import logging
++import os
+ from collections.abc import Iterable
+ from typing import Optional
+ 
+@@ -51,8 +53,19 @@ from sglang.srt.models.nemotron_shortcut import (
+     warn_unloaded_params,
+ )
+ 
++logger = logging.getLogger(__name__)
++
+ # Checkpoint prefix of the one repeated MTP layer.
+ _MTP_PREFIX = "model.language_model.mtp.layers.0."
++_QUASAR_DRAFT_PRUNE_OFF = frozenset(("0", "false", "no", "off"))
++_QUASAR_DRAFT_PRUNE_LOGGED = False
++
++
++def _quasar_mistral5_draft_prune_enabled() -> bool:
++    return (
++        os.environ.get("QUASAR_MISTRAL5_DRAFT_PRUNE", "1").strip().lower()
++        not in _QUASAR_DRAFT_PRUNE_OFF
++    )
+ 
+ 
+ class NemotronShortcutMTPLayer(nn.Module):
+@@ -112,6 +125,38 @@ class NemotronShortcutMTPLayer(nn.Module):
+         ):
+             last = forward_batch.extend_seq_lens.cumsum(0) - 1
+             return self.final_layernorm(self.block(x, forward_batch, output_rows=last))
++        # Quasar SM120: In DRAFT_EXTEND_V2 (NEXTN W4 draft extension), all 4*bs
++        # positions must write KV in attention, but only 1 consumed position per
++        # request (spec_info.select_index) feeds o_proj, 512-expert MXFP4 MoE,
++        # shared_experts, final_layernorm, and the 262K lm_head (0-KLD, graph-safe).
++        if (
++            self.slice_prefill
++            and _quasar_mistral5_draft_prune_enabled()
++            and not layernorm_sp_enabled()
++            and forward_batch.forward_mode == ForwardMode.DRAFT_EXTEND_V2
++            and not forward_batch.return_logprob
++            and not forward_batch.capture_hidden_mode.is_full()
++            and not is_in_breakable_cuda_graph()
++            and not batch_invariant_or_deterministic()
++        ):
++            select_index = getattr(forward_batch.spec_info, "select_index", None)
++            if (
++                isinstance(select_index, torch.Tensor)
++                and select_index.ndim == 1
++                and 0 < select_index.numel() < x.shape[0]
++            ):
++                global _QUASAR_DRAFT_PRUNE_LOGGED
++                if not _QUASAR_DRAFT_PRUNE_LOGGED:
++                    _QUASAR_DRAFT_PRUNE_LOGGED = True
++                    logger.info(
++                        "Quasar: SM120 Mistral 5 DRAFT_EXTEND_V2 consumed-row pruning active "
++                        "(first=(in=%d -> out=%d), 0-KLD post-attn o_proj + MoE + lm_head)",
++                        x.shape[0],
++                        select_index.numel(),
++                    )
++                return self.final_layernorm(
++                    self.block(x, forward_batch, output_rows=select_index)
++                )
+         return self.final_layernorm(self.block(x, forward_batch))
+ 
+ 
+@@ -127,6 +172,7 @@ def mtp_logits(
+     if hidden_states.shape[0] != input_embeds.shape[0]:
+         logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+         logits_metadata.forward_mode = ForwardMode.DRAFT_EXTEND_V2
++        logits_metadata.rows_already_pruned = True
+         logits_metadata.draft_extend_select_index = None
+     return logits_processor(input_ids, hidden_states, lm_head, logits_metadata)
+ 

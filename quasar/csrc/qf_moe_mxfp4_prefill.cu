@@ -54,6 +54,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <type_traits>
 
 #include "qf_csf_scales_sm120.cuh"
@@ -3108,6 +3109,70 @@ inline void dispatch_w4a8_variant(
     }
 }
 
+inline int64_t align256(int64_t n) {
+    return (n + 255) & ~int64_t(255);
+}
+
+inline bool prefill_scratch_cache_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("QUASAR_MXFP4_PREFILL_SCRATCH_CACHE");
+        if (!env || env[0] == '\0') return true;
+        return env[0] != '0';
+    }();
+    return enabled;
+}
+
+struct PrefillScratchCache {
+    at::Tensor buf;
+    int64_t bytes = 0;
+    cudaStream_t last_stream = nullptr;
+};
+
+constexpr int kMaxScratchDevs = 16;
+// 512 MiB cap covers up to M=8192 W4A8 (~457 MiB) with zero unbounded VRAM growth.
+constexpr int64_t kMaxCachedScratchBytes = 512LL << 20;
+
+inline at::Tensor acquire_prefill_scratch(
+    const c10::Device& device, int64_t need_bytes, cudaStream_t stream) {
+    auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+    const int dev = device.index();
+    if (!prefill_scratch_cache_enabled() || dev < 0 || dev >= kMaxScratchDevs ||
+        need_bytes > kMaxCachedScratchBytes) {
+        return at::empty({need_bytes}, opts_u8);
+    }
+
+    static std::mutex mu;
+    // Heap-allocated array intentionally never destroyed at process exit to avoid
+    // static at::Tensor destructor ordering races after CUDA driver teardown.
+    static PrefillScratchCache* caches = new PrefillScratchCache[kMaxScratchDevs]();
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing =
+        (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+
+    std::lock_guard<std::mutex> lock(mu);
+    PrefillScratchCache& cache = caches[dev];
+    if (cache.buf.defined() && cache.bytes >= need_bytes) {
+        cache.last_stream = stream;
+        return cache.buf;
+    }
+    if (capturing) {
+        // Bypass cache growth during CUDA graph capture; allocate a single transient block.
+        return at::empty({need_bytes}, opts_u8);
+    }
+    if (cache.buf.defined() && cache.last_stream != nullptr && cache.last_stream != stream) {
+        // Rare grow-with-stream-change path: ensure prior stream finished before dropping old buf.
+        cudaStreamSynchronize(cache.last_stream);
+    }
+    constexpr int64_t kGran = 16LL << 20;
+    const int64_t alloc_bytes =
+        std::min(kMaxCachedScratchBytes, ((need_bytes + kGran - 1) / kGran) * kGran);
+    cache.buf = at::empty({alloc_bytes}, opts_u8);
+    cache.bytes = alloc_bytes;
+    cache.last_stream = stream;
+    return cache.buf;
+}
+
 }  // namespace qf_moe_mxfp4_prefill
 
 template <bool kUseCsf>
@@ -3218,19 +3283,36 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     const int routes = tokens * kTopK;
     const int max_tiles_alloc = std::min(routes, num_experts + routes / bm);
 
-    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(x.device());
-    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(x.device());
-    auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(x.device());
-    auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(x.device());
-
-    // Zero persistent VRAM: transient scratch via PyTorch caching allocator (100% CUDA-Graph safe).
     const int64_t meta_i32_elems =
         static_cast<int64_t>(kRouteChunks) * num_experts + 1 + 3 * max_tiles_alloc + 2 * routes;
-    at::Tensor meta_i32 = at::empty({meta_i32_elems}, opts_i32);
-    at::Tensor slot_weight = at::empty({routes}, opts_f32);
-    at::Tensor routed = at::empty({routes, kHidden}, opts_bf16);
+    const int64_t off_meta = 0;
+    const int64_t off_slot_w = off_meta + align256(meta_i32_elems * static_cast<int64_t>(sizeof(int)));
+    const int64_t off_routed = off_slot_w + align256(static_cast<int64_t>(routes) * static_cast<int64_t>(sizeof(float)));
+    const int64_t after_routed = off_routed + align256(static_cast<int64_t>(routes) * kHidden * static_cast<int64_t>(sizeof(bf16)));
 
-    int* p_meta = meta_i32.data_ptr<int>();
+    int64_t off_xq = 0, off_xsf = 0, off_actq = 0, off_actsf = 0, off_act = 0;
+    int64_t total_scratch_bytes = 0;
+    if (is_w4a8) {
+        off_xq = after_routed;
+        off_xsf = off_xq + align256(static_cast<int64_t>(tokens) * kHidden);
+        off_actq = off_xsf + align256(static_cast<int64_t>(tokens) * kUpKGroups);
+        off_actsf = off_actq + align256(static_cast<int64_t>(routes) * kInter);
+        total_scratch_bytes = off_actsf + align256(static_cast<int64_t>(routes) * kDownKGroups);
+    } else {
+        off_act = after_routed;
+        total_scratch_bytes = off_act + align256(static_cast<int64_t>(routes) * kInter * static_cast<int64_t>(sizeof(bf16)));
+    }
+
+    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
+    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+    // Grow-only CUDA-graph-safe per-device scratch cache (capped at 512 MiB) packed into
+    // one 256B-aligned buffer, eliminating 7 x 28 = 196 at::empty calls per 4K chunk.
+    at::Tensor scratch = acquire_prefill_scratch(x.device(), total_scratch_bytes, stream);
+    uint8_t* scratch_base = scratch.data_ptr<uint8_t>();
+
+    int* p_meta = reinterpret_cast<int*>(scratch_base + off_meta);
     int* part_cnt = p_meta;
     int* d_num_tiles = part_cnt + kRouteChunks * num_experts;
     int* d_tile_expert = d_num_tiles + 1;
@@ -3246,26 +3328,22 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     const auto* s1_ptr = reinterpret_cast<const uint8_t*>(w1_scale.data_ptr());
     const auto* w2_ptr = reinterpret_cast<const uint32_t*>(w2.data_ptr());
     const auto* s2_ptr = reinterpret_cast<const uint8_t*>(w2_scale.data_ptr());
-    auto* routed_ptr = reinterpret_cast<bf16*>(routed.data_ptr());
+    auto* routed_ptr = reinterpret_cast<bf16*>(scratch_base + off_routed);
     auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
-    auto* slot_w_ptr = slot_weight.data_ptr<float>();
-
-    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
-    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+    auto* slot_w_ptr = reinterpret_cast<float*>(scratch_base + off_slot_w);
 
     if (is_w4a8) {
-        at::Tensor x_q = at::empty({tokens, kHidden}, opts_u8);
-        at::Tensor x_sf = at::empty({tokens, kUpKGroups}, opts_u8);
-        at::Tensor act_q = at::empty({routes, kInter}, opts_u8);
-        at::Tensor act_sf = at::empty({routes, kDownKGroups}, opts_u8);
+        uint8_t* x_q_ptr = scratch_base + off_xq;
+        uint8_t* x_sf_ptr = scratch_base + off_xsf;
+        uint8_t* act_q_ptr = scratch_base + off_actq;
+        uint8_t* act_sf_ptr = scratch_base + off_actsf;
 
         if (pdl) {
             dispatch_w4a8_variant<true, kUseCsf>(
                 v, tokens, routes, num_experts,
-                x_ptr, x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
+                x_ptr, x_q_ptr, x_sf_ptr,
                 ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
-                act_q.data_ptr<uint8_t>(), act_sf.data_ptr<uint8_t>(),
+                act_q_ptr, act_sf_ptr,
                 routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
                 d_slot_tok, d_slot_route, slot_w_ptr,
@@ -3273,17 +3351,16 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
         } else {
             dispatch_w4a8_variant<false, kUseCsf>(
                 v, tokens, routes, num_experts,
-                x_ptr, x_q.data_ptr<uint8_t>(), x_sf.data_ptr<uint8_t>(),
+                x_ptr, x_q_ptr, x_sf_ptr,
                 ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
-                act_q.data_ptr<uint8_t>(), act_sf.data_ptr<uint8_t>(),
+                act_q_ptr, act_sf_ptr,
                 routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
                 d_slot_tok, d_slot_route, slot_w_ptr,
                 clim, inv_clim, stream);
         }
     } else {
-        at::Tensor act = at::empty({routes, kInter}, opts_bf16);
-        auto* act_ptr = reinterpret_cast<bf16*>(act.data_ptr());
+        auto* act_ptr = reinterpret_cast<bf16*>(scratch_base + off_act);
 
         if (pdl) {
             dispatch_bf16_variant<true, kUseCsf>(

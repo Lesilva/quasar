@@ -1083,6 +1083,106 @@ def prewarm_enabled() -> bool:
     )
 
 
+def skip_cached_prewarm_enabled() -> bool:
+    """Return True when warm /cache restarts may skip redundant Triton prewarm loops."""
+    return os.environ.get("QUASAR_SKIP_CACHED_PREWARM", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _resolve_prewarm_cache_paths() -> tuple[str | None, str | None]:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    triton_dir = os.environ.get("TRITON_CACHE_DIR", "").strip()
+    if xdg:
+        return xdg, (triton_dir or os.path.join(xdg, "triton"))
+    if triton_dir:
+        return os.path.dirname(triton_dir.rstrip(os.sep)) or None, triton_dir
+    return None, None
+
+
+def _triton_cache_nonempty(triton_dir: str | None) -> bool:
+    if not triton_dir or not os.path.isdir(triton_dir):
+        return False
+    try:
+        with os.scandir(triton_dir) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
+def _prewarm_marker_path(device, tag: str = "") -> str | None:
+    cache_root, _ = _resolve_prewarm_cache_paths()
+    if not cache_root:
+        return None
+    try:
+        maj, minor = torch.cuda.get_device_capability(device)
+        sm = f"sm{maj}{minor}"
+    except Exception:
+        sm = "sm_unknown"
+    cuda_ver = str(getattr(torch.version, "cuda", None) or "nocuda").replace(".", "_")
+    try:
+        from quasar import __version__ as _qver
+    except Exception:
+        _qver = "unknown"
+    safe_ver = str(_qver).replace("/", "_").replace(" ", "_")
+    safe_tag = f"_{tag}" if tag else ""
+    return os.path.join(
+        cache_root, f"quasar_prewarm_{sm}_{cuda_ver}_{safe_ver}{safe_tag}.ok"
+    )
+
+
+def is_prewarm_cache_valid(device, tag: str = "", *, fingerprint: str = "") -> bool:
+    """Return True if a versioned prewarm marker exists and the Triton cache is non-empty."""
+    if not skip_cached_prewarm_enabled():
+        return False
+    _, triton_dir = _resolve_prewarm_cache_paths()
+    if not _triton_cache_nonempty(triton_dir):
+        return False
+    marker = _prewarm_marker_path(device, tag)
+    if not marker or not os.path.isfile(marker):
+        return False
+    try:
+        import json
+
+        with open(marker, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if meta.get("triton") != str(getattr(triton, "__version__", "")):
+            return False
+        if fingerprint and meta.get("fingerprint") != fingerprint:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def mark_prewarm_cache_valid(
+    device, tag: str = "", *, fingerprint: str = ""
+) -> str | None:
+    """Atomically write a versioned prewarm completion marker under XDG_CACHE_HOME."""
+    marker = _prewarm_marker_path(device, tag)
+    if not marker:
+        return None
+    try:
+        import json
+
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        payload = {
+            "triton": str(getattr(triton, "__version__", "")),
+            "cuda": str(getattr(torch.version, "cuda", None) or ""),
+            "fingerprint": fingerprint,
+        }
+        tmp = f"{marker}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, sort_keys=True)
+        os.replace(tmp, marker)
+        return marker
+    except Exception:
+        return None
+
+
 def collect_model_specializations(hidden_size: int, *, shapes=None) -> dict[str, set]:
     """Collect the exact deduplicated set of reachable Triton specializations for a model.
 
@@ -1226,6 +1326,25 @@ def prewarm_model_shapes(
     if not force and dedup_key in _PREWARMED_SHAPES:
         return empty
 
+    cache_tag = f"wide_hs{hs}" if shape_key is None else f"wide_hs{hs}_custom"
+    cache_fp = (
+        f"hs={hs}|fp8tc={int(fp8tc_enabled())}|f16={int(fp16_mma_enabled())}"
+        f"|ew={int(evict_w_enabled())}|k1p={fp8tc_1pass_max_k()}"
+        f"|pdl={int(use_pdl)}|v36={int(use_v36)}|v55={int(use_v55)}"
+    )
+    if not force and is_prewarm_cache_valid(dev, cache_tag, fingerprint=cache_fp):
+        # Split-K scratch MUST still be preallocated before CUDA graph capture.
+        prealloc(dev)
+        _PREWARMED_SHAPES.add(dedup_key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "Quasar: skipped cached wide_gemm Triton prewarm (hs=%d, marker=%s)",
+            hs,
+            _prewarm_marker_path(dev, cache_tag),
+        )
+        return empty
+
     specs = collect_model_specializations(hs, shapes=shapes)
     tile_specs = sorted(specs["tile"])
     splitk_specs = sorted(specs["splitk"])
@@ -1367,6 +1486,7 @@ def prewarm_model_shapes(
             pass
 
     _PREWARMED_SHAPES.add(dedup_key)
+    mark_prewarm_cache_valid(dev, cache_tag, fingerprint=cache_fp)
     return {
         "tile": len(tile_specs),
         "splitk": len(splitk_specs),

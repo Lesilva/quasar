@@ -25,6 +25,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 NVFP4_ROW_BYTES = 288
+FP8_ROW_BYTES = 528
 _HALF_ROW_BYTES = 144
 _HEAD_DIM = 256
 _BLOCK = 16
@@ -32,13 +33,32 @@ _NUM_BLOCKS = _HEAD_DIM // _BLOCK  # 16
 
 _OFF_VALUES = frozenset(("0", "false", "no", "off"))
 _LOGGED_ACTIVE = False
+_LOGGED_FP8_ACTIVE = False
 _LOGGED_PACK_CUDA = False
+_LOGGED_FP8_PACK_CUDA = False
 _PACK_EXT_TRIED = False
 _PACK_EXT_FN = None
+_FP8_PACK_EXT_TRIED = False
+_FP8_PACK_EXT_FN = None
 
 
 def sparse_mqa_nvfp4_enabled() -> bool:
     return os.environ.get("QUASAR_SPARSE_MQA_NVFP4", "1").strip().lower() not in _OFF_VALUES
+
+
+def sparse_mqa_fp8_enabled() -> bool:
+    """Return True iff native SM120 AOT PTX FP8-KV Sparse-MQA reader/packer is enabled."""
+    if os.environ.get("QUASAR_SPARSE_MQA_FP8", "1").strip().lower() in _OFF_VALUES:
+        return False
+    if not _is_sm12x_device():
+        return False
+    try:
+        from quasar.runtime.moe import _load_ext
+
+        ext = _load_ext()
+        return ext is not None and hasattr(ext, "sparse_mqa_sm120_fp8_fwd")
+    except Exception:
+        return False
 
 
 def sparse_mqa_kv_pack_cuda_enabled() -> bool:
@@ -70,6 +90,21 @@ def _get_pack_cuda_fn():
         except Exception:
             _PACK_EXT_FN = None
     return _PACK_EXT_FN
+
+
+def _get_fp8_pack_cuda_fn():
+    global _FP8_PACK_EXT_TRIED, _FP8_PACK_EXT_FN
+    if not _FP8_PACK_EXT_TRIED:
+        _FP8_PACK_EXT_TRIED = True
+        try:
+            from quasar.runtime.moe import _load_ext
+
+            ext = _load_ext()
+            if ext is not None:
+                _FP8_PACK_EXT_FN = getattr(ext, "qf_pack_sparse_mqa_fp8_kv_sm120", None)
+        except Exception:
+            _FP8_PACK_EXT_FN = None
+    return _FP8_PACK_EXT_FN
 
 
 def _pdl_enabled() -> bool:
@@ -264,6 +299,108 @@ def sparse_mqa_sm120_nvfp4_fwd(
             int(q.shape[1]),
         )
     res = ext.sparse_mqa_sm120_nvfp4_fwd(
+        q,
+        kv,
+        indices,
+        topk_length,
+        float(sm_scale),
+        out,
+        int(num_splits) if num_splits is not None and num_splits > 0 else 0,
+        True,
+    )
+    return res, None, None
+
+
+def store_sparse_mqa_kv_fp8(
+    rows: torch.Tensor,
+    loc: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> bool:
+    """Pack BF16 K [T, 256] and V [T, 256] into 528B SGLang FP8 rows on SM12x.
+
+    Uses SM120 AOT PTX ``qf_pack_sparse_mqa_fp8_kv_sm120`` (exact 0-ULP match to
+    Triton ``store_sparse_mqa_kv``: 512B E4M3FN + 4x FP32 power-of-2 scales) when
+    ``QUASAR_SPARSE_MQA_FP8=1`` and ``QUASAR_SPARSE_MQA_KV_PACK_CUDA=1``.
+    Returns ``True`` if handled, or ``False`` so caller falls back to Triton.
+    """
+    global _LOGGED_FP8_PACK_CUDA
+    if (
+        os.environ.get("QUASAR_SPARSE_MQA_FP8", "1").strip().lower() in _OFF_VALUES
+        or not sparse_mqa_kv_pack_cuda_enabled()
+        or not _is_sm12x_device()
+    ):
+        return False
+    fn = _get_fp8_pack_cuda_fn()
+    if fn is None:
+        return False
+    n_tok = int(loc.numel())
+    if n_tok == 0:
+        return True
+    k_2d = k.view(-1, _HEAD_DIM)
+    v_2d = v.view(-1, _HEAD_DIM)
+    rows_2d = rows.view(-1, FP8_ROW_BYTES)
+    if not (
+        k_2d.is_cuda
+        and v_2d.is_cuda
+        and rows_2d.is_cuda
+        and loc.is_cuda
+        and k_2d.dtype == torch.bfloat16
+        and v_2d.dtype == torch.bfloat16
+        and rows_2d.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and loc.dtype in (torch.int32, torch.int64)
+        and k_2d.shape[0] == n_tok
+        and v_2d.shape[0] == n_tok
+        and k_2d.stride(1) == 1
+        and v_2d.stride(1) == 1
+        and rows_2d.stride(1) == 1
+        and (rows_2d.stride(0) & 15) == 0
+        and (k_2d.stride(0) & 7) == 0
+        and (v_2d.stride(0) & 7) == 0
+        and (k_2d.data_ptr() & 15) == 0
+        and (v_2d.data_ptr() & 15) == 0
+        and (rows_2d.data_ptr() & 15) == 0
+    ):
+        return False
+    if not _LOGGED_FP8_PACK_CUDA:
+        _LOGGED_FP8_PACK_CUDA = True
+        logger.info(
+            "Quasar: SM120 AOT PTX FP8 Sparse-MQA KV writer active "
+            "(cvt.rn.satfinite.e4m3x2.f32, 528B/tok, pdl=%s)",
+            _pdl_enabled(),
+        )
+    fn(rows_2d, loc.contiguous(), k_2d, v_2d, _pdl_enabled())
+    return True
+
+
+def sparse_mqa_sm120_fp8_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    num_splits: int | None = None,
+) -> tuple[torch.Tensor, None, None]:
+    """Drop-in replacement for ``triton_sparse_mqa_fp8_fwd`` on 528B FP8 rows."""
+    global _LOGGED_FP8_ACTIVE
+    assert attn_sink is None, "SM120 FP8 Sparse-MQA does not support attn_sink"
+    from quasar.runtime.moe import _load_ext
+
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "sparse_mqa_sm120_fp8_fwd"):
+        raise RuntimeError(
+            "qfuse_ext.sparse_mqa_sm120_fp8_fwd is not compiled in this Quasar build"
+        )
+    if not _LOGGED_FP8_ACTIVE:
+        _LOGGED_FP8_ACTIVE = True
+        logger.info(
+            "Quasar: SM120 AOT PTX Tensor-Core FP8 Sparse-MQA active "
+            "(528B/tok, kVT=16, 4 CTAs/SM, H_q=%d, HD=256)",
+            int(q.shape[1]),
+        )
+    res = ext.sparse_mqa_sm120_fp8_fwd(
         q,
         kv,
         indices,
