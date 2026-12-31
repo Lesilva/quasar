@@ -293,6 +293,21 @@ at::Tensor gdp_prefill_sm120(
     const at::Tensor& cu_seqlens,
     bool pdl);
 
+at::Tensor gdp_prefill_fused_conv_sm120(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& conv_weights,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const c10::optional<at::Tensor>& decay_upper,
+    const at::Tensor& conv_states,
+    const at::Tensor& ssm_states,
+    const at::Tensor& cache_indices,
+    const at::Tensor& cu_seqlens,
+    const c10::optional<at::Tensor>& has_initial_state,
+    bool pdl);
+
 at::Tensor rowwise_fp8_w8a16_gemv(
     const at::Tensor& x,
     const at::Tensor& weight,
@@ -301,6 +316,9 @@ at::Tensor rowwise_fp8_w8a16_gemv(
     const c10::optional<at::Tensor>& bias,
     bool pdl,
     int64_t variant);
+
+std::tuple<at::Tensor, at::Tensor> qf_quantize_rowwise_fp8_sm120(
+    const at::Tensor& w);
 
 at::Tensor gdn_replayssm_verify_sm120(
     const at::Tensor& q,
@@ -799,6 +817,13 @@ at::Tensor sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
     const c10::optional<at::Tensor>& out_opt,
     bool pdl);
 
+at::Tensor sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+    const at::Tensor& q, const at::Tensor& weights, const at::Tensor& k_cache,
+    const at::Tensor& block_table, const at::Tensor& context_lens,
+    int64_t topk, int64_t num_heads, int64_t group_rows,
+    const c10::optional<at::Tensor>& row_to_req, const c10::optional<at::Tensor>& out_opt,
+    bool emit_slots, bool pdl);
+
 std::tuple<at::Tensor, at::Tensor, c10::optional<at::Tensor>, c10::optional<at::Tensor>>
 qf_wide_residual_norm_mxfp8_swizzled_sm120(
     const at::Tensor& streams,
@@ -846,6 +871,14 @@ at::Tensor qsa_sm120_fp8_verify_fwd(
     int64_t num_splits_override,
     bool is_block_indices,
     bool pdl);
+
+at::Tensor qsa_sm120_fp8_union_prefill_fwd(
+    const at::Tensor& q, const at::Tensor& k_buffer, const at::Tensor& v_buffer,
+    const c10::optional<at::Tensor>& k_scale, const c10::optional<at::Tensor>& v_scale,
+    const at::Tensor& topk_indices, const at::Tensor& cu_seqlens_q, const at::Tensor& kv_lens,
+    const at::Tensor& req_to_token, const c10::optional<at::Tensor>& req_indices,
+    double scale, const c10::optional<at::Tensor>& output_gate,
+    int64_t max_kv_len, int64_t n_tiles_hint, int64_t nsplit_override, bool pdl);
 
 at::Tensor sparse_mqa_sm120_fp8_fwd(
     const at::Tensor& q,
@@ -1118,6 +1151,52 @@ void qf_csf_fw4_scatter_topk_nvfp4_16x4_pair(
     const at::Tensor& w2_out_u8,
     bool pdl);
 
+at::Tensor qf_ple_alloc_hugepage_pinned(
+    const std::vector<int64_t>& shape,
+    at::ScalarType dtype);
+int64_t qf_ple_pread_parallel(
+    const std::string& path,
+    const at::Tensor& dst,
+    int64_t num_threads);
+int64_t qf_ple_pwrite_parallel(
+    const std::string& path,
+    const at::Tensor& src,
+    int64_t num_threads);
+
+bool qf_moe_mxfp4_c2_sparse_prealloc(
+    const at::Tensor& like,
+    int64_t max_m);
+
+std::tuple<at::Tensor, at::Tensor> qf_repack_marlin_w2_to_kmajor(
+    const at::Tensor& w2_marlin,
+    const at::Tensor& w2_scale_marlin,
+    bool in_place);
+
+at::Tensor qf_moe_mxfp4_c2_sparse_down(
+    const at::Tensor& act_bf16,
+    const at::Tensor& w2_km,
+    const at::Tensor& w2_sf_km,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& expert_offsets,
+    const c10::optional<at::Tensor>& sorted_route_ids);
+
+at::Tensor qf_moe_mxfp4_c2_sparse_fused(
+    const at::Tensor& x,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2_km,
+    const at::Tensor& w2_sf_km,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight,
+    double fc2_norm_eps);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -1308,6 +1387,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("query"), py::arg("key"), py::arg("value"),
           py::arg("alpha"), py::arg("beta"), py::arg("ssm_states"),
           py::arg("cache_indices"), py::arg("cu_seqlens"),
+          py::arg("pdl") = true);
+    m.def("gdp_prefill_fused_conv_sm120", &gdp_prefill_fused_conv_sm120,
+          "SM120/SM121 AOT Zero-Extra-SMEM Fused W=4 Causal Short-Conv + SiLU + Gates + 2-Stage WY-GDP Prefill (N=3, K=128, V=64)",
+          py::arg("mixed_qkv"), py::arg("a"), py::arg("b"),
+          py::arg("conv_weights"), py::arg("A_log"), py::arg("dt_bias"),
+          py::arg("decay_upper") = c10::nullopt,
+          py::arg("conv_states"), py::arg("ssm_states"),
+          py::arg("cache_indices"), py::arg("cu_seqlens"),
+          py::arg("has_initial_state") = c10::nullopt,
           py::arg("pdl") = true);
     m.def("rowwise_fp8_w8a16_gemv", &rowwise_fp8_w8a16_gemv,
           "SM120/SM121 AOT PDL Rowwise-FP8 W8A16 GEMV (batched FMA M=1..4 + exact-K=1536/3072 FP16-TC, BF16 & direct FP32 out)",
@@ -1580,6 +1668,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("page_table") = c10::nullopt, py::arg("row_to_batch") = c10::nullopt,
           py::arg("topk") = 2048, py::arg("num_heads") = 0, py::arg("page_size") = 64,
           py::arg("out") = c10::nullopt, py::arg("pdl") = true);
+    m.def("sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120", &sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120,
+          "SM120/SM121 CUDA-Graph-safe 188-SM Split-K Paged Decode/Verify Indexer + Top-K with inline slot gather",
+          py::arg("q"), py::arg("weights"), py::arg("k_cache"), py::arg("block_table"), py::arg("context_lens"),
+          py::arg("topk") = 2048, py::arg("num_heads") = 0, py::arg("group_rows") = 0,
+          py::arg("row_to_req") = c10::nullopt, py::arg("out") = c10::nullopt,
+          py::arg("emit_slots") = true, py::arg("pdl") = true);
+    m.def("qf_quantize_rowwise_fp8_sm120", &qf_quantize_rowwise_fp8_sm120,
+          "SM120/SM121 single-pass AOT CUDA rowwise-FP8 weight quantizer (BF16/FP16 -> fp8_e4m3fn + fp32 row scale)",
+          py::arg("w"));
     m.def("qf_wide_residual_norm_mxfp8_swizzled_sm120", &qf_wide_residual_norm_mxfp8_swizzled_sm120,
           "SM120/SM121 AOT PDL fused wide_residual_norm -> FlashInfer 128x4 swizzled MXFP8 (+ optional BF16 & read2)",
           py::arg("streams"), py::arg("read1"), py::arg("norm1"), py::arg("eps1"),
@@ -1606,6 +1703,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("num_splits") = 0,
           py::arg("is_block_indices") = false,
           py::arg("pdl") = true);
+    m.def("qsa_sm120_fp8_union_prefill_fwd", &qsa_sm120_fp8_union_prefill_fwd,
+          "SM120 PTX FP8-KV Tile-Union QSA prefill with L2-aware dim3(tiles,stripes) + ldmatrix.x4 + optional gate",
+          py::arg("q"), py::arg("k_buffer"), py::arg("v_buffer"),
+          py::arg("k_scale") = c10::nullopt, py::arg("v_scale") = c10::nullopt,
+          py::arg("topk_indices"), py::arg("cu_seqlens_q"), py::arg("kv_lens"),
+          py::arg("req_to_token"), py::arg("req_indices") = c10::nullopt,
+          py::arg("scale"), py::arg("output_gate") = c10::nullopt,
+          py::arg("max_kv_len") = 0, py::arg("n_tiles_hint") = 0,
+          py::arg("nsplit") = 0, py::arg("pdl") = true);
     m.def("sparse_mqa_sm120_fp8_fwd", &sparse_mqa_sm120_fp8_fwd,
           "SM120 PTX FP8 Tensor-Core Sparse-MQA attention over 528B/tok [K|V|scales] rows",
           py::arg("q"), py::arg("kv_rows"), py::arg("indices"),
@@ -1750,4 +1856,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("w2_slots"), py::arg("w2_overflow"), py::arg("w2_n_rows"), py::arg("w2_k_sf_cols"),
           py::arg("topk_ids_i32"), py::arg("num_experts"),
           py::arg("w13_out_u8"), py::arg("w2_out_u8"), py::arg("pdl") = true);
+    m.def("qf_ple_alloc_hugepage_pinned", &qf_ple_alloc_hugepage_pinned,
+          "Allocate 2 MiB THP + cudaHostRegister pinned host tensor for fast PLE boot",
+          py::arg("shape"), py::arg("dtype"));
+    m.def("qf_ple_pread_parallel", &qf_ple_pread_parallel,
+          "Multi-threaded 64 MiB chunked pread() directly into a contiguous CPU/pinned tensor",
+          py::arg("path"), py::arg("dst"), py::arg("num_threads") = 24);
+    m.def("qf_ple_pwrite_parallel", &qf_ple_pwrite_parallel,
+          "Multi-threaded 64 MiB chunked pwrite() + fsync from a contiguous CPU/pinned tensor",
+          py::arg("path"), py::arg("src"), py::arg("num_threads") = 16);
+    m.def("qf_moe_mxfp4_c2_sparse_prealloc", &qf_moe_mxfp4_c2_sparse_prealloc,
+          "Preallocate CUDA-Graph-safe decode workspace for SM120 Compact-Sparse C2 MXFP4 MoE",
+          py::arg("like"), py::arg("max_m") = 128);
+    m.def("qf_repack_marlin_w2_to_kmajor", &qf_repack_marlin_w2_to_kmajor,
+          "Zero-extra-VRAM in-place/OOP repacker from Marlin MXFP4 w2 [E,256,1536]+scale [E,128,768] to K-major [E,4096,384]+[E,128,768]",
+          py::arg("w2_marlin"), py::arg("w2_scale_marlin"), py::arg("in_place") = false);
+    m.def("qf_moe_mxfp4_c2_sparse_down", &qf_moe_mxfp4_c2_sparse_down,
+          "SM120/SM121 AOT PDL Compact-Sparse C2 dynamic sparse FC2 (Decode M=1..128 + Expert-Batched Prefill M=129..4096+)",
+          py::arg("act_bf16"), py::arg("w2_km"), py::arg("w2_sf_km"),
+          py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("out_bf16") = c10::nullopt, py::arg("pdl") = true,
+          py::arg("expert_offsets") = c10::nullopt, py::arg("sorted_route_ids") = c10::nullopt);
+    m.def("qf_moe_mxfp4_c2_sparse_fused", &qf_moe_mxfp4_c2_sparse_fused,
+          "SM120/SM121 AOT PDL end-to-end Marlin GEMM1 + clamped_relu2 -> Compact-Sparse C2 FC2 + TopK sum (+ optional RMSNorm)",
+          py::arg("x"), py::arg("w1"), py::arg("w1_scale"),
+          py::arg("w2_km"), py::arg("w2_sf_km"),
+          py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("clamp_limit") = 16.0, py::arg("out_bf16") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("fc2_norm_weight") = c10::nullopt,
+          py::arg("fc2_norm_eps") = 0.0);
 }

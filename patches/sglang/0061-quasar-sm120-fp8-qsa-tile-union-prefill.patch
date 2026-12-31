@@ -1,0 +1,212 @@
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index d2513a1a..16840d94 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -2185,6 +2185,88 @@ class QwenSparseAttnBackend(AttentionBackend):
+             v_scale=1.0,
+         )
+ 
++    @staticmethod
++    def _chunk0_fp8_prefill_enabled() -> bool:
++        import os as _q_os
++
++        return _q_os.environ.get("QUASAR_QSA_CHUNK0_FP8_PREFILL", "1").strip().lower() not in (
++            "0",
++            "false",
++            "no",
++            "off",
++        )
++
++    def _try_qsa_fp8_union_prefill_sm120(
++        self,
++        *,
++        q: torch.Tensor,
++        layer,
++        k_buffer: torch.Tensor,
++        v_buffer: torch.Tensor,
++        topk_indices: torch.Tensor,
++        cu_seqlens_q: torch.Tensor,
++        kv_lens_tensor: torch.Tensor,
++        req_to_token: Optional[torch.Tensor],
++        req_indices: Optional[torch.Tensor],
++        extend_lens: List[int],
++        sequence_lens: List[int],
++        output_gate: Optional[torch.Tensor],
++        gate_applied: Optional[list],
++        num_valid_rows: int,
++        num_output_rows: int,
++    ) -> Optional[torch.Tensor]:
++        if (
++            not _sm120_fp4_sparse_decode()
++            or req_to_token is None
++            or k_buffer.dtype != torch.float8_e4m3fn
++            or v_buffer.dtype != torch.float8_e4m3fn
++            or q.dtype != torch.bfloat16
++            or is_batch_invariant_mode_enabled()
++        ):
++            return None
++        num_reqs = len(sequence_lens)
++        if (
++            num_reqs == 0
++            or cu_seqlens_q.numel() != num_reqs + 1
++            or kv_lens_tensor.numel() != num_reqs
++        ):
++            return None
++        if req_indices is not None:
++            if req_indices.numel() < num_reqs:
++                return None
++            req_indices = req_indices[:num_reqs]
++        try:
++            from quasar.kernels.qsa_fp4_sparse_decode import (
++                qsa_sm120_fp8_union_prefill_fwd as _quasar_qsa_fp8_union_prefill,
++            )
++        except ImportError:
++            return None
++        og = (
++            output_gate[:num_valid_rows]
++            if output_gate is not None and num_valid_rows < num_output_rows
++            else output_gate
++        )
++        k_sc = getattr(layer, "k_scale", None)
++        v_sc = getattr(layer, "v_scale", None)
++        return _quasar_qsa_fp8_union_prefill(
++            q=q,
++            k_buffer=k_buffer,
++            v_buffer=v_buffer,
++            topk_indices=topk_indices,
++            cu_seqlens_q=cu_seqlens_q,
++            kv_lens=kv_lens_tensor,
++            req_to_token=req_to_token,
++            scale=layer.scaling,
++            req_indices=req_indices,
++            k_scale=k_sc if isinstance(k_sc, torch.Tensor) else None,
++            v_scale=v_sc if isinstance(v_sc, torch.Tensor) else None,
++            output_gate=og,
++            gate_applied=gate_applied,
++            q_lens=extend_lens,
++            kv_lens_cpu=sequence_lens,
++            batch_invariant=False,
++        )
++
+     @staticmethod
+     def _select_paged_metadata(
+         metadata: QwenSparseAttnMetadata,
+@@ -2633,6 +2715,58 @@ class QwenSparseAttnBackend(AttentionBackend):
+             and sum(extend_lens) == q.shape[0]
+         )
+         if not has_prefix and fp4_kv is None:
++            if (
++                save_kv_cache
++                and self.token_to_kv_pool is not None
++                and self._chunk0_fp8_prefill_enabled()
++            ):
++                kv_layer_c0 = self.token_to_kv_pool.layer_router.read(layer.layer_id)
++                k_buf_c0 = kv_layer_c0.key()
++                v_buf_c0 = kv_layer_c0.value()
++                if (
++                    k_buf_c0.dtype == torch.float8_e4m3fn
++                    and v_buf_c0.dtype == torch.float8_e4m3fn
++                ):
++                    batch_size_c0 = len(sequence_lens)
++                    if self._kv_shard_pool is not None:
++                        r2t_c0 = self._resolve_metadata(
++                            forward_batch
++                        ).kv_shard_slot_table[:batch_size_c0]
++                        ridx_c0 = None
++                    elif (
++                        metadata is not None
++                        and metadata.token_slot_table is not None
++                        and metadata.token_slot_table.device == q.device
++                        and metadata.token_slot_table.shape[0] >= batch_size_c0
++                        and metadata.token_slot_table.shape[1] >= max_seqlen
++                    ):
++                        r2t_c0 = metadata.token_slot_table[:batch_size_c0]
++                        ridx_c0 = None
++                    else:
++                        r2t_c0 = self.req_to_token_pool.req_to_token
++                        ridx_c0 = forward_batch.req_pool_indices[:batch_size_c0]
++                    kv_lens_c0 = forward_batch.extend_seq_lens.to(
++                        q.device, dtype=torch.int32
++                    ).contiguous()
++                    output_c0 = self._try_qsa_fp8_union_prefill_sm120(
++                        q=q,
++                        layer=layer,
++                        k_buffer=k_buf_c0,
++                        v_buffer=v_buf_c0,
++                        topk_indices=topk_indices,
++                        cu_seqlens_q=cu_seqlens_q,
++                        kv_lens_tensor=kv_lens_c0,
++                        req_to_token=r2t_c0,
++                        req_indices=ridx_c0,
++                        extend_lens=extend_lens,
++                        sequence_lens=sequence_lens,
++                        output_gate=output_gate,
++                        gate_applied=gate_applied,
++                        num_valid_rows=num_valid_rows,
++                        num_output_rows=num_output_rows,
++                    )
++                    if output_c0 is not None:
++                        return self._pad_extend_output(output_c0, num_output_rows)
+             q_contig = q.contiguous()
+             k_valid = k[:num_valid_rows].contiguous()
+             v_valid = v[:num_valid_rows].contiguous()
+@@ -2689,10 +2823,13 @@ class QwenSparseAttnBackend(AttentionBackend):
+             # layer.
+             batch_size = len(sequence_lens)
+             kv_layer = pool.layer_router.read(layer.layer_id)
++            k_buf = kv_layer.key()
++            v_buf = kv_layer.value()
+             if self._kv_shard_pool is not None:
+-                slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
++                r2t_fp8 = self._resolve_metadata(forward_batch).kv_shard_slot_table[
+                     :batch_size
+                 ]
++                ridx_fp8 = None
+             elif (
+                 metadata is not None
+                 and metadata.token_slot_table is not None
+@@ -2700,7 +2837,32 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 and metadata.token_slot_table.shape[0] >= batch_size
+                 and metadata.token_slot_table.shape[1] >= max_seqlen
+             ):
+-                slot_table = metadata.token_slot_table[:batch_size]
++                r2t_fp8 = metadata.token_slot_table[:batch_size]
++                ridx_fp8 = None
++            else:
++                r2t_fp8 = self.req_to_token_pool.req_to_token
++                ridx_fp8 = forward_batch.req_pool_indices[:batch_size]
++            output_fp8 = self._try_qsa_fp8_union_prefill_sm120(
++                q=q,
++                layer=layer,
++                k_buffer=k_buf,
++                v_buffer=v_buf,
++                topk_indices=topk_indices,
++                cu_seqlens_q=cu_seqlens_q,
++                kv_lens_tensor=sequence_lens_tensor,
++                req_to_token=r2t_fp8,
++                req_indices=ridx_fp8,
++                extend_lens=extend_lens,
++                sequence_lens=sequence_lens,
++                output_gate=output_gate,
++                gate_applied=gate_applied,
++                num_valid_rows=num_valid_rows,
++                num_output_rows=num_output_rows,
++            )
++            if output_fp8 is not None:
++                return self._pad_extend_output(output_fp8, num_output_rows)
++            if ridx_fp8 is None:
++                slot_table = r2t_fp8
+             else:
+                 slot_table = self.req_to_token_pool.req_to_token[
+                     forward_batch.req_pool_indices, :max_seqlen
+@@ -2709,8 +2871,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 slot_table = slot_table.contiguous()
+             output = sparse_gqa_paged_prefill_triton(
+                 q.contiguous(),
+-                kv_layer.key(),
+-                kv_layer.value(),
++                k_buf,
++                v_buf,
+                 slot_table,
+                 topk_indices,
+                 cu_seqlens_q,

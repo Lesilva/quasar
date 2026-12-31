@@ -6,6 +6,35 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Multi-Model Head-to-Head (`Quasar v0.50.0` vs `Hyperflare v0.8.0` vs `Penny Royal v3.5.4` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-31`)
+
+**Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):
+- **Quasar `v0.50.0`** (`65/65` sequential SGLang patches + `3` FlashInfer SM120 TMA fence patches on `bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`, 33 AOT SM12x CUDA/C++ sources):
+  - `NemoChonk-Nano-95B`: `mistral5-nano` (`6.96M` NVFP4 KV default, `4,061 MiB` free VRAM; fused GDP Prefill `-20.2%` + Graph-safe Stage-B cross-stream overlap; SDSA short-sequence skip; non-terminal last-layer MLP skip; Persistent Shortcut MoE V3 TC `1.26×–2.01×` + streaming `st.global.cs` GDP verify; Wide Lossless Suffix Copy-Verify `W<=8`; opt-in Compact-Sparse C2 & 64K Coding FR-Spec).
+  - `Qwen4-35B-A3B-NVFP4`: `qwen4-35b-8m` (`8.00M` NVFP4 KV default or `4.50M` via `--kv-cache-dtype fp8` with native SM120 FP8-KV Tile-Union QSA Prefill + default `QUASAR_QSA_BF16_INDEXER=1` + 188-SM Split-K decode indexer; calibrated Persistent HC MoE `M=1..32`; DFlash2 `4,6,8`; `39–40 s` warm boot).
+  - `Agent-Venus-125B`: `agent-venus-125b-512k` (`1.48M` NVFP4 KV; C++ 24-thread pinned PLE fast loader `6.9 GiB/s` + pure-PLE safetensors shard skip saving `44.7 GiB` disk I/O → `105–108 s` warm boot; `EAGLEWorkerV2` fused `dspark_top_p_probs`; calibrated Persistent HC MoE `M=1..16`; `ZenMoE BM=64` auto-selection).
+
+### A. `NemoChonk-Nano-95B-A7B-Preview` (`Quasar v0.50.0` vs Peers, 350 W PL)
+
+| Metric (`NemoChonk-Nano-95B`, True SSE) | Hyperflare `v0.8.0` (`5.86M` FP8) | Penny Royal `v3.5.4` (`5.05M` FP8) | Basalt `v0.12.0` (`131K` FP8) | **Quasar `v0.50.0` NVFP4** (`6.96M`) |
+|---|---:|---:|---:|---:|
+| **Warm Boot / Free VRAM** | `11 s` (after `412 s` export) | — | `2 s` API | **`65 s` / `4,061 MiB`** |
+| **C1 Decode / `det_c1` Code-Edit** | `201.4` / `—` | `245.9` (98K coding) | `—` / **`474.5`** | **`278.5` / `378.5` (`+36%` Wide Suffix)** |
+| **C2 / C4 / C8 / C16 `T=0.0` Agg** | `— / — / 746.9 / 1,187.2` | `— / — / 961.9 / 1,261` | `— / — / 1,095.6 / 1,394.0` | **`560.9 / 816.1 / 1,187.8 / 1,695.3 tok/s`** 🏆 |
+| **C4 / C8 / C16 `T=0.7` Agg** | — | — | `— / — / 1,293.1` | **`771.9 / 1,074.2 / 1,527.1 tok/s`** 🏆 |
+| **103.4K / 83.0K / 66.9K / 313.7K Cold Prefill (`HIT`)** | `21,882` / `22,154` / — / — | `16,025` (64K) | `18,566` / `19,070` / — / — | **`22,331.6` (`4.63 s`) / `22,344.6` / `22,486.4` / `19,961.6 tok/s`** 🏆 |
+| **16K Agent `C4 T3` / `C8 T3`** | `—` / `615.0` | — | `687.1` / `885.0` | **`807.4` (`11.84×` TTFT) / `1,191.6 tok/s`** 🏆 |
+
+### B. `Qwen4-35B-A3B` (`8M`) & `Agent-Venus-125B` (`512K`) — `Quasar v0.50.0` Full Matrix (`5/5 PASS`, `0` Errors)
+
+| Model & Precision (`Quasar v0.50.0`) | Warm Boot | KV Pool (Free VRAM) | C1 Decode / C2 Agg | C4 / C8 `T=0.0` | C16 `T=0.0` / `T=0.7` | `128K` Needle Prefill |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Qwen4-35B-8M` DFlash2 NVFP4 (`M=1..32`)** | **`40 s`** | `8.00M` (`19.6 GiB`) | `448.5–488.7` / **`703.9`** | **`1,098.3` / `1,631.8`** | **`2,556.0` / `2,455.7`** | **`38,527.5–38,543.7 tok/s` (`3.32 s`)** 🏆 |
+| **`Qwen4-35B-8M` DFlash2 Native FP8-KV** | **`39 s`** | `4.50M` (`20.3 GiB`) | **`634.3` (`1.58 ms`) / `697.0`** | `1,032.1` / `1,614.6` | **`2,511.6` / `2,397.6`** | **`37,489.0 tok/s` (`3.41 s`)** 🏆 |
+| **`Agent-Venus-125B` 512K NVFP4 (`M=1..16`)** | **`105–108 s`** | `1.48M` (`1.3–1.7 GiB`) | **`276.0` / `374.4–399.9`** | `525.8` / `796.4` | **`1,173.8` / `1,148.0`**★ | **`17,341.7 tok/s` (`7.38 s`)** |
+
+---
+
 ## Verified Multi-Model Head-to-Head (`Quasar v0.49.0` vs `Hyperflare v0.8.0` vs `Penny Royal v3.5.3` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-30`)
 
 **Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):

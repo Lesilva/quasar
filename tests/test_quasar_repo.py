@@ -55,18 +55,20 @@ def test_csrc_present():
         "qf_mxfp8_prefill_sm120.cu",
         "qf_moe_mxfp4_relu2.cu",
         "qf_moe_mxfp4_prefill.cu",
+        "qf_moe_mxfp4_c2_sparse.cu",
         "qf_moe_block_fp8.cu",
         "qf_gdp_sm120.cu",
         "qf_gdp_prefill_sm120.cu",
         "qf_rowwise_fp8_gemv.cu",
         "qf_shortcut_sm120.cu",
+        "qf_ple_fast_loader.cpp",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 31 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 33 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -3605,7 +3607,7 @@ def test_agent_venus_profiles_and_mixed_precision():
             assert "--mem-fraction-static 0.968" in out_256k, out_256k
             assert "--context-length 262144" in out_256k, out_256k
             assert "--json-model-override-args" not in out_256k, out_256k
-            assert "--cuda-graph-bs-prefill 64 128 256 4096" in out_256k, out_256k
+            assert "--cuda-graph-bs-prefill 64 256 4096" in out_256k, out_256k
             assert "--tool-call-parser qwen3_coder" in out_256k, out_256k
             assert "--reasoning-parser qwen3" in out_256k, out_256k
 
@@ -3730,7 +3732,7 @@ def test_mistral5_nano_profiles_and_params_json():
             assert "--page-size 64" in out_96g, out_96g
             assert "--mamba-ssm-dtype float32" in out_96g, out_96g
             assert "--disable-flashinfer-autotune" in out_96g, out_96g
-            assert "--cuda-graph-bs-prefill 64 128 256 4096" in out_96g, out_96g
+            assert "--cuda-graph-bs-prefill 64 256 4096" in out_96g, out_96g
             assert "--weight-loader-drop-cache-after-load" in out_96g, out_96g
             assert "--speculative-draft-model-quantization unquant" not in out_96g, out_96g
             assert "--qsa-indexer-dtype" not in out_96g, out_96g
@@ -4665,11 +4667,41 @@ def test_v049_all_three_phases():
         assert sym in bind_txt, f"Missing {sym} in bind.cpp"
 
     idx_txt = open(os.path.join(REPO, "quasar", "csrc", "sparse_mqa_indexer_sm120.cu"), encoding="utf-8").read()
-    assert "return 80;" in idx_txt, "BF16 Indexer chunk default should be 80 MiB"
+    assert "bf16_indexer_default_chunk_mb" in idx_txt and "Bf16IndexerScratchCache" in idx_txt, "Missing dynamic L2 chunk sizing / Bf16IndexerScratchCache"
+    gdp_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_gdp_prefill_sm120.cu"), encoding="utf-8").read()
+    assert "GdpPrefillScratchCache" in gdp_txt and "* 68" in gdp_txt, "Missing 96 MiB L2 2-strip / GdpPrefillScratchCache"
+    sh_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_persistent_shortcut_moe_sm120.cu"), encoding="utf-8").read()
+    assert "kMaxSharedInter = 4096" in sh_txt, "Missing kMaxSharedInter = 4096 in qf_persistent_shortcut_moe_sm120.cu"
+    suf_txt = open(os.path.join(REPO, "quasar", "runtime", "suffix_proposer.py"), encoding="utf-8").read()
+    assert "QUASAR_SUFFIX_PROPOSER_RECENCY" in suf_txt, "Missing recency fallback in suffix_proposer.py"
+    for p in (
+        "patches/sglang/0057-quasar-sm120-sdsa-short-skip-and-l2-tune.patch",
+        "patches/sglang/0058-quasar-upstream-sm120-stability-and-perf-pack.patch",
+        "patches/sglang/0059-quasar-sm120-gdp-prefill-fused-short-conv.patch",
+        "patches/sglang/0060-quasar-sm120-screened-m16-minp-and-fused-sample.patch",
+        "patches/sglang/0061-quasar-sm120-fp8-qsa-tile-union-prefill.patch",
+        "patches/sglang/0062-quasar-sm120-warm-boot-fast-path.patch",
+        "patches/sglang/0063-quasar-sm120-splitk-paged-decode-indexer.patch",
+    ):
+        assert os.path.isfile(os.path.join(REPO, p)), f"Missing {p}"
+    for sym in (
+        "gdp_prefill_fused_conv_sm120",
+        "qsa_sm120_fp8_union_prefill_fwd",
+        "qf_quantize_rowwise_fp8_sm120",
+        "sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120",
+        "qf_ple_alloc_hugepage_pinned",
+        "qf_ple_pread_parallel",
+    ):
+        assert sym in bind_txt, f"Missing {sym} in bind.cpp"
+    assert "gdp_prefill_fused_conv_sm120" in gdp_txt, "Missing gdp_prefill_fused_conv_sm120 in qf_gdp_prefill_sm120.cu"
+    scr_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_screened_lm_head_sm120.cu"), encoding="utf-8").read()
+    assert "dyn_band_margin" in scr_txt and "qf_screened_lm_head_set_device_band_margin" in scr_txt
+    scr_py = open(os.path.join(REPO, "quasar", "kernels", "screened_lm_head_sm120.py"), encoding="utf-8").read()
+    assert '"16"' in scr_py and "compute_screened_band_margin" in scr_py
     moe_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
     assert "PrefillScratchCache" in moe_txt, "Missing PrefillScratchCache in qf_moe_mxfp4_prefill.cu"
     hc_txt = open(os.path.join(REPO, "quasar", "csrc", "qf_persistent_hc_moe_sm120.cu"), encoding="utf-8").read()
-    assert "kHcMaxM = 64" in hc_txt, "Missing kHcMaxM = 64 in qf_persistent_hc_moe_sm120.cu"
+    assert "kHcMaxM = 128" in hc_txt, "Missing kHcMaxM = 128 in qf_persistent_hc_moe_sm120.cu"
 
     p56 = os.path.join(REPO, "patches", "sglang", "0056-quasar-sm120-draft-extend-prune-and-json-reasoning.patch")
     assert os.path.isfile(p56), "Missing 0056 patch"
@@ -4678,7 +4710,8 @@ def test_v049_all_three_phases():
     assert 'key[0] == "json"' in p56_txt and "obj.enable_token_filter = True" in p56_txt
 
     moe_py_txt = open(os.path.join(REPO, "quasar", "runtime", "moe.py"), encoding="utf-8").read()
-    assert "if shape == (2048, 512, 256, 8):\n        default_min, default_max = 1, 64" in moe_py_txt
+    assert "if shape == (2048, 512, 256, 8):\n        default_min, default_max = 1, 32" in moe_py_txt
+    assert "elif shape == (2560, 640, 512, 10):\n        default_min, default_max = 1, 16" in moe_py_txt
 
     env = dict(os.environ, PYTHONPATH=REPO)
     # Verify stderr warning for no-op --session-pin-ttl / --reasoning-effort-kv-budget

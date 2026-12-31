@@ -19,7 +19,7 @@ index 07e8567c..461347c1 100644
 +
 +
 +def _qsa_bf16_indexer_enabled() -> bool:
-+    return os.environ.get("QUASAR_QSA_BF16_INDEXER", "0").strip().lower() in (
++    return os.environ.get("QUASAR_QSA_BF16_INDEXER", "1").strip().lower() in (
 +        "1",
 +        "true",
 +        "yes",

@@ -1,0 +1,915 @@
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+index c2ba69a2..13edb22f 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+@@ -1883,6 +1883,41 @@ def commit_gdn_replayssm_circular(
+     )
+ 
+ 
++def fold_gdn_replayssm_pending(
++    *,
++    spec_state,  # MambaPool.SpeculativeState (all layers)
++    write_pos: torch.Tensor,
++    cache_base: torch.Tensor,
++    is_flush: torch.Tensor,
++    state_batch_indices: torch.Tensor,  # [B] physical mamba slot
++    replay_indices: torch.Tensor,  # [B] ring row
++    null_block_id: int = -1,
++    commit_circular=commit_gdn_replayssm_circular,
++) -> None:
++    """Fold each row's committed ring history into ``temporal`` and reset its cursors,
++    without advancing them, so a non-verify forward reads the committed state.
++    ``commit_circular`` is the backend's ``GDNReplaySSMDispatcher.commit_circular``."""
++    rows = replay_indices.to(torch.int64)
++    pending = (write_pos[rows] > 0) & (state_batch_indices > null_block_id)
++    is_flush[rows] = torch.where(pending, 1, is_flush[rows]).to(is_flush.dtype)
++    commit_circular(
++        checkpoint_state=spec_state.temporal,
++        d_cache=spec_state.replayssm_d,
++        k_cache=spec_state.replayssm_k,
++        g_cache=spec_state.replayssm_g,
++        d_residual_cache=spec_state.replayssm_rawv,
++        k_residual_cache=spec_state.replayssm_rawk,
++        state_batch_indices=state_batch_indices,
++        replay_indices=replay_indices,
++        write_pos=write_pos,
++        cache_base=cache_base,
++        is_flush=is_flush,
++        # Read only by track rows, which this fold has none of.
++        accept_lens=replay_indices,
++        null_block_id=null_block_id,
++    )
++
++
+ def commit_gdn_replayssm_after_verify(
+     *,
+     spec_state,  # MambaPool.SpeculativeState (all layers)
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 9087627b..a03382fe 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -3275,7 +3275,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         else:
+             result = self._apply_conversation_template(request, is_multimodal)
+ 
+-        # Share one prompt-derived state across XGrammar and inline output parsing.
++        # Share one prompt-derived state across XGrammar, the scheduler's reasoning
++        # gate and inline output parsing.
+         prompt_opens_reasoning = False
+         if self.uses_qwen4_thinking_kwargs:
+             start_tok, end_tok = self._inline_think_tokens()
+@@ -3466,7 +3467,12 @@ class OpenAIServingChat(OpenAIServingBase):
+             result.uses_response_template = True
+         result.tool_call_constraint = tool_call_constraint
+         result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
+-        result.require_reasoning = thinking_mode
++        # A continued or pre-tokenized prompt may have closed its think block already;
++        # the scheduler would then hold the grammar for a </think> that never comes.
++        # Only Qwen4 fills this state today; None keeps the thinking setting.
++        result.require_reasoning = (
++            thinking_mode and request._inline_reasoning_open is not False
++        )
+         if template_tool_parser is not None and result.uses_response_template:
+             self._record_template_tool_call_grammar(
+                 request, result, template_tool_parser
+@@ -4738,15 +4744,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                     )
+                 )
+             elif self.reasoning_parser and request.separate_reasoning:
+-                force_reasoning = (
+-                    self.template_manager.force_reasoning
+-                    or self._get_reasoning_from_request(request)
+-                )
+                 try:
+                     parser = ReasoningParser(
+                         model_type=self.reasoning_parser,
+                         stream_reasoning=False,
+-                        force_reasoning=force_reasoning,
++                        force_reasoning=self._output_starts_in_reasoning(request),
+                         request=request,
+                         tokenizer=self.tokenizer_manager.tokenizer,
+                         tool_call_parser_active=self._tool_call_parsing_active(request),
+@@ -5173,6 +5175,16 @@ class OpenAIServingChat(OpenAIServingBase):
+         )
+         return ChoiceLogprobs(content=token_logprobs)
+ 
++    def _output_starts_in_reasoning(self, request: ChatCompletionRequest) -> bool:
++        # Set only for Qwen4: its prompt can be past </think> with thinking on, and
++        # the output then has no </think> to end the reasoning.
++        if request._inline_reasoning_open is False:
++            return False
++        return (
++            self.template_manager.force_reasoning
++            or self._get_reasoning_from_request(request)
++        )
++
+     def _process_reasoning_stream(
+         self,
+         index: int,
+@@ -5184,14 +5196,10 @@ class OpenAIServingChat(OpenAIServingBase):
+     ) -> tuple[str | None, str]:
+         """Process reasoning content in streaming response"""
+         if index not in reasoning_parser_dict:
+-            is_force_reasoning = (
+-                self.template_manager.force_reasoning
+-                or self._get_reasoning_from_request(request)
+-            )
+             reasoning_parser_dict[index] = ReasoningParser(
+                 self.reasoning_parser,
+                 request.stream_reasoning,
+-                is_force_reasoning,
++                self._output_starts_in_reasoning(request),
+                 request,
+                 tokenizer=self.tokenizer_manager.tokenizer,
+                 tool_call_parser_active=self._tool_call_parsing_active(request),
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 675d9140..9a997dc7 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -359,6 +359,12 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
+     return hadamard_transform(x, scale=hidden_size**-0.5)
+ 
+ 
++def _record_stream(stream: torch.cuda.Stream, *tensors: Optional[torch.Tensor]) -> None:
++    for tensor in tensors:
++        if tensor is not None and tensor.is_cuda:
++            tensor.record_stream(stream)
++
++
+ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
+     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
+@@ -1386,6 +1392,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+                     dim=-1,
+                 )
+ 
++            _record_stream(current_stream, key, weights_raw)
+             current_stream.wait_stream(self.alt_stream)
+         else:
+             query = self._project_q(q_lora)
+@@ -1419,11 +1426,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+ 
+             with torch.cuda.stream(self.alt_stream):
+                 key = self._maybe_rotate(key)
++            _record_stream(current_stream, key)
+             current_stream.wait_stream(self.alt_stream)
+         elif self.alt_stream is not None and is_cp_active(forward_batch):
+             key = self._maybe_rotate(key)
+             current_stream = torch.cuda.current_stream()
+             self.alt_stream.wait_stream(current_stream)
++            _record_stream(self.alt_stream, key)
+             query = self._maybe_rotate(query)
+ 
+             # Gather the full key on alt_stream so the CP all-gather overlaps
+@@ -1432,6 +1441,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+                 key = get_cp_strategy().materialize_full_indexer_k_cache(
+                     key, forward_batch
+                 )
++            _record_stream(current_stream, key)
+             current_stream.wait_stream(self.alt_stream)
+             return query, key, weights_raw
+         else:
+@@ -1645,6 +1655,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+             q = self._project_q(q_lora, num_tokens=num_tokens).view(
+                 -1, self.n_heads, self.head_dim
+             )
++        # Capture-only: forward_mla forks alt_stream post-indexer without wait_stream.
++        if get_is_capture_mode():
++            _record_stream(current_stream, q)
+ 
+         if not fuse_ssmax_in_q:
+             weights_raw = self._apply_ssmax_to_head_gates(
+diff --git a/python/sglang/srt/layers/attention/flashinfer_backend.py b/python/sglang/srt/layers/attention/flashinfer_backend.py
+index 4ee422ce..ade74389 100644
+--- a/python/sglang/srt/layers/attention/flashinfer_backend.py
++++ b/python/sglang/srt/layers/attention/flashinfer_backend.py
+@@ -479,7 +479,11 @@ class FlashInferAttnBackend(AttentionBackend):
+         )
+         self.prefill_split_tile_size = None
+         self.decode_split_tile_size = None
+-        self.disable_cuda_graph_kv_split = False
++        # FA2 uses a minimum KV chunk of 128 tokens. If every replay fits
++        # in one chunk, the graph can skip the split-KV merge.
++        self.disable_cuda_graph_kv_split = (
++            self.decode_use_tensor_cores and self.max_kv_len <= 128
++        )
+         if self.enable_deterministic:
+             self.decode_use_tensor_cores = True
+             self.prefill_split_tile_size = (
+@@ -1018,6 +1022,9 @@ class FlashInferAttnBackend(AttentionBackend):
+             # above, so install it only after that first plan has run.
+             for w in self.decode_cuda_graph_metadata[bs]:
+                 w.begin_forward = partial(fast_decode_plan, w)
++                # Rewritten in place each replay. Keep it pageable: FlashInfer's
++                # fallback planner copies it to the device with non_blocking=True.
++                w._sglang_host_kv_indptr = torch.zeros(bs + 1, dtype=torch.int32)
+ 
+         if (
+             in_capture
+@@ -2085,18 +2092,6 @@ class FlashInferIndicesUpdaterDecode:
+             kv_last_index = kv_indptr[-1]
+             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
+ 
+-        global global_override_indptr_cpu
+-        locally_override = False
+-        if (
+-            not window_rail
+-            and seq_lens_cpu is not None
+-            and global_override_indptr_cpu is None
+-        ):
+-            locally_override = True
+-            global_override_indptr_cpu = torch.empty_like(kv_indptr, device="cpu")
+-            global_override_indptr_cpu[0] = 0
+-            global_override_indptr_cpu[1 : bs + 1] = torch.cumsum(seq_lens_cpu, dim=0)
+-
+         # Check if this specific wrapper's begin_forward has been replaced with fast_decode_plan
+         # by checking if it's a partial function with fast_decode_plan as the func
+         wrapper_uses_fast_decode_plan = (
+@@ -2105,7 +2100,17 @@ class FlashInferIndicesUpdaterDecode:
+         )
+ 
+         if wrapper_uses_fast_decode_plan:
+-            # When begin_forward is replaced with fast_decode_plan, pass global_override_indptr_cpu
++            # Only fast_decode_plan reads a host indptr; the regular plan() takes kv_indptr.
++            if window_rail:
++                indptr_cpu = global_override_window_indptr_cpu
++            elif global_override_indptr_cpu is not None:
++                # A multi-step draft step: its backend staged the whole step's host indptr.
++                indptr_cpu = global_override_indptr_cpu
++            elif seq_lens_cpu is not None:
++                indptr_cpu = wrapper._sglang_host_kv_indptr[: bs + 1]
++                torch.cumsum(seq_lens_cpu, dim=0, dtype=torch.int32, out=indptr_cpu[1:])
++            else:
++                indptr_cpu = None
+             wrapper.begin_forward(
+                 kv_indptr,
+                 kv_indices,
+@@ -2121,14 +2126,9 @@ class FlashInferIndicesUpdaterDecode:
+                 disable_split_kv=(
+                     disable_split_kv if disable_split_kv is not None else False
+                 ),
+-                global_override_indptr_cpu=(
+-                    global_override_window_indptr_cpu
+-                    if window_rail
+-                    else global_override_indptr_cpu
+-                ),
++                global_override_indptr_cpu=indptr_cpu,
+             )
+         else:
+-            # When using original begin_forward, don't pass global_override_indptr_cpu
+             wrapper.begin_forward(
+                 kv_indptr,
+                 kv_indices,
+@@ -2146,9 +2146,6 @@ class FlashInferIndicesUpdaterDecode:
+                 ),
+             )
+ 
+-        if locally_override:
+-            global_override_indptr_cpu = None
+-
+ 
+ class FlashInferIndicesUpdaterPrefill:
+     def __init__(
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 2c6faf30..baaf861e 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -87,6 +87,7 @@ from sglang.srt.layers.attention.linear.utils import (
+     select_verify_intermediate_state_indices,
+ )
+ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
++from sglang.srt.layers.dp_attention import require_mlp_sync
+ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+ from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
+ from sglang.srt.mem_cache.memory_pool import MambaPool
+@@ -96,6 +97,8 @@ from sglang.srt.model_executor.model_runner import ModelRunner
+ from sglang.srt.runtime_context import (
+     get_exec,
+     get_memory,
++    get_schedule,
++    get_serving,
+     get_spec,
+     mamba_cache_chunk_size,
+ )
+@@ -1102,6 +1105,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         forward_batch: ForwardBatch,
+         cache_indices: torch.Tensor,
+     ) -> None:
++        self._fold_pending_spec_ring(forward_batch)
+         if forward_batch.mamba_track_indices is not None:
+             # Same one-time in-place translation as the eager metadata path.
+             forward_batch.mamba_track_indices = self._translate_mamba_indices(
+@@ -1168,6 +1172,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
+     ):
+         # Graph replay must not reuse an eager batch's schedule.
+         self.kernel_prefill_metadata = None
++        if not in_capture:
++            # A full prefill graph replays a mixed batch through this entry.
++            self._fold_pending_spec_ring(forward_batch)
+         if self._capture_decode_state(forward_batch):
+             # Bind the same buffers at capture and replay. The in-graph node
+             # refreshes their contents before any recurrent layer reads them.
+@@ -1190,6 +1197,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+     def init_forward_metadata(self, forward_batch: ForwardBatch):
+         # An eager forward never runs on a graph bucket's tables.
+         self.prefill_graph_metadata = None
++        self._fold_pending_spec_ring(forward_batch)
+         super().init_forward_metadata(forward_batch)
+         self._fold_decode_ring_before_extend(forward_batch)
+         self._init_target_verify_qkv_routing(forward_batch)
+@@ -1263,6 +1271,68 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 )
+         self._init_prefill_conv_block_table(forward_batch)
+ 
++    def _fold_pending_spec_ring(self, forward_batch: ForwardBatch) -> None:
++        """Fold the batch rows' committed spec-ring history into `temporal` before
++        an extend, which reads `temporal` alone: a lazy verify commit leaves the
++        accepted tokens of a mixed step's decode tails, or of a streaming session's
++        last turn, in the ring. A mixed batch can carry the EXTEND label here, so
++        every row is folded; rows without history, such as new prefills, are left
++        unchanged."""
++        mode = forward_batch.forward_mode
++        if not mode.is_extend() or mode.is_target_verify():
++            return
++        pool = self.state_pool
++        if (
++            pool is None
++            or pool.replayssm_cache_base is None
++            or pool.replayssm_spec_fold
++            or pool.replayssm_is_kda
++            # The cursors exist under the spec-ring flag even without spec decoding.
++            or not isinstance(pool.mamba_cache, MambaPool.SpeculativeState)
++        ):
++            return
++        # DFlash and DSpark fold every commit.
++        if self.is_draft_worker or self._model_runner.spec_algorithm.is_dflash_family():
++            return
++        # Only mixed chunking and streaming sessions bring a row with ring history
++        # into an extend. Without them, and without MLP-sync padding relabeling
++        # batches across ranks, every extend row is a fresh prefill. A feature
++        # that reuses decoded rows in an extend must be added here.
++        if (
++            not get_schedule().enable_mixed_chunk
++            and not get_serving().enable_streaming_session
++            and not require_mlp_sync()
++        ):
++            return
++        from sglang.srt.speculative.spec_utils import gdn_ring_commit_leaves_history
++
++        spec_state = pool.get_speculative_mamba2_params_all_layers()
++        if not gdn_ring_commit_leaves_history(spec_state):
++            return
++        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
++            fold_gdn_replayssm_pending,
++        )
++
++        rows = forward_batch.req_pool_indices
++        # Padding rows carry the reserved row 0, which never holds ring history.
++        real_bs = forward_batch._original_batch_size
++        if real_bs is not None:
++            rows = rows[:real_bs]
++        # An idle DP rank presents a padded extend with no real rows.
++        if rows.numel() == 0:
++            return
++        fold_gdn_replayssm_pending(
++            spec_state=spec_state,
++            write_pos=pool.replayssm_spec_write_pos,
++            cache_base=pool.replayssm_cache_base,
++            is_flush=pool.replayssm_is_flush,
++            state_batch_indices=self._translate_mamba_indices(
++                self.req_to_token_pool.get_mamba_indices(rows)
++            ),
++            replay_indices=self._request_ids.ids(rows).to(torch.int32),
++            commit_circular=self.replayssm_dispatcher.commit_circular,
++        )
++
+     def _fold_decode_ring_before_extend(self, forward_batch: ForwardBatch) -> None:
+         # Decode and verify graph replay views lack logical_forward_mode.
+         if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+diff --git a/python/sglang/srt/layers/attention/sdsa_backend.py b/python/sglang/srt/layers/attention/sdsa_backend.py
+index 70197b9e..30733061 100644
+--- a/python/sglang/srt/layers/attention/sdsa_backend.py
++++ b/python/sglang/srt/layers/attention/sdsa_backend.py
+@@ -30,6 +30,7 @@ program); extend runs the dense TRT-LLM path unless some row sees more keys.
+ 
+ from __future__ import annotations
+ 
++import logging
+ from typing import TYPE_CHECKING, Optional
+ 
+ import msgspec
+@@ -49,6 +50,9 @@ if TYPE_CHECKING:
+ _SCORE_CHUNK_BYTES = 1 << 30
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
+ class SdsaRows(msgspec.Struct, frozen=True):
+     """One query row per token: its request (row of the batch's page tables)
+     and its number of causal keys."""
+@@ -79,6 +83,10 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
+ class SdsaAttnBackend(TRTLLMHAAttnBackend):
+     """TRT-LLM MHA backend whose layers attend to their SDSA top-k keys."""
+ 
++    decode_select = None
++    # (key, tables) of the current forward, see SdsaDecodeSelect.get_prep.
++    decode_select_prep: Optional[tuple] = None
++
+     def __init__(self, model_runner: ModelRunner):
+         super().__init__(model_runner)
+         model_config = model_runner.model_config
+@@ -111,11 +119,36 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
+         )
+         self.extend_rows: Optional[SdsaRows] = None
+         self.extend_is_sparse = False
++        if not self.is_draft_runner:
++            from sglang.srt.layers.attention.sdsa_decode_select import (
++                MAX_ROWS_PER_REQUEST,
++            )
++
++            if (self.speculative_num_draft_tokens or 1) > MAX_ROWS_PER_REQUEST:
++                logger.warning(
++                    "SDSA decode select handles at most %d rows per request but "
++                    "speculative_num_draft_tokens=%d: verify steps use the generic "
++                    "(CUDA-graph capturable) Top-K path; decode steps still use the "
++                    "fused select.",
++                    MAX_ROWS_PER_REQUEST,
++                    self.speculative_num_draft_tokens,
++                )
+ 
+     # ------------------------------------------------------------------
+     # Metadata
+     # ------------------------------------------------------------------
++    def init_forward_metadata_out_graph(
++        self, forward_batch: ForwardBatch, in_capture: bool = False
++    ):
++        self.decode_select_prep = None
++        super().init_forward_metadata_out_graph(forward_batch, in_capture)
++
++    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
++        self.decode_select_prep = None
++        super().init_forward_metadata_in_graph(forward_batch)
++
+     def init_forward_metadata(self, forward_batch: ForwardBatch):
++        self.decode_select_prep = None
+         super().init_forward_metadata(forward_batch)
+         mode = forward_batch.forward_mode
+         self.extend_rows = None
+@@ -242,6 +275,52 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
+             layer.layer_id, forward_batch.out_cache_loc, index_k
+         )
+ 
++    def _decode_select_attention(
++        self, q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
++    ):
++        """Decode / verify rows: grouped scorer + cluster Top-K with the tables built once
++        per forward. Returns None to use the generic path."""
++        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
++
++        sel = self.decode_select
++        if sel is None:
++            from sglang.srt.layers.attention.sdsa_decode_select import SdsaDecodeSelect
++
++            sel = self.decode_select = SdsaDecodeSelect(
++                self.req_to_token,
++                self.score_width,
++                self.index_topk,
++                q.device,
++                _SCORE_CHUNK_BYTES,
++            )
++        num_rows = q.shape[0]
++        batch = forward_batch.req_pool_indices.shape[0]
++        if not sel.applicable(index_q, index_keys, num_rows, batch):
++            return None
++        r = num_rows // batch
++        self.decode_select_prep = sel.get_prep(
++            forward_batch, rows, r, self.decode_select_prep
++        )
++        slots = sel.select(index_q, index_keys, self.decode_select_prep[1], r)
++        topk = self.index_topk
++        bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
++        o = trtllm_batch_decode_with_kv_cache(
++            query=q,
++            kv_cache=kv_cache,
++            workspace_buffer=self.workspace_buffer,
++            block_tables=torch.stack([slots, slots], dim=1),
++            seq_lens=rows.context_lens.clamp(max=topk),
++            max_seq_len=topk,
++            bmm1_scale=bmm1_scale,
++            bmm2_scale=bmm2_scale,
++            out_dtype=out_dtype,
++            kv_layout="HND",
++            backend="trtllm-gen",
++            uses_shared_paged_kv_idx=False,
++            sparse_top_k=topk,
++        )
++        return o.reshape(num_rows, -1)
++
+     def _sparse_attention(
+         self,
+         q: torch.Tensor,
+@@ -270,6 +349,12 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
+         index_keys = self.index_pool.get_index_k_buffer(layer.layer_id).view(
+             -1, SDSA_INDEX_PAGE, index_q.shape[-1]
+         )
++        if rows is not self.extend_rows:
++            fast = self._decode_select_attention(
++                q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
++            )
++            if fast is not None:
++                return fast
+         # Only the page column is gathered per layer; top-k maps positions through
+         # the pool's req_to_token rows in place.
+         page_table = (
+diff --git a/python/sglang/srt/layers/attention/sdsa_decode_select.py b/python/sglang/srt/layers/attention/sdsa_decode_select.py
+new file mode 100644
+index 00000000..93912861
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/sdsa_decode_select.py
+@@ -0,0 +1,204 @@
++# Copyright 2026 SGLang Team
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Fused-glue Top-K selection for SDSA decode and target-verify rows.
++
++The generic path per layer launches one scorer group per row (each verify row re-reads its
++request's keys) and runs a generic Top-K whose cost scales with the full score width.
++This path:
++
++1. builds the per-forward tables once (page table = strided columns of ``req_to_token``,
++   group lengths, flat-table offsets) and shares them across layers;
++2. scores with ONE group per request (R = 1..8 rows share one key stream): the group
++   length is the longest row, per-row lengths mask the extra causal keys in step 3;
++3. takes the exact Top-K with FlashInfer's length-aware cluster radix kernel in ragged
++   mode (zero offsets: positions are request-relative);
++4. maps position -> KV slot (-1 padded) with ``topk_page_table_transform_``.
++
++Everything is device-side and graph-capture safe (fixed shapes, no host sync). Scoring
++and Top-K run over chunks of whole requests, each chunk's FP32 scores bounded by the
++generic path's score-chunk byte budget (one reusable score buffer per call), plus a
++persistent Top-K overflow buffer of ``TOPK_CHUNK_ROWS`` rows. The selected set is exact up
++to the order of ties at the cutoff. ``applicable`` returns False when its conditions are
++not met and the caller falls back to the generic path.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
++
++if TYPE_CHECKING:
++    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++
++# Rows per cluster Top-K launch; bounds the overflow buffer (96 rows = 1.5 GB at a 1M
++# score width). The kernel is bound by cluster-sync latency, so one launch of up to 96
++# rows with 4 clusters beats several smaller launches.
++TOPK_CHUNK_ROWS = 96
++NUM_CLUSTERS = 4
++# The grouped scorer and the key layout are specialised for 1..8 rows per request.
++MAX_ROWS_PER_REQUEST = 8
++# Measured on GB300 (select-only, CUDA-graph timed); re-tune when the kernels change.
++# The generic path wins below 8 rows, and from 128 rows with a table <= 8192 wide.
++FUSED_MIN_ROWS = 8
++SHORT_WIDTH_MAX = 8192
++SHORT_WIDTH_MIN_ROWS = 128
++
++
++class SdsaDecodeSelect:
++    def __init__(
++        self,
++        req_to_token: torch.Tensor,
++        score_width: int,
++        top_k: int,
++        device,
++        score_chunk_bytes: int,
++    ):
++        self.req_to_token = req_to_token
++        self.row_width = req_to_token.shape[1]
++        self.score_width = score_width
++        self.top_k = top_k
++        self.device = device
++        self.score_chunk_bytes = score_chunk_bytes
++        self.num_cached = None
++        self.ok = top_k <= 2048
++        self._overflow = None
++
++    def _overflow_buf(self):
++        if self._overflow is None:
++            self._overflow = torch.empty(
++                TOPK_CHUNK_ROWS,
++                4 * self.score_width,
++                dtype=torch.int32,
++                device=self.device,
++            )
++        return self._overflow
++
++    def requests_per_chunk(self, r: int) -> int:
++        """Whole requests (r rows each) scored and selected per chunk."""
++        return max(1, self.score_chunk_bytes // (4 * self.score_width * r))
++
++    def applicable(
++        self,
++        index_q: torch.Tensor,
++        index_keys: torch.Tensor,
++        num_rows: int,
++        batch: int,
++    ) -> bool:
++        """Pure function of static facts (rows per request, rows, dtypes, index dim,
++        page-table width, pool config): eager warmup, graph capture and every replay take
++        the same path. Runtime values (sequence lengths) are deliberately not consulted:
++        the fused path is valid for any length because ``prep`` clamps device-side and
++        the Top-K pads with -1."""
++        if not self.ok or batch <= 0 or num_rows % batch:
++            return False
++        if not index_q.is_contiguous() or index_q.shape[0] != num_rows:
++            return False
++        r = num_rows // batch
++        if not (
++            1 <= r <= MAX_ROWS_PER_REQUEST
++            and index_q.dtype == torch.bfloat16
++            and index_keys.dtype == torch.bfloat16
++            and index_q.shape[-1] == 128
++        ):
++            return False
++        if num_rows < FUSED_MIN_ROWS:
++            return False
++        return not (
++            self.row_width <= SHORT_WIDTH_MAX and num_rows >= SHORT_WIDTH_MIN_ROWS
++        )
++
++    def prep(self, req_pool_indices: torch.Tensor, context_lens: torch.Tensor, r: int):
++        """Per-forward tables shared by all layers."""
++        batch = req_pool_indices.shape[0]
++        slots = req_pool_indices.to(torch.int64)
++        page_table = (self.req_to_token[:, ::64][slots] // 64).contiguous()
++        # Padded / dummy graph rows can carry arbitrary lengths: keep every length in range.
++        context_lens = context_lens.clamp(0, self.row_width)
++        group_lens = context_lens.view(batch, r).amax(dim=1)
++        group_req = torch.arange(batch, dtype=torch.int32, device=self.device)
++        offsets = torch.zeros(batch * r, dtype=torch.int32, device=self.device)
++        row_batch = req_pool_indices.to(torch.int32).repeat_interleave(r)
++        return page_table, group_lens, group_req, offsets, context_lens, row_batch
++
++    def get_prep(self, forward_batch: ForwardBatch, rows, r: int, cache):
++        """``prep`` once per forward, shared by the layers: returns the ``(key, prep)``
++        cache entry to store (``cache`` is the previous entry or None). The key holds the
++        capture flag so the eager warmup never leaks tables into the graph capture of the
++        same ForwardBatch (the captured graph would read stale tables that are never
++        recomputed on replay), and tensor versions so in-place updates invalidate it."""
++        rpi = forward_batch.req_pool_indices
++        key = (
++            rows.context_lens.shape[0],
++            torch.cuda.is_current_stream_capturing(),
++            tuple(
++                # inference tensors (SGLANG_ENABLE_TORCH_INFERENCE_MODE) have no version
++                (t.data_ptr(), None if t.is_inference() else t._version)
++                for t in (rpi, forward_batch.seq_lens, forward_batch.positions)
++                if t is not None
++            ),
++        )
++        if cache is None or cache[0] != key:
++            cache = (key, self.prep(rpi, rows.context_lens, r))
++        return cache
++
++    def select(self, index_q, index_keys, prep, r: int) -> torch.Tensor:
++        """Exact Top-K KV slots of every row: int32 ``[rows, top_k]``, -1 padded."""
++        from flashinfer.sdsa import indexer_scores
++        from flashinfer.topk import get_num_cached_for_topk, get_topk_module
++
++        if self.num_cached is None:
++            self.num_cached = get_num_cached_for_topk(self.device, self.top_k)
++        page_table, group_lens, group_req, offsets, context_lens, row_batch = prep
++        rows = index_q.shape[0]
++        k = self.top_k
++        batch = rows // r
++        step = self.requests_per_chunk(r)
++        scores = torch.empty(
++            min(batch, step) * r,
++            self.score_width,
++            dtype=torch.float32,
++            device=index_q.device,
++        )
++        flat = torch.empty(rows, k, dtype=torch.int32, device=index_q.device)
++        ov = self._overflow_buf()
++        mod = get_topk_module()
++        for b0 in range(0, batch, step):
++            b1 = min(batch, b0 + step)
++            s0, s1 = b0 * r, b1 * r
++            sc = scores[: s1 - s0]
++            indexer_scores(
++                index_q[s0:s1],
++                index_keys,
++                page_table[b0:b1],
++                group_lens[b0:b1],
++                requests=group_req[: b1 - b0],
++                scores=sc,
++            )
++            for s in range(s0, s1, TOPK_CHUNK_ROWS):
++                e = min(s1, s + TOPK_CHUNK_ROWS)
++                mod.fast_topk_clusters_exact_ragged_transform(
++                    sc[s - s0 : e - s0],
++                    flat[s:e],
++                    context_lens[s:e],
++                    offsets[s:e],
++                    None,
++                    ov[: e - s],
++                    k,
++                    self.num_cached,
++                    NUM_CLUSTERS,
++                    False,
++                )
++        return topk_page_table_transform_(flat, self.req_to_token, row_batch, 1)
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 7ba136b0..e41b4572 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -67,6 +67,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
+     _deepgemm_block_fp8_supported,
+     aiter_mxfp8_gfx1250_block_fp8_linear,
+     apply_fp8_linear,
++    block_fp8_mxfp8_k_alignment,
+     block_fp8_scale_to_e8m0_128,
+     block_fp8_scale_to_mxfp8_e8m0,
+     can_auto_enable_marlin_fp8,
+@@ -1225,7 +1226,7 @@ class Fp8LinearMethod(LinearMethodBase):
+             # The model reads .weight / .weight_scale_inv directly.
+             return
+         n, k = layer.weight.shape
+-        if k % 32 != 0:
++        if k % block_fp8_mxfp8_k_alignment(self.mxfp8_dense_backend) != 0:
+             return
+         try:
+             scale_u8 = block_fp8_scale_to_mxfp8_e8m0(
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index 5b37ecfa..d57a4806 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -1204,6 +1204,23 @@ def can_serve_block_fp8_as_mxfp8(
+     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
+ 
+ 
++def _uses_b12x_for_block_fp8_mxfp8(backend: Mxfp8DenseGemmBackend) -> bool:
++    return (
++        backend.is_flashinfer_cutlass()
++        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
++    )
++
++
++def block_fp8_mxfp8_k_alignment(backend: Mxfp8DenseGemmBackend) -> int:
++    """Minimum K alignment for serving a 32-wide-K ue8m0 block-fp8 linear via MXFP8.
++
++    On SM12x, FlashInfer's b12x kernel requires K % 128 == 0; falling back to
++    CUTLASS MXFP8 for K % 128 != 0 is 2-3x slower than keeping the layer on the
++    Triton block-FP8 kernel.
++    """
++    return 128 if _uses_b12x_for_block_fp8_mxfp8(backend) else 32
++
++
+ def _b12x_or_cutlass_mxfp8_linear(
+     input, weight, *args, pin_tactic: bool = True, **kwargs
+ ):
+@@ -1217,10 +1234,7 @@ def _b12x_or_cutlass_mxfp8_linear(
+ 
+ def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
+     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
+-    if (
+-        backend.is_flashinfer_cutlass()
+-        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+-    ):
++    if _uses_b12x_for_block_fp8_mxfp8(backend):
+         return _b12x_or_cutlass_mxfp8_linear
+     if backend.is_flashinfer_cutlass():
+         return partial(
+diff --git a/python/sglang/srt/layers/rotary_embedding/mrope.py b/python/sglang/srt/layers/rotary_embedding/mrope.py
+index ea99ad3f..e4a48e60 100644
+--- a/python/sglang/srt/layers/rotary_embedding/mrope.py
++++ b/python/sglang/srt/layers/rotary_embedding/mrope.py
+@@ -265,8 +265,7 @@ class MRotaryEmbedding(RotaryEmbedding):
+         if positions.ndim == 2 and self.mrope_section:
+             return self.forward_triton(positions, query, key)
+         if (
+-            _is_hip
+-            and self.mrope_section
++            self.mrope_section
+             and fused_set_kv_buffer_arg is None
+             and positions.is_contiguous()
+             and query.ndim == 2
+diff --git a/python/sglang/srt/multimodal/internvl_vit_cuda_graph_runner.py b/python/sglang/srt/multimodal/internvl_vit_cuda_graph_runner.py
+index 07dce2c2..59420ed9 100644
+--- a/python/sglang/srt/multimodal/internvl_vit_cuda_graph_runner.py
++++ b/python/sglang/srt/multimodal/internvl_vit_cuda_graph_runner.py
+@@ -134,7 +134,11 @@ class InternViTCudaGraphRunner:
+ 
+         torch.cuda.synchronize()
+ 
+-        with torch.cuda.graph(g):
++        with torch.cuda.graph(
++            g,
++            # Captured while serving: background CUDA threads may run meanwhile.
++            capture_error_mode="thread_local",
++        ):
+             y = self.inp[key]
+             for blk in self.encoder.layers:
+                 y = blk(y, cu_seqlens=cu_ws, output_ws=self.ws[key])
+diff --git a/python/sglang/srt/multimodal/kimi_k3_vit_cuda_graph_runner.py b/python/sglang/srt/multimodal/kimi_k3_vit_cuda_graph_runner.py
+index 358062e6..0ea04d05 100644
+--- a/python/sglang/srt/multimodal/kimi_k3_vit_cuda_graph_runner.py
++++ b/python/sglang/srt/multimodal/kimi_k3_vit_cuda_graph_runner.py
+@@ -112,7 +112,12 @@ class KimiK3ViTCudaGraphRunner:
+         graph = torch.cuda.CUDAGraph()
+         if self._graph_memory_pool is None:
+             self._graph_memory_pool = get_or_create_global_graph_memory_pool(torch.cuda)
+-        with torch.cuda.graph(graph, pool=self._graph_memory_pool):
++        with torch.cuda.graph(
++            graph,
++            pool=self._graph_memory_pool,
++            # Captured while serving: background CUDA threads may run meanwhile.
++            capture_error_mode="thread_local",
++        ):
+             outputs = self.tower._forward_eager(
+                 input_buffer,
+                 grid_thws,
+diff --git a/python/sglang/srt/multimodal/vit_cuda_graph_runner.py b/python/sglang/srt/multimodal/vit_cuda_graph_runner.py
+index e1ff23f7..53ba7bd9 100644
+--- a/python/sglang/srt/multimodal/vit_cuda_graph_runner.py
++++ b/python/sglang/srt/multimodal/vit_cuda_graph_runner.py
+@@ -220,7 +220,14 @@ class ViTCudaGraphRunner:
+                 )
+         torch.cuda.synchronize()
+ 
+-        with self._capture_context(), torch.cuda.graph(graph):
++        with (
++            self._capture_context(),
++            torch.cuda.graph(
++                graph,
++                # Captured while serving: background CUDA threads may run meanwhile.
++                capture_error_mode="thread_local",
++            ),
++        ):
+             y = None
+             deepstack_outs: List[torch.Tensor] = []
+             deepstack_capture_idx = 0
+diff --git a/python/sglang/srt/speculative/dflash_aux_graph_runner.py b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+index 2023ce68..6e7d0a86 100644
+--- a/python/sglang/srt/speculative/dflash_aux_graph_runner.py
++++ b/python/sglang/srt/speculative/dflash_aux_graph_runner.py
+@@ -110,7 +110,13 @@ class DFlashAuxGraphRunner:
+                 self._run(bs)
+             current.wait_stream(stream)
+             graph = torch.cuda.CUDAGraph()
+-            with torch.cuda.graph(graph, pool=self._pool, stream=stream):
++            with torch.cuda.graph(
++                graph,
++                pool=self._pool,
++                stream=stream,
++                # Background CUDA threads may use CUDA concurrently during capture.
++                capture_error_mode="thread_local",
++            ):
+                 self._run(bs)
+             current.wait_stream(stream)
+             self.graphs[bs] = graph
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 8841f275..87ee72d9 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -1399,6 +1399,27 @@ def commit_mamba_states_after_verify(
+         )
+ 
+ 
++def _gdn_ring_flushes_every_commit(spec_state) -> bool:
++    """Whether the lazy cursor rule already empties the ring on every commit: with
++    a fixed draft width at least half the ring, each nonempty commit flushes."""
++    spec = get_spec()
++    num_draft = spec.speculative_num_draft_tokens
++    return (
++        not spec.speculative_adaptive
++        and num_draft is not None
++        and 2 * num_draft >= spec_state.replayssm_d.shape[-2]
++    )
++
++
++def gdn_ring_commit_leaves_history(spec_state) -> bool:
++    """Whether the circular GDN ring commit can leave accepted tokens in the ring,
++    so a forward that reads `temporal` alone must fold them first. Only an fp32
++    ring commits lazily."""
++    return spec_state.temporal.dtype == torch.float32 and not (
++        _gdn_ring_flushes_every_commit(spec_state)
++    )
++
++
+ def relayed_commit_state_slots(
+     target_worker: TpModelWorker, batch: ScheduleBatch
+ ) -> Optional[ForwardStateSlots]:

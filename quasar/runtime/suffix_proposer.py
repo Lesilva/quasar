@@ -8,11 +8,16 @@ How it works:
   - Maintains a bounded per-request token ring buffer + O(1) dict index mapping every
     3-gram `(t[i-3], t[i-2], t[i-1])` to the recent positions where it occurred.
   - At draft time, looks up the current 3-gram suffix `(t[-3], t[-2], t[-1])` (and
-    prefers longer exact suffix matches up to `max_n=8` when available).
+    prefers longer exact suffix matches up to `max_n=16` when available).
   - In **unanimous mode** (default, inspired by Basalt `#4057`), emits draft tokens
     ONLY when all occurrences of the longest matched suffix agree on the exact next
     continuation token (guaranteeing ultra-high acceptance on repetitive code/JSON
     spans without polluting speculative verify trees on ambiguous natural text).
+  - When **recency fallback** is enabled (opt-in ``QUASAR_SUFFIX_PROPOSER_RECENCY=1``, default ``"0"``)
+    and a longest match has ``best_len >= 5`` whose unanimous continuation stops short
+    of ``max_draft``, extends from the most recent longest-matched occurrence
+    (``best_cands[-1]``) rather than returning empty, boosting hit rate on repeated
+    JSON/code structures while remaining 100% lossless under target verification.
   - Because proposals are still verified by the target model's exact verify pass,
     generation remains **100% mathematically lossless** (`0.000000` KLD).
 
@@ -22,6 +27,7 @@ Environment controls:
   - ``QUASAR_SUFFIX_MAX_DRAFT`` (default ``"16"``): max draft tokens per proposal.
   - ``QUASAR_SUFFIX_MIN_DRAFT`` (default ``"0"`` = full draft width): minimum unanimous match length to skip neural draft.
   - ``QUASAR_SUFFIX_UNANIMOUS`` (default ``"1"``): require unanimous next-token match.
+  - ``QUASAR_SUFFIX_PROPOSER_RECENCY`` (default ``"0"``): opt-in recency-weighted longest-match fallback when ``best_len >= 5``.
 """
 
 from __future__ import annotations
@@ -55,6 +61,10 @@ def suffix_proposer_enabled() -> bool:
     return _env_flag("QUASAR_SUFFIX_PROPOSER", "auto")
 
 
+def suffix_proposer_recency_enabled() -> bool:
+    return _env_flag("QUASAR_SUFFIX_PROPOSER_RECENCY", "0")
+
+
 class _RequestSuffixState:
     """Bounded O(1)-indexed 3-gram suffix ring buffer for one active request."""
 
@@ -66,6 +76,8 @@ class _RequestSuffixState:
         "min_n",
         "max_n",
         "unanimous_only",
+        "recency_fallback",
+        "recency_min_n",
         "_base_offset",
         "prompt_seen",
         "output_seen",
@@ -77,8 +89,10 @@ class _RequestSuffixState:
         max_history: int = 32768,
         max_postings: int = 16,
         min_n: int = 3,
-        max_n: int = 8,
+        max_n: int = 16,
         unanimous_only: bool = True,
+        recency_fallback: bool = True,
+        recency_min_n: int = 5,
     ) -> None:
         self.tokens: List[int] = []
         self.index: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
@@ -87,6 +101,8 @@ class _RequestSuffixState:
         self.min_n = max(3, int(min_n))
         self.max_n = max(self.min_n, int(max_n))
         self.unanimous_only = bool(unanimous_only)
+        self.recency_fallback = bool(recency_fallback)
+        self.recency_min_n = max(self.min_n, int(recency_min_n))
         self._base_offset = 0
         self.prompt_seen = 0
         self.output_seen = 0
@@ -236,6 +252,28 @@ class _RequestSuffixState:
             assert next_tok is not None
             draft.append(next_tok)
 
+        # Recency-weighted longest-match fallback: when unanimous continuation
+        # stops short on a strong suffix match (best_len >= 5), extend from the
+        # most recent longest-matched occurrence. Target verification checks
+        # every proposed token against exact target logits (0.000000 KLD).
+        if (
+            self.unanimous_only
+            and self.recency_fallback
+            and len(draft) < max_draft
+            and best_len >= self.recency_min_n
+        ):
+            recent_p = best_cands[-1]
+            if recent_p + max_draft >= cur_end_local:
+                for cand_p in reversed(best_cands[:-1]):
+                    if cand_p + max_draft < cur_end_local:
+                        recent_p = cand_p
+                        break
+            for step in range(len(draft) + 1, max_draft + 1):
+                nxt_idx = recent_p + step
+                if nxt_idx >= cur_end_local:
+                    break
+                draft.append(toks[nxt_idx])
+
         return draft
 
 
@@ -249,9 +287,10 @@ class UnanimousSuffixProposer:
         max_postings: int = 16,
         max_requests: int = 64,
         min_n: Optional[int] = None,
-        max_n: int = 8,
+        max_n: int = 16,
         max_draft: Optional[int] = None,
         unanimous_only: Optional[bool] = None,
+        recency_fallback: Optional[bool] = None,
     ) -> None:
         self.max_history = max_history
         self.max_postings = max_postings
@@ -266,6 +305,11 @@ class UnanimousSuffixProposer:
             if unanimous_only is None
             else bool(unanimous_only)
         )
+        self.recency_fallback = (
+            suffix_proposer_recency_enabled()
+            if recency_fallback is None
+            else bool(recency_fallback)
+        )
         self._states: "OrderedDict[str, _RequestSuffixState]" = OrderedDict()
 
     def _get_or_create(self, req_id: str) -> _RequestSuffixState:
@@ -279,6 +323,7 @@ class UnanimousSuffixProposer:
                 min_n=self.min_n,
                 max_n=self.max_n,
                 unanimous_only=self.unanimous_only,
+                recency_fallback=self.recency_fallback,
             )
             self._states[req_id] = st
         else:
@@ -576,3 +621,70 @@ def get_global_suffix_proposer() -> UnanimousSuffixProposer:
     if _GLOBAL_PROPOSER is None:
         _GLOBAL_PROPOSER = UnanimousSuffixProposer()
     return _GLOBAL_PROPOSER
+
+
+def _run_self_tests() -> None:
+    """Offline unit checks for unanimous matching and recency longest-match fallback."""
+    # 1. Repeated JSON/code pattern: two occurrences share a 6-token prefix
+    #    [10, 11, 12, 13, 14, 15] then diverge at step 3 (unanimous prefix = [20, 21]).
+    #    Recency fallback (best_len=6 >= 5) must extend from the most recent occurrence.
+    prefix = [10, 11, 12, 13, 14, 15]
+    occ_old = [901] + prefix + [20, 21, 100, 101, 102, 103, 104, 105]
+    occ_new = [902] + prefix + [20, 21, 200, 201, 202, 203, 204, 205]
+    seq = occ_old + occ_new + [903] + prefix
+
+    prop_recency = UnanimousSuffixProposer(unanimous_only=True, recency_fallback=True)
+    prop_recency.observe("r1", seq)
+    assert prop_recency.max_n == 16
+    got = prop_recency.propose("r1", max_draft=7)
+    assert got == [20, 21, 200, 201, 202, 203, 204], f"Expected recency extension, got {got}"
+
+    # 2. With recency_fallback=False (or QUASAR_SUFFIX_PROPOSER_RECENCY=0), stops at unanimous prefix.
+    prop_strict = UnanimousSuffixProposer(unanimous_only=True, recency_fallback=False)
+    prop_strict.observe("r1", seq)
+    got_strict = prop_strict.propose("r1", max_draft=7)
+    assert got_strict == [20, 21], f"Expected strict unanimous prefix, got {got_strict}"
+
+    # 3. Short ambiguous match (best_len=4 < 5) must NOT trigger recency fallback.
+    short_prefix = [30, 31, 32, 33]
+    short_seq = (
+        [801] + short_prefix + [401, 402, 403, 404]
+        + [802] + short_prefix + [501, 502, 503, 504]
+        + [803] + short_prefix
+    )
+    prop_recency.observe("r2", short_seq)
+    got_short = prop_recency.propose("r2", max_draft=4)
+    assert got_short == [], f"Short best_len=4 should not trigger recency fallback, got {got_short}"
+
+    # 4. Env flag QUASAR_SUFFIX_PROPOSER_RECENCY controls default behavior.
+    old_env = os.environ.get("QUASAR_SUFFIX_PROPOSER_RECENCY")
+    try:
+        os.environ["QUASAR_SUFFIX_PROPOSER_RECENCY"] = "0"
+        p_off = UnanimousSuffixProposer()
+        assert p_off.recency_fallback is False
+        os.environ["QUASAR_SUFFIX_PROPOSER_RECENCY"] = "1"
+        p_on = UnanimousSuffixProposer()
+        assert p_on.recency_fallback is True
+    finally:
+        if old_env is None:
+            os.environ.pop("QUASAR_SUFFIX_PROPOSER_RECENCY", None)
+        else:
+            os.environ["QUASAR_SUFFIX_PROPOSER_RECENCY"] = old_env
+
+    # 5. Immediate divergence at step 1 on a 10-token code signature still hits recency fallback.
+    code_sig = [700, 701, 702, 703, 704, 705, 706, 707, 708, 709]
+    code_seq = (
+        code_sig + [1, 2, 3, 4, 5, 6, 7]
+        + [999]
+        + code_sig + [11, 12, 13, 14, 15, 16, 17]
+        + [998]
+        + code_sig
+    )
+    prop_recency.observe("r3", code_seq)
+    got_code = prop_recency.propose("r3", max_draft=7)
+    assert got_code == [11, 12, 13, 14, 15, 16, 17], f"Expected full recency fallback on code sig, got {got_code}"
+
+
+if __name__ == "__main__":
+    _run_self_tests()
+    print("[PASS] suffix_proposer.py recency-weighted longest-match self-tests passed!")

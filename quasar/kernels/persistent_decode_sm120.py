@@ -22,8 +22,8 @@ accuracy + CUDA-Graph replay stability + Cold-L2 speedup benchmark suite for:
      sum + ``sigmoid(shared_gate) * shared_out`` fused add.
 
 Environment controls:
-  - ``QUASAR_PERSISTENT_SHORTCUT_MOE`` (default ``"1"``): toggle Shortcut persistent kernel.
-  - ``QUASAR_PERSISTENT_SHORTCUT_V2`` (default ``"0"``): opt-in 4-CTA/SM (752-CTA) Shortcut v2 megakernel.
+  - ``QUASAR_PERSISTENT_SHORTCUT_MOE`` (default ``"0"``): opt-in Shortcut persistent kernel (S=4096 verified cos>=0.99999; multi-kernel PDL TC baseline currently faster at 82–144 us).
+  - ``QUASAR_PERSISTENT_SHORTCUT_V2`` (default ``"1"``): 4-CTA/SM (752-CTA) Shortcut v2 megakernel (set ``"0"`` for v1 3-CTA/SM).
   - ``QUASAR_PERSISTENT_HC_MOE`` (default ``"1"``): toggle Qwen4/Venus persistent kernel.
   - ``QUASAR_PERSISTENT_HC_MOE_WITH_SHARED`` (default ``"1"``): toggle fused Shared Expert variant.
   - ``QUASAR_PERSISTENT_HC_BOUNDARY_FUSE`` (default ``"0"``): opt-in Phase -1 HC_boundary_2 fusion.
@@ -45,10 +45,11 @@ import torch.nn.functional as F
 logger = logging.getLogger(__name__)
 
 MAX_PERSISTENT_M = 16
-MAX_PERSISTENT_HC_M_CAP = 64
+MAX_PERSISTENT_HC_M_CAP = 128
 SHORTCUT_MODEL_H = 3072
 SHORTCUT_LATENT_H = 768
 SHORTCUT_INTER = 4096
+SHORTCUT_SHARED_INTERS = (3072, 4096)
 SHORTCUT_EXPERTS = 512
 SHORTCUT_TOPK = 10
 
@@ -75,6 +76,7 @@ _FP8_DTYPES: tuple[torch.dtype, ...] = tuple(
 )
 
 _LOGGED_SHORTCUT = False
+_LOGGED_SHORTCUT_SHARED = False
 _LOGGED_HC = False
 _SHORTCUT_PREALLOC_DEVS: set[int] = set()
 _HC_PREALLOC_DEVS: set[int] = set()
@@ -111,11 +113,11 @@ def _get_ext():
 # 1. NemoChonk-Nano-95B Persistent Shortcut MoE Wrappers
 # ============================================================================
 def persistent_shortcut_v2_enabled() -> bool:
-    return _env_flag("QUASAR_PERSISTENT_SHORTCUT_V2", "0")
+    return _env_flag("QUASAR_PERSISTENT_SHORTCUT_V2", "1")
 
 
 def persistent_shortcut_moe_enabled() -> bool:
-    if not _env_flag("QUASAR_PERSISTENT_SHORTCUT_MOE", "1"):
+    if not _env_flag("QUASAR_PERSISTENT_SHORTCUT_MOE", "0"):
         return False
     if not _is_sm12x_device():
         return False
@@ -144,6 +146,70 @@ def persistent_shortcut_moe_prealloc(
     return ok
 
 
+def _extract_mxfp8_linear(
+    linear,
+    *,
+    expected_out: Optional[int | tuple[int, ...]] = None,
+    expected_in: Optional[int | tuple[int, ...]] = None,
+    device: Optional[torch.device] = None,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Extract canonical BF16 or row-major MXFP8 ``(weight, weight_scale_inv)`` from a linear module."""
+    if (
+        linear is None
+        or getattr(linear, "bias", None) is not None
+        or getattr(linear, "gather_output", False)
+    ):
+        return None
+    weight = getattr(linear, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or getattr(weight, "is_shuffled", False)
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or weight.ndim != 2
+        or (weight.data_ptr() & 31) != 0
+    ):
+        return None
+    if device is not None and weight.device != device:
+        return None
+    out_dim, in_dim = int(weight.shape[0]), int(weight.shape[1])
+    if expected_out is not None:
+        allowed_out = (expected_out,) if isinstance(expected_out, int) else expected_out
+        if out_dim not in allowed_out:
+            return None
+    if expected_in is not None:
+        allowed_in = (expected_in,) if isinstance(expected_in, int) else expected_in
+        if in_dim not in allowed_in:
+            return None
+
+    scale = getattr(linear, "weight_scale_inv", None)
+    if scale is not None:
+        qmethod = getattr(linear, "quant_method", None)
+        backend = getattr(qmethod, "mxfp8_dense_backend", None)
+        if backend is not None and backend.is_flashinfer_trtllm():
+            return None
+        qcfg = getattr(qmethod, "quant_config", None)
+        if qcfg is not None and hasattr(qcfg, "use_mxfp8") and not qcfg.use_mxfp8:
+            return None
+        if (
+            not isinstance(scale, torch.Tensor)
+            or not scale.is_cuda
+            or scale.device != weight.device
+            or not scale.is_contiguous()
+            or scale.ndim != 2
+            or weight.dtype not in _FP8_DTYPES
+            or scale.dtype not in _UE8M0_DTYPES
+            or (in_dim % 32) != 0
+            or tuple(scale.shape) != (out_dim, in_dim // 32)
+        ):
+            return None
+        return weight, scale
+
+    if weight.dtype != torch.bfloat16:
+        return None
+    return weight, None
+
+
 def can_use_persistent_shortcut_moe(
     x: torch.Tensor,
     gate_w: torch.Tensor,
@@ -165,49 +231,97 @@ def can_use_persistent_shortcut_moe(
         or x.dtype != torch.bfloat16
         or x.ndim != 2
         or int(x.shape[1]) != SHORTCUT_MODEL_H
+        or (x.data_ptr() & 31) != 0
     ):
         return False
     m = int(x.shape[0])
     if m < 1 or m > MAX_PERSISTENT_M:
         return False
+    dev = x.device
     if (
         not gate_w.is_cuda
+        or gate_w.device != dev
         or not gate_w.is_contiguous()
         or gate_w.dtype != torch.bfloat16
         or tuple(gate_w.shape) != (SHORTCUT_EXPERTS, SHORTCUT_MODEL_H)
+        or (gate_w.data_ptr() & 31) != 0
     ):
         return False
     if fc1_latent_scale is not None:
         if (
-            fc1_latent_w.dtype not in _FP8_DTYPES
+            not fc1_latent_w.is_cuda
+            or fc1_latent_w.device != dev
+            or not fc1_latent_w.is_contiguous()
+            or (fc1_latent_w.data_ptr() & 31) != 0
+            or not fc1_latent_scale.is_cuda
+            or fc1_latent_scale.device != dev
+            or not fc1_latent_scale.is_contiguous()
+            or fc1_latent_w.dtype not in _FP8_DTYPES
             or fc1_latent_scale.dtype not in _UE8M0_DTYPES
             or tuple(fc1_latent_w.shape) != (SHORTCUT_LATENT_H, SHORTCUT_MODEL_H)
             or tuple(fc1_latent_scale.shape) != (SHORTCUT_LATENT_H, SHORTCUT_MODEL_H // 32)
         ):
             return False
     elif (
-        fc1_latent_w.dtype != torch.bfloat16
+        not fc1_latent_w.is_cuda
+        or fc1_latent_w.device != dev
+        or not fc1_latent_w.is_contiguous()
+        or (fc1_latent_w.data_ptr() & 31) != 0
+        or fc1_latent_w.dtype != torch.bfloat16
         or tuple(fc1_latent_w.shape) != (SHORTCUT_LATENT_H, SHORTCUT_MODEL_H)
     ):
         return False
     if fc2_latent_scale is not None:
         if (
-            fc2_latent_w.dtype not in _FP8_DTYPES
+            not fc2_latent_w.is_cuda
+            or fc2_latent_w.device != dev
+            or not fc2_latent_w.is_contiguous()
+            or (fc2_latent_w.data_ptr() & 31) != 0
+            or not fc2_latent_scale.is_cuda
+            or fc2_latent_scale.device != dev
+            or not fc2_latent_scale.is_contiguous()
+            or fc2_latent_w.dtype not in _FP8_DTYPES
             or fc2_latent_scale.dtype not in _UE8M0_DTYPES
             or tuple(fc2_latent_w.shape) != (SHORTCUT_MODEL_H, SHORTCUT_LATENT_H)
             or tuple(fc2_latent_scale.shape) != (SHORTCUT_MODEL_H, SHORTCUT_LATENT_H // 32)
         ):
             return False
     elif (
-        fc2_latent_w.dtype != torch.bfloat16
+        not fc2_latent_w.is_cuda
+        or fc2_latent_w.device != dev
+        or not fc2_latent_w.is_contiguous()
+        or (fc2_latent_w.data_ptr() & 31) != 0
+        or fc2_latent_w.dtype != torch.bfloat16
         or tuple(fc2_latent_w.shape) != (SHORTCUT_MODEL_H, SHORTCUT_LATENT_H)
     ):
         return False
     if (
-        w1.dtype != torch.int32
+        not w1.is_cuda
+        or w1.device != dev
+        or not w1.is_contiguous()
+        or not w2.is_cuda
+        or w2.device != dev
+        or not w2.is_contiguous()
+        or not w1_scale.is_cuda
+        or w1_scale.device != dev
+        or not w1_scale.is_contiguous()
+        or not w2_scale.is_cuda
+        or w2_scale.device != dev
+        or not w2_scale.is_contiguous()
+        or w1.dtype != torch.int32
         or w2.dtype != torch.int32
-        or w1.shape[0] != SHORTCUT_EXPERTS
-        or w2.shape[0] != SHORTCUT_EXPERTS
+        or w1.ndim != 3
+        or w2.ndim != 3
+        or w1_scale.ndim != 3
+        or w2_scale.ndim != 3
+        or int(w1.shape[0]) != SHORTCUT_EXPERTS
+        or int(w2.shape[0]) != SHORTCUT_EXPERTS
+        or int(w1_scale.shape[0]) != SHORTCUT_EXPERTS
+        or int(w2_scale.shape[0]) != SHORTCUT_EXPERTS
+        or int(w1.shape[1]) * int(w1.shape[2]) != (SHORTCUT_LATENT_H // 16) * (SHORTCUT_INTER * 2)
+        or int(w2.shape[1]) * int(w2.shape[2]) != (SHORTCUT_INTER // 16) * (SHORTCUT_LATENT_H * 2)
+        or int(w1_scale.shape[1]) * int(w1_scale.shape[2]) != (SHORTCUT_LATENT_H // 32) * SHORTCUT_INTER
+        or int(w2_scale.shape[1]) * int(w2_scale.shape[2]) != (SHORTCUT_INTER // 32) * SHORTCUT_LATENT_H
         or w1_scale.dtype not in _UE8M0_DTYPES
         or w2_scale.dtype not in _UE8M0_DTYPES
     ):
@@ -240,27 +354,60 @@ def can_use_persistent_shortcut_moe_with_shared(
         fc1_latent_scale=fc1_latent_scale, fc2_latent_scale=fc2_latent_scale,
     ):
         return False
+    dev = x.device
     if shared_x is not None and (
         not shared_x.is_cuda
+        or shared_x.device != dev
         or not shared_x.is_contiguous()
         or shared_x.dtype != torch.bfloat16
         or tuple(shared_x.shape) != tuple(x.shape)
+        or (shared_x.data_ptr() & 31) != 0
     ):
         return False
-    for w, s in ((shared_up_w, shared_up_scale), (shared_down_w, shared_down_scale)):
-        if s is not None:
-            if (
-                w.dtype not in _FP8_DTYPES
-                or s.dtype not in _UE8M0_DTYPES
-                or tuple(w.shape) != (SHORTCUT_MODEL_H, SHORTCUT_MODEL_H)
-                or tuple(s.shape) != (SHORTCUT_MODEL_H, SHORTCUT_MODEL_H // 32)
-            ):
-                return False
-        elif (
-            w.dtype != torch.bfloat16
-            or tuple(w.shape) != (SHORTCUT_MODEL_H, SHORTCUT_MODEL_H)
+    if (
+        not shared_up_w.is_cuda
+        or shared_up_w.device != dev
+        or not shared_up_w.is_contiguous()
+        or shared_up_w.ndim != 2
+        or (shared_up_w.data_ptr() & 31) != 0
+        or not shared_down_w.is_cuda
+        or shared_down_w.device != dev
+        or not shared_down_w.is_contiguous()
+        or shared_down_w.ndim != 2
+        or (shared_down_w.data_ptr() & 31) != 0
+    ):
+        return False
+    shared_inter = int(shared_up_w.shape[0])
+    if (
+        shared_inter not in SHORTCUT_SHARED_INTERS
+        or int(shared_up_w.shape[1]) != SHORTCUT_MODEL_H
+        or tuple(shared_down_w.shape) != (SHORTCUT_MODEL_H, shared_inter)
+    ):
+        return False
+    if shared_up_scale is not None:
+        if (
+            shared_up_w.dtype not in _FP8_DTYPES
+            or not shared_up_scale.is_cuda
+            or shared_up_scale.device != dev
+            or not shared_up_scale.is_contiguous()
+            or shared_up_scale.dtype not in _UE8M0_DTYPES
+            or tuple(shared_up_scale.shape) != (shared_inter, SHORTCUT_MODEL_H // 32)
         ):
             return False
+    elif shared_up_w.dtype != torch.bfloat16:
+        return False
+    if shared_down_scale is not None:
+        if (
+            shared_down_w.dtype not in _FP8_DTYPES
+            or not shared_down_scale.is_cuda
+            or shared_down_scale.device != dev
+            or not shared_down_scale.is_contiguous()
+            or shared_down_scale.dtype not in _UE8M0_DTYPES
+            or tuple(shared_down_scale.shape) != (SHORTCUT_MODEL_H, shared_inter // 32)
+        ):
+            return False
+    elif shared_down_w.dtype != torch.bfloat16:
+        return False
     return True
 
 
@@ -366,6 +513,7 @@ def persistent_shortcut_moe_with_shared_sm120(
     pdl: Optional[bool] = None,
 ) -> torch.Tensor:
     """Execute single-launch GB202 persistent Shortcut MoE + Fused Dense Shared Expert."""
+    global _LOGGED_SHORTCUT_SHARED
     ext = _get_ext()
     if ext is None or not hasattr(ext, "qf_persistent_shortcut_moe_with_shared"):
         raise RuntimeError(
@@ -378,6 +526,22 @@ def persistent_shortcut_moe_with_shared_sm120(
         persistent_shortcut_moe_prealloc(x_c)
 
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
+    if not _LOGGED_SHORTCUT_SHARED:
+        _LOGGED_SHORTCUT_SHARED = True
+        logger.info(
+            "Quasar: GB202 Persistent Shortcut MoE + Fused Shared active "
+            "(v2=%s, M=%d, shared_inter=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, "
+            "shared_up_mxfp8=%s, shared_down_mxfp8=%s, pdl=%s)",
+            persistent_shortcut_v2_enabled(),
+            int(x_c.shape[0]),
+            int(shared_up_w.shape[0]),
+            fc1_latent_scale is not None,
+            fc2_latent_scale is not None,
+            shared_up_scale is not None,
+            shared_down_scale is not None,
+            use_pdl,
+        )
+
     return ext.qf_persistent_shortcut_moe_with_shared(
         x_c,
         gate_w.contiguous(),
@@ -447,10 +611,22 @@ def try_persistent_shortcut_moe_with_shared(
         or fc1_proj is None
         or fc2_proj is None
         or getattr(gate, "bias", None) is not None
-        or getattr(fc1_proj, "bias", None) is not None
-        or getattr(fc2_proj, "bias", None) is not None
         or getattr(experts, "_quasar_inline_csf_w1_payload", None) is not None
         or getattr(experts, "_quasar_csf_w13_sf", None) is not None
+        or getattr(getattr(experts, "dispatcher", None), "local_expert_mapping", None) is not None
+        or getattr(experts, "w13_weight_bias", None) is not None
+        or getattr(experts, "w2_weight_bias", None) is not None
+    ):
+        return None
+
+    cfg = getattr(experts, "moe_runner_config", None)
+    if cfg is not None and (
+        getattr(cfg, "activation", "relu2") != "relu2"
+        or getattr(cfg, "is_gated", False)
+        or getattr(cfg, "gemm1_alpha", None) is not None
+        or getattr(cfg, "no_combine", False)
+        or getattr(cfg, "apply_router_weight_on_input", False)
+        or getattr(cfg, "paged_expert_info", None) is not None
     ):
         return None
 
@@ -467,25 +643,59 @@ def try_persistent_shortcut_moe_with_shared(
         or w2_s is None
         or sh_up is None
         or sh_dn is None
-        or getattr(sh_up, "bias", None) is not None
-        or getattr(sh_dn, "bias", None) is not None
     ):
         return None
 
-    fc1_w = getattr(fc1_proj, "weight", None)
-    fc1_s = getattr(fc1_proj, "weight_scale_inv", None)
-    fc2_w = getattr(fc2_proj, "weight", None)
-    fc2_s = getattr(fc2_proj, "weight_scale_inv", None)
-    sh_up_w = getattr(sh_up, "weight", None)
-    sh_up_s = getattr(sh_up, "weight_scale_inv", None)
-    sh_dn_w = getattr(sh_dn, "weight", None)
-    sh_dn_s = getattr(sh_dn, "weight_scale_inv", None)
-    if any(w is None or getattr(w, "is_shuffled", False) for w in (fc1_w, fc2_w, sh_up_w, sh_dn_w)):
+    dev = routed_input.device
+    fc1_res = _extract_mxfp8_linear(
+        fc1_proj, expected_out=SHORTCUT_LATENT_H, expected_in=SHORTCUT_MODEL_H, device=dev
+    )
+    fc2_res = _extract_mxfp8_linear(
+        fc2_proj, expected_out=SHORTCUT_MODEL_H, expected_in=SHORTCUT_LATENT_H, device=dev
+    )
+    sh_up_res = _extract_mxfp8_linear(
+        sh_up, expected_out=SHORTCUT_SHARED_INTERS, expected_in=SHORTCUT_MODEL_H, device=dev
+    )
+    if fc1_res is None or fc2_res is None or sh_up_res is None:
+        return None
+    fc1_w, fc1_s = fc1_res
+    fc2_w, fc2_s = fc2_res
+    sh_up_w, sh_up_s = sh_up_res
+    shared_inter = int(sh_up_w.shape[0])
+    sh_dn_res = _extract_mxfp8_linear(
+        sh_dn, expected_out=SHORTCUT_MODEL_H, expected_in=shared_inter, device=dev
+    )
+    if sh_dn_res is None:
+        return None
+    sh_dn_w, sh_dn_s = sh_dn_res
+
+    gate_w = getattr(gate, "weight", None)
+    if gate_w is None:
+        return None
+
+    correction_bias = getattr(gate, "e_score_correction_bias", None)
+    if correction_bias is not None and (
+        not correction_bias.is_cuda
+        or correction_bias.device != dev
+        or not correction_bias.is_contiguous()
+        or correction_bias.dtype not in (torch.float32, torch.bfloat16)
+        or correction_bias.numel() != SHORTCUT_EXPERTS
+    ):
+        return None
+
+    fc2_norm_w = getattr(fc2_norm, "weight", None) if fc2_norm is not None else None
+    if fc2_norm_w is not None and (
+        not fc2_norm_w.is_cuda
+        or fc2_norm_w.device != dev
+        or not fc2_norm_w.is_contiguous()
+        or fc2_norm_w.dtype != torch.bfloat16
+        or fc2_norm_w.numel() != SHORTCUT_LATENT_H
+    ):
         return None
 
     if not can_use_persistent_shortcut_moe_with_shared(
         routed_input,
-        gate.weight,
+        gate_w,
         fc1_w,
         w1,
         w1_s,
@@ -502,16 +712,16 @@ def try_persistent_shortcut_moe_with_shared(
     ):
         return None
 
-    cfg = getattr(experts, "moe_runner_config", None)
-    clamp_limit = float(getattr(cfg, "gemm1_clamp_limit", 16.0) or 16.0)
-    shared_clamp = float(getattr(shared, "clamp_value", clamp_limit) or clamp_limit)
-    fc2_norm_w = getattr(fc2_norm, "weight", None) if fc2_norm is not None else None
+    raw_clamp = getattr(cfg, "gemm1_clamp_limit", None) if cfg is not None else None
+    clamp_limit = float(16.0 if raw_clamp is None else raw_clamp)
+    raw_shared_clamp = getattr(shared, "clamp_value", None)
+    shared_clamp = float(clamp_limit if raw_shared_clamp is None else raw_shared_clamp)
     fc2_norm_eps = float(getattr(fc2_norm, "variance_epsilon", 1e-6)) if fc2_norm is not None else 1e-6
     bias_on_logits = getattr(moe, "_router_bias_space", "score") == "logit"
 
     return persistent_shortcut_moe_with_shared_sm120(
         routed_input,
-        gate.weight,
+        gate_w,
         fc1_w,
         w1,
         w1_s,
@@ -520,7 +730,7 @@ def try_persistent_shortcut_moe_with_shared(
         fc2_w,
         sh_up_w,
         sh_dn_w,
-        correction_bias=getattr(gate, "e_score_correction_bias", None),
+        correction_bias=correction_bias,
         fc1_latent_scale=fc1_s,
         fc2_norm_w=fc2_norm_w,
         fc2_latent_scale=fc2_s,
@@ -567,12 +777,14 @@ def persistent_hc_boundary_fuse_enabled() -> bool:
 
 
 def persistent_hc_moe_max_m() -> int:
-    """Return configured max M for GB202 Persistent HC MoE (default 16, cap 64)."""
-    raw = os.environ.get("QUASAR_PERSISTENT_HC_MOE_MAX_M", "16").strip()
+    """Return configured max M for GB202 Persistent HC MoE (default 128, cap 128)."""
+    raw = os.environ.get("QUASAR_PERSISTENT_HC_MOE_MAX_M", "").strip().lower()
+    if not raw or raw == "auto":
+        return MAX_PERSISTENT_HC_M_CAP
     try:
         val = int(raw)
     except ValueError:
-        val = 16
+        val = MAX_PERSISTENT_HC_M_CAP
     return max(1, min(MAX_PERSISTENT_HC_M_CAP, val))
 
 
@@ -613,6 +825,7 @@ def can_use_persistent_hc_moe(
     top_k: int,
     *,
     score_func: str = "softmax",
+    max_m: Optional[int] = None,
 ) -> bool:
     if not persistent_hc_moe_enabled() or torch.compiler.is_compiling():
         return False
@@ -626,7 +839,12 @@ def can_use_persistent_hc_moe(
     ):
         return False
     m, hidden = int(x.shape[0]), int(x.shape[1])
-    if m < 1 or m > persistent_hc_moe_max_m():
+    eff_max_m = (
+        min(MAX_PERSISTENT_HC_M_CAP, int(max_m))
+        if max_m is not None
+        else persistent_hc_moe_max_m()
+    )
+    if m < 1 or m > eff_max_m:
         return False
     if (
         w13.ndim != 3
@@ -679,11 +897,12 @@ def can_use_persistent_hc_moe_with_shared(
     shared_down_scale: Optional[torch.Tensor] = None,
     shared_gate_w: Optional[torch.Tensor] = None,
     score_func: str = "softmax",
+    max_m: Optional[int] = None,
 ) -> bool:
     if not persistent_hc_moe_with_shared_enabled():
         return False
     if not can_use_persistent_hc_moe(
-        x, gate_w, w13, w13_sf, w2, w2_sf, top_k, score_func=score_func
+        x, gate_w, w13, w13_sf, w2, w2_sf, top_k, score_func=score_func, max_m=max_m
     ):
         return False
     hidden = int(x.shape[1])
@@ -1546,8 +1765,15 @@ def _make_synthetic_nvfp4_bundle(
 
 
 def _make_synthetic_shortcut_bundle(
-    *, device: torch.device, seed: int = 101, mxfp8_latent: bool = False
+    *,
+    device: torch.device,
+    seed: int = 101,
+    mxfp8_latent: bool = False,
+    mxfp8_shared: Optional[bool] = None,
+    shared_inter: int = 4096,
 ) -> dict[str, Optional[torch.Tensor]]:
+    if mxfp8_shared is None:
+        mxfp8_shared = mxfp8_latent
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
     gate_w = (torch.randn((SHORTCUT_EXPERTS, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.05).contiguous()
@@ -1563,18 +1789,21 @@ def _make_synthetic_shortcut_bundle(
         fc1_s = torch.randint(120, 125, (SHORTCUT_LATENT_H, SHORTCUT_MODEL_H // 32), dtype=torch.uint8, device=device, generator=gen)
         fc2_w = (torch.randn((SHORTCUT_MODEL_H, SHORTCUT_LATENT_H), dtype=torch.float32, device=device, generator=gen) * 0.5).to(torch.float8_e4m3fn).contiguous()
         fc2_s = torch.randint(120, 125, (SHORTCUT_MODEL_H, SHORTCUT_LATENT_H // 32), dtype=torch.uint8, device=device, generator=gen)
-        sh_up_w = (torch.randn((SHORTCUT_MODEL_H, SHORTCUT_MODEL_H), dtype=torch.float32, device=device, generator=gen) * 0.5).to(torch.float8_e4m3fn).contiguous()
-        sh_up_s = torch.randint(120, 125, (SHORTCUT_MODEL_H, SHORTCUT_MODEL_H // 32), dtype=torch.uint8, device=device, generator=gen)
-        sh_dn_w = (torch.randn((SHORTCUT_MODEL_H, SHORTCUT_MODEL_H), dtype=torch.float32, device=device, generator=gen) * 0.5).to(torch.float8_e4m3fn).contiguous()
-        sh_dn_s = torch.randint(120, 125, (SHORTCUT_MODEL_H, SHORTCUT_MODEL_H // 32), dtype=torch.uint8, device=device, generator=gen)
     else:
         fc1_w = (torch.randn((SHORTCUT_LATENT_H, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.04).contiguous()
         fc1_s = None
         fc2_w = (torch.randn((SHORTCUT_MODEL_H, SHORTCUT_LATENT_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.04).contiguous()
         fc2_s = None
-        sh_up_w = (torch.randn((SHORTCUT_MODEL_H, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.04).contiguous()
+
+    if mxfp8_shared:
+        sh_up_w = (torch.randn((shared_inter, SHORTCUT_MODEL_H), dtype=torch.float32, device=device, generator=gen) * 0.5).to(torch.float8_e4m3fn).contiguous()
+        sh_up_s = torch.randint(120, 125, (shared_inter, SHORTCUT_MODEL_H // 32), dtype=torch.uint8, device=device, generator=gen)
+        sh_dn_w = (torch.randn((SHORTCUT_MODEL_H, shared_inter), dtype=torch.float32, device=device, generator=gen) * 0.5).to(torch.float8_e4m3fn).contiguous()
+        sh_dn_s = torch.randint(120, 125, (SHORTCUT_MODEL_H, shared_inter // 32), dtype=torch.uint8, device=device, generator=gen)
+    else:
+        sh_up_w = (torch.randn((shared_inter, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.04).contiguous()
         sh_up_s = None
-        sh_dn_w = (torch.randn((SHORTCUT_MODEL_H, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.04).contiguous()
+        sh_dn_w = (torch.randn((SHORTCUT_MODEL_H, shared_inter), dtype=torch.bfloat16, device=device, generator=gen) * 0.04).contiguous()
         sh_dn_s = None
 
     return {
@@ -1659,7 +1888,7 @@ def _measure_cold_l2_us(
 
 def verify_and_benchmark(
     *,
-    m_values: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64),
+    m_values: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 96, 128),
     warmup: int = 10,
     iters: int = 50,
     graph_replays: int = 5,
@@ -1667,7 +1896,7 @@ def verify_and_benchmark(
 ) -> dict[str, list[dict[str, float | int | str | bool]]]:
     """Verify numerical accuracy, 5/5 CUDA-Graph replay stability, and Cold-L2 speedup.
 
-    Tests BOTH base MoE and MoE+FusedSharedExpert across M=1..16 (Shortcut) and M=1..64 (HC).
+    Tests BOTH base MoE and MoE+FusedSharedExpert across M=1..16 (Shortcut) and M=1..128 (HC).
     """
     device = torch.device("cuda")
     ext = _get_ext()
@@ -1692,12 +1921,14 @@ def verify_and_benchmark(
     # ------------------------------------------------------------------
     if run_shortcut and hasattr(ext, "qf_persistent_shortcut_moe"):
         for latent_mode, is_mxfp8 in (("BF16-latent", False), ("MXFP8-latent", True)):
-            b = _make_synthetic_shortcut_bundle(device=device, seed=101, mxfp8_latent=is_mxfp8)
+            b = _make_synthetic_shortcut_bundle(
+                device=device, seed=101, mxfp8_latent=is_mxfp8, shared_inter=4096
+            )
             persistent_shortcut_moe_prealloc(b["gate_w"])
             if hasattr(ext, "mxfp4_moe_relu2_prealloc"):
                 ext.mxfp4_moe_relu2_prealloc(b["gate_w"], 16, SHORTCUT_LATENT_H, SHORTCUT_INTER, SHORTCUT_TOPK)
-            if is_mxfp8 and hasattr(ext, "mxfp8_w8a16_prealloc"):
-                ext.mxfp8_w8a16_prealloc(b["gate_w"], 16, SHORTCUT_MODEL_H, 4)
+            if hasattr(ext, "mxfp8_w8a16_prealloc"):
+                ext.mxfp8_w8a16_prealloc(b["gate_w"], 16, max(SHORTCUT_MODEL_H, 4096), 4)
 
             if run_base:
                 print(f"\n=== NemoChonk-Nano-95B Persistent Shortcut MoE ({latent_mode}) ===")
@@ -1765,7 +1996,7 @@ def verify_and_benchmark(
                     speedup = b_us / max(p_us, 1e-6)
 
                     print(
-                        f"  M={m:2d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
+                        f"  M={m:3d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
                         f"| baseline={b_us:6.1f} us | speedup={speedup:5.2f}x "
                         f"| cos={cos:.6f} maxErr={max_err:.4e} | CUDAGraph={cg_pass}/{graph_replays}"
                     )
@@ -1783,99 +2014,118 @@ def verify_and_benchmark(
                     )
 
             if run_shared and hasattr(ext, "qf_persistent_shortcut_moe_with_shared"):
-                print(f"\n=== NemoChonk-Nano-95B Persistent Shortcut MoE + Fused Shared ({latent_mode}) ===")
-                for m in m_values:
-                    if m > MAX_PERSISTENT_M:
-                        continue
-                    gen = torch.Generator(device=device)
-                    gen.manual_seed(600 + m)
-                    x = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
-                    sh_x = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
-                    res = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.1).contiguous()
-                    out_p = torch.empty_like(x)
-
-                    def _run_persistent_sh():
-                        persistent_shortcut_moe_with_shared_sm120(
-                            x,
-                            b["gate_w"],
-                            b["fc1_w"],
-                            b["w1"],
-                            b["w1_scale"],
-                            b["w2"],
-                            b["w2_scale"],
-                            b["fc2_w"],
-                            b["sh_up_w"],
-                            b["sh_dn_w"],
-                            correction_bias=b["bias"],
-                            fc1_latent_scale=b["fc1_s"],
-                            fc2_norm_w=b["fc2_norm_w"],
-                            fc2_latent_scale=b["fc2_s"],
-                            shared_x=sh_x,
-                            shared_up_scale=b["sh_up_s"],
-                            shared_down_scale=b["sh_dn_s"],
-                            residual=res,
-                            out=out_p,
-                            clamp_limit=16.0,
-                            shared_clamp_limit=16.0,
-                            fc2_norm_eps=1e-6,
-                            renormalize=True,
-                            bias_on_logits=False,
-                            routed_scale=1.0,
-                            pdl=True,
-                        )
-
-                    def _run_baseline_sh() -> torch.Tensor:
-                        logits = ext.qf_pdl_bf16_gemv(x, b["gate_w"], None, True, 0).float()
-                        tw, tids = ext.route_mistral5_sm120(logits, b["bias"], 10, True, False, 1.0, True)
-                        if is_mxfp8:
-                            lat = ext.mxfp8_w8a16_gemv(x, b["fc1_w"], b["fc1_s"], None, None, True, 0, 0.0)
-                        else:
-                            lat = ext.qf_pdl_bf16_gemv(x, b["fc1_w"], None, True, 0)
-                        y_norm = ext.mxfp4_moe_relu2_decode(
-                            lat, tids, tw, b["w1"], b["w1_scale"], b["w2"], b["w2_scale"],
-                            16.0, None, True, b["fc2_norm_w"], 1e-6, 0,
-                        )
-                        if is_mxfp8:
-                            y_up = ext.mxfp8_w8a16_gemv(y_norm, b["fc2_w"], b["fc2_s"], None, None, True, 0, 0.0)
-                            sh_mid = ext.mxfp8_w8a16_gemv(sh_x, b["sh_up_w"], b["sh_up_s"], None, None, True, 0, 16.0)
-                            sh_out = ext.mxfp8_w8a16_gemv(sh_mid, b["sh_dn_w"], b["sh_dn_s"], None, None, True, 0, 0.0)
-                        else:
-                            y_up = ext.qf_pdl_bf16_gemv(y_norm, b["fc2_w"], None, True, 0)
-                            sh_raw = ext.qf_pdl_bf16_gemv(sh_x, b["sh_up_w"], None, True, 0)
-                            sh_mid = ext.clamped_relu2_sm120(sh_raw, 16.0, False, True)
-                            sh_out = ext.qf_pdl_bf16_gemv(sh_mid, b["sh_dn_w"], None, True, 0)
-                        return (((y_up + sh_out).to(torch.bfloat16)) + res).to(torch.bfloat16)
-
-                    _run_persistent_sh()
-                    torch.cuda.synchronize()
-                    y_base = _run_baseline_sh()
-                    torch.cuda.synchronize()
-
-                    cos = F.cosine_similarity(out_p.float().flatten(), y_base.float().flatten(), dim=0).item()
-                    max_err = (out_p.float() - y_base.float()).abs().max().item()
-                    cg_ok, cg_pass = _check_cuda_graph_replays(_run_persistent_sh, out_p, replays=graph_replays)
-
-                    p_us, p_p10, p_p90 = _measure_cold_l2_us(_run_persistent_sh, l2_flush_buf=l2_flush, warmup=warmup, iters=iters)
-                    b_us, _, _ = _measure_cold_l2_us(_run_baseline_sh, l2_flush_buf=l2_flush, warmup=warmup, iters=iters)
-                    speedup = b_us / max(p_us, 1e-6)
-
+                shared_cases = (
+                    [(4096, True, "S=4096/MXFP8-shared"), (4096, False, "S=4096/BF16-shared"), (3072, False, "S=3072/BF16-shared")]
+                    if not is_mxfp8
+                    else [(4096, True, "S=4096/MXFP8-shared"), (3072, True, "S=3072/MXFP8-shared")]
+                )
+                for shared_inter, sh_is_mxfp8, sh_label in shared_cases:
+                    bs = _make_synthetic_shortcut_bundle(
+                        device=device,
+                        seed=101 + shared_inter + (1 if sh_is_mxfp8 else 0),
+                        mxfp8_latent=is_mxfp8,
+                        mxfp8_shared=sh_is_mxfp8,
+                        shared_inter=shared_inter,
+                    )
                     print(
-                        f"  M={m:2d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
-                        f"| baseline={b_us:6.1f} us | speedup={speedup:5.2f}x "
-                        f"| cos={cos:.6f} maxErr={max_err:.4e} | CUDAGraph={cg_pass}/{graph_replays}"
+                        f"\n=== NemoChonk-Nano-95B Persistent Shortcut MoE + Fused Shared "
+                        f"({latent_mode}, {sh_label}) ==="
                     )
-                    all_results["shortcut_shared"].append(
-                        {
-                            "mode": latent_mode,
-                            "M": m,
-                            "persistent_us": p_us,
-                            "baseline_us": b_us,
-                            "speedup": speedup,
-                            "cos": cos,
-                            "max_err": max_err,
-                            "graph_ok": cg_ok,
-                        }
-                    )
+                    for m in m_values:
+                        if m > MAX_PERSISTENT_M:
+                            continue
+                        gen = torch.Generator(device=device)
+                        gen.manual_seed(600 + m)
+                        x = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
+                        sh_x = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
+                        res = (torch.randn((m, SHORTCUT_MODEL_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.1).contiguous()
+                        out_p = torch.empty_like(x)
+
+                        def _run_persistent_sh():
+                            persistent_shortcut_moe_with_shared_sm120(
+                                x,
+                                bs["gate_w"],
+                                bs["fc1_w"],
+                                bs["w1"],
+                                bs["w1_scale"],
+                                bs["w2"],
+                                bs["w2_scale"],
+                                bs["fc2_w"],
+                                bs["sh_up_w"],
+                                bs["sh_dn_w"],
+                                correction_bias=bs["bias"],
+                                fc1_latent_scale=bs["fc1_s"],
+                                fc2_norm_w=bs["fc2_norm_w"],
+                                fc2_latent_scale=bs["fc2_s"],
+                                shared_x=sh_x,
+                                shared_up_scale=bs["sh_up_s"],
+                                shared_down_scale=bs["sh_dn_s"],
+                                residual=res,
+                                out=out_p,
+                                clamp_limit=16.0,
+                                shared_clamp_limit=16.0,
+                                fc2_norm_eps=1e-6,
+                                renormalize=True,
+                                bias_on_logits=False,
+                                routed_scale=1.0,
+                                pdl=True,
+                            )
+
+                        def _run_baseline_sh() -> torch.Tensor:
+                            logits = ext.qf_pdl_bf16_gemv(x, bs["gate_w"], None, True, 0).float()
+                            tw, tids = ext.route_mistral5_sm120(logits, bs["bias"], 10, True, False, 1.0, True)
+                            if is_mxfp8:
+                                lat = ext.mxfp8_w8a16_gemv(x, bs["fc1_w"], bs["fc1_s"], None, None, True, 0, 0.0)
+                            else:
+                                lat = ext.qf_pdl_bf16_gemv(x, bs["fc1_w"], None, True, 0)
+                            y_norm = ext.mxfp4_moe_relu2_decode(
+                                lat, tids, tw, bs["w1"], bs["w1_scale"], bs["w2"], bs["w2_scale"],
+                                16.0, None, True, bs["fc2_norm_w"], 1e-6, 0,
+                            )
+                            if is_mxfp8:
+                                y_up = ext.mxfp8_w8a16_gemv(y_norm, bs["fc2_w"], bs["fc2_s"], None, None, True, 0, 0.0)
+                            else:
+                                y_up = ext.qf_pdl_bf16_gemv(y_norm, bs["fc2_w"], None, True, 0)
+                            if sh_is_mxfp8:
+                                sh_mid = ext.mxfp8_w8a16_gemv(sh_x, bs["sh_up_w"], bs["sh_up_s"], None, None, True, 0, 16.0)
+                                sh_out = ext.mxfp8_w8a16_gemv(sh_mid, bs["sh_dn_w"], bs["sh_dn_s"], None, None, True, 0, 0.0)
+                            else:
+                                sh_raw = ext.qf_pdl_bf16_gemv(sh_x, bs["sh_up_w"], None, True, 0)
+                                sh_mid = ext.clamped_relu2_sm120(sh_raw, 16.0, False, True)
+                                sh_out = ext.qf_pdl_bf16_gemv(sh_mid, bs["sh_dn_w"], None, True, 0)
+                            return (((y_up + sh_out).to(torch.bfloat16)) + res).to(torch.bfloat16)
+
+                        _run_persistent_sh()
+                        torch.cuda.synchronize()
+                        y_base = _run_baseline_sh()
+                        torch.cuda.synchronize()
+
+                        cos = F.cosine_similarity(out_p.float().flatten(), y_base.float().flatten(), dim=0).item()
+                        max_err = (out_p.float() - y_base.float()).abs().max().item()
+                        cg_ok, cg_pass = _check_cuda_graph_replays(_run_persistent_sh, out_p, replays=graph_replays)
+
+                        p_us, p_p10, p_p90 = _measure_cold_l2_us(_run_persistent_sh, l2_flush_buf=l2_flush, warmup=warmup, iters=iters)
+                        b_us, _, _ = _measure_cold_l2_us(_run_baseline_sh, l2_flush_buf=l2_flush, warmup=warmup, iters=iters)
+                        speedup = b_us / max(p_us, 1e-6)
+
+                        print(
+                            f"  M={m:3d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
+                            f"| baseline={b_us:6.1f} us | speedup={speedup:5.2f}x "
+                            f"| cos={cos:.6f} maxErr={max_err:.4e} | CUDAGraph={cg_pass}/{graph_replays}"
+                        )
+                        all_results["shortcut_shared"].append(
+                            {
+                                "mode": f"{latent_mode}+{sh_label}",
+                                "shared_inter": shared_inter,
+                                "M": m,
+                                "persistent_us": p_us,
+                                "baseline_us": b_us,
+                                "speedup": speedup,
+                                "cos": cos,
+                                "max_err": max_err,
+                                "graph_ok": cg_ok,
+                            }
+                        )
 
     # ------------------------------------------------------------------
     # B. Qwen4-35B & Agent-Venus-125B Persistent HC NVFP4 MoE (Base + Fused Shared)
@@ -1894,13 +2144,15 @@ def verify_and_benchmark(
             if hasattr(ext, "qf_fused_router_topk_prealloc"):
                 ext.qf_fused_router_topk_prealloc(b["gate_w"], min(hc_max_m, 32), num_experts, 4)
             if hasattr(ext, "nvfp4_moe_prealloc"):
-                ext.nvfp4_moe_prealloc(b["w13"], hc_max_m)
+                ext.nvfp4_moe_prealloc(b["w13"], min(hc_max_m, 64))
             if hasattr(ext, "qf_moe_nvfp4_transposed_prealloc"):
-                ext.qf_moe_nvfp4_transposed_prealloc(b["w13"], hc_max_m, hidden, inter, top_k, num_experts)
+                ext.qf_moe_nvfp4_transposed_prealloc(b["w13"], min(hc_max_m, 32), hidden, inter, top_k, num_experts)
 
             if run_base:
                 print(f"\n=== {name} Persistent HC NVFP4 MoE (H={hidden}, I={inter}, E={num_experts}, K={top_k}) ===")
                 for m in m_values:
+                    if m > MAX_PERSISTENT_HC_M_CAP:
+                        continue
                     gen = torch.Generator(device=device)
                     gen.manual_seed(900 + m)
                     x = (torch.randn((m, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
@@ -1930,26 +2182,55 @@ def verify_and_benchmark(
                         )
 
                     def _run_baseline() -> torch.Tensor:
-                        tw, tids, _ = ext.qf_fused_router_topk(
-                            x, b["gate_w"], None, top_k, 0, True, 1.0, True, 0
-                        )
-                        return ext.nvfp4_moe_decode(
-                            x,
-                            tids,
-                            tw,
-                            b["w13"],
-                            b["w13_sf"],
-                            b["g1_alpha"],
-                            b["a1_gscale"],
-                            b["w2"],
-                            b["w2_sf"],
-                            b["g2_alpha"],
-                            b["a2_gscale"],
-                            True,
-                            shared_out,
-                            b["shared_gate_w"],
-                            0,
-                        )
+                        if m <= 16:
+                            tw, tids, _ = ext.qf_fused_router_topk(
+                                x, b["gate_w"], None, top_k, 0, True, 1.0, True, 0
+                            )
+                            return ext.nvfp4_moe_decode(
+                                x,
+                                tids,
+                                tw,
+                                b["w13"],
+                                b["w13_sf"],
+                                b["g1_alpha"],
+                                b["a1_gscale"],
+                                b["w2"],
+                                b["w2_sf"],
+                                b["g2_alpha"],
+                                b["a2_gscale"],
+                                True,
+                                shared_out,
+                                b["shared_gate_w"],
+                                0,
+                            )
+                        parts = []
+                        for s0 in range(0, m, 16):
+                            s1 = min(m, s0 + 16)
+                            xs = x[s0:s1].contiguous()
+                            shs = shared_out[s0:s1].contiguous()
+                            tw, tids, _ = ext.qf_fused_router_topk(
+                                xs, b["gate_w"], None, top_k, 0, True, 1.0, True, 0
+                            )
+                            parts.append(
+                                ext.nvfp4_moe_decode(
+                                    xs,
+                                    tids,
+                                    tw,
+                                    b["w13"],
+                                    b["w13_sf"],
+                                    b["g1_alpha"],
+                                    b["a1_gscale"],
+                                    b["w2"],
+                                    b["w2_sf"],
+                                    b["g2_alpha"],
+                                    b["a2_gscale"],
+                                    True,
+                                    shs,
+                                    b["shared_gate_w"],
+                                    0,
+                                )
+                            )
+                        return torch.cat(parts, dim=0)
 
                     _run_persistent()
                     torch.cuda.synchronize()
@@ -1965,7 +2246,7 @@ def verify_and_benchmark(
                     speedup = b_us / max(p_us, 1e-6)
 
                     print(
-                        f"  M={m:2d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
+                        f"  M={m:3d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
                         f"| baseline={b_us:6.1f} us | speedup={speedup:5.2f}x "
                         f"| cos={cos:.6f} maxErr={max_err:.4e} | CUDAGraph={cg_pass}/{graph_replays}"
                     )
@@ -1990,6 +2271,8 @@ def verify_and_benchmark(
                     dn_s = b["sh_dn_scale"] if is_fp8 else None
                     print(f"\n=== {name} Persistent HC NVFP4 MoE + Fused {sh_mode} (H={hidden}, I={inter}) ===")
                     for m in m_values:
+                        if m > MAX_PERSISTENT_HC_M_CAP:
+                            continue
                         gen = torch.Generator(device=device)
                         gen.manual_seed(1100 + m)
                         x = (torch.randn((m, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
@@ -2022,35 +2305,76 @@ def verify_and_benchmark(
 
                         def _run_baseline_sh() -> torch.Tensor:
                             if is_fp8:
-                                gu = ext.qf_pdl_fp8_gemv(x, gu_w, gu_s, None, True, 0)
+                                if m <= 16:
+                                    gu = ext.qf_pdl_fp8_gemv(x, gu_w, gu_s, None, True, 0)
+                                else:
+                                    gu = (x.float() @ (gu_w.float() * gu_s.float().unsqueeze(-1)).t()).to(torch.bfloat16)
                             else:
-                                gu = ext.qf_pdl_bf16_gemv(x, gu_w, None, True, 0)
+                                if m <= 16:
+                                    gu = ext.qf_pdl_bf16_gemv(x, gu_w, None, True, 0)
+                                else:
+                                    gu = F.linear(x, gu_w)
                             g_part, u_part = gu.split(inter, dim=-1)
                             sh_mid = (F.silu(g_part.float()) * u_part.float()).to(torch.bfloat16).contiguous()
                             if is_fp8:
-                                sh_out = ext.qf_pdl_fp8_gemv(sh_mid, dn_w, dn_s, None, True, 0)
+                                if m <= 16:
+                                    sh_out = ext.qf_pdl_fp8_gemv(sh_mid, dn_w, dn_s, None, True, 0)
+                                else:
+                                    sh_out = (sh_mid.float() @ (dn_w.float() * dn_s.float().unsqueeze(-1)).t()).to(torch.bfloat16)
                             else:
-                                sh_out = ext.qf_pdl_bf16_gemv(sh_mid, dn_w, None, True, 0)
-                            tw, tids, _ = ext.qf_fused_router_topk(
-                                x, b["gate_w"], None, top_k, 0, True, 1.0, True, 0
-                            )
-                            return ext.nvfp4_moe_decode(
-                                x,
-                                tids,
-                                tw,
-                                b["w13"],
-                                b["w13_sf"],
-                                b["g1_alpha"],
-                                b["a1_gscale"],
-                                b["w2"],
-                                b["w2_sf"],
-                                b["g2_alpha"],
-                                b["a2_gscale"],
-                                True,
-                                sh_out,
-                                b["shared_gate_w"],
-                                0,
-                            )
+                                if m <= 16:
+                                    sh_out = ext.qf_pdl_bf16_gemv(sh_mid, dn_w, None, True, 0)
+                                else:
+                                    sh_out = F.linear(sh_mid, dn_w)
+                            if m <= 16:
+                                tw, tids, _ = ext.qf_fused_router_topk(
+                                    x, b["gate_w"], None, top_k, 0, True, 1.0, True, 0
+                                )
+                                return ext.nvfp4_moe_decode(
+                                    x,
+                                    tids,
+                                    tw,
+                                    b["w13"],
+                                    b["w13_sf"],
+                                    b["g1_alpha"],
+                                    b["a1_gscale"],
+                                    b["w2"],
+                                    b["w2_sf"],
+                                    b["g2_alpha"],
+                                    b["a2_gscale"],
+                                    True,
+                                    sh_out,
+                                    b["shared_gate_w"],
+                                    0,
+                                )
+                            parts = []
+                            for s0 in range(0, m, 16):
+                                s1 = min(m, s0 + 16)
+                                xs = x[s0:s1].contiguous()
+                                shs = sh_out[s0:s1].contiguous()
+                                tw, tids, _ = ext.qf_fused_router_topk(
+                                    xs, b["gate_w"], None, top_k, 0, True, 1.0, True, 0
+                                )
+                                parts.append(
+                                    ext.nvfp4_moe_decode(
+                                        xs,
+                                        tids,
+                                        tw,
+                                        b["w13"],
+                                        b["w13_sf"],
+                                        b["g1_alpha"],
+                                        b["a1_gscale"],
+                                        b["w2"],
+                                        b["w2_sf"],
+                                        b["g2_alpha"],
+                                        b["a2_gscale"],
+                                        True,
+                                        shs,
+                                        b["shared_gate_w"],
+                                        0,
+                                    )
+                                )
+                            return torch.cat(parts, dim=0)
 
                         _run_persistent_sh()
                         torch.cuda.synchronize()
@@ -2066,7 +2390,7 @@ def verify_and_benchmark(
                         speedup = b_us / max(p_us, 1e-6)
 
                         print(
-                            f"  M={m:2d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
+                            f"  M={m:3d} | persistent={p_us:6.1f} us (p10={p_p10:5.1f}, p90={p_p90:5.1f}) "
                             f"| baseline={b_us:6.1f} us | speedup={speedup:5.2f}x "
                             f"| cos={cos:.6f} maxErr={max_err:.4e} | CUDAGraph={cg_pass}/{graph_replays}"
                         )
@@ -2099,7 +2423,7 @@ def _main() -> None:
         default="all",
         choices=("all", "base", "shared", "hc", "shortcut"),
     )
-    parser.add_argument("--m", type=str, default="1,2,4,8,16,32,64")
+    parser.add_argument("--m", type=str, default="1,2,4,8,16,32,64,96,128")
     args = parser.parse_args()
     m_vals = tuple(int(x.strip()) for x in args.m.split(",") if x.strip())
     verify_and_benchmark(

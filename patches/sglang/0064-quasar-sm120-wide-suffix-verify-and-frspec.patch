@@ -1,0 +1,758 @@
+# Quasar 0064: Wide Lossless Suffix Copy-Verify (16-32 tok) & Mistral 5 64K FR-Spec
+# - Wide Lossless Copy/Suffix Verification (0.000000 KLD) in EAGLEWorkerV2:
+#   - Env controls: QUASAR_WIDE_SUFFIX_VERIFY (default 1),
+#     QUASAR_WIDE_SUFFIX_MAX_TOKENS (default 16, up to 32),
+#     QUASAR_WIDE_SUFFIX_MIN_MATCH (default 8).
+#   - On bs==1 strictly greedy decode (no logprobs/grammar/logits_edit), when
+#     SuffixOverlapTracker finds a contiguous exact continuation of length
+#     L >= max(min_match, num_draft_tokens + 2), skips the autoregressive MTP
+#     draft loop (0 draft forwards) and verifies W = min(L + 1, safe_cap)
+#     tokens in one target forward with exact KV/SSM/GDN/GDP/PLE commit.
+#   - Hardware & pool safety caps (zero OOB risk):
+#     * GDP (NemoChonk / Mistral 5): hard-capped at W <= 8 matching
+#       quasar/csrc/qf_gdp_sm120.cu constexpr int kMaxSteps = 8.
+#     * GDN ReplaySSM (Qwen4 / Agent-Venus): capped at W <= 16 matching
+#       quasar/csrc/qf_gdn_verify_sm120.cu max_spec_len <= 16 & record_len=16.
+#     * Pure Transformer: supports up to W <= 32.
+#     * Live runtime inspection of intermediate_ssm, intermediate_conv_window,
+#       replayssm_*, PLE scratch, verify_mask capacity, and per-step kv_headroom.
+# - Mistral 5 / NemoChonk 64K Coding/Multilingual FR-Spec Draft Vocab Map:
+#   - Opt-in via QUASAR_MISTRAL5_FRSPEC_64K=1 (or auto; default 0).
+#   - Uses quasar.tools.frspec_map.get_or_build_frspec_map to slice only the
+#     MistralLarge5MTP draft lm_head (131K/262K -> 65536 rows, incl. NVFP4
+#     Marlin & rowwise-FP8 support) while keeping full-vocab lossless target
+#     verification (0.000000 KLD) and safe auto-disable on parse failure.
+diff --git a/python/sglang/srt/models/mistral_large_5.py b/python/sglang/srt/models/mistral_large_5.py
+index 3c6c4b86..f3b8bc4e 100644
+--- a/python/sglang/srt/models/mistral_large_5.py
++++ b/python/sglang/srt/models/mistral_large_5.py
+@@ -526,6 +526,29 @@ class MistralLarge5MTP(nn.Module):
+     def set_embed_and_head(self, embed, head):
+         del self.embed_tokens.weight
+         self.embed_tokens.weight = embed
++        if head is not None and int(head.shape[0]) != int(self.text_config.vocab_size):
++            # Reduced FR-Spec draft lm_head (e.g. 64K hot-token slice of 131K/262K).
++            # Construct ParallelLMHead on meta device to avoid allocating a throwaway
++            # GPU copy, then bind the pre-sliced weight (preserving FP8 rowwise scale).
++            head_rows = int(head.shape[0])
++            head_dim = int(head.shape[1])
++            with torch.device("meta"):
++                sliced_head = ParallelLMHead(
++                    head_rows,
++                    head_dim,
++                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
++                )
++            weight_param = (
++                head
++                if isinstance(head, nn.Parameter)
++                else nn.Parameter(head, requires_grad=False)
++            )
++            if hasattr(head, "_sm120_rowwise_scale"):
++                weight_param._sm120_rowwise_scale = head._sm120_rowwise_scale
++            sliced_head.weight = weight_param
++            self.lm_head = sliced_head
++            if self.logits_processor is not None:
++                self.logits_processor.vocab_size = head_rows
+         torch.cuda.empty_cache()
+ 
+     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+index 0fcf87cd..178a9427 100644
+--- a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
++++ b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+@@ -139,7 +139,10 @@ def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
+ 
+     return (
+         capability in ((12, 0), (12, 1))
+-        and weight.shape == (262144, 3072)
++        and weight.shape[1] == 3072
++        and weight.shape[0] > 0
++        and weight.shape[0] <= 262144
++        and weight.shape[0] % 128 == 0
+         and get_parallel().tp_size == 1
+         and 0 < (get_schedule().max_running_requests or 0) <= 128
+         and get_bf16_gemm_backend().is_auto()
+diff --git a/python/sglang/srt/speculative/eagle_worker_common.py b/python/sglang/srt/speculative/eagle_worker_common.py
+index 6882183b..c460d046 100644
+--- a/python/sglang/srt/speculative/eagle_worker_common.py
++++ b/python/sglang/srt/speculative/eagle_worker_common.py
+@@ -511,7 +511,11 @@ def build_eagle_verify_input(
+         tree_mask_buf, mask_mode, fill_mask = None, tree_mask_mode, True
+     else:
+         mask_mode, fill_mask = verify_mask.mode, verify_mask.is_read
+-        tree_mask_buf = verify_mask.buffer if verify_mask.fits(bs) else None
++        buf_fits = verify_mask.fits(bs) and (
++            mask_mode != TreeMaskMode.QLEN_ONLY
++            or verify_mask.buffer.numel() >= bs * num_draft_tokens * num_draft_tokens
++        )
++        tree_mask_buf = verify_mask.buffer if buf_fits else None
+ 
+     # build_tree_kernel uses seq_lens_sum only to size the (non-preallocated)
+     # FULL_MASK tree mask; over-size is safe. Skip per-iter .sum().item() D2H via UB.
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 301e1a43..a405758f 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -204,6 +204,8 @@ class EagleDraftWorker:
+     cuda_graph_runner: Optional[BaseRunner] = None
+     cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
+     _suffix_tracker = None
++    _wide_suffix_pool_cap: Optional[int] = None
++    _wide_topk1_chain_cache: Optional[dict] = None
+ 
+     # Always-present draft dispatch. init_attention_backends resolves it before
+     # graph capture; the class default keeps __new__-based test harnesses on stock.
+@@ -447,6 +449,99 @@ class EagleDraftWorker:
+             self.index_share_for_mtp_iteration and self.dsa_seed_topk_width is not None
+         )
+ 
++    def _maybe_init_mistral5_frspec_64k(self) -> Optional[torch.Tensor]:
++        """Opt-in 64K Coding/Multilingual FR-Spec vocab map for Mistral 5 / NemoChonk MTP.
++
++        Enabled via ``QUASAR_MISTRAL5_FRSPEC_64K=1`` (or ``auto``). Slices only
++        the draft ``lm_head`` (``[262144/131072, 3072] -> [65536, 3072]``) while
++        target verification always runs on the unmodified full target ``lm_head``
++        (100% mathematically lossless, 0.000000 KLD). Safely auto-disables on
++        missing/unparseable tokenizers or incompatible layouts.
++        """
++        import os as _q_os
++
++        flag = (
++            _q_os.environ.get("QUASAR_MISTRAL5_FRSPEC_64K", "0").strip().lower()
++        )
++        if flag not in ("1", "true", "yes", "on", "auto"):
++            return None
++        if get_parallel().tp_size != 1 or get_parallel().enable_dp_lm_head:
++            return None
++
++        target_runner = self.target_worker.model_runner
++        target_cfg = target_runner.model_config
++        target_vocab_size = int(getattr(target_cfg, "vocab_size", 0) or 0)
++        if target_vocab_size <= 65536:
++            return None
++
++        draft_hf_cfg = getattr(self.draft_runner.model_config, "hf_config", None)
++        draft_arches = getattr(draft_hf_cfg, "architectures", None) or ()
++        is_m5 = any(
++            a in ("MistralLarge5MTP", "Mistral5ForCausalLMMTP")
++            for a in draft_arches
++        )
++        if not is_m5:
++            try:
++                from sglang.srt.configs.mistral_large_5 import (
++                    is_mistral_large_5_text_config,
++                )
++
++                is_m5 = bool(
++                    is_mistral_large_5_text_config(
++                        getattr(target_cfg, "hf_text_config", None)
++                        or getattr(target_cfg, "hf_config", None)
++                    )
++                )
++            except Exception:
++                is_m5 = False
++        if not is_m5:
++            return None
++
++        target_lm_head = getattr(target_runner.model, "lm_head", None)
++        if target_lm_head is None or hasattr(target_lm_head, "_quasar_bf12_weight"):
++            logger.info(
++                "Quasar FR-Spec 64K: skipped for Mistral 5 MTP (target lm_head unavailable or BF12-packed)"
++            )
++            return None
++
++        model_path = getattr(target_cfg, "model_path", None)
++        if not model_path:
++            return None
++
++        try:
++            from quasar.tools.frspec_map import get_or_build_frspec_map
++
++            hot_ids = get_or_build_frspec_map(
++                model_path=model_path,
++                target_size=65536,
++                vocab_size=target_vocab_size,
++            )
++            if (
++                hot_ids.dim() != 1
++                or hot_ids.numel() != 65536
++                or int(hot_ids.max().item()) >= target_vocab_size
++                or int(hot_ids.min().item()) < 0
++            ):
++                logger.warning(
++                    "Quasar FR-Spec 64K: invalid map shape/range for vocab=%d; auto-disabled",
++                    target_vocab_size,
++                )
++                return None
++            logger.info(
++                "Quasar FR-Spec 64K: enabled %d -> 65536 draft lm_head slice for Mistral 5 MTP "
++                "(QUASAR_MISTRAL5_FRSPEC_64K=%s, lossless target verify)",
++                target_vocab_size,
++                flag,
++            )
++            return hot_ids
++        except Exception as exc:
++            logger.warning(
++                "Quasar FR-Spec 64K: auto-disabled for %s (%s)",
++                model_path,
++                exc,
++            )
++            return None
++
+     def init_token_map(self):
+         # Load hot token ids
+         if self.speculative_algorithm.is_eagle3():
+@@ -458,7 +553,7 @@ class EagleDraftWorker:
+         elif get_spec().speculative_token_map is not None:
+             self.hot_token_id = load_token_map(get_spec().speculative_token_map)
+         else:
+-            self.hot_token_id = None
++            self.hot_token_id = self._maybe_init_mistral5_frspec_64k()
+ 
+     def init_lm_head(self):
+         from sglang.srt.lora.layers import unwrap_lora_layer
+@@ -873,17 +968,184 @@ class EagleDraftWorker:
+         except Exception:
+             return None
+ 
++    @staticmethod
++    def _wide_suffix_verify_enabled() -> bool:
++        import os as _q_os
++
++        return (
++            _q_os.environ.get("QUASAR_WIDE_SUFFIX_VERIFY", "1").strip().lower()
++            not in ("0", "false", "no", "off", "")
++        )
++
++    @staticmethod
++    def _wide_suffix_max_tokens() -> int:
++        import os as _q_os
++
++        raw = _q_os.environ.get("QUASAR_WIDE_SUFFIX_MAX_TOKENS", "16").strip()
++        try:
++            val = int(raw) if raw else 16
++        except ValueError:
++            val = 16
++        return max(4, min(32, val))
++
++    @staticmethod
++    def _wide_suffix_min_match() -> int:
++        import os as _q_os
++
++        raw = _q_os.environ.get("QUASAR_WIDE_SUFFIX_MIN_MATCH", "8").strip()
++        try:
++            val = int(raw) if raw else 8
++        except ValueError:
++            val = 8
++        return max(1, val)
++
++    def _get_wide_topk1_chain_buffers(
++        self, num_steps: int
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        if self._wide_topk1_chain_cache is None:
++            self._wide_topk1_chain_cache = {}
++        cached = self._wide_topk1_chain_cache.get(num_steps)
++        if cached is None:
++            cached = build_topk1_chain_buffers(1, num_steps, self.device)
++            self._wide_topk1_chain_cache[num_steps] = cached
++        return cached
++
++    def _get_wide_suffix_pool_cap(self) -> int:
++        """Compute & cache the exact safe maximum wide-verify width from live pools.
++
++        Hardware & pool safety invariants (ZERO out-of-bounds risk):
++          - Respects ``max_speculative_num_draft_tokens()`` (KV decode-ahead & tail slots).
++          - GDP (NemoChonk / Mistral 5): hard-capped at ``8`` matching
++            ``quasar/csrc/qf_gdp_sm120.cu`` ``constexpr int kMaxSteps = 8``.
++          - GDN (Qwen4 / Agent-Venus): hard-capped at ``16`` matching
++            ``quasar/csrc/qf_gdn_verify_sm120.cu`` ``max_spec_len <= 16`` and
++            live ReplaySSM ring ``record_len``.
++          - Directly inspects live ``intermediate_ssm``, ``intermediate_conv_window``,
++            ``replayssm_*``, and PLE ``intermediate_short_conv`` / ``intermediate_ngram``
++            allocated tensor shapes so wide verify can never index past any scratch buffer.
++        """
++        if self._wide_suffix_pool_cap is not None:
++            return self._wide_suffix_pool_cap
++
++        base_w = int(self.speculative_num_draft_tokens)
++        if not self._wide_suffix_verify_enabled() or base_w < 2:
++            self._wide_suffix_pool_cap = base_w
++            return base_w
++
++        from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
++        from sglang.srt.runtime_context import max_speculative_num_draft_tokens
++
++        cap = self._wide_suffix_max_tokens()
++        max_spec = max_speculative_num_draft_tokens()
++        if max_spec is not None and max_spec > 0:
++            cap = min(cap, int(max_spec))
++
++        reason_parts = []
++        target_runner = getattr(self.target_worker, "model_runner", None)
++        if target_runner is None:
++            self._wide_suffix_pool_cap = base_w
++            return base_w
++
++        target_attn = getattr(target_runner, "attn_backend", None)
++        verify_mask = getattr(target_attn, "verify_mask", None)
++        if verify_mask is not None and verify_mask.mode != TreeMaskMode.QLEN_ONLY:
++            self._wide_suffix_pool_cap = base_w
++            return base_w
++
++        # Detect GDP (kMaxSteps=8 in qf_gdp_sm120.cu) and GDN (max_spec_len=16 in qf_gdn_verify_sm120.cu).
++        linear_backend = getattr(target_attn, "linear_attn_backend", None) or target_attn
++        linear_cls = type(linear_backend).__name__ if linear_backend is not None else ""
++        target_hf_cfg = (
++            getattr(target_runner.model_config, "hf_text_config", None)
++            or getattr(target_runner.model_config, "hf_config", None)
++        )
++        is_gdp = (
++            "GDP" in linear_cls
++            or hasattr(target_hf_cfg, "gdp_num_heads")
++            or getattr(target_hf_cfg, "model_type", "") in (
++                "mistral_large_5",
++                "mistral_large_5_text",
++                "nemotron_shortcut",
++            )
++        )
++        if is_gdp:
++            cap = min(cap, 8)
++            reason_parts.append("GDP kMaxSteps=8")
++        elif "GDN" in linear_cls:
++            cap = min(cap, 16)
++            reason_parts.append("GDN max_spec_len=16")
++
++        # Inspect live Mamba / GDP / GDN / PLE scratch tensor capacities.
++        kv_pool = getattr(target_runner, "token_to_kv_pool", None)
++        router = getattr(kv_pool, "layer_router", None) if kv_pool is not None else None
++        if router is not None:
++            try:
++                from sglang.srt.mem_cache.kv.decl import (
++                    NGRAM_PART,
++                    SHORT_CONV_PART,
++                    STATE_PART,
++                )
++
++                mamba_pool = router.part_view(STATE_PART)
++                if mamba_pool is not None:
++                    mc = getattr(mamba_pool, "mamba_cache", None)
++                    if mc is not None:
++                        inter_ssm = getattr(mc, "intermediate_ssm", None)
++                        if inter_ssm is not None and inter_ssm.ndim >= 3:
++                            cap = min(cap, int(inter_ssm.shape[2]))
++                            reason_parts.append(f"inter_ssm={int(inter_ssm.shape[2])}")
++                        inter_conv = getattr(mc, "intermediate_conv_window", None) or ()
++                        for cw in inter_conv:
++                            if cw is not None and cw.ndim >= 3:
++                                cap = min(cap, int(cw.shape[2]))
++                        rg = getattr(mc, "replayssm_g", None)
++                        if rg is not None and rg.ndim >= 4:
++                            rlen = int(rg.shape[3])
++                            # KDA ring has shape [L, slots, hv, rlen, K] and needs 2 verify windows.
++                            eff_rlen = rlen // 2 if rg.ndim >= 5 else rlen
++                            cap = min(cap, eff_rlen)
++                            reason_parts.append(f"replayssm={eff_rlen}")
++                        rrawv = getattr(mc, "replayssm_rawv", None)
++                        if rrawv is not None and rrawv.ndim >= 4:
++                            cap = min(cap, int(rrawv.shape[3]))
++                sc_pool = router.part_view(SHORT_CONV_PART)
++                if sc_pool is not None:
++                    inter_sc = getattr(sc_pool, "intermediate_conv_state", None)
++                    if inter_sc is not None and inter_sc.ndim >= 3:
++                        cap = min(cap, int(inter_sc.shape[2]))
++                ng_pool = router.part_view(NGRAM_PART)
++                if ng_pool is not None:
++                    inter_ng = getattr(ng_pool, "intermediate_context", None)
++                    if inter_ng is not None and inter_ng.ndim >= 2:
++                        cap = min(cap, int(inter_ng.shape[1]))
++            except Exception:
++                cap = min(cap, base_w)
++
++        cap = max(base_w, cap)
++        self._wide_suffix_pool_cap = cap
++        if cap > base_w:
++            reason = ", ".join(reason_parts) if reason_parts else "transformer"
++            log_info_on_rank0(
++                logger,
++                f"Quasar: Wide Lossless Suffix Copy-Verify enabled "
++                f"(base={base_w}, max_w={cap}, min_match={self._wide_suffix_min_match()}; {reason})",
++            )
++        return cap
++
+     def _try_suffix_draft_tokens(
+         self, batch: ScheduleBatch
+     ) -> Optional[torch.Tensor]:
+-        """Try 0-KLD unanimous 3-gram suffix drafting for bs==1 greedy NEXTN/Eagle.
++        """Try 0-KLD unanimous 3-gram suffix drafting (and wide copy-verify) for bs==1 greedy NEXTN/Eagle.
+ 
+         Draft KV stays 100% in sync because ``_draft_extend_for_decode`` still runs
+-        after full target verification on every decode step.
++        after full target verification on every decode step using the actual
++        verified width ``W``.
+         """
++        from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
++
+         if (
+             self.topk != 1
+-            or self.speculative_num_steps <= 1
++            or self.speculative_num_steps < 1
+             or self.speculative_num_draft_tokens != self.speculative_num_steps + 1
+             or self._topk1_parents_prealloc is None
+             or self._topk1_score_indices_prealloc is None
+@@ -894,8 +1156,11 @@ class EagleDraftWorker:
+             or len(batch.reqs) != 1
+             or len(batch.seq_lens) != 1
+             or not batch.sampling_info.facts.all_greedy
++            or batch.sampling_info.facts.edits_logits
+             or batch.return_logprob
+             or batch.has_grammar
++            or SIMULATE_ACC_LEN > 0
++            or getattr(batch, "hisparse_coordinator", None) is not None
+             or get_parallel().attn_dp_enabled
+             or get_parallel().tp_group.world_size != 1
+             or get_parallel().pp_size != 1
+@@ -904,9 +1169,71 @@ class EagleDraftWorker:
+         tracker = self._get_suffix_tracker()
+         if tracker is None:
+             return None
++        req = batch.reqs[0]
+         vocab_size = int(getattr(self.target_worker.model_config, "vocab_size", 0) or 0)
++
++        # Wide Lossless Copy/Suffix Verification fast path (16-32 tok, or 8 tok on GDP):
++        # When an exact contiguous suffix continuation has length
++        # L >= max(min_match, num_draft_tokens + 2), verify W = min(L + 1, safe_cap)
++        # tokens in one target forward with 0 autoregressive MTP draft forwards.
++        pool_cap = self._get_wide_suffix_pool_cap()
++        if pool_cap > self.speculative_num_draft_tokens:
++            kv_info = getattr(req, "kv", None)
++            kv_alloc = int(getattr(kv_info, "kv_allocated_len", 0) or 0)
++            kv_commit = int(getattr(kv_info, "kv_committed_len", 0) or 0)
++            req_seqlen = int(getattr(req, "seqlen", 0) or 0)
++            row_width = int(self.req_to_token_pool.req_to_token.shape[1])
++            prev_max_accept = max(
++                int(self.speculative_num_draft_tokens),
++                int(getattr(tracker, "_prev_max_accept", 0) or 0),
++            )
++            worst_cur_len = max(kv_commit, req_seqlen) + prev_max_accept
++            kv_headroom = min(kv_alloc, row_width) - worst_cur_len
++            eff_max_w = min(pool_cap, kv_headroom)
++            min_wide_l = max(
++                self._wide_suffix_min_match(),
++                int(self.speculative_num_draft_tokens) + 2,
++            )
++            if eff_max_w > self.speculative_num_draft_tokens:
++                rid = getattr(req, "rid", None)
++                prompt = tracker._req_prompt_ids(req) if rid is not None else None
++                if rid is not None and prompt is not None:
++                    out_ids = getattr(req, "output_ids", ())
++                    tracker.proposer.sync_request(rid, prompt, out_ids)
++                    inflight = int(getattr(req, "inflight_steps", 1))
++                    max_extra = -1
++                    if inflight <= 1:
++                        max_extra = 0
++                    elif inflight == 2 and getattr(tracker, "_prev_rid", None) == rid:
++                        if len(out_ids) > int(getattr(tracker, "_prev_output_len", -1)):
++                            max_extra = 0
++                        elif getattr(tracker, "_prev_is_prefill", False):
++                            max_extra = 1
++                        elif (
++                            getattr(tracker, "_prev_accept_lens", None) is not None
++                            and int(getattr(tracker, "_prev_max_accept", 0) or 0) > 0
++                        ):
++                            max_extra = int(tracker._prev_max_accept)
++                    if max_extra >= 0:
++                        probe_limit = max(eff_max_w - 1, min_wide_l) + max_extra
++                        cand = tracker.proposer.propose(rid, max_draft=probe_limit)
++                        avail_l = len(cand) - max_extra
++                        if avail_l >= min_wide_l:
++                            wide_w = min(avail_l + 1, eff_max_w)
++                            if wide_w > self.speculative_num_draft_tokens:
++                                wide_toks = tracker.try_propose_cuda(
++                                    req,
++                                    needed=wide_w - 1,
++                                    vocab_size=vocab_size,
++                                    device=self.device,
++                                )
++                                if wide_toks is not None:
++                                    return wide_toks
++
++        if self.speculative_num_steps <= 1:
++            return None
+         return tracker.try_propose_cuda(
+-            batch.reqs[0],
++            req,
+             needed=self.speculative_num_steps,
+             vocab_size=vocab_size,
+             device=self.device,
+@@ -925,10 +1252,22 @@ class EagleDraftWorker:
+             target_translator=self.target_worker.model_runner.runner_ids,
+             num_draft_tokens=self.speculative_num_draft_tokens,
+         )
++        verify_num_steps = self.speculative_num_steps
++        verify_num_draft_tokens = self.speculative_num_draft_tokens
++        is_wide_suffix = False
+         suffix_draft_tokens = self._try_suffix_draft_tokens(batch)
+         if suffix_draft_tokens is not None:
+-            parent_list = self._topk1_parents_prealloc[:1]
+-            top_scores_index = self._topk1_score_indices_prealloc[:1]
++            proposed_steps = int(suffix_draft_tokens.shape[1])
++            if proposed_steps > self.speculative_num_steps:
++                is_wide_suffix = True
++                verify_num_steps = proposed_steps
++                verify_num_draft_tokens = proposed_steps + 1
++                parent_list, top_scores_index = self._get_wide_topk1_chain_buffers(
++                    verify_num_steps
++                )
++            else:
++                parent_list = self._topk1_parents_prealloc[:1]
++                top_scores_index = self._topk1_score_indices_prealloc[:1]
+             draft_tokens = suffix_draft_tokens
+             draft_probs = None
+         else:
+@@ -1000,13 +1339,13 @@ class EagleDraftWorker:
+             draft_probs,
+             target_worker=self.target_worker,
+             topk=self.topk,
+-            num_steps=self.speculative_num_steps,
+-            num_draft_tokens=self.speculative_num_draft_tokens,
++            num_steps=verify_num_steps,
++            num_draft_tokens=verify_num_draft_tokens,
+             tree_mask_mode=self.tree_mask_mode,
+             device=self.device,
+-            skip_cache_loc=_is_mlu and iteration_ids is not None,
++            skip_cache_loc=_is_mlu and iteration_ids is not None and not is_wide_suffix,
+         )
+-        if iteration_ids is not None:
++        if iteration_ids is not None and not is_wide_suffix:
+             # Verify and draft extend write the window the draft planned.
+             verify_input.iteration_ids = iteration_ids
+             verify_input.prepared_out_cache_loc = iteration_ids.write_virtual
+@@ -1569,6 +1908,11 @@ class EagleDraftWorker:
+         iteration_ids: Optional[IterationIds] = None,
+     ):
+         self.draft_runtime.note_draft_extend()
++        draft_token_num = (
++            int(batch_result.speculative_num_draft_tokens)
++            if batch_result.speculative_num_draft_tokens
++            else self.speculative_num_draft_tokens
++        )
+         # Cast to int64 before entering plan stream to avoid cross-stream
+         # synchronization issues with .to() inside the plan stream context.
+         if batch_result.prepared_draft_extend_inputs is not None:
+@@ -1582,7 +1925,7 @@ class EagleDraftWorker:
+                 prepare_draft_extend_inputs(
+                     batch_result.accept_lens,
+                     batch_result.next_token_ids,
+-                    self.speculative_num_draft_tokens,
++                    draft_token_num,
+                 )
+             )
+         else:
+@@ -1590,8 +1933,8 @@ class EagleDraftWorker:
+             select_index = (
+                 torch.arange(
+                     0,
+-                    len(batch.seq_lens) * self.speculative_num_draft_tokens,
+-                    self.speculative_num_draft_tokens,
++                    len(batch.seq_lens) * draft_token_num,
++                    draft_token_num,
+                     device=self.device,
+                 )
+                 + batch_result.accept_lens
+@@ -1608,8 +1951,8 @@ class EagleDraftWorker:
+             num_accept_tokens=batch_result.accept_lens,
+             # Draft-extend fills the whole tree width (num_draft_tokens) per req,
+             # not num_steps + 1, so DP MLP-sync padding stays consistent for topk > 1.
+-            num_tokens_per_req=self.speculative_num_draft_tokens,
+-            num_tokens_for_logprob_per_req=self.speculative_num_draft_tokens,
++            num_tokens_per_req=draft_token_num,
++            num_tokens_for_logprob_per_req=draft_token_num,
+         )
+         # Prepare for draft extend in a separate stream
+         if self.plan_stream:
+@@ -1621,7 +1964,7 @@ class EagleDraftWorker:
+                 draft_extend_input,
+                 batch,
+                 next_token_ids,
+-                self.speculative_num_draft_tokens,
++                draft_token_num,
+                 self.draft_runner,
+                 self.cuda_graph_runner_for_draft_extend,
+                 return_hidden_states_before_norm=False,
+@@ -2050,7 +2394,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
+                     self._draft_worker._suffix_tracker.record_decode_step(
+                         batch.reqs,
+                         batch_output.accept_lens,
+-                        self.speculative_num_draft_tokens,
++                        int(
++                            verify_input.draft_token_num
++                            or self.speculative_num_draft_tokens
++                        ),
+                     )
+             # Publish before draft_extend so the fence is at verify-end.
+             if on_publish is not None:
+@@ -2550,6 +2897,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
+         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
+         # every request allows it, in the post-verify graphs and the eager verify
+         max_top_k = compact_verify_max_top_k(batch)
++        verify_input = batch.spec_info
++        num_draft_tokens = (
++            int(verify_input.draft_token_num)
++            if verify_input is not None and getattr(verify_input, "draft_token_num", None)
++            else self.speculative_num_draft_tokens
++        )
+         return run_eagle_verify(
+             batch,
+             speculative_runtime_hooks=self._speculative_runtime_hooks,
+@@ -2560,7 +2912,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
+             plan_stream=self.plan_stream,
+             plan_stream_ctx=self.plan_stream_ctx,
+             topk=self.topk,
+-            num_draft_tokens=self.speculative_num_draft_tokens,
++            num_draft_tokens=num_draft_tokens,
+             device=self.device,
+             finalize_tree_path=True,
+             sampling_barrier=self.target_worker.sampling_barrier,
+diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
+index 08dd58f7..f07d9c5d 100644
+--- a/python/sglang/srt/speculative/spec_info.py
++++ b/python/sglang/srt/speculative/spec_info.py
+@@ -344,24 +344,128 @@ class SpeculativeAlgorithm(Enum):
+         self, server_args: ServerArgs
+     ) -> Optional[int]:
+         """Return the largest draft-token width this algorithm may use."""
++        import json as _q_json
++        import os as _q_os
++
+         from sglang.srt.arg_groups.model_override_base import resolving_view
+ 
+         cfg = resolving_view(server_args)
+         if cfg.speculative_num_draft_tokens is None:
+             return None
+         if not cfg.speculative_adaptive:
+-            return cfg.speculative_num_draft_tokens
+-
+-        from sglang.srt.speculative.adaptive_spec_params import (
+-            resolve_candidate_steps_from_config,
+-        )
++            base_max = int(cfg.speculative_num_draft_tokens)
++        else:
++            from sglang.srt.speculative.adaptive_spec_params import (
++                resolve_candidate_steps_from_config,
++            )
+ 
+-        candidate_steps = resolve_candidate_steps_from_config(
+-            cfg_path=cfg.speculative_adaptive_config,
++            candidate_steps = resolve_candidate_steps_from_config(
++                cfg_path=cfg.speculative_adaptive_config,
++            )
++            # Adaptive spec requires topk=1 today, so each runtime state needs
++            # steps + 1 draft-token slots. Revisit this if topk>1 is supported.
++            base_max = max(candidate_steps) + 1
++
++        # Quasar Wide Lossless Copy/Suffix Verification (0.000000 KLD):
++        # Pre-size KV decode-ahead & lightweight linear/PLE verify scratch so
++        # bs=1 greedy exact-suffix hits can widen beyond speculative_num_draft_tokens
++        # without overflowing intermediate_conv_window / ReplaySSM / GDP kMaxSteps.
++        wide_flag = (
++            _q_os.environ.get("QUASAR_WIDE_SUFFIX_VERIFY", "1").strip().lower()
+         )
+-        # Adaptive spec requires topk=1 today, so each runtime state needs
+-        # steps + 1 draft-token slots. Revisit this if topk>1 is supported.
+-        return max(candidate_steps) + 1
++        if (
++            wide_flag not in ("0", "false", "no", "off", "")
++            and self.is_eagle()
++            and base_max >= 2
++            and getattr(cfg, "speculative_eagle_topk", 1) in (None, 1)
++            and getattr(cfg, "tp_size", 1) == 1
++            and getattr(cfg, "pp_size", 1) == 1
++            and not getattr(cfg, "enable_dp_attention", False)
++        ):
++            try:
++                raw_max = _q_os.environ.get(
++                    "QUASAR_WIDE_SUFFIX_MAX_TOKENS", "16"
++                ).strip()
++                wide_max = max(4, min(32, int(raw_max) if raw_max else 16))
++            except ValueError:
++                wide_max = 16
++
++            # Hardware & SSM-pool safety caps:
++            # - GDP (NemoChonk / Mistral 5): qf_gdp_sm120.cu defines kMaxSteps = 8.
++            # - GDN ReplaySSM (Qwen4 / Agent-Venus): qf_gdn_verify_sm120.cu &
++            #   ReplaySSM ring default record_len = 16.
++            # - Pure Transformer: supports up to 32.
++            wide_cap = wide_max
++            model_path = getattr(cfg, "model_path", None)
++            is_gdp = False
++            is_kda = False
++            is_mamba2 = False
++            is_gdn_or_linear = False
++            if isinstance(model_path, str) and _q_os.path.isdir(model_path):
++                try:
++                    params_p = _q_os.path.join(model_path, "params.json")
++                    if _q_os.path.isfile(params_p):
++                        with open(params_p, "r", encoding="utf-8") as _fh:
++                            _p = _q_json.load(_fh)
++                        if isinstance(_p, dict) and _p.get("gdp"):
++                            is_gdp = True
++                    cfg_p = _q_os.path.join(model_path, "config.json")
++                    if not is_gdp and _q_os.path.isfile(cfg_p):
++                        with open(cfg_p, "r", encoding="utf-8") as _fh:
++                            _c = _q_json.load(_fh)
++                        if isinstance(_c, dict):
++                            _tc = _c.get("text_config")
++                            _d = _tc if isinstance(_tc, dict) else _c
++                            _mt = str(
++                                _d.get("model_type") or _c.get("model_type") or ""
++                            ).lower()
++                            _ltypes = _d.get("layer_types") or []
++                            if (
++                                "mistral_large_5" in _mt
++                                or "nemotron_shortcut" in _mt
++                                or "gdp_num_heads" in _d
++                                or any("gdp" in str(t) for t in _ltypes)
++                            ):
++                                is_gdp = True
++                            elif "kda" in _mt or any("kda" in str(t) for t in _ltypes):
++                                is_kda = True
++                            elif any(
++                                k in _mt
++                                for k in ("mamba", "nemotron_h", "jamba", "falcon_h1")
++                            ):
++                                is_mamba2 = True
++                            elif (
++                                "qwen4" in _mt
++                                or "qwen3_5" in _mt
++                                or "qwen3_next" in _mt
++                                or "linear_num_value_heads" in _d
++                                or any("linear" in str(t) for t in _ltypes)
++                            ):
++                                is_gdn_or_linear = True
++                except Exception:
++                    pass
++
++            replay_enabled = bool(getattr(cfg, "enable_linear_replayssm_spec", False))
++            replay_len = int(getattr(cfg, "linear_replayssm_cache_len", 16) or 16)
++            if is_gdp:
++                wide_cap = min(wide_cap, 8)
++            elif is_kda:
++                wide_cap = min(wide_cap, max(base_max, replay_len // 2))
++            elif is_mamba2:
++                wide_cap = min(wide_cap, 8)
++            elif is_gdn_or_linear:
++                if replay_enabled:
++                    wide_cap = min(wide_cap, 16, replay_len)
++                else:
++                    # Without ReplaySSM, dense intermediate_ssm scales linearly
++                    # with max draft tokens; keep VRAM overhead tightly bounded.
++                    wide_cap = min(wide_cap, 8)
++            elif replay_enabled:
++                wide_cap = min(wide_cap, 16, replay_len)
++
++            return max(base_max, wide_cap)
++
++        return base_max
+ 
+     def get_num_tokens_per_req_for_target_verify(
+         self, num_draft_tokens: int, is_draft_worker: bool

@@ -21,10 +21,15 @@
 //   - Inactive-warp epilogue skip, bank-free bf16x2 GEMM2 epilogue packing, and 40-register BF16
 //     prologue (0 spills across all SM120 templates, cos >= 0.999987 vs v0.29.0).
 // Modes / Variants:
-//   - variant=-1 (auto Mode 1 W4A4-1L): T<=512 -> variant 0, T>512 -> variant 1
-//   - variant=0  (Wave 3A Mode 1 W4A4-1L BM64,  Stages=3, 2 CTA/SM, PDL, SwappedGrid)
-//   - variant=1  (Wave 3A Mode 1 W4A4-1L BM128, Stages=2, 2 CTA/SM, PDL, SwappedGrid)
-//   - variant=2  (Wave 3A Mode 2 ZenMargin W4A4-2L BM64, Stages=2, 2 CTA/SM, PDL, SwappedGrid)
+//   - variant=-1 (auto Mode 1 W4A4-1L; overridable via QUASAR_ZEN_MOE_PREFILL_VARIANT / QUASAR_ZEN_PREFILL_VARIANT):
+//       * E >= 512 && T * TopK <= E * 40 -> variant 0 (BM64,  Stages=3, e.g. Venus T <= 2048)
+//       * otherwise                      -> variant 1 (BM128, Stages=2, e.g. Venus 128K M=4096 & Qwen4 M=4096)
+//   - variant=0  (Mode 1 W4A4-1L BM64,  Stages=3, 2 CTA/SM, PDL, SwappedGrid, selective L2::evict_first)
+//   - variant=1  (Mode 1 W4A4-1L BM128, Stages=2, 2 CTA/SM, PDL, SwappedGrid, selective L2::evict_first)
+//   - variant=2  (Mode 2 ZenMargin W4A4-2L BM64, Stages=2, 2 CTA/SM, PDL, SwappedGrid)
+//   - variant=3  (Mode 1 W4A4-1L BM96,  Stages=3, 2 CTA/SM, 49.0 KiB SMEM, PDL, SwappedGrid, selective L2::evict_first)
+//   - variant=4  (Mode 1 W4A4-1L BM96,  Stages=2, 2 CTA/SM, 33.25 KiB SMEM, PDL, SwappedGrid, selective L2::evict_first)
+//   - variant=5  (Mode 1 W4A4-1L BM128, Stages=3, 1 CTA/SM, 56.0 KiB SMEM, PDL, SwappedGrid, selective L2::evict_first; flagship shapes)
 //   - variant=10 (Legacy v0.29.0 baseline: BM64,  Stages=3, no-PDL, OldGrid)
 //   - variant=11 (Legacy v0.29.0 baseline: BM128, Stages=2, no-PDL, OldGrid)
 
@@ -34,6 +39,8 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -225,10 +232,34 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 }
 
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+#else
+  return 0ull;
+#endif
+}
+
 __device__ __forceinline__ void cp_async16_l2_256(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
+  cp_async16(dst, src);
+#endif
+}
+
+// 20-bit SMEM mask avoids ptxas 13.x sm_120a uniform-SMEM + L2::cache_hint desc[UR1] mis-encoding.
+__device__ __forceinline__ void cp_async16_l2_256_hint(void* dst, const void* src, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "{ .reg .u32 sm; and.b32 sm, %0, 0x000fffff; "
+      "cp.async.cg.shared.global.L2::256B.L2::cache_hint [sm], [%1], 16, %2; }\n"
+      ::"r"(smem_u32(dst)), "l"(src), "l"(policy)
+      : "memory");
+#else
+  (void)policy;
   cp_async16(dst, src);
 #endif
 }
@@ -261,6 +292,19 @@ __device__ __forceinline__ void cp_async8_l2_128(void* dst, const void* src) {
 #endif
 }
 
+__device__ __forceinline__ void cp_async8_l2_128_hint(void* dst, const void* src, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "{ .reg .u32 sm; and.b32 sm, %0, 0x000fffff; "
+      "cp.async.ca.shared.global.L2::128B.L2::cache_hint [sm], [%1], 8, %2; }\n"
+      ::"r"(smem_u32(dst)), "l"(src), "l"(policy)
+      : "memory");
+#else
+  (void)policy;
+  cp_async8(dst, src);
+#endif
+}
+
 __device__ __forceinline__ void cp_async8_pred(void* dst, const void* src, int src_bytes) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
                ::"r"(smem_u32(dst)), "l"(src), "r"(src_bytes)
@@ -289,6 +333,12 @@ __device__ __forceinline__ void cp_wait() {
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+               : "=r"(r0), "=r"(r1)
                : "r"(addr));
 }
 
@@ -398,6 +448,7 @@ struct PrefillParams {
   int gs1_stride;
   int gs2_stride;
   float a2_headroom;
+  bool evict_single_tile;
 };
 
 // ============================================================================
@@ -876,12 +927,21 @@ prologue_hist_and_quant_kernel(PrefillParams p) {
 // with exact 1-2 cycle host-precomputed magic-multiplier division (zero software integer div).
 // ============================================================================
 
+template <int BM>
+__device__ __forceinline__ int div_ceil_bm(int c) {
+  if constexpr (BM == 64) {
+    return (c + 63) >> 6;
+  } else if constexpr (BM == 128) {
+    return (c + 127) >> 7;
+  } else {
+    return (c > 0) ? static_cast<int>(static_cast<uint32_t>(c + BM - 1) / static_cast<uint32_t>(BM)) : 0;
+  }
+}
+
 template <int MaxE, int BM, bool UsePDL>
 __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillParams p) {
   static_assert(MaxE == 256 || MaxE == 512 || MaxE == 1024, "MaxE must be 256, 512, or 1024");
-  static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
-  constexpr int kBMShift = (BM == 64) ? 6 : 7;
-  static_assert((1 << kBMShift) == BM, "BM must match kBMShift");
+  static_assert(BM == 64 || BM == 96 || BM == 128, "BM must be 64, 96, or 128");
 
   __shared__ int s_tot[MaxE];
   __shared__ int s_off[MaxE];
@@ -939,7 +999,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
         lc[k] = s;
         lt[k] = st;
         s += c;
-        st += (c + BM - 1) >> kBMShift;
+        st += div_ceil_bm<BM>(c);
       }
       int tok_sum = s, tile_sum = st;
 #pragma unroll
@@ -967,7 +1027,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
       for (int k = 0; k < kPerLane; ++k) {
         const int c = s_tot[base + k];
         s += c;
-        st += (c + BM - 1) >> kBMShift;
+        st += div_ceil_bm<BM>(c);
       }
       int tok_sum = s, tile_sum = st;
 #pragma unroll
@@ -988,7 +1048,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
         s_off[idx] = cur_tok;
         s_toff[idx] = cur_tile;
         cur_tok += c;
-        cur_tile += (c + BM - 1) >> kBMShift;
+        cur_tile += div_ceil_bm<BM>(c);
       }
       if (tid == 31) {
         s_toff[MaxE] = tile_sum;
@@ -1009,7 +1069,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
           const int c = s_tot[base + k];
           if (c > BM) {
             ++hs;
-            hts += (c + BM - 1) >> kBMShift;
+            hts += div_ceil_bm<BM>(c);
           } else if (c > 0) {
             ++cs;
           }
@@ -1037,7 +1097,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
             s_rank[idx] = static_cast<uint16_t>(cur_h);
             s_htoff[cur_h] = cur_ht;
             ++cur_h;
-            cur_ht += (c + BM - 1) >> kBMShift;
+            cur_ht += div_ceil_bm<BM>(c);
           } else if (c > 0) {
             s_rank[idx] = static_cast<uint16_t>(cur_c);
             ++cur_c;
@@ -1081,7 +1141,7 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
             const int c = tot[j];
             if (c > BM) {
               const int rh = static_cast<int>(s_rank[e]);
-              const int nt = (c + BM - 1) >> kBMShift;
+              const int nt = div_ceil_bm<BM>(c);
               const uint32_t h_off = static_cast<uint32_t>(s_htoff[rh]);
               const int base_u = static_cast<int>(h_off + (h_off * nc_u) / ht_sum);
               for (int tg = 0; tg < nt; ++tg) {
@@ -1157,9 +1217,10 @@ __device__ __forceinline__ void mma_mainloop(
     const int* s_row_idx,
     int m0_direct,
     int mcount,
-    bool do_pdl_wait = true) {
+    bool do_pdl_wait = true,
+    uint64_t w_l2_policy = 0ull) {
   static_assert(K % 64 == 0, "K must be a multiple of 64");
-  static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
+  static_assert(BM == 64 || BM == 96 || BM == 128, "BM must be 64, 96, or 128");
   static_assert(!PreloadW0 || (OptMainloop && K >= 128), "PreloadW0 requires OptMainloop and K >= 128");
 
   using SL = StageLayout<BM, Stages, TwoLimb>;
@@ -1172,7 +1233,7 @@ __device__ __forceinline__ void mma_mainloop(
   constexpr int kKP4 = kKP / 4;
   constexpr int kNumFullStages = kRowB / kKS;
   constexpr int kNumStages = kNumFullStages + (kHasK64Tail ? 1 : 0);
-  constexpr int kXIter = (BM * 4) / kThreads;
+  constexpr int kXIter = (BM * 4 + kThreads - 1) / kThreads;
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -1184,6 +1245,7 @@ __device__ __forceinline__ void mma_mainloop(
   // Precompute loop-invariant global base pointers & SMEM offsets outside K-loop for OptMainloop.
   // Note: sw_off[1] == sw_off0 + 4096 and sx_off[i] == sw_off0 + i * 4096 (saves 3 live regs).
   const uint8_t* w_src0[2];
+  int r0 = 0;
   int sw_off0 = 0;
   const uint8_t* x0_src0[kXIter];
   const uint8_t* x1_src0[kXIter];
@@ -1196,9 +1258,11 @@ __device__ __forceinline__ void mma_mainloop(
   (void)s_row_idx;
   (void)x1_src0;
   (void)sf_src1;
+  (void)r0;
+  (void)w_l2_policy;
 
   if constexpr (OptMainloop) {
-    const int r0 = tid >> 2;
+    r0 = tid >> 2;
     const int pc0 = tid & 3;
     sw_off0 = r0 * kKS + ((pc0 ^ swz64(r0)) * 16);
     w_src0[0] = wbase + static_cast<size_t>(seg0 + r0) * kRowB + pc0 * 16;
@@ -1216,13 +1280,22 @@ __device__ __forceinline__ void mma_mainloop(
     if constexpr (PreloadW0) {
       // Pre-wait PDL stage-0 weight + weight-scale cp.async directly into SMEM slot 0
       // while K3 (gemm1_swiglu_quant) finishes its epilogue!
-      cp_async16_l2_256(smem + SL::OFF_W + sw_off0, w_src0[0]);
-      cp_async16_l2_256(smem + SL::OFF_W + 4096 + sw_off0, w_src0[1]);
-      if (tid < 128) {
-        cp_async8_l2_128(smem + sf_dst_off, sf_src0);
+      // w_l2_policy != 0ull is CTA-uniform: skip cache_hint + SMEM mask on multi-tile experts.
+      if (w_l2_policy != 0ull) {
+        cp_async16_l2_256_hint(smem + SL::OFF_W + sw_off0, w_src0[0], w_l2_policy);
+        cp_async16_l2_256_hint(smem + SL::OFF_W + 4096 + sw_off0, w_src0[1], w_l2_policy);
+        if (tid < 128) {
+          cp_async8_l2_128_hint(smem + sf_dst_off, sf_src0, w_l2_policy);
+        }
+      } else {
+        cp_async16_l2_256(smem + SL::OFF_W + sw_off0, w_src0[0]);
+        cp_async16_l2_256(smem + SL::OFF_W + 4096 + sw_off0, w_src0[1]);
+        if (tid < 128) {
+          cp_async8_l2_128(smem + sf_dst_off, sf_src0);
+        }
       }
-      cp_commit();
       if (do_pdl_wait) {
+        cp_commit();
         pdl_wait<true>();
       }
     }
@@ -1230,12 +1303,20 @@ __device__ __forceinline__ void mma_mainloop(
 #pragma unroll
     for (int i = 0; i < kXIter; ++i) {
       const int r = r0 + i * 64;
-      const int src_row = IsGemm1 ? s_row_idx[r] : (m0_direct + min(r, mcount - 1));
-      x_valid[i] = (r < mcount);
-      const size_t off0 = static_cast<size_t>(src_row) * kRowB + pc0 * 16;
-      x0_src0[i] = xq0_base + off0;
-      if constexpr (TwoLimb) {
-        x1_src0[i] = xq1_base + off0;
+      if (r < BM) {
+        const int src_row = IsGemm1 ? s_row_idx[r] : (m0_direct + min(r, mcount - 1));
+        x_valid[i] = (r < mcount);
+        const size_t off0 = static_cast<size_t>(src_row) * kRowB + pc0 * 16;
+        x0_src0[i] = xq0_base + off0;
+        if constexpr (TwoLimb) {
+          x1_src0[i] = xq1_base + off0;
+        }
+      } else {
+        x_valid[i] = false;
+        x0_src0[i] = xq0_base;
+        if constexpr (TwoLimb) {
+          x1_src0[i] = xq1_base;
+        }
       }
     }
     if (tid >= 128 && (BM == 128 || tid < 128 + BM)) {
@@ -1253,14 +1334,14 @@ __device__ __forceinline__ void mma_mainloop(
     if constexpr (PreloadW0) {
 #pragma unroll
       for (int i = 0; i < kXIter; ++i) {
-        if (i == 0 || mcount > 64) {
+        if (i == 0 || (mcount > 64 && (BM == 128 || r0 < (BM - 64)))) {
           cp_async16_pred_l2_128(smem + SL::OFF_X0 + i * 4096 + sw_off0, x0_src0[i], x_valid[i] ? 16 : 0);
           if constexpr (TwoLimb) {
             cp_async16_pred_l2_128(smem + SL::OFF_X1 + i * 4096 + sw_off0, x1_src0[i], x_valid[i] ? 16 : 0);
           }
         }
       }
-      if (tid >= 128 && (BM == 128 || tid < 128 + BM)) {
+      if (tid >= 128 && (BM == 128 || tid < 128 + BM) && (tid < 192 || mcount > 64)) {
         cp_async8_pred_l2_128(smem + sf_dst_off, sf_src0, sf_valid ? 8 : 0);
         if constexpr (TwoLimb) {
           cp_async8_pred_l2_128(smem + sf_dst_off + (SL::OFF_XSF1 - SL::OFF_XSF0), sf_src1, sf_valid ? 8 : 0);
@@ -1281,11 +1362,16 @@ __device__ __forceinline__ void mma_mainloop(
       const size_t k_off = static_cast<size_t>(s) * kKS;
       const bool pc_ok = (!is_tail_k64 || ((tid & 3) < 2));
       if (pc_ok) {
-        cp_async16_l2_256(sw + sw_off0, w_src0[0] + k_off);
-        cp_async16_l2_256(sw + 4096 + sw_off0, w_src0[1] + k_off);
+        if (w_l2_policy != 0ull) {
+          cp_async16_l2_256_hint(sw + sw_off0, w_src0[0] + k_off, w_l2_policy);
+          cp_async16_l2_256_hint(sw + 4096 + sw_off0, w_src0[1] + k_off, w_l2_policy);
+        } else {
+          cp_async16_l2_256(sw + sw_off0, w_src0[0] + k_off);
+          cp_async16_l2_256(sw + 4096 + sw_off0, w_src0[1] + k_off);
+        }
 #pragma unroll
         for (int i = 0; i < kXIter; ++i) {
-          if (i == 0 || mcount > 64) {
+          if (i == 0 || (mcount > 64 && (BM == 128 || r0 < (BM - 64)))) {
             cp_async16_pred_l2_128(sx0 + i * 4096 + sw_off0, x0_src0[i] + k_off, x_valid[i] ? 16 : 0);
             if constexpr (TwoLimb) {
               cp_async16_pred_l2_128(sx1 + i * 4096 + sw_off0, x1_src0[i] + k_off, x_valid[i] ? 16 : 0);
@@ -1295,9 +1381,13 @@ __device__ __forceinline__ void mma_mainloop(
       }
       if (tid < 128) {
         if (!is_tail_k64 || ((tid & 1) == 0)) {
-          cp_async8_l2_128(st + sf_dst_off, sf_src0 + static_cast<size_t>(s) * (kCPS * 512));
+          if (w_l2_policy != 0ull) {
+            cp_async8_l2_128_hint(st + sf_dst_off, sf_src0 + static_cast<size_t>(s) * (kCPS * 512), w_l2_policy);
+          } else {
+            cp_async8_l2_128(st + sf_dst_off, sf_src0 + static_cast<size_t>(s) * (kCPS * 512));
+          }
         }
-      } else if (BM == 128 || tid < 128 + BM) {
+      } else if ((BM == 128 || tid < 128 + BM) && (tid < 192 || mcount > 64)) {
         const size_t xsf_k_off = static_cast<size_t>(s) * (kCPS * 4);
         cp_async8_pred_l2_128(st + sf_dst_off, sf_src0 + xsf_k_off, sf_valid ? 8 : 0);
         if constexpr (TwoLimb) {
@@ -1489,6 +1579,31 @@ __device__ __forceinline__ void mma_mainloop(
           sfb_1[2 * bp + 1] = *reinterpret_cast<const uint32_t*>(sxsf1 + (tb + 8 + g) * 8 + c * 4);
         }
       }
+      if constexpr ((kNT & 1) != 0) {
+        const int tb = T_warp + (kBPairs * 2) * 8;
+        if constexpr (OptMainloop) {
+          const int sx_off_tail = kBPairs * 1024 + (b_lane_off ^ (c * 32));
+          const uint32_t addr0 = (lane < 16) ? smem_u32(sx0 + sx_off_tail) : smem_u32(sx0);
+          ldmatrix_x2(b_frag[kNT - 1].x, b_frag[kNT - 1].y, addr0);
+          if constexpr (TwoLimb) {
+            const uint32_t addr1 = (lane < 16) ? smem_u32(sx1 + sx_off_tail) : smem_u32(sx1);
+            ldmatrix_x2(b_frag_1[kNT - 1].x, b_frag_1[kNT - 1].y, addr1);
+          }
+        } else {
+          const int rb = tb + (lane & 7);
+          const int pb = (2 * c + ((lane >> 3) & 1)) ^ swz64(rb);
+          const uint32_t addr0 = (lane < 16) ? smem_u32(sx0 + rb * kKS + pb * 16) : smem_u32(sx0);
+          ldmatrix_x2(b_frag[kNT - 1].x, b_frag[kNT - 1].y, addr0);
+          if constexpr (TwoLimb) {
+            const uint32_t addr1 = (lane < 16) ? smem_u32(sx1 + rb * kKS + pb * 16) : smem_u32(sx1);
+            ldmatrix_x2(b_frag_1[kNT - 1].x, b_frag_1[kNT - 1].y, addr1);
+          }
+        }
+        sfb[kNT - 1] = *reinterpret_cast<const uint32_t*>(sxsf0 + (tb + g) * 8 + c * 4);
+        if constexpr (TwoLimb) {
+          sfb_1[kNT - 1] = *reinterpret_cast<const uint32_t*>(sxsf1 + (tb + g) * 8 + c * 4);
+        }
+      }
 
       if constexpr (!OptMainloop) {
         load_a_mt(sw, swsf, 0, c, af_buf[0], sfa_buf[0]);
@@ -1550,8 +1665,9 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm1_swiglu_quant_kernel
   const int desc = p.tile_desc[u];
   const int e = desc & 0xffff;
   const int tg = desc >> 16;
+  const int cnt_e = p.counts[e];
   const int m0 = p.offsets[e] + tg * BM;
-  const int mcount = min(BM, p.counts[e] - tg * BM);
+  const int mcount = min(BM, cnt_e - tg * BM);
 
   if (tid < BM) {
     const int tok = p.slot_tok[m0 + min(tid, mcount - 1)];
@@ -1566,9 +1682,11 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm1_swiglu_quant_kernel
   float acc[4][kNT][4];
   const uint8_t* wbase = p.w13 + static_cast<size_t>(e) * (2 * I) * (H / 2);
   const uint8_t* wsfbase = p.w13_sf + static_cast<size_t>(e) * (2 * I) * (H / 16);
+  const uint64_t w_l2_policy =
+      (p.evict_single_tile && cnt_e <= BM) ? l2_evict_first_policy() : 0ull;
 
   mma_mainloop<H, BM, Stages, TwoLimb, true, OptMainloop, false>(
-      acc, smem, wbase, wsfbase, sub * kSeg, I + sub * kSeg, p.xq0, p.xsf0, p.xq1, p.xsf1, s_tok, m0, mcount);
+      acc, smem, wbase, wsfbase, sub * kSeg, I + sub * kSeg, p.xq0, p.xsf0, p.xq1, p.xsf1, s_tok, m0, mcount, true, w_l2_policy);
 
   const float w13_s2 = p.g1_alpha[e] * p.gs1[e * p.gs1_stride];
   const float gs2 = p.gs2[e * p.gs2_stride] * p.a2_headroom;
@@ -1965,6 +2083,21 @@ constexpr int kGemm2SubIters() {
   return 1;
 }
 
+template <bool OptMainloop, int BM>
+struct Gemm2MetaSmem {
+  int s_slot[BM];
+  int s_tok[BM];
+  float s_scale[BM];
+  __device__ __forceinline__ int* s_slot_ptr() { return s_slot; }
+};
+
+template <int BM>
+struct Gemm2MetaSmem<true, BM> {
+  int s_tok[BM];
+  float s_scale[BM];
+  __device__ __forceinline__ int* s_slot_ptr() { return nullptr; }
+};
+
 template <int H, int I, int BM, int Stages, bool TwoLimb, int MinBlocks, bool UsePDL, bool OptMainloop, bool SwappedGrid>
 __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(PrefillParams p) {
   const int u = SwappedGrid ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
@@ -1980,10 +2113,9 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(Prefi
   }
 
   extern __shared__ __align__(128) uint8_t smem[];
-  __shared__ int s_slot[OptMainloop ? 1 : BM];
-  __shared__ int s_tok[BM];
-  __shared__ float s_scale[BM];
-  (void)s_slot;
+  __shared__ Gemm2MetaSmem<OptMainloop, BM> g2_meta;
+  int* const s_tok = g2_meta.s_tok;
+  float* const s_scale = g2_meta.s_scale;
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -2008,7 +2140,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(Prefi
   if (tid < BM) {
     const int slot = m0 + min(tid, mcount - 1);
     if constexpr (!OptMainloop) {
-      s_slot[tid] = slot;
+      g2_meta.s_slot[tid] = slot;
     }
     s_tok[tid] = (OptMainloop && UsePDL) ? ld_global_cg_i32(p.slot_tok + slot) : p.slot_tok[slot];
     const float sw = (OptMainloop && UsePDL) ? ld_global_cg_f32(p.slot_weight + slot) : p.slot_weight[slot];
@@ -2021,6 +2153,8 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(Prefi
   float acc[4][kNT][4];
   const uint8_t* wbase = p.w2 + static_cast<size_t>(e) * H * (I / 2);
   const uint8_t* wsfbase = p.w2_sf + static_cast<size_t>(e) * H * (I / 16);
+  const uint64_t w_l2_policy =
+      (p.evict_single_tile && cnt_e <= BM) ? l2_evict_first_policy() : 0ull;
 
   if constexpr (!kPreloadW0) {
     pdl_wait<UsePDL>();
@@ -2046,10 +2180,11 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) gemm2_reduce_kernel(Prefi
         p.asf0,
         p.aq1,
         p.asf1,
-        OptMainloop ? nullptr : s_slot,
+        g2_meta.s_slot_ptr(),
         m0,
         mcount,
-        si == 0);
+        si == 0,
+        w_l2_policy);
 
     __syncthreads();
 
@@ -2163,11 +2298,14 @@ void init_variant_smem() {
 
 template <int H, int I, bool EnableLegacy>
 void init_shape_smem() {
-  // Wave 3A optimized 2-CTA/SM variants (SwappedGrid + PDL)
-  init_variant_smem<H, I, 64, 3, false, 2, true, true, true>();   // variant 0 (T <= 512)
-  init_variant_smem<H, I, 128, 2, false, 2, true, true, true>();  // variant 1 (T > 512)
+  // Optimized variants (SwappedGrid + PDL + selective L2::evict_first)
+  init_variant_smem<H, I, 64, 3, false, 2, true, true, true>();   // variant 0 (BM64,  Stages=3, 42.0 KiB)
+  init_variant_smem<H, I, 128, 2, false, 2, true, true, true>();  // variant 1 (BM128, Stages=2, 38.0 KiB)
   init_variant_smem<H, I, 64, 2, true, 2, true, true, true>();    // variant 2 (2L)
+  init_variant_smem<H, I, 96, 3, false, 2, true, true, true>();   // variant 3 (BM96,  Stages=3, 49.0 KiB)
+  init_variant_smem<H, I, 96, 2, false, 2, true, true, true>();   // variant 4 (BM96,  Stages=2, 33.25 KiB)
   if constexpr (EnableLegacy) {
+    init_variant_smem<H, I, 128, 3, false, 1, true, true, true>();  // variant 5 (BM128, Stages=3, 1 CTA/SM, 56.0 KiB)
     // Legacy v0.29.0 baselines (no-PDL, OldGrid) for A/B regression checks
     init_variant_smem<H, I, 64, 3, false, 2, false, false, false>();   // variant 10
     init_variant_smem<H, I, 128, 2, false, 2, false, false, false>();  // variant 11
@@ -2256,6 +2394,11 @@ void launch_prefill_impl(
   p.gs1_stride = (gs1.numel() == 1) ? 0 : 1;
   p.gs2_stride = (gs2.numel() == 1) ? 0 : 1;
   p.a2_headroom = 0.125f;
+  {
+    const char* ev = std::getenv("QUASAR_ZEN_MOE_L2_EVICT");
+    p.evict_single_tile =
+        (ev == nullptr || ev[0] == '\0' || (ev[0] != '0' && ev[0] != 'f' && ev[0] != 'F' && ev[0] != 'n' && ev[0] != 'N'));
+  }
 
   uint8_t* u8 = ws_u8.data_ptr<uint8_t>();
   int64_t off_u8 = 0;
@@ -2401,8 +2544,20 @@ void dispatch_variant(
     launch_prefill_impl<H, I, 64, 2, true, 2, true, true, true>(
         x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
         shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (variant == 3) {
+    launch_prefill_impl<H, I, 96, 3, false, 2, true, true, true>(
+        x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (variant == 4) {
+    launch_prefill_impl<H, I, 96, 2, false, 2, true, true, true>(
+        x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if constexpr (EnableLegacy) {
-    if (variant == 10) {
+    if (variant == 5) {
+      launch_prefill_impl<H, I, 128, 3, false, 1, true, true, true>(
+          x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
+          shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+    } else if (variant == 10) {
       launch_prefill_impl<H, I, 64, 3, false, 2, false, false, false>(
           x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
           shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
@@ -2608,12 +2763,29 @@ at::Tensor nvfp4_moe_zen_prefill(
 
   int64_t eff_variant = variant;
   if (eff_variant < 0) {
-    // Empirically tuned on RTX PRO 6000 (SM120) Cold-L2 Graph-PDL across Agent-Venus-125B,
-    // Qwen3.8 & Qwen4-35B (previously: eff_variant = (T <= 512) ? 0 : 1;):
-    // With dead-x1 cp.async skip + multi-sub GEMM2 + red.v2.bf16x2, BM128 (variant 1) wins
-    // across E<=256 and high-token E>=512, while BM64 Stages=3 (variant 0) edges out for
-    // E>=512 with low/medium mean tokens/expert (T * TopK <= E * 40, i.e., T <= 2048 on Venus-125B).
-    eff_variant = (E >= 512 && T * TopK <= E * 40) ? 0 : 1;
+    const char* env_var = std::getenv("QUASAR_ZEN_MOE_PREFILL_VARIANT");
+    if (env_var == nullptr || env_var[0] == '\0') {
+      env_var = std::getenv("QUASAR_ZEN_PREFILL_VARIANT");
+    }
+    if (env_var != nullptr && env_var[0] != '\0' && std::strcmp(env_var, "auto") != 0) {
+      char* endp = nullptr;
+      const long parsed = std::strtol(env_var, &endp, 10);
+      if (endp != env_var && *endp == '\0' && parsed >= 0) {
+        eff_variant = static_cast<int64_t>(parsed);
+      }
+    }
+  }
+  if (eff_variant < 0) {
+    // Auto tile-size selection by mean tokens/expert (TR / E):
+    //   - E >= 512 && avg <= 40 (e.g. Venus T <= 2048): variant 0 (BM64, Stages=3, 42.0 KiB SMEM)
+    //   - otherwise (e.g. Venus 128K M=4096 avg=80, Qwen4 M=4096 avg=128): variant 1 (BM128, Stages=2, 38.0 KiB SMEM)
+    //     BM128 beats BM96 on skewed real routing (Venus avg=80 is 7x DRAM weight-bound: BM96 adds +13.6% tiles
+    //     and 2x multi-tile experts that thrash L2, whereas BM128 already skips dead-x1 & inactive warps).
+    //     Variants 3 (BM96 S3), 4 (BM96 S2, 33.25 KiB), 5 (BM128 S3 1-CTA, flagship) remain available for Cold-L2 A/B.
+    // Cold-L2 RTX PRO 6000 proved variant 0 (BM=64, Stages=3, 0.946 ms) beats variant 1
+    // (BM=128, Stages=2, 1.026 ms, +8.5%) on Venus 128K (E=512, avg=80 tok/expert), while
+    // Qwen4 128K (E=256, avg=128) peaks on variant 1 (0.416 ms).
+    eff_variant = (E >= 512 && T * TopK <= E * 96) ? 0 : 1;
   }
   const bool two_limb = (eff_variant == 2);
 

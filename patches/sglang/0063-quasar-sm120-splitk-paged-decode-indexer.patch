@@ -1,0 +1,198 @@
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index cff20614..2eb97753 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -79,6 +79,31 @@ def _mistral5_stream_overlap_min_m() -> int:
+         return 512
+ 
+ 
++def _splitk_paged_decode_max_m() -> int:
++    raw = os.environ.get("QUASAR_SPLITK_PAGED_INDEXER_MAX_M", "8").strip()
++    try:
++        return max(1, int(raw))
++    except ValueError:
++        return 8
++
++
++def _splitk_paged_decode_min_len() -> int:
++    raw = os.environ.get("QUASAR_SPLITK_PAGED_INDEXER_MIN_LEN", "262144").strip()
++    try:
++        return max(0, int(raw))
++    except ValueError:
++        return 262144
++
++
++def _splitk_paged_decode_in_graph() -> bool:
++    return os.environ.get("QUASAR_SPLITK_PAGED_INDEXER_IN_GRAPH", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
+ def _dense_prefix_rows(kv_len: int, q_len: int, topk: int) -> int:
+     # Query i sees the cached prefix plus i + 1 keys.
+     return min(q_len, max(0, topk - (kv_len - q_len)))
+@@ -182,6 +207,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 bf16_indexer_topk_enabled,
+                 fused_topk_enabled,
+                 sparse_mqa_indexer_sm120_enabled,
++                splitk_paged_decode_indexer_enabled,
+             )
+ 
+             self._use_sm120_indexer = sparse_mqa_indexer_sm120_enabled(
+@@ -197,10 +223,19 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 head_dim=self.index_head_dim,
+                 topk=self.index_topk,
+             )
++            self._use_sm120_splitk_paged_decode = splitk_paged_decode_indexer_enabled(
++                n_heads=self.index_n_heads,
++                head_dim=self.index_head_dim,
++                topk=self.index_topk,
++            )
+         except ImportError:
+             self._use_sm120_indexer = False
+             self._use_sm120_fused_topk = False
+             self._use_sm120_bf16_indexer_topk = False
++            self._use_sm120_splitk_paged_decode = False
++        self._splitk_max_m = _splitk_paged_decode_max_m()
++        self._splitk_min_len = _splitk_paged_decode_min_len()
++        self._splitk_in_graph = _splitk_paged_decode_in_graph()
+         # FlashMLA's sparse kernels tile top-k slots by 128.
+         if self.index_topk % 128 != 0:
+             raise ValueError(
+@@ -298,7 +333,13 @@ class SparseMqaAttnBackend(AttentionBackend):
+             from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+ 
+             pages = self.req_to_token[:, ::INDEX_PAGE][req] // INDEX_PAGE
+-            planned = self.index_topk == 2048 and not self.ordered
++            use_splitk = (
++                self._use_sm120_splitk_paged_decode
++                and self._splitk_in_graph
++                and not self.ordered
++                and 1 <= count <= self._splitk_max_m
++            )
++            planned = self.index_topk == 2048 and not self.ordered and not use_splitk
+             if mode.is_target_verify() and planned:
+                 # Reuse the same per-query block table across all verify layers.
+                 pages = pages[rows.requests]
+@@ -306,7 +347,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 rows=rows,
+                 pages=pages,
+                 starts=torch.zeros_like(rows.context_lens)
+-                if self.index_topk == 2048 and not planned
++                if self.index_topk == 2048 and not planned and not use_splitk
+                 else None,
+                 topk_lens=rows.context_lens.clamp(max=self.index_topk),
+                 topk_plans=tuple(
+@@ -320,7 +361,7 @@ class SparseMqaAttnBackend(AttentionBackend):
+                         _mqa_schedule(rows.context_lens[i : i + chunk], self.num_sms)
+                         for i in range(0, count, chunk)
+                     )
+-                    if not self._use_sm120_indexer
++                    if not self._use_sm120_indexer and not use_splitk
+                     else ()
+                 ),
+             )
+@@ -337,6 +378,49 @@ class SparseMqaAttnBackend(AttentionBackend):
+                     16,
+                     64,
+                 )
++        if self._use_sm120_splitk_paged_decode and self._splitk_in_graph and not self.ordered:
++            try:
++                from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                    sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120,
++                )
++
++                prealloc_m = min(
++                    self._splitk_max_m,
++                    max(1, int(max_num_tokens), int(max_bs)),
++                )
++                max_pages = max(1, self.score_width // INDEX_PAGE)
++                dev = self.req_to_token.device
++                dummy_q = torch.zeros(
++                    (prealloc_m, self.index_n_heads, self.index_head_dim),
++                    device=dev,
++                    dtype=torch.float8_e4m3fn,
++                )
++                dummy_w = torch.zeros(
++                    (prealloc_m, self.index_n_heads), device=dev, dtype=torch.float32
++                )
++                dummy_k = torch.zeros(
++                    (1, INDEX_PAGE * (self.index_head_dim + 4)),
++                    device=dev,
++                    dtype=torch.uint8,
++                )
++                dummy_bt = torch.zeros(
++                    (prealloc_m, max_pages), device=dev, dtype=torch.int32
++                )
++                dummy_ctx = torch.zeros((prealloc_m,), device=dev, dtype=torch.int32)
++                sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
++                    dummy_q,
++                    dummy_w,
++                    dummy_k,
++                    dummy_bt,
++                    dummy_ctx,
++                    topk=self.index_topk,
++                    num_heads=self.index_n_heads,
++                    group_rows=1,
++                )
++            except Exception as exc:
++                logger.warning(
++                    "Quasar: split-K paged decode indexer prealloc skipped: %s", exc
++                )
+ 
+     def get_cuda_graph_seq_len_fill_value(self):
+         return 1
+@@ -833,6 +917,50 @@ class SparseMqaAttnBackend(AttentionBackend):
+                 return torch.stack((slots, slots), dim=1)
+             return slots
+ 
++        if (
++            self._use_sm120_splitk_paged_decode
++            and not packed
++            and not self.ordered
++            and not fmha
++            and 1 <= num_rows <= self._splitk_max_m
++            and ((max_len is None and self._splitk_in_graph) or (max_len is not None and max_len >= self._splitk_min_len))
++        ):
++            from quasar.kernels.sparse_mqa_indexer_sm120 import (
++                sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120,
++            )
++
++            mode = forward_batch.forward_mode
++            if mode.is_decode():
++                bt = page_table
++                r2r = None
++                grp = 1
++            elif mode.is_target_verify():
++                draft_n = int(forward_batch.spec_info.draft_token_num)
++                if decode and decode.topk_plans:
++                    bt = page_table
++                    r2r = None
++                    grp = draft_n if (num_rows % draft_n == 0) else 1
++                else:
++                    bt = page_table
++                    r2r = rows.requests
++                    grp = draft_n if (num_rows % draft_n == 0) else 1
++            else:
++                bt = page_table
++                r2r = rows.requests
++                grp = 1
++            return sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
++                index_q,
++                index_weights,
++                index_keys,
++                bt,
++                rows.context_lens,
++                topk=self.index_topk,
++                num_heads=self.index_n_heads,
++                group_rows=grp,
++                row_to_req=r2r,
++                emit_slots=True,
++            )
++
+         slots = rows.requests.new_empty((num_rows, self.index_topk))
+         chunk = _score_chunk_size(width)
+         for start in range(0, num_rows, chunk):

@@ -266,7 +266,7 @@ def resolve_persistent_hc_moe_m_range(
     if shape == (2560, 640, 512, 10):
         default_min, default_max = 8, 16
     elif shape == (2048, 512, 256, 8):
-        default_min, default_max = 16, 16
+        default_min, default_max = 16, 32
     else:
         return 1, 0
 
@@ -281,8 +281,8 @@ def resolve_persistent_hc_moe_m_range(
     except ValueError:
         max_m = default_max
 
-    min_m = max(1, min(64, min_m))
-    max_m = max(0, min(64, max_m))
+    min_m = max(1, min(128, min_m))
+    max_m = max(0, min(128, max_m))
     return min_m, max_m
 
 
@@ -292,17 +292,19 @@ def resolve_persistent_hc_moe_with_shared_m_range(
     """Resolve silicon-proven (min_m, max_m) window for `qf_persistent_hc_moe_with_shared`.
 
     Cold-L2 + live RTX PRO 6000 benchmarks (FP32 router parity cos>=0.99995, 5/5 CUDA-Graph bit-exact):
-      - Qwen4-35B-A3B (H=2048, I=512, E=256, K=8): wins across M=1..64
-        (1.39x at M=1; live DFlash2 +17.0% C2, +12.6% C4, +5.5% C16 -> 2,621 tok/s).
+      - Qwen4-35B-A3B (H=2048, I=512, E=256, K=8): wins across M=1..32
+        (C1/C2/C4 live wins: C2 +6.1%, C4 +7.3%; FlashInfer TC wins at M>=64);
+        overridable up to 128 via `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M`.
       - Agent-Venus-125B (H=2560, I=640, E=512, K=10): wins across M=1..16
-        (1.20x at M=1, 1.09-1.13x at M=2..8, 1.30x / -4.18 ms/48L at M=16);
-        overridable up to 64 via `QUASAR_PERSISTENT_HC_MOE_MAX_M`.
+        (1.20x at M=1, 1.09-1.13x at M=2..8, 1.30x / -4.18 ms/48L at M=16; FlashInfer TC wins at M>=32);
+        overridable up to 128 via `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M` /
+        `QUASAR_PERSISTENT_HC_MOE_MAX_M`.
     Override via `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MIN_M` /
     `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M` (or `QUASAR_PERSISTENT_HC_MOE_MAX_M`).
     """
     shape = (int(H), int(I), int(E), int(topk))
     if shape == (2048, 512, 256, 8):
-        default_min, default_max = 1, 64
+        default_min, default_max = 1, 32
     elif shape == (2560, 640, 512, 10):
         default_min, default_max = 1, 16
     else:
@@ -326,8 +328,8 @@ def resolve_persistent_hc_moe_with_shared_m_range(
     except ValueError:
         max_m = default_max
 
-    min_m = max(1, min(64, min_m))
-    max_m = max(0, min(64, max_m))
+    min_m = max(1, min(128, min_m))
+    max_m = max(0, min(128, max_m))
     return min_m, max_m
 
 
@@ -922,6 +924,7 @@ def try_quasar_persistent_hc_moe_with_shared(
         shared_down_scale=sh_dn_s,
         shared_gate_w=sgw,
         score_func=score_func,
+        max_m=max_m,
     ):
         return None
 
@@ -1064,7 +1067,7 @@ def try_quasar_persistent_hc_moe(
     x_c = x if x.is_contiguous() else x.contiguous()
     if csf_mode is None:
         if not mod.can_use_persistent_hc_moe(
-            x_c, gate_w, w13, w13_sf, w2, w2_sf, K, score_func=score_func
+            x_c, gate_w, w13, w13_sf, w2, w2_sf, K, score_func=score_func, max_m=max_m
         ):
             return None
     else:

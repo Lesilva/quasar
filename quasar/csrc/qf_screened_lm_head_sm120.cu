@@ -26,8 +26,9 @@
 //        Store rounded-UP BF16 upper bound ub_bf16[m, v] >= ub (full FP32 dynamic range, 2B/elem,
 //        <= 8 MiB at M=16, 100% resident in Blackwell's 128 MiB L2 cache!). Reduce max(lb) within
 //        each CTA first so only 1 guarded atomicMax per CTA updates global T_lb[m].
-//        When WRITE_LOGITS is enabled, stream lb(v) (< T_lb - 2*margin for pruned rows) via
-//        st.global.cs (L1+L2 evict-first) so out_logits never evicts ub_bf16 from L2.
+//        When WRITE_LOGITS is enabled, stream -INFINITY for pruned rows via st.global.cs
+//        (L1+L2 evict-first) so out_logits never evicts ub_bf16 from L2 and downstream
+//        argmax / softmax / min_p treats pruned rows as exact prob = 0.0 (0.000000 KLD).
 //     3. Stage 1B (L2-Resident Vectorized uint4 Filter, <5-15 us):
 //        Read ub_bf16[m, 0..V-1] from L2 via 128-bit uint4 loads (8 BF16s/thread) and compare
 //        against the FINAL global T_lb[m]. Append ONLY true survivors (ub >= T_lb[m], typically
@@ -364,10 +365,20 @@ struct alignas(256) ScreenedWorkspace {
     int32_t true_surv_count[kMaxM];
     int32_t overflow_flags[kMaxM];
     int32_t overflow_any;
-    int32_t pad[15];
+    float dyn_band_margin;
+    int32_t pad[14];
     uint64_t best_pair[kMaxM];
     alignas(256) int32_t cand_ids[kMaxM][kMaxCandidates];
 };
+
+__global__ void __launch_bounds__(32)
+screen_set_band_margin_kernel(
+        ScreenedWorkspace* __restrict__ ws,
+        float margin) {
+    if (threadIdx.x == 0) {
+        ws->dyn_band_margin = margin;
+    }
+}
 
 // ============================================================================
 // Load-Time GPU Packer: Exact BF16 or Rowwise-FP8 -> 4-Bit Block-32 Screen + row_err
@@ -721,9 +732,9 @@ screen_stage1a_q4_fma_kernel(
             if (lane < kStage1FmaWarps && (v0 + lane) < V) {
                 int64_t const out_idx = static_cast<int64_t>(m) * V + (v0 + lane);
                 if constexpr (kOutFp32) {
-                    st_evict_f32(reinterpret_cast<float*>(out_logits) + out_idx, lb_r);
+                    st_evict_f32(reinterpret_cast<float*>(out_logits) + out_idx, __uint_as_float(0xFF800000u));
                 } else {
-                    st_evict_bf16(reinterpret_cast<bf16*>(out_logits) + out_idx, __float2bfloat16_rn(lb_r));
+                    st_evict_bf16(reinterpret_cast<bf16*>(out_logits) + out_idx, __ushort_as_bfloat16(0xFF80u));
                 }
             }
         }
@@ -955,9 +966,9 @@ screen_stage1a_q4_tc_kernel(
             if constexpr (kWriteLogits) {
                 int64_t const out_idx = static_cast<int64_t>(m) * V + vr;
                 if constexpr (kOutFp32) {
-                    st_evict_f32(reinterpret_cast<float*>(out_logits) + out_idx, lb_r);
+                    st_evict_f32(reinterpret_cast<float*>(out_logits) + out_idx, __uint_as_float(0xFF800000u));
                 } else {
-                    st_evict_bf16(reinterpret_cast<bf16*>(out_logits) + out_idx, __float2bfloat16_rn(lb_r));
+                    st_evict_bf16(reinterpret_cast<bf16*>(out_logits) + out_idx, __ushort_as_bfloat16(0xFF80u));
                 }
             }
         }
@@ -999,7 +1010,9 @@ screen_stage1b_filter_kernel(
     int32_t const num_vecs = V_stride >> 3;  // V_stride / 8 (16B uint4 vectors)
 
     float const final_t_lb = ordered_u32_to_float(ld_acq_u32(&ws->max_lb_u32[m]));
-    float const thresh = final_t_lb - band_margin;
+    float const eff_band =
+        (band_margin < 0.0f) ? fmaxf(ld_acq_f32(&ws->dyn_band_margin), 0.0f) : band_margin;
+    float const thresh = final_t_lb - eff_band;
     uint4 const* const ub_vecs =
         reinterpret_cast<uint4 const*>(ub_bf16 + static_cast<int64_t>(m) * V_stride);
 
@@ -1252,7 +1265,10 @@ screen_finalize_greedy_kernel(
     pdl_trigger(pdl);
 }
 
+static thread_local float g_tls_band_margin = -1.0f;
+
 inline float get_screened_band_margin() {
+    if (g_tls_band_margin >= 0.0f) return g_tls_band_margin;
     char const* raw = std::getenv("QUASAR_SCREENED_LM_HEAD_BAND");
     if (raw == nullptr || raw[0] == '\0') return 0.0f;
     char* end = nullptr;
@@ -1407,7 +1423,7 @@ inline void launch_screened_pipeline(
     launch_pdl(stream, dim3(1), dim3(128), pdl, screen_init_kernel, x_ptr, ws, M, H, pdl);
 
     // Stage 1A: 4-bit Block-32 screen -> L2-resident rounded-UP BF16 UB + global T_lb
-    // Use SM120 BF16 Tensor Core for M=2..8 (H%128==0) — beats FMA <4> by 1.54x–1.76x at M=4!
+    // Use SM120 BF16 Tensor Core for M=2..16 (H%128==0) — beats FMA <4> by 1.54x–1.76x at M=4!
     if (M <= 1) {
         dim3 const s1a_grid((V + kStage1FmaWarps - 1) / kStage1FmaWarps);
         launch_pdl(stream, s1a_grid, dim3(kStage1FmaThreads), pdl,
@@ -1585,7 +1601,17 @@ at::Tensor qf_screened_lm_head_logits(
     }
 
     ScreenedWorkspace* ws = nullptr;
-    float const band_margin = get_screened_band_margin();
+    float band_margin = get_screened_band_margin();
+    if (band_margin == 0.0f) {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone) {
+            // Read ws->dyn_band_margin dynamically on replay so a single captured graph
+            // serves both greedy (0.0) and T>0 min_p (>0.0) batches safely!
+            band_margin = -1.0f;
+        }
+    }
     if (out_fp32) {
         launch_screened_pipeline<true, true>(
             x, w_exact, w_scale_opt, w_q4, w_q4_scale, row_err, out.data_ptr(), band_margin, pdl, ws);
@@ -1594,4 +1620,27 @@ at::Tensor qf_screened_lm_head_logits(
             x, w_exact, w_scale_opt, w_q4, w_q4_scale, row_err, out.data_ptr(), band_margin, pdl, ws);
     }
     return out;
+}
+
+extern "C" __attribute__((visibility("default")))
+void qf_screened_lm_head_set_tls_band_margin(float margin) {
+    qf_screened_lm_head_impl::g_tls_band_margin =
+        (std::isfinite(margin) && margin >= 0.0f) ? margin : -1.0f;
+}
+
+extern "C" __attribute__((visibility("default")))
+void qf_screened_lm_head_set_device_band_margin(float margin) {
+    using namespace qf_screened_lm_head_impl;
+    if (!g_screen_state.ws_buf.defined()) return;
+    float const clamped = (std::isfinite(margin) && margin > 0.0f) ? margin : 0.0f;
+    c10::cuda::CUDAGuard guard(g_screen_state.ws_buf.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(g_screen_state.device).stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    auto* ws = reinterpret_cast<ScreenedWorkspace*>(g_screen_state.ws_buf.data_ptr());
+    screen_set_band_margin_kernel<<<1, 1, 0, stream>>>(ws, clamped);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

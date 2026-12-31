@@ -1,0 +1,150 @@
+diff --git a/python/sglang/srt/layers/attention/sdsa_backend.py b/python/sglang/srt/layers/attention/sdsa_backend.py
+index 70197b9e..8040a4ea 100644
+--- a/python/sglang/srt/layers/attention/sdsa_backend.py
++++ b/python/sglang/srt/layers/attention/sdsa_backend.py
+@@ -193,7 +193,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
+         forward_batch: ForwardBatch,
+         save_kv_cache: bool = True,
+         *,
+-        sdsa_index_q: torch.Tensor,
++        sdsa_index_q: Optional[torch.Tensor],
+         sdsa_index_k: torch.Tensor,
+         **kwargs,
+     ) -> torch.Tensor:
+diff --git a/python/sglang/srt/models/mistral_large_5_indexer.py b/python/sglang/srt/models/mistral_large_5_indexer.py
+index ec4b94cb..c7424e05 100644
+--- a/python/sglang/srt/models/mistral_large_5_indexer.py
++++ b/python/sglang/srt/models/mistral_large_5_indexer.py
+@@ -166,12 +166,8 @@ class MistralLarge5Indexer(nn.Module):
+         self.k_norm = nn.LayerNorm(self.head_dim, eps=eps)
+ 
+     def forward(
+-        self, hidden_states: torch.Tensor
++        self, hidden_states: torch.Tensor, *, skip_q: bool = False
+     ) -> dict[str, torch.Tensor | nn.LayerNorm | None]:
+-        from sglang.kernels.ops.attention.dsa.sparse_mqa_indexer import (
+-            quantize_sparse_mqa_queries,
+-        )
+-
+         num_tokens = hidden_states.shape[0]
+         kw = None
+         if self.tiny_kw and 1 <= num_tokens <= 16 and self.wk_weights.bias is None:
+@@ -193,7 +189,11 @@ class MistralLarge5Indexer(nn.Module):
+         # Even when every key is causal, a later step can cross the top-k
+         # threshold. Keep writing K while omitting the query projection.
+         q_fp8 = weights = None
+-        if get_capture_attention_variant() != DSA_DENSE:
++        if not skip_q and get_capture_attention_variant() != DSA_DENSE:
++            from sglang.kernels.ops.attention.dsa.sparse_mqa_indexer import (
++                quantize_sparse_mqa_queries,
++            )
++
+             q, _ = self.wq_b(self.q_input_norm(hidden_states))
+             weights = kw[:, self.head_dim : self.head_dim + self.n_heads]
+             q = q.view(num_tokens, self.n_heads, self.head_dim)
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 44767192..05c96734 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -106,9 +106,13 @@ from sglang.srt.model_executor.cuda_graph_config import (
+     check_cuda_graph_backend,
+ )
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+     is_in_breakable_cuda_graph,
+ )
++from sglang.srt.model_executor.runner_utils.prefill_graph import (
++    is_in_prefill_graph_scope,
++)
+ from sglang.srt.model_loader.weight_utils import default_weight_loader
+ from sglang.srt.models.mistral_large_5_indexer import (
+     MistralLarge5Indexer,
+@@ -1039,6 +1043,7 @@ class NemotronShortcutAttention(nn.Module):
+             use_dp_attention_reduce=is_dp_attention_enabled(),
+             prefix=add_prefix("o_proj", prefix),
+         )
++        self.index_topk = getattr(config, "index_topk", None)
+         indexer_cls = (
+             MistralLarge5Indexer
+             if is_mistral_large_5_text_config(config)
+@@ -1060,6 +1065,54 @@ class NemotronShortcutAttention(nn.Module):
+             prefix=add_prefix("attn", prefix),
+         )
+ 
++    def _should_skip_short_index_q(self, forward_batch: ForwardBatch) -> bool:
++        """Skip dead index_q/weights projections when all causal keys <= index_topk.
++
++        ``index_k`` (and ``k_norm``) are always still computed and written into
++        the KV cache so future turns or chunks crossing ``index_topk`` have
++        complete index keys. Host lengths only (zero GPU-to-CPU sync); disabled
++        during CUDA graph capture, torch.compile, or prefill-graph scope.
++        """
++        index_topk = self.index_topk
++        if (
++            index_topk is None
++            or index_topk <= 0
++            or not _quasar_env_flag("QUASAR_SDSA_SKIP_SHORT_INDEX_Q", "1")
++            or torch.compiler.is_compiling()
++            or is_in_breakable_cuda_graph()
++            or is_in_prefill_graph_scope()
++        ):
++            return False
++        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
++            return False
++        mode = forward_batch.forward_mode
++        is_m5 = isinstance(self.indexer, MistralLarge5Indexer)
++        if mode == ForwardMode.EXTEND:
++            lengths = getattr(forward_batch, "seq_lens_cpu", None)
++            if (
++                lengths is not None
++                and lengths.device.type == "cpu"
++                and lengths.numel() > 0
++            ):
++                return int(lengths.max()) <= index_topk
++            if is_m5:
++                ext = getattr(forward_batch, "extend_seq_lens_cpu", None)
++                pref = getattr(forward_batch, "extend_prefix_lens_cpu", None)
++                if ext and pref and len(ext) == len(pref):
++                    return max(p + e for p, e in zip(pref, ext)) <= index_topk
++            return False
++        # Eager short decode on Mistral 5 (SparseMqaAttnBackend uses _causal_slots
++        # whenever index_q is None; SdsaAttnBackend.forward_decode requires index_q).
++        if mode == ForwardMode.DECODE and is_m5 and not batch_invariant_or_deterministic():
++            lengths = getattr(forward_batch, "seq_lens_cpu", None)
++            if (
++                lengths is not None
++                and lengths.device.type == "cpu"
++                and lengths.numel() > 0
++            ):
++                return int(lengths.max()) <= index_topk
++        return False
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -1079,7 +1132,10 @@ class NemotronShortcutAttention(nn.Module):
+         if self.indexer is None:
+             out = self.attn(q, k, v, forward_batch)
+         else:
+-            out = self.attn(q, k, v, forward_batch, **self.indexer(idx_input))
++            skip_q = self._should_skip_short_index_q(forward_batch)
++            out = self.attn(
++                q, k, v, forward_batch, **self.indexer(idx_input, skip_q=skip_q)
++            )
+         if output_rows is not None:
+             out = out[output_rows]
+         out, _ = self.o_proj(out, skip_all_reduce=skip_all_reduce)
+@@ -1109,8 +1165,10 @@ class NemotronShortcutIndexer(nn.Module):
+             prefix=add_prefix("k_proj", prefix),
+         )
+ 
+-    def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
+-        index_q, _ = self.q_proj(hidden_states)
++    def forward(
++        self, hidden_states: torch.Tensor, *, skip_q: bool = False
++    ) -> dict[str, Optional[torch.Tensor]]:
++        index_q = None if skip_q else self.q_proj(hidden_states)[0]
+         index_k, _ = self.k_proj(hidden_states)
+         return {"sdsa_index_q": index_q, "sdsa_index_k": index_k}
+ 

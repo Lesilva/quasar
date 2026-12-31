@@ -18,17 +18,22 @@ large-vocabulary language model heads (Qwen4 152K×2048, Venus 262K×2560, NemoC
     (typically 32–256 rows, <10 µs) with a 100% CUDA-Graph-safe overflow fallback.
 
 Environment controls:
-  - ``QUASAR_SCREENED_LM_HEAD`` (default ``"0"`` until silicon-verified; set ``"1"`` or ``"auto"``).
+  - ``QUASAR_SCREENED_LM_HEAD`` (default ``"auto"``; set ``"0"`` to disable or ``"1"`` to force).
   - ``QUASAR_SCREENED_LM_HEAD_AUTO_MIN_FREE_MIB`` (default ``"1400"`` MiB post-pack VRAM floor for ``"auto"``).
-  - ``QUASAR_SCREENED_LM_HEAD_MAX_M`` (default ``"8"``, max ``"16"``).
+  - ``QUASAR_SCREENED_LM_HEAD_MAX_M`` (default ``"16"`` BF16 / ``"8"`` FP8 for logits mode, max ``"16"``).
+  - ``QUASAR_SCREENED_LM_HEAD_DIRECT_ARGMAX`` (default ``"1"``; uses ``qf_screened_lm_head_greedy`` with zero ``[M, V]`` HBM logits write on pure greedy steps).
+  - ``QUASAR_SCREENED_LM_HEAD_GREEDY_MAX_M`` (default ``"16"`` BF16 / ``"8"`` FP8 in direct-argmax mode).
+  - ``QUASAR_SCREENED_LM_HEAD_MAX_GRAPH_BS`` (default ``"4"``; caps dual-graph capture to ``bs <= 4`` so ``C4`` NEXTN ``4x4=16`` and ``C2`` DFlash2-8 ``2x8=16`` are captured without bloating decode graphs).
+  - ``QUASAR_SCREENED_LM_HEAD_MIN_P`` (default ``"1"``; exact ``0.000000`` KLD ``T>0`` ``min_p`` band screening).
   - ``QUASAR_SCREENED_LM_HEAD_SIGMA`` (default ``"8.0"``; ``"0"`` = pure worst-case Cauchy-Schwarz).
   - ``QUASAR_SCREENED_LM_HEAD_INF_COEFF`` (default ``"1.5"``; L-inf outlier-protection coefficient).
-  - ``QUASAR_SCREENED_LM_HEAD_BAND`` (default ``"0.0"``; ``0.0`` = greedy-only exact argmax, ``>0`` = exact top-mass band in logit units).
+  - ``QUASAR_SCREENED_LM_HEAD_BAND`` (default ``"0.0"``; ``0.0`` = greedy / dynamic ``min_p``, ``>0`` = explicit top-mass band in logit units).
   - ``QUASAR_SCREENED_LM_HEAD_PDL`` (default ``"1"``).
 """
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import functools
 import logging
@@ -41,11 +46,17 @@ import torch
 logger = logging.getLogger(__name__)
 
 MAX_SCREENED_M = 16
+MAX_SCREENED_GRAPH_BS = 4
 DEFAULT_MAX_V = 262144
 DEFAULT_AUTO_MIN_FREE_MIB = 1400
+MIN_P_SCREEN_FLOOR = 1e-3
+MAX_MIN_P_BAND_MARGIN = 12.0
+MIN_P_BAND_SAFETY_EPS = 0.15
 QUASAR_SCREENED_VARIANT = "quasar_screened"
+QUASAR_SCREENED_GREEDY_VARIANT = "quasar_screened_greedy"
 QUASAR_EXACT_VARIANT = "quasar_exact"
 _PREALLOC_MAX_V: dict[int, int] = {}
+_LAST_DEVICE_BAND_MARGIN: dict[int, float] = {}
 _LOGGED_ACTIVE = False
 
 
@@ -140,12 +151,126 @@ def screened_lm_head_enabled() -> bool:
     )
 
 
-def screened_lm_head_max_m() -> int:
-    return max(1, min(MAX_SCREENED_M, _env_int("QUASAR_SCREENED_LM_HEAD_MAX_M", 8)))
+def screened_lm_head_max_m(is_fp8: Optional[bool] = None) -> int:
+    """Effective token cap for Screened Verify ``lm_head`` (logits mode).
+
+    Cold-L2 SM120 silicon measurements show BF16 ``lm_head`` stays 1.45x faster up to
+    ``M=16``, whereas rowwise-FP8 ``lm_head`` peaks at ``M=1..8`` (1.20x–1.59x) and
+    regresses at ``M=16`` (0.62x–0.69x) due to 2-pass Stage-1A + ``ub_buf``/``-inf``
+    traffic. Cap FP8 auto-default at 8 while keeping BF16 at 16 (overridable via env).
+    """
+    default_cap = 8 if is_fp8 else 16
+    return max(1, min(MAX_SCREENED_M, _env_int("QUASAR_SCREENED_LM_HEAD_MAX_M", default_cap)))
+
+
+def screened_lm_head_direct_argmax_enabled() -> bool:
+    """Return True when direct-argmax ``qf_screened_lm_head_greedy`` is enabled (default ``"1"``)."""
+    if not _env_flag("QUASAR_SCREENED_LM_HEAD_DIRECT_ARGMAX", "1"):
+        return False
+    if not screened_lm_head_enabled():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(ext, "qf_screened_lm_head_greedy")
+
+
+def screened_lm_head_greedy_max_m(is_fp8: Optional[bool] = None) -> int:
+    """Effective token cap for Direct-Argmax Screened ``lm_head`` (``kWriteLogits=false``).
+
+    Cold-L2 SM120 silicon measurements confirm BF16 direct-argmax stays 1.46x faster up to
+    ``M=16``, whereas rowwise-FP8 Stage-1A at ``M=16`` is 0.61x–0.69x vs exact FP8 GEMM
+    even with ``kWriteLogits=false`` (peaking at ``M=1..8``, 1.16x–1.60x). Cap FP8 at 8
+    and keep BF16 at 16 unless explicitly overridden via env.
+    """
+    default_cap = 8 if is_fp8 else MAX_SCREENED_M
+    if os.environ.get("QUASAR_SCREENED_LM_HEAD_GREEDY_MAX_M", "").strip():
+        return max(
+            1,
+            min(
+                MAX_SCREENED_M,
+                _env_int("QUASAR_SCREENED_LM_HEAD_GREEDY_MAX_M", default_cap),
+            ),
+        )
+    if os.environ.get("QUASAR_SCREENED_LM_HEAD_MAX_M", "").strip():
+        return max(
+            1,
+            min(
+                MAX_SCREENED_M,
+                _env_int("QUASAR_SCREENED_LM_HEAD_MAX_M", default_cap),
+            ),
+        )
+    return default_cap
+
+
+def screened_lm_head_max_graph_bs() -> int:
+    return max(
+        1,
+        _env_int("QUASAR_SCREENED_LM_HEAD_MAX_GRAPH_BS", MAX_SCREENED_GRAPH_BS),
+    )
+
+
+def screened_lm_head_min_p_enabled() -> bool:
+    """Return True when exact ``T>0`` ``min_p`` band screening is enabled (default ``"1"``)."""
+    return _env_flag("QUASAR_SCREENED_LM_HEAD_MIN_P", "1")
 
 
 def _default_pdl() -> bool:
     return _env_flag("QUASAR_SCREENED_LM_HEAD_PDL", "1")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_band_margin_hooks():
+    """Resolve optional C ABI hooks from ``qfuse_ext`` for zero-overhead band margin updates."""
+    ext = _get_ext()
+    so_path = getattr(ext, "__file__", None) if ext is not None else None
+    if not so_path or not os.path.isfile(so_path):
+        return None, None
+    try:
+        lib = ctypes.CDLL(so_path)
+        set_tls = getattr(lib, "qf_screened_lm_head_set_tls_band_margin", None)
+        set_dev = getattr(lib, "qf_screened_lm_head_set_device_band_margin", None)
+        if set_tls is not None:
+            set_tls.argtypes = [ctypes.c_float]
+            set_tls.restype = None
+        if set_dev is not None:
+            set_dev.argtypes = [ctypes.c_float]
+            set_dev.restype = None
+        return set_tls, set_dev
+    except Exception:
+        return None, None
+
+
+def can_dynamic_device_band_margin() -> bool:
+    """Return True when the compiled extension supports CUDA-Graph-safe device band updates."""
+    _, set_dev = _load_band_margin_hooks()
+    return set_dev is not None
+
+
+def set_screened_band_margin(
+    band_margin: float,
+    device: Optional[torch.device] = None,
+) -> bool:
+    """Update the persistent GPU ``dyn_band_margin`` before replaying a ``quasar_screened`` graph.
+
+    No-op when the requested margin matches the last value written for this device (0 launches in
+    steady-state greedy or steady-state ``min_p`` serving).
+    """
+    _, set_dev = _load_band_margin_hooks()
+    if set_dev is None or torch.cuda.is_current_stream_capturing():
+        return False
+    margin = float(band_margin) if math.isfinite(band_margin) and band_margin > 0.0 else 0.0
+    if isinstance(device, str):
+        device = torch.device(device)
+    if device is not None and getattr(device, "type", None) == "cuda":
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    elif torch.cuda.is_available():
+        dev_idx = torch.cuda.current_device()
+    else:
+        dev_idx = 0
+    if _LAST_DEVICE_BAND_MARGIN.get(dev_idx) == margin:
+        return True
+    set_dev(ctypes.c_float(margin))
+    _LAST_DEVICE_BAND_MARGIN[dev_idx] = margin
+    return True
 
 
 def extract_rowwise_scale(
@@ -352,13 +477,15 @@ def maybe_get_screened_lm_head(
     lm_head._quasar_screened_skip = False
     logger.info(
         "Quasar: SM120 Screened Verify lm_head active [%d, %d] "
-        "(mode=%s, exact=%s, screen=%.1f MiB, max_m=%d, sigma=%.1f, band=%.2f)",
+        "(mode=%s, exact=%s, screen=%.1f MiB, max_m=%d, greedy_max_m=%d, direct_argmax=%s, sigma=%.1f, band=%.2f)",
         v,
         h,
         mode,
         "rowwise_fp8" if is_fp8 else "bf16",
         packed.screen_bytes / (1024.0 * 1024.0),
-        screened_lm_head_max_m(),
+        screened_lm_head_max_m(is_fp8=is_fp8),
+        screened_lm_head_greedy_max_m(is_fp8=is_fp8),
+        screened_lm_head_direct_argmax_enabled(),
         screened_lm_head_sigma(),
         screened_lm_head_band_margin(),
     )
@@ -441,35 +568,149 @@ def prepare_screened_lm_head_for_model(model: torch.nn.Module) -> int:
             return 0
 
     screened = maybe_get_screened_lm_head(lm_head)
-    return screened_lm_head_max_m() if screened is not None else 0
+    return (
+        screened_lm_head_max_m(is_fp8=(weight.dtype == torch.float8_e4m3fn))
+        if screened is not None
+        else 0
+    )
+
+
+def get_target_lm_head_logit_scale(model: torch.nn.Module) -> Optional[float]:
+    """Return positive ``logit_scale`` of target ``LogitsProcessor`` if != 1.0, else None."""
+    _, processor = _find_target_lm_head_and_processor(model)
+    if processor is None:
+        return None
+    scale = getattr(processor, "logit_scale", None)
+    if scale is None:
+        return None
+    scale_f = float(scale)
+    return scale_f if (math.isfinite(scale_f) and scale_f > 0.0 and scale_f != 1.0) else None
+
+
+def get_target_lm_head_is_fp8(model: torch.nn.Module) -> bool:
+    """Return True if the target model's ``lm_head`` weight is ``float8_e4m3fn``."""
+    lm_head, _ = _find_target_lm_head_and_processor(model)
+    weight = getattr(lm_head, "weight", None) if lm_head is not None else None
+    return isinstance(weight, torch.Tensor) and weight.dtype == torch.float8_e4m3fn
+
+
+def compute_screened_band_margin(
+    forward_batch,
+    *,
+    logit_scale: Optional[float] = None,
+) -> Optional[float]:
+    """Compute exact Screened ``lm_head`` band margin for ``forward_batch``, or ``None`` if ineligible.
+
+    Guarantees strict ``0.000000`` KLD for BOTH ``T=0.0`` (greedy) and ``T>0`` ``min_p`` sampling:
+      - Returns ``None`` when ``return_logprob`` is requested.
+      - Returns ``None`` when any stage edits logits (grammar, watermark, penalties,
+        logit_bias, custom_logit_processor, sanitize) or sampling mask is requested.
+      - Returns ``None`` on target_verify when accept thresholds (< 1.0) inspect tail probs.
+      - Greedy batches (``facts.all_greedy``): returns ``max(0.0, QUASAR_SCREENED_LM_HEAD_BAND)``.
+      - ``T>0`` ``min_p`` batches (``QUASAR_SCREENED_LM_HEAD_MIN_P=1``, ``facts.need_min_p``,
+        ``not facts.need_top_p``, every non-greedy row has ``min_p >= 1e-3``): returns
+        ``band_margin = -T_max * log(min_p_min) + 0.15`` (capped at ``<= 12.0``; falls back to
+        exact ``lm_head`` when wider). Pruned rows are masked to ``-inf`` so ``min_p``
+        renormalization produces ``0.000000`` KLD!
+      - Explicit ``QUASAR_SCREENED_LM_HEAD_BAND > 0``: allows non-greedy batches using that band.
+    """
+    if forward_batch is None or getattr(forward_batch, "return_logprob", False):
+        return None
+    info = getattr(forward_batch, "sampling_info", None)
+    if info is None:
+        return None
+    if getattr(info, "sampling_mask_batch_indices", None) is not None:
+        return None
+    facts = getattr(info, "facts", None)
+    if facts is None or getattr(facts, "edits_logits", True):
+        return None
+    fm = getattr(forward_batch, "forward_mode", None)
+    if fm is not None and fm.is_target_verify():
+        try:
+            from sglang.srt.runtime_context import get_spec
+
+            spec = get_spec()
+            if (
+                float(getattr(spec, "speculative_accept_threshold_single", 1.0)) < 1.0
+                or float(getattr(spec, "speculative_accept_threshold_acc", 1.0)) < 1.0
+            ):
+                return None
+        except Exception:
+            pass
+
+    env_band = screened_lm_head_band_margin()
+    if getattr(facts, "all_greedy", False):
+        return env_band
+
+    if (
+        screened_lm_head_min_p_enabled()
+        and getattr(facts, "need_min_p", False)
+        and not getattr(facts, "need_top_p", False)
+    ):
+        min_p = float(getattr(facts, "min_non_greedy_min_p", 0.0) or 0.0)
+        max_t = float(getattr(facts, "max_non_greedy_temp", 0.0) or 0.0)
+        if (
+            math.isfinite(min_p)
+            and min_p >= MIN_P_SCREEN_FLOOR
+            and math.isfinite(max_t)
+            and max_t > 0.0
+        ):
+            eff_min_p = min(min_p, 1.0)
+            margin = -max_t * math.log(eff_min_p) + MIN_P_BAND_SAFETY_EPS
+            if logit_scale is not None and math.isfinite(logit_scale) and logit_scale > 0.0:
+                margin = margin / float(logit_scale)
+            if math.isfinite(margin) and 0.0 <= margin <= MAX_MIN_P_BAND_MARGIN:
+                return max(margin, env_band)
+
+    return env_band if env_band > 0.0 else None
 
 
 def batch_allows_screened_lm_head(forward_batch) -> bool:
-    """Return True iff ``forward_batch`` can use Screened ``lm_head`` with 0.000000 KLD.
+    """Return True iff ``forward_batch`` can use Screened ``lm_head`` with 0.000000 KLD."""
+    return compute_screened_band_margin(forward_batch) is not None
 
-    Guarantees strict losslessness for BOTH ``T=0.0`` (greedy) and ``T>0`` (sampling):
-      - Never engages when ``return_logprob`` is requested.
-      - Never engages when any stage edits logits (grammar, watermark, penalties,
-        logit_bias, custom_logit_processor, sanitize) or sampling mask is requested.
-      - Never engages on target_verify when accept thresholds (< 1.0) inspect tail probs.
-      - With default ``QUASAR_SCREENED_LM_HEAD_BAND=0.0``, engages ONLY when
-        ``sampling_info.facts.all_greedy`` is True (``T=0`` / ``top_k=1``), so ``T=0.7``
-        and all non-greedy batches route cleanly to exact ``lm_head`` (0.000000 KLD!).
-      - With explicit ``QUASAR_SCREENED_LM_HEAD_BAND > 0``, also allows non-greedy
-        sampling batches using the exact top-mass logit band.
+
+def batch_allows_screened_direct_argmax(forward_batch) -> bool:
+    """Return True iff ``forward_batch`` can run direct-argmax ``qf_screened_lm_head_greedy``.
+
+    Eliminates the ``[M, V]`` HBM logits write and downstream ``argmax`` read on strictly
+    greedy batches whose consumers explicitly support ``LogitsProcessorOutput.quasar_greedy_token_ids``:
+      - Regular decode (``is_decode()`` without beam search)
+      - EAGLE / EAGLE3 / NEXTN target verify (``is_target_verify()`` + ``is_eagle()``)
+      - DFlash / DFlash2 target verify (``is_target_verify()`` + ``is_dflash()``, non-compact)
     """
+    if not screened_lm_head_direct_argmax_enabled():
+        return False
+    if screened_lm_head_band_margin() > 0.0:
+        return False
     if forward_batch is None or getattr(forward_batch, "return_logprob", False):
         return False
+    if getattr(forward_batch, "beam", None) is not None:
+        return False
+    if getattr(forward_batch, "ragged_verify_layout", None) is not None:
+        return False
+    fm = getattr(forward_batch, "forward_mode", None)
+    if fm is None or not (fm.is_decode() or fm.is_target_verify()):
+        return False
+    if fm.is_target_verify():
+        spec_alg = getattr(forward_batch, "spec_algorithm", None)
+        if spec_alg is None or not (spec_alg.is_eagle() or spec_alg.is_dflash()):
+            return False
     info = getattr(forward_batch, "sampling_info", None)
     if info is None:
         return False
     if getattr(info, "sampling_mask_batch_indices", None) is not None:
         return False
-    facts = getattr(info, "facts", None)
-    if facts is None or getattr(facts, "edits_logits", True):
+    if getattr(info, "watermark", None) is not None:
         return False
-    fm = getattr(forward_batch, "forward_mode", None)
-    if fm is not None and fm.is_target_verify():
+    facts = getattr(info, "facts", None)
+    if (
+        facts is None
+        or not getattr(facts, "all_greedy", False)
+        or getattr(facts, "edits_logits", True)
+    ):
+        return False
+    if fm.is_target_verify():
         try:
             from sglang.srt.runtime_context import get_spec
 
@@ -481,9 +722,7 @@ def batch_allows_screened_lm_head(forward_batch) -> bool:
                 return False
         except Exception:
             pass
-    if getattr(facts, "all_greedy", False):
-        return True
-    return screened_lm_head_band_margin() > 0.0
+    return True
 
 
 def screened_lm_head_greedy(
@@ -495,17 +734,27 @@ def screened_lm_head_greedy(
     pdl: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Direct 100% lossless greedy verify returning ``(argmax_ids, argmax_vals, survivor_counts)``."""
+    global _LOGGED_ACTIVE
     ext = _get_ext()
     if ext is None or not hasattr(ext, "qf_screened_lm_head_greedy"):
         raise RuntimeError("qfuse_ext.qf_screened_lm_head_greedy is not compiled")
 
-    x_c = x.contiguous()
+    x_c = x.reshape(-1, screened.hidden_size).contiguous()
     dev_idx = x_c.device.index or 0
     if (
         _PREALLOC_MAX_V.get(dev_idx, 0) < screened.vocab_size
         and not torch.cuda.is_current_stream_capturing()
     ):
         prealloc(x_c, max_v=screened.vocab_size)
+
+    if not _LOGGED_ACTIVE:
+        _LOGGED_ACTIVE = True
+        logger.info(
+            "Quasar: Screened Verify lm_head engaged (M=%d, V=%d, H=%d, mode=direct_argmax)",
+            int(x_c.shape[0]),
+            screened.vocab_size,
+            screened.hidden_size,
+        )
 
     sc_c = w_scale.reshape(-1).contiguous() if w_scale is not None else None
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
@@ -528,13 +777,14 @@ def screened_lm_head_logits(
     w_scale: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     out_dtype: Optional[torch.dtype] = None,
+    band_margin: Optional[float] = None,
     pdl: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Drop-in lossless greedy-exact logits scatter for ``LogitsProcessor._compute_lm_head``.
+    """Drop-in lossless greedy / ``min_p``-exact logits scatter for ``LogitsProcessor``.
 
     Every surviving candidate row receives its exact dot product; every proven-loser row
-    receives its Cauchy-Schwarz lower bound ``lb(v) < T_lb <= s_exact(argmax)``, guaranteeing
-    bit-exact ``argmax`` (0.000000 KLD) for greedy verify!
+    receives ``-inf`` so downstream ``argmax`` and ``min_p`` softmax renormalization
+    produce exact ``0.000000`` KLD with zero tail leakage!
     """
     global _LOGGED_ACTIVE
     ext = _get_ext()
@@ -576,17 +826,63 @@ def screened_lm_head_logits(
 
     sc_c = w_scale.reshape(-1).contiguous() if w_scale is not None else None
     use_pdl = _default_pdl() if pdl is None else bool(pdl)
-    logits_2d = ext.qf_screened_lm_head_logits(
-        x_2d,
-        w_exact.contiguous(),
-        sc_c,
-        screened.w_q4,
-        screened.w_q4_scale,
-        screened.row_err,
-        out_2d,
-        out_fp32,
-        use_pdl,
+
+    use_dyn_band = (
+        band_margin is not None
+        and math.isfinite(band_margin)
+        and float(band_margin) >= 0.0
+        and not torch.cuda.is_current_stream_capturing()
     )
+    if use_dyn_band:
+        set_tls, _ = _load_band_margin_hooks()
+        if set_tls is not None:
+            set_tls(ctypes.c_float(float(band_margin)))
+            try:
+                logits_2d = ext.qf_screened_lm_head_logits(
+                    x_2d,
+                    w_exact.contiguous(),
+                    sc_c,
+                    screened.w_q4,
+                    screened.w_q4_scale,
+                    screened.row_err,
+                    out_2d,
+                    out_fp32,
+                    use_pdl,
+                )
+            finally:
+                set_tls(ctypes.c_float(-1.0))
+        else:
+            prev_env = os.environ.get("QUASAR_SCREENED_LM_HEAD_BAND")
+            os.environ["QUASAR_SCREENED_LM_HEAD_BAND"] = f"{float(band_margin):.6f}"
+            try:
+                logits_2d = ext.qf_screened_lm_head_logits(
+                    x_2d,
+                    w_exact.contiguous(),
+                    sc_c,
+                    screened.w_q4,
+                    screened.w_q4_scale,
+                    screened.row_err,
+                    out_2d,
+                    out_fp32,
+                    use_pdl,
+                )
+            finally:
+                if prev_env is None:
+                    os.environ.pop("QUASAR_SCREENED_LM_HEAD_BAND", None)
+                else:
+                    os.environ["QUASAR_SCREENED_LM_HEAD_BAND"] = prev_env
+    else:
+        logits_2d = ext.qf_screened_lm_head_logits(
+            x_2d,
+            w_exact.contiguous(),
+            sc_c,
+            screened.w_q4,
+            screened.w_q4_scale,
+            screened.row_err,
+            out_2d,
+            out_fp32,
+            use_pdl,
+        )
     return logits_2d if len(orig_shape) == 2 else logits_2d.view(*orig_shape[:-1], screened.vocab_size)
 
 
@@ -635,7 +931,7 @@ def _make_benchmark_inputs(
 
 def benchmark_screened_lm_head(
     shapes: Optional[list[tuple[str, int, int, bool]]] = None,
-    m_values: tuple[int, ...] = (1, 2, 4, 8),
+    m_values: tuple[int, ...] = (1, 2, 4, 8, 16),
     iters: int = 80,
     warmup: int = 16,
     check_batches: int = 16,
@@ -691,10 +987,11 @@ def benchmark_screened_lm_head(
         f"(sigma={sigma_val:.1f}, inf_coeff={inf_val:.2f}, L2 flush={l2_flush_mib} MiB) ==="
     )
     print(
-        f"{'Model':<18} {'Dist':<15} {'M':>2} | {'Base(us)':>8} {'Scr(us)':>8} {'Speedup':>7} | "
+        f"{'Model':<18} {'Dist':<15} {'M':>2} | {'Base(us)':>8} "
+        f"{'Log(us)':>8} {'LSpd':>6} {'Grd(us)':>8} {'GSpd':>6} | "
         f"{'surv_mean':>9} {'ovf_rate':>8} {'top1_match':>10}"
     )
-    print("-" * 104)
+    print("-" * 120)
 
     results: list[dict] = []
     has_fp8_gemv = hasattr(ext, "rowwise_fp8_w8a16_gemv")
@@ -768,12 +1065,20 @@ def benchmark_screened_lm_head(
                         x_bench, w_exact, screened, w_scale=w_scale, out=out_scr
                     )
 
+                def _scr_greedy_fn():
+                    screened_lm_head_greedy(
+                        x_bench, w_exact, screened, w_scale=w_scale
+                    )
+
                 base_us = _cold_l2_us(_base_fn)
                 scr_us = _cold_l2_us(_scr_fn)
+                greedy_us = _cold_l2_us(_scr_greedy_fn)
                 speedup = base_us / max(scr_us, 1e-6)
+                greedy_speedup = base_us / max(greedy_us, 1e-6)
 
                 print(
-                    f"{name:<18} {dist:<15} {m:>2} | {base_us:>8.1f} {scr_us:>8.1f} {speedup:>6.2f}x | "
+                    f"{name:<18} {dist:<15} {m:>2} | {base_us:>8.1f} "
+                    f"{scr_us:>8.1f} {speedup:>5.2f}x {greedy_us:>8.1f} {greedy_speedup:>5.2f}x | "
                     f"{surv_mean:>9.1f} {overflow_rate * 100:>7.2f}% {exact_top1_match * 100:>9.2f}%"
                 )
                 results.append(
@@ -784,6 +1089,8 @@ def benchmark_screened_lm_head(
                         "base_us": base_us,
                         "screened_us": scr_us,
                         "speedup": speedup,
+                        "greedy_us": greedy_us,
+                        "greedy_speedup": greedy_speedup,
                         "surv_mean": surv_mean,
                         "overflow_rate": overflow_rate,
                         "exact_top1_match": exact_top1_match,

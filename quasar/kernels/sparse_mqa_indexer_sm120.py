@@ -37,6 +37,7 @@ FUSED_TOPK_MAX = 2048
 _LOGGED_ACTIVE = False
 _LOGGED_FUSED_TOPK_ACTIVE = False
 _LOGGED_BF16_TOPK_ACTIVE = False
+_LOGGED_SPLITK_PAGED_DECODE_ACTIVE = False
 
 
 def _env_enabled() -> bool:
@@ -50,6 +51,15 @@ def _env_enabled() -> bool:
 
 def _bf16_topk_env_enabled() -> bool:
     return os.environ.get("QUASAR_BF16_INDEXER_TOPK", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _splitk_paged_decode_env_enabled() -> bool:
+    return os.environ.get("QUASAR_SPLITK_PAGED_INDEXER", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -534,6 +544,115 @@ def sparse_mqa_indexer_ragged_bf16_topk_slots_sm120(
     )
 
 
+def splitk_paged_decode_indexer_enabled(
+    n_heads: Optional[int] = None,
+    head_dim: int = INDEX_HEAD_DIM,
+    topk: Optional[int] = None,
+) -> bool:
+    """Return True iff the 188-SM Split-K Paged Decode Indexer + Top-K is available."""
+    if not _env_enabled() or not _splitk_paged_decode_env_enabled():
+        return False
+    if head_dim != INDEX_HEAD_DIM:
+        return False
+    if n_heads is not None and n_heads not in SUPPORTED_HEADS:
+        return False
+    if topk is not None and not (0 < int(topk) <= FUSED_TOPK_MAX):
+        return False
+    if not _is_sm12x_device():
+        return False
+    ext = _get_ext()
+    return ext is not None and hasattr(
+        ext, "sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120"
+    )
+
+
+def _log_splitk_paged_decode_active_once(num_heads: int, topk: int) -> None:
+    global _LOGGED_SPLITK_PAGED_DECODE_ACTIVE
+    if not _LOGGED_SPLITK_PAGED_DECODE_ACTIVE:
+        _LOGGED_SPLITK_PAGED_DECODE_ACTIVE = True
+        logger.info(
+            "Quasar: SM120 188-SM Split-K Paged Decode/Verify Indexer + Top-K active "
+            "(H=%d, D=128, topk=%d, CUDA-Graph-safe, PDL-chained)",
+            num_heads,
+            topk,
+        )
+
+
+def sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    k_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    *,
+    topk: int = FUSED_TOPK_MAX,
+    num_heads: int = 0,
+    group_rows: int = 0,
+    row_to_req: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    emit_slots: bool = True,
+    pdl: bool = True,
+) -> torch.Tensor:
+    """CUDA-Graph-safe 188-SM Split-K Paged Decode/Verify Indexer + Top-K.
+
+    Saturates all 188 SM120 SMs for small batches (``M = 1..8``) at long context
+    (``65K..524K+``) with 0 host syncs and grow-only cached workspace:
+      1. Stage 1: Split-K direct-LDG128 FP8 TC scorer (``L2::evict_first`` on K-cache,
+         grouped verify K-reuse) writing L2-hot scores + 11-bit MSB histogram.
+      2. Stage 2: 1-CTA/row 2048-bin histogram pivot search (+ ``<= topk`` fast path
+         and inline global-hist zeroing for zero-memset CUDA Graph replays).
+      3. Stage 3 + 3b: 188-SM Split-K ``L2::evict_first`` emitter with inline
+         ``block_table`` physical-slot gather + exact 11+10-bit secondary tiebreak.
+
+    Args:
+        q: ``[M, H, 128]`` or ``[M, 1, H, 128]`` ``float8_e4m3fn`` queries.
+        weights: ``[M, >=H]`` ``float32`` per-head weights.
+        k_cache: ``[num_pages, 64 * 132]`` ``uint8`` or ``[num_pages, 64, 1, 132]``.
+        block_table: ``[B_or_M, max_pages]`` ``int32`` physical page table.
+        context_lens: ``[M]`` or ``[M, 1]`` ``int32`` causal key counts.
+        topk: number of top-k slots to emit (``0 < topk <= 2048``).
+        num_heads: active head count in ``{4, 8, 16}`` (``0`` = auto).
+        group_rows: contiguous rows sharing a request page table (e.g. ``draft_token_num``
+            in target verify for up to 4x K-cache reuse; ``0`` or ``1`` = ungrouped).
+        row_to_req: optional ``[M]`` ``int32`` request ID per row.
+        out: optional preallocated ``[M, topk]`` ``int32`` output buffer.
+        emit_slots: if True, map logical positions to physical KV slots
+            ``(block_table[req, t // 64] << 6) | (t & 63)``; else emit logical ``t``.
+        pdl: enable SM120 Programmatic Dependent Launch across stages.
+    """
+    ext = _get_ext()
+    if ext is None or not hasattr(
+        ext, "sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120"
+    ):
+        raise RuntimeError(
+            "qfuse_ext.sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120 is not compiled in this Quasar build"
+        )
+    eff_heads = int(num_heads) if num_heads > 0 else int(q.shape[-2])
+    _log_splitk_paged_decode_active_once(eff_heads, int(topk))
+    if context_lens.dtype != torch.int32:
+        context_lens = context_lens.to(torch.int32)
+    if block_table.dtype != torch.int32:
+        block_table = block_table.to(torch.int32)
+    if block_table.stride(1) != 1:
+        block_table = block_table.contiguous()
+    if row_to_req is not None and row_to_req.dtype != torch.int32:
+        row_to_req = row_to_req.to(torch.int32)
+    return ext.sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+        q,
+        weights,
+        k_cache,
+        block_table,
+        context_lens,
+        int(topk),
+        eff_heads,
+        int(group_rows),
+        row_to_req,
+        out,
+        bool(emit_slots),
+        bool(pdl),
+    )
+
+
 try:
     import triton
     import triton.language as tl
@@ -980,6 +1099,352 @@ def verify_and_benchmark_fused_topk(
             f"| fused+slots={t_fused_slots:6.3f} ms | separate={t_sep:6.3f} ms "
             f"| speedup={speedup:5.2f}x"
         )
+
+    return results
+
+
+def verify_and_benchmark_splitk_paged_decode(
+    *,
+    num_heads: int = 4,
+    topk: int = FUSED_TOPK_MAX,
+    ms: tuple[int, ...] = (1, 4),
+    verify_lengths: tuple[int, ...] = (1024, 4096, 65536, 262144, 524288),
+    bench_lengths: tuple[int, ...] = (65536, 262144, 524288),
+    warmup: int = 5,
+    iters: int = 20,
+    seed: int = 42,
+) -> dict:
+    """Verify accuracy, CUDAGraph 5/5 replay, and Cold-L2 speedup of Split-K Paged Decode Top-K.
+
+    Tests ``M in {1, 4}`` (including grouped verify ``G=4``) at
+    ``kv_len in {1024, 4096, 65536, 262144, 524288}``:
+      1. Zero duplicates, exact valid/``-1`` pad counts, exact physical slot mapping.
+      2. Recall >= 99.9% (exact + cutoff-valid) vs ``sparse_mqa_indexer_paged_sm120 + torch.topk``.
+      3. CUDAGraph 5/5 replay across dynamically varying ``context_lens`` on one captured graph.
+      4. 256 MiB Cold-L2 latency speedup vs baseline (``paged_sm120 + fast_topk_v2`` or ``torch.topk``).
+    """
+    if not torch.cuda.is_available():
+        raise RuntimeError("verify_and_benchmark_splitk_paged_decode requires a CUDA GPU")
+    if not splitk_paged_decode_indexer_enabled(n_heads=num_heads, topk=topk):
+        raise RuntimeError(
+            "SM120 Split-K Paged Decode Indexer + Top-K is not enabled/compiled on this device"
+        )
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+
+    max_kv = max(max(verify_lengths), max(bench_lengths))
+    max_pages = (max_kv + INDEX_PAGE_SIZE - 1) // INDEX_PAGE_SIZE
+    page_bytes = INDEX_PAGE_SIZE * (INDEX_HEAD_DIM + 4)
+
+    # Build a single max-size permuted paged index K-cache once (fits in ~69 MiB @ 524K).
+    k_cache = torch.empty((max_pages, page_bytes), device=device, dtype=torch.uint8)
+    k_flat = (
+        torch.randn((max_pages * INDEX_PAGE_SIZE, INDEX_HEAD_DIM), device=device, dtype=torch.float32, generator=gen)
+        .clamp(-3.0, 3.0)
+        .to(torch.float8_e4m3fn)
+    )
+    ks_flat = (
+        torch.rand((max_pages * INDEX_PAGE_SIZE,), device=device, dtype=torch.float32, generator=gen) * 0.5
+        + 0.25
+    )
+    k_cache[:, : INDEX_PAGE_SIZE * INDEX_HEAD_DIM].copy_(
+        k_flat.view(torch.uint8).reshape(max_pages, INDEX_PAGE_SIZE * INDEX_HEAD_DIM)
+    )
+    k_cache[:, INDEX_PAGE_SIZE * INDEX_HEAD_DIM :].copy_(
+        ks_flat.view(torch.uint8).reshape(max_pages, INDEX_PAGE_SIZE * 4)
+    )
+    del k_flat, ks_flat
+
+    perm_pages = torch.randperm(max_pages, device=device, dtype=torch.int32, generator=gen)
+    k_cache_perm = torch.empty_like(k_cache)
+    k_cache_perm[perm_pages] = k_cache
+    del k_cache
+    pt_single = perm_pages.unsqueeze(0).contiguous()  # [1, max_pages]
+
+    def _map_logical_to_slots_cpu(logical_list: list[int], pt_cpu: list[int]) -> set[int]:
+        return {(pt_cpu[p >> 6] << 6) | (p & 63) for p in logical_list}
+
+    pt_cpu = perm_pages.cpu().tolist()
+    results: dict = {"verify": [], "cudagraph": [], "benchmark": []}
+
+    # --- 1. Accuracy Verification ---
+    print(f"[splitk-verify] H={num_heads}, D={INDEX_HEAD_DIM}, topk={topk}, Ms={ms}, Ls={verify_lengths}")
+    for m_rows in ms:
+        q_fp8 = (
+            torch.randn((m_rows, num_heads, INDEX_HEAD_DIM), device=device, dtype=torch.float32, generator=gen)
+            .clamp(-3.0, 3.0)
+            .to(torch.float8_e4m3fn)
+        )
+        weights = (
+            torch.rand((m_rows, num_heads), device=device, dtype=torch.float32, generator=gen) + 0.1
+        )
+        r2r = torch.zeros((m_rows,), device=device, dtype=torch.int32)
+        grp = m_rows if m_rows <= 4 else 1
+
+        for kv_len in verify_lengths:
+            active_pages = (kv_len + INDEX_PAGE_SIZE - 1) // INDEX_PAGE_SIZE
+            pt_slice = pt_single[:, :active_pages].contiguous()
+            # Slightly staggered causal lengths for grouped verify (M=4)
+            ctx_lens = torch.tensor(
+                [max(1, kv_len - (m_rows - 1 - i)) for i in range(m_rows)],
+                device=device,
+                dtype=torch.int32,
+            )
+            got_slots = sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+                q_fp8,
+                weights,
+                k_cache_perm,
+                pt_slice,
+                ctx_lens,
+                topk=topk,
+                num_heads=num_heads,
+                group_rows=grp,
+                row_to_req=r2r,
+            )
+            ref_scores = sparse_mqa_indexer_paged_sm120(
+                q_fp8,
+                weights,
+                k_cache_perm,
+                pt_slice,
+                ctx_lens,
+                num_heads=num_heads,
+                group_rows=grp,
+                row_to_req=r2r,
+                clean_logits=True,
+            )
+            torch.cuda.synchronize()
+
+            got_cpu = got_slots.cpu()
+            ctx_cpu = ctx_lens.cpu().tolist()
+            total_slots = 0
+            exact_hits = 0
+            cutoff_hits = 0
+            dup_or_pad_err = 0
+
+            for r in range(m_rows):
+                vlen = ctx_cpu[r]
+                exp_valid = min(vlen, topk)
+                row_list = got_cpu[r].tolist()
+                valid_list = [x for x in row_list if x >= 0]
+                pad_cnt = sum(1 for x in row_list if x == -1)
+                if len(valid_list) != exp_valid or pad_cnt != (topk - exp_valid):
+                    dup_or_pad_err += 1
+                got_set = set(valid_list)
+                if len(got_set) != len(valid_list):
+                    dup_or_pad_err += 1
+
+                if vlen <= topk:
+                    exp_set = _map_logical_to_slots_cpu(list(range(vlen)), pt_cpu)
+                    ov = len(got_set & exp_set)
+                    exact_hits += ov
+                    cutoff_hits += ov
+                    total_slots += exp_valid
+                else:
+                    row_sc = ref_scores[r, :vlen]
+                    ref_vals, ref_idx = torch.topk(row_sc, k=topk, dim=-1, largest=True, sorted=True)
+                    ref_set = _map_logical_to_slots_cpu(ref_idx.cpu().tolist(), pt_cpu)
+                    ov = len(got_set & ref_set)
+                    exact_hits += ov
+                    total_slots += exp_valid
+                    if ov == exp_valid:
+                        cutoff_hits += exp_valid
+                    else:
+                        kth = float(ref_vals[-1].item())
+                        # Invert physical slot -> logical position via page permutation
+                        inv_page = {pg: idx for idx, pg in enumerate(pt_cpu[:active_pages])}
+                        extra_ok = 0
+                        for sl in got_set - ref_set:
+                            pg = sl >> 6
+                            off = sl & 63
+                            if pg in inv_page:
+                                lpos = (inv_page[pg] << 6) | off
+                                if lpos < vlen and float(row_sc[lpos].item()) >= kth - 1e-5:
+                                    extra_ok += 1
+                        cutoff_hits += ov + extra_ok
+            del ref_scores
+
+            recall_pct = 100.0 * exact_hits / max(1, total_slots)
+            cutoff_pct = 100.0 * cutoff_hits / max(1, total_slots)
+            rec = {
+                "M": m_rows,
+                "G": grp,
+                "L": kv_len,
+                "recall_pct": recall_pct,
+                "cutoff_valid_pct": cutoff_pct,
+                "dup_or_pad_err": dup_or_pad_err,
+            }
+            results["verify"].append(rec)
+            print(
+                f"  M={m_rows} G={grp} L={kv_len:6d} | recall={recall_pct:7.4f}% "
+                f"| cutoff_valid={cutoff_pct:7.4f}% | err={dup_or_pad_err}"
+            )
+            assert dup_or_pad_err == 0, f"Duplicate/pad error at M={m_rows}, L={kv_len}"
+            assert recall_pct >= 99.9, f"Recall {recall_pct:.4f}% < 99.9% at M={m_rows}, L={kv_len}"
+
+    # --- 2. CUDAGraph 5/5 Dynamic-Length Replay Test ---
+    print("\n[splitk-cudagraph] Capturing single graph (M=4, G=4, max_L=524288) & replaying 5 lengths")
+    cg_m = 4
+    cg_q = (
+        torch.randn((cg_m, num_heads, INDEX_HEAD_DIM), device=device, dtype=torch.float32, generator=gen)
+        .clamp(-3.0, 3.0)
+        .to(torch.float8_e4m3fn)
+    )
+    cg_w = torch.rand((cg_m, num_heads), device=device, dtype=torch.float32, generator=gen) + 0.1
+    cg_r2r = torch.zeros((cg_m,), device=device, dtype=torch.int32)
+    cg_ctx = torch.full((cg_m,), 4096, device=device, dtype=torch.int32)
+    cg_out = torch.empty((cg_m, topk), device=device, dtype=torch.int32)
+
+    # Eager warmup before capture to pre-grow SplitKDecodeScratchCache
+    sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+        cg_q, cg_w, k_cache_perm, pt_single, cg_ctx, topk=topk, num_heads=num_heads,
+        group_rows=cg_m, row_to_req=cg_r2r, out=cg_out,
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+            cg_q, cg_w, k_cache_perm, pt_single, cg_ctx, topk=topk, num_heads=num_heads,
+            group_rows=cg_m, row_to_req=cg_r2r, out=cg_out,
+        )
+    torch.cuda.synchronize()
+
+    cg_passed = 0
+    for replay_len in verify_lengths:
+        cg_ctx.fill_(replay_len)
+        graph.replay()
+        eager_out = sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+            cg_q, cg_w, k_cache_perm, pt_single, cg_ctx, topk=topk, num_heads=num_heads,
+            group_rows=cg_m, row_to_req=cg_r2r,
+        )
+        torch.cuda.synchronize()
+        g_cpu = cg_out.cpu()
+        e_cpu = eager_out.cpu()
+        row_ok = True
+        for r in range(cg_m):
+            gs = set(x for x in g_cpu[r].tolist() if x >= 0)
+            es = set(x for x in e_cpu[r].tolist() if x >= 0)
+            if len(gs) != min(replay_len, topk) or gs != es:
+                row_ok = False
+                break
+        if row_ok:
+            cg_passed += 1
+        results["cudagraph"].append({"L": replay_len, "ok": row_ok})
+        print(f"  replay L={replay_len:6d} | match_eager={row_ok}")
+    assert cg_passed == len(verify_lengths), f"CUDAGraph replay {cg_passed}/{len(verify_lengths)} failed"
+
+    # --- 3. 256 MiB Cold-L2 Speedup Benchmark ---
+    try:
+        from sglang.kernels.ops.attention.dsv4.topk import (
+            plan_topk_v2,
+            topk_transform_paged_v2,
+        )
+
+        has_fast_topk_v2 = True
+    except Exception:
+        plan_topk_v2 = None
+        topk_transform_paged_v2 = None
+        has_fast_topk_v2 = False
+
+    l2_flush = torch.empty((256 << 20) // 4, device=device, dtype=torch.int32)
+    print(
+        f"\n[splitk-benchmark] 256 MiB Cold-L2 Ms={ms}, Ls={bench_lengths}, "
+        f"baseline={'paged_sm120+fast_topk_v2' if has_fast_topk_v2 else 'paged_sm120+torch.topk'}"
+    )
+
+    def _time_cold(fn):
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        times_ms = []
+        for _ in range(iters):
+            l2_flush.zero_()
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            fn()
+            ev1.record()
+            torch.cuda.synchronize()
+            times_ms.append(ev0.elapsed_time(ev1))
+        times_ms.sort()
+        return times_ms[len(times_ms) // 2]
+
+    for m_rows in ms:
+        q_fp8 = (
+            torch.randn((m_rows, num_heads, INDEX_HEAD_DIM), device=device, dtype=torch.float32, generator=gen)
+            .clamp(-3.0, 3.0)
+            .to(torch.float8_e4m3fn)
+        )
+        weights = torch.rand((m_rows, num_heads), device=device, dtype=torch.float32, generator=gen) + 0.1
+        r2r = torch.zeros((m_rows,), device=device, dtype=torch.int32)
+        grp = m_rows if m_rows <= 4 else 1
+        out_splitk = torch.empty((m_rows, topk), device=device, dtype=torch.int32)
+        out_base = torch.empty((m_rows, topk), device=device, dtype=torch.int32)
+
+        for kv_len in bench_lengths:
+            active_pages = (kv_len + INDEX_PAGE_SIZE - 1) // INDEX_PAGE_SIZE
+            pt_slice = pt_single[:, :active_pages].contiguous()
+            pt_rows = pt_slice.expand(m_rows, active_pages).contiguous()
+            ctx_lens = torch.full((m_rows,), kv_len, device=device, dtype=torch.int32)
+            base_scores = torch.empty(
+                (m_rows, active_pages * INDEX_PAGE_SIZE), device=device, dtype=torch.float32
+            )
+            plan = plan_topk_v2(ctx_lens) if has_fast_topk_v2 else None
+
+            def _run_splitk():
+                sparse_mqa_indexer_paged_splitk_bf16_topk_slots_sm120(
+                    q_fp8,
+                    weights,
+                    k_cache_perm,
+                    pt_slice,
+                    ctx_lens,
+                    topk=topk,
+                    num_heads=num_heads,
+                    group_rows=grp,
+                    row_to_req=r2r,
+                    out=out_splitk,
+                )
+
+            def _run_baseline():
+                scores = sparse_mqa_indexer_paged_sm120(
+                    q_fp8,
+                    weights,
+                    k_cache_perm,
+                    pt_rows,
+                    ctx_lens,
+                    score_width=active_pages * INDEX_PAGE_SIZE,
+                    num_heads=num_heads,
+                    group_rows=grp,
+                    out=base_scores,
+                    clean_logits=not has_fast_topk_v2,
+                )
+                if has_fast_topk_v2:
+                    topk_transform_paged_v2(
+                        scores, ctx_lens, pt_rows, out_base, INDEX_PAGE_SIZE, plan
+                    )
+                else:
+                    _, idx = torch.topk(scores[:, :kv_len], k=topk, dim=-1, largest=True, sorted=False)
+                    out_base.copy_(idx.to(torch.int32))
+
+            t_splitk = _time_cold(_run_splitk)
+            t_base = _time_cold(_run_baseline)
+            speedup = t_base / max(t_splitk, 1e-6)
+            brec = {
+                "M": m_rows,
+                "G": grp,
+                "L": kv_len,
+                "splitk_ms": t_splitk,
+                "baseline_ms": t_base,
+                "speedup": speedup,
+            }
+            results["benchmark"].append(brec)
+            print(
+                f"  M={m_rows} G={grp} L={kv_len:6d} | splitk={t_splitk * 1e3:7.1f} us "
+                f"| baseline={t_base * 1e3:7.1f} us | speedup={speedup:5.2f}x"
+            )
+            del base_scores
 
     return results
 

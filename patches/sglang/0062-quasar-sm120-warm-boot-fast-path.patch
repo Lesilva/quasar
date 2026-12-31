@@ -1,0 +1,1606 @@
+# Quasar 0062: SM120 Warm-Boot Fast Path Suite (QUASAR_FAST_PREWARM=1)
+# - Skips redundant eager sampling/JIT/Triton prewarm launches on warm disk caches
+#   while preserving lightweight GPU workspace preallocation:
+#     1. ModelRunner.prewarm_sampling (0014): skip dummy FlashInfer sampling calls
+#        when compiled sampling .so artifacts or versioned marker exist on disk.
+#     2. dspark_accept.prewarm_top_p_accept (0025): skip eager JIT load when
+#        dspark_top_p_probs .so is already cached on disk.
+#     3. DFlashWorkerV2.prewarm_sampling (0025): reuse versioned rehearsal peak
+#        result on warm cache while still preallocating chain verify GPU buffers.
+#     4. MambaPool._warmup_fused_copy_slot_kernel: materialize lightweight pointer
+#        table descriptor and skip dummy Triton copy launch on warm cache.
+#     5. GDNBackend.prewarm_flashinfer_extend: skip redundant FlashInfer GDN
+#        extend dummy runs when versioned prewarm marker matches on disk.
+# - Accelerates Qwen4Exp online rowwise-FP8 linear post-load quantization via AOT
+#   CUDA qf_quantize_rowwise_fp8_sm120 (with clean super() fallback).
+# - Restores verified QUASAR_PLE_FILE_REUSE=1 .ready.json sentinel reuse for
+#   --ple-offload-backend file (skips 47.7 GiB PLE rewrite on warm restart).
+# - Adds QUASAR_PLE_PINNED_FAST_CACHE=1 (default 1): allocates 2 MiB THP +
+#   cudaHostRegister pinned host PLE RAM via qf_ple_alloc_hugepage_pinned and
+#   warm-loads/persists flat <fingerprint>.ple.bin caches in parallel via
+#   qf_ple_pread_parallel / qf_ple_pwrite_parallel (skips safetensors PLE reads
+#   on warm boot with zero HMM decode page faults).
+# - Adds QUASAR_SKIP_NONTERMINAL_LAST_MLP=1 (default 1): skips dead final-layer
+#   MoE/MLP + final_norm on strictly non-terminal chunked-prefill chunks when no
+#   logits, logprobs, pooling, or final-layer hidden states are consumed.
+# - Adds QUASAR_PLE_SKIP_PURE_SHARDS=1 (default 1): skips opening/reading
+#   100% pure-PLE safetensors shards from disk in DefaultModelLoader when
+#   the PLE table was already warm-loaded from fast cache (never skips
+#   shards with any non-PLE key).
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+index cd4aed41..7494a374 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+@@ -183,11 +183,55 @@ def _one_call_takes(logits: torch.Tensor) -> bool:
+     return can_top_p_probs(logits)
+ 
+ 
++def _has_cached_dspark_top_p_so() -> bool:
++    """Return True if a prebuilt ``dspark_top_p_probs`` JIT ``.so`` exists on disk."""
++    import glob as _glob
++
++    roots: list[str] = []
++    for env_k, sub in (
++        ("SGLANG_CACHE_DIR", "jit"),
++        ("XDG_CACHE_HOME", os.path.join("sglang", "jit")),
++    ):
++        val = os.environ.get(env_k, "").strip()
++        if val:
++            roots.append(os.path.join(val, sub))
++    roots.extend(
++        [
++            "/cache/sglang/jit",
++            os.path.expanduser("~/.cache/sglang/jit"),
++        ]
++    )
++    for root in roots:
++        if os.path.isdir(root) and (
++            _glob.glob(
++                os.path.join(root, "**", "*dspark_top_p_probs*", "**", "*.so"),
++                recursive=True,
++            )
++            or _glob.glob(
++                os.path.join(root, "**", "*dspark_top_p_probs*.so"),
++                recursive=True,
++            )
++        ):
++            return True
++    return False
++
++
+ def prewarm_top_p_accept() -> None:
+     """At startup: build or load the kernel module the top-p accept would otherwise
+     build at its first step. Nothing to do where the one-call accept never runs."""
+     if not top_p_one_call():
+         return
++    fast_prewarm = os.environ.get("QUASAR_FAST_PREWARM", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++    if fast_prewarm and _has_cached_dspark_top_p_so():
++        logger.info(
++            "Quasar: skipped cached DSpark top-p JIT prewarm (QUASAR_FAST_PREWARM=1)"
++        )
++        return
+     from sglang.kernels.ops.speculative.dspark.top_p_probs import prewarm_top_p_probs
+ 
+     tic = time.perf_counter()
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index baaf861e..223645f1 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -995,6 +995,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             if get_exec().mamba.enable_mamba_extra_buffer
+             else 0
+         )
++        dev = torch.device(self.device)
++        fast_prewarm = os.environ.get("QUASAR_FAST_PREWARM", "1").strip().lower() not in (
++            "0",
++            "false",
++            "no",
++            "off",
++        )
++        _wg_cache = None
++        _gdn_tag = "gdn_fi_extend"
++        _gdn_fp = (
++            f"g={sorted(geometries)}|io={self._model_runner.dtype}"
++            f"|st={self.state_pool.mamba_cache.temporal.dtype}"
++            f"|ckpt={checkpoint_every_n_tokens}"
++        )
++        if fast_prewarm:
++            try:
++                from quasar.kernels import wide_gemm as _wg_cache
++
++                if _wg_cache.is_prewarm_cache_valid(
++                    dev, _gdn_tag, fingerprint=_gdn_fp
++                ):
++                    rank0_log(
++                        "Quasar: skipped cached FlashInfer GDN prefill prewarm (QUASAR_FAST_PREWARM=1)"
++                    )
++                    return
++            except ImportError:
++                _wg_cache = None
+         tic = time.perf_counter()
+         num_runs = sum(
+             kernel.prewarm_extend(
+@@ -1005,11 +1032,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 io_dtype=self._model_runner.dtype,
+                 pool_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+-                device=torch.device(self.device),
++                device=dev,
+             )
+             for num_qk_heads, num_v_heads, head_k_dim, head_v_dim in geometries
+         )
+         if num_runs:
++            if _wg_cache is None and fast_prewarm:
++                try:
++                    from quasar.kernels import wide_gemm as _wg_cache
++                except ImportError:
++                    _wg_cache = None
++            if _wg_cache is not None:
++                _wg_cache.mark_prewarm_cache_valid(
++                    dev, _gdn_tag, fingerprint=_gdn_fp
++                )
+             rank0_log(
+                 f"Prewarmed FlashInfer GDN prefill with {num_runs} runs in "
+                 f"{time.perf_counter() - tic:.1f} s."
+diff --git a/python/sglang/srt/layers/ple_host_table.py b/python/sglang/srt/layers/ple_host_table.py
+index 8b70c80e..8876e5ea 100644
+--- a/python/sglang/srt/layers/ple_host_table.py
++++ b/python/sglang/srt/layers/ple_host_table.py
+@@ -36,10 +36,14 @@ from __future__ import annotations
+ 
+ import ctypes
+ import ctypes.util
++import hashlib
++import json
+ import logging
+ import os
+ import re
++import shutil
+ import threading
++import time
+ import weakref
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import Optional, Sequence
+@@ -237,51 +241,534 @@ class PleFileRssTrimmer:
+         self._stop.set()
+ 
+ 
++def ple_table_ready_path(table_path: str) -> str:
++    """Path to the atomic JSON sentinel proving ``table_path`` was fully populated."""
++    return f"{table_path}.ready.json"
++
++
++def compute_ple_checkpoint_fingerprint(model_path: Optional[str]) -> Optional[str]:
++    """Fast (<1 ms) metadata fingerprint of the checkpoint's PLE shard files.
++
++    Returns ``None`` when ``model_path`` is missing or not a local directory with
++    ``model.safetensors.index.json``, which safely disables persistent reuse.
++    """
++    if not model_path:
++        return None
++    try:
++        real_dir = os.path.realpath(os.path.expanduser(str(model_path)))
++        index_path = os.path.join(real_dir, "model.safetensors.index.json")
++        if not os.path.isfile(index_path):
++            return None
++        with open(index_path, "r", encoding="utf-8") as f:
++            weight_map = json.load(f).get("weight_map", {})
++        ple_files = sorted(
++            {
++                str(fname)
++                for k, fname in weight_map.items()
++                if ".ngram_embedding.shard_" in k
++            }
++        )
++        if not ple_files:
++            return None
++        h = hashlib.sha256()
++        idx_st = os.stat(index_path)
++        h.update(
++            f"v1|{real_dir}|index:{idx_st.st_size}:{idx_st.st_mtime_ns}\n".encode()
++        )
++        for fname in ple_files:
++            fpath = os.path.join(real_dir, fname)
++            st = os.stat(fpath)
++            h.update(f"{fname}:{st.st_size}:{st.st_mtime_ns}\n".encode())
++        return h.hexdigest()
++    except OSError:
++        return None
++    except Exception:
++        return None
++
++
++def is_ple_file_table_ready(
++    table_path: str, expected_bytes: int, fingerprint: Optional[str]
++) -> bool:
++    """Return True if ``table_path`` exists with expected size and matches sentinel."""
++    if not fingerprint:
++        return False
++    ready_path = ple_table_ready_path(table_path)
++    try:
++        if not os.path.isfile(table_path) or os.path.getsize(table_path) != expected_bytes:
++            return False
++        if not os.path.isfile(ready_path):
++            return False
++        with open(ready_path, "r", encoding="utf-8") as f:
++            meta = json.load(f)
++        return (
++            meta.get("version") == 1
++            and int(meta.get("nbytes", -1)) == int(expected_bytes)
++            and meta.get("fingerprint") == fingerprint
++        )
++    except Exception:
++        return False
++
++
++def mark_ple_file_table_ready(
++    table_path: str, expected_bytes: int, fingerprint: Optional[str]
++) -> bool:
++    """Flush ``table_path`` to disk and atomically write its ready sentinel."""
++    if not fingerprint:
++        return False
++    try:
++        fd = os.open(table_path, os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        ready_path = ple_table_ready_path(table_path)
++        tmp_path = f"{ready_path}.tmp.{os.getpid()}"
++        payload = {
++            "version": 1,
++            "nbytes": int(expected_bytes),
++            "fingerprint": fingerprint,
++        }
++        with open(tmp_path, "w", encoding="utf-8") as f:
++            json.dump(payload, f, sort_keys=True)
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(tmp_path, ready_path)
++        logger.info(
++            "PLE table: persisted verified sentinel %s (%.1f GiB)",
++            ready_path,
++            expected_bytes / 2**30,
++        )
++        return True
++    except Exception as exc:
++        logger.warning("PLE table: failed to persist ready sentinel (%s)", exc)
++        return False
++
++
++def ple_pinned_fast_cache_enabled() -> bool:
++    """Whether ``--ple-offload-backend pinned`` uses hugepage RAM + parallel flat cache."""
++    return os.environ.get("QUASAR_PLE_PINNED_FAST_CACHE", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def ple_skip_pure_shards_enabled() -> bool:
++    """Whether warm boot skips pure-PLE safetensors shards already loaded from fast cache."""
++    return os.environ.get("QUASAR_PLE_SKIP_PURE_SHARDS", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++_PLE_SHARD_WEIGHT_RE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
++
++
++def get_reused_ple_prefixes(model) -> tuple[str, ...]:
++    """Return sorted module prefixes whose PLE table was already warm-loaded from cache."""
++    if model is None or not hasattr(model, "named_modules"):
++        return ()
++    reused: set[str] = set()
++    for mod_name, mod in model.named_modules():
++        emb = getattr(mod, "ngram_embedding", None)
++        if emb is None:
++            continue
++        weight = getattr(emb, "weight", None)
++        if bool(
++            getattr(emb, "_ple_file_reused", False)
++            or getattr(weight, "_sglang_ple_file_reused", False)
++        ):
++            reused.add(mod_name)
++    return tuple(sorted(reused))
++
++
++def filter_reused_pure_ple_safetensors_files(
++    *,
++    hf_weights_files: Sequence[str],
++    hf_folder: str,
++    index_file: Optional[str],
++    reused_ple_prefixes: Sequence[str],
++) -> list[str]:
++    """Drop safetensors shards whose keys in ``index_file`` are 100% reused PLE shards.
++
++    Safety invariant: NEVER skip a shard that is missing from ``weight_map``,
++    has zero keys, or contains even a single non-PLE key (or a PLE shard whose
++    owning module was not warm-loaded from fast cache).
++    """
++    files = list(hf_weights_files)
++    if (
++        not files
++        or not hf_folder
++        or not index_file
++        or not reused_ple_prefixes
++        or not ple_skip_pure_shards_enabled()
++    ):
++        return files
++
++    index_path = os.path.join(hf_folder, index_file)
++    if not os.path.isfile(index_path):
++        return files
++
++    try:
++        with open(index_path, "r", encoding="utf-8") as fh:
++            weight_map = json.load(fh).get("weight_map")
++    except Exception:
++        return files
++    if not isinstance(weight_map, dict) or not weight_map:
++        return files
++
++    reused_set = set(reused_ple_prefixes)
++    shard_to_keys: dict[str, list[str]] = {}
++    for weight_name, fname in weight_map.items():
++        if not isinstance(weight_name, str) or not isinstance(fname, str):
++            continue
++        norm_shard = os.path.normpath(os.path.join(hf_folder, fname))
++        shard_to_keys.setdefault(norm_shard, []).append(weight_name)
++
++    def _is_reused_ple_shard_key(key: str) -> bool:
++        if ".ngram_embedding.shard_" not in key:
++            return False
++        if _PLE_SHARD_WEIGHT_RE.search(key) is None:
++            return False
++        norm_key = (
++            key.replace("model.language_model.", "model.")
++            if "language_model" in key
++            else key
++        )
++        mod_prefix = norm_key[: norm_key.index(".ngram_embedding.shard_")]
++        return mod_prefix in reused_set
++
++    kept: list[str] = []
++    skipped: list[str] = []
++    for path in files:
++        norm_path = os.path.normpath(path)
++        keys = shard_to_keys.get(norm_path)
++        if keys and all(_is_reused_ple_shard_key(k) for k in keys):
++            skipped.append(path)
++        else:
++            kept.append(path)
++
++    if not skipped or not kept:
++        return files
++
++    skipped_bytes = 0
++    for path in skipped:
++        try:
++            skipped_bytes += os.path.getsize(path)
++        except OSError:
++            pass
++
++    logger.info(
++        "PLE table: skipped %d pure-PLE safetensors shards (%.1f GiB) already loaded from fast cache",
++        len(skipped),
++        skipped_bytes / (1024**3),
++    )
++    return kept
++
++
++def _load_qfuse_ple_ext():
++    try:
++        from quasar.runtime.moe import _load_ext
++
++        return _load_ext()
++    except Exception:
++        return None
++
++
++def resolve_ple_pinned_cache_dir(table_dir: Optional[str] = None) -> Optional[str]:
++    """Return the first writable directory for persistent pinned PLE fast-cache files."""
++    candidates: list[str] = []
++    if table_dir:
++        candidates.append(os.path.expanduser(str(table_dir)))
++    env_ple = os.environ.get("SGLANG_QWEN4_PLE_FILE_DIR", "").strip()
++    if env_ple:
++        candidates.append(os.path.expanduser(env_ple))
++    env_xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
++    if env_xdg:
++        candidates.append(os.path.join(os.path.expanduser(env_xdg), "sglang", "ple"))
++    env_sgl = os.environ.get("SGLANG_CACHE_DIR", "").strip()
++    if env_sgl:
++        candidates.append(os.path.join(os.path.expanduser(env_sgl), "ple"))
++    if os.path.isdir("/cache"):
++        candidates.append("/cache/sglang/ple")
++    try:
++        default_dir = envs.SGLANG_QWEN4_PLE_FILE_DIR.get()
++        if default_dir:
++            candidates.append(os.path.expanduser(str(default_dir)))
++    except Exception:
++        pass
++
++    seen: set[str] = set()
++    for cand in candidates:
++        if not cand or cand in seen:
++            continue
++        seen.add(cand)
++        try:
++            os.makedirs(cand, exist_ok=True)
++            if os.path.isdir(cand) and os.access(cand, os.W_OK):
++                return cand
++        except OSError:
++            continue
++    return None
++
++
++def pinned_ple_cache_path(
++    cache_dir: str, fingerprint: str, tag: Optional[str] = None
++) -> str:
++    """Flat cache file path ``<cache_dir>/<fingerprint>[_<tag>].ple.bin``."""
++    if tag and (tag.startswith("ple") or not tag.startswith("rows0-")):
++        safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_")
++        if safe_tag:
++            return os.path.join(cache_dir, f"{fingerprint}_{safe_tag}.ple.bin")
++    return os.path.join(cache_dir, f"{fingerprint}.ple.bin")
++
++
++def _alloc_quasar_hugepage_pinned_table(
++    shape: Sequence[int], dtype: torch.dtype, nbytes: int
++) -> Optional[torch.Tensor]:
++    """Allocate 2 MiB THP + ``cudaHostRegister`` pinned host table via ``qfuse_ext``."""
++    ext = _load_qfuse_ple_ext()
++    alloc_fn = getattr(ext, "qf_ple_alloc_hugepage_pinned", None)
++    if alloc_fn is None:
++        return None
++    tic = time.perf_counter()
++    try:
++        table = alloc_fn([int(d) for d in shape], dtype)
++    except Exception as exc:
++        logger.warning(
++            "PLE table: qf_ple_alloc_hugepage_pinned failed, falling back (%s)", exc
++        )
++        return None
++    elapsed = time.perf_counter() - tic
++    covered = _huge_page_bytes(table.data_ptr(), nbytes)
++    cov_str = "?" if covered is None or nbytes <= 0 else f"{100.0 * covered / nbytes:.0f}"
++    logger.info(
++        "PLE table: allocated hugepage pinned host RAM via qfuse_ext "
++        "(%.1f GiB, %s, THP=%s%%, %.2f s)",
++        nbytes / 2**30,
++        dtype,
++        cov_str,
++        elapsed,
++    )
++    return table
++
++
++def persist_pinned_ple_cache(
++    table: torch.Tensor,
++    cache_path: str,
++    fingerprint: Optional[str],
++) -> bool:
++    """Persist a populated pinned PLE table to ``cache_path`` via parallel pwrite()."""
++    if not fingerprint or not cache_path or table.device.type != "cpu":
++        return False
++    nbytes = int(table.numel()) * int(table.element_size())
++    if nbytes <= 0:
++        return False
++    cache_dir = os.path.dirname(cache_path)
++    try:
++        os.makedirs(cache_dir, exist_ok=True)
++        free_bytes = shutil.disk_usage(cache_dir).free
++    except OSError as exc:
++        logger.warning(
++            "PLE table: skipping pinned fast-cache persist (disk check failed: %s)", exc
++        )
++        return False
++
++    required_bytes = nbytes + (2 << 30)
++    if free_bytes < required_bytes:
++        logger.info(
++            "PLE table: skipping pinned fast-cache persist to %s "
++            "(need %.1f GiB + 2.0 GiB headroom, only %.1f GiB free)",
++            cache_path,
++            nbytes / 2**30,
++            free_bytes / 2**30,
++        )
++        return False
++
++    ext = _load_qfuse_ple_ext()
++    pwrite_fn = getattr(ext, "qf_ple_pwrite_parallel", None)
++    if pwrite_fn is None:
++        logger.debug(
++            "PLE table: skipping pinned fast-cache persist (qf_ple_pwrite_parallel unavailable)"
++        )
++        return False
++
++    try:
++        num_threads = int(os.environ.get("QUASAR_PLE_PWRITE_THREADS", "16"))
++    except ValueError:
++        num_threads = 16
++    num_threads = max(1, min(64, num_threads))
++
++    tmp_path = f"{cache_path}.tmp.{os.getpid()}"
++    tic = time.perf_counter()
++    try:
++        src = table if table.is_contiguous() else table.contiguous()
++        written = int(pwrite_fn(tmp_path, src, num_threads))
++        if written != nbytes:
++            raise OSError(f"short write: {written} != {nbytes}")
++        os.replace(tmp_path, cache_path)
++        mark_ple_file_table_ready(cache_path, nbytes, fingerprint)
++        elapsed = max(time.perf_counter() - tic, 1e-6)
++        logger.info(
++            "PLE table: persisted pinned fast-cache %s (%.1f GiB in %.2f s, %.1f GiB/s, %d threads)",
++            cache_path,
++            nbytes / 2**30,
++            elapsed,
++            (nbytes / 2**30) / elapsed,
++            num_threads,
++        )
++        return True
++    except Exception as exc:
++        logger.warning(
++            "PLE table: failed to persist pinned fast-cache %s (%s)", cache_path, exc
++        )
++        try:
++            if os.path.exists(tmp_path):
++                os.remove(tmp_path)
++        except OSError:
++            pass
++        return False
++
++
+ def allocate_ple_host_table(
+     shape: Sequence[int],
+     dtype: torch.dtype,
+     backend: str = "pinned",
+     table_dir: Optional[str] = None,
+     tag: Optional[str] = None,
++    fingerprint: Optional[str] = None,
+ ) -> torch.Tensor:
+     """Return a host tensor of ``shape``/``dtype`` for the PLE table.
+ 
+     For the file backend, ``table_dir`` should be private to one checkpoint
+-    (the server defaults it to ``$SGLANG_CACHE_DIR/ple/<model path>``): the
+-    file name only encodes shape, dtype and ``tag``, and every boot rewrites
+-    the whole table through the weight loader.
++    (the server defaults it to ``$SGLANG_CACHE_DIR/ple/<model path>``). When a
++    matching ``.ready.json`` sentinel is present (and ``QUASAR_PLE_FILE_REUSE``
++    is not ``0``), the existing file is reused across restarts without
++    rewriting the PLE table.
++
++    For the pinned backend, when ``QUASAR_PLE_PINNED_FAST_CACHE`` is enabled
++    (default ``1``), allocates 2 MiB THP + ``cudaHostRegister`` pinned RAM via
++    ``qfuse_ext`` and warm-loads any verified flat ``<fingerprint>.ple.bin``
++    cache file in parallel via ``pread()`` (skipping safetensors PLE reads).
+     """
+     if backend not in PLE_OFFLOAD_BACKENDS:
+         raise ValueError(
+             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
+         )
+-    if backend == "pinned":
+-        if torch.version.cuda is not None:
+-            if os.sysconf("SC_PAGESIZE") == _HUGEPAGE_BASE_PAGE:
+-                table = _pinned_hugepage_table(shape, dtype)
+-                if table is not None:
+-                    return table
+-            return _alloc_cuda_host_table(tuple(shape), dtype)
+-        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
+-
+     numel = 1
+     for d in shape:
+         numel *= int(d)
+     nbytes = numel * torch.empty(0, dtype=dtype).element_size()
++
++    if backend == "pinned":
++        table: Optional[torch.Tensor] = None
++        if torch.version.cuda is not None:
++            table = _alloc_quasar_hugepage_pinned_table(shape, dtype, nbytes)
++            if table is None and os.sysconf("SC_PAGESIZE") == _HUGEPAGE_BASE_PAGE:
++                table = _pinned_hugepage_table(shape, dtype)
++            if table is None:
++                table = _alloc_cuda_host_table(tuple(shape), dtype)
++        else:
++            table = torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
++
++        if ple_pinned_fast_cache_enabled() and fingerprint and nbytes > 0:
++            cache_dir = resolve_ple_pinned_cache_dir(table_dir)
++            if cache_dir is not None:
++                cache_path = pinned_ple_cache_path(cache_dir, fingerprint, tag)
++                reused = False
++                if is_ple_file_table_ready(cache_path, nbytes, fingerprint):
++                    ext = _load_qfuse_ple_ext()
++                    pread_fn = getattr(ext, "qf_ple_pread_parallel", None)
++                    if pread_fn is not None:
++                        try:
++                            num_threads = int(
++                                os.environ.get("QUASAR_PLE_PREAD_THREADS", "24")
++                            )
++                        except ValueError:
++                            num_threads = 24
++                        num_threads = max(1, min(64, num_threads))
++                        tic = time.perf_counter()
++                        try:
++                            bytes_read = int(pread_fn(cache_path, table, num_threads))
++                            if bytes_read == nbytes:
++                                reused = True
++                                elapsed = max(time.perf_counter() - tic, 1e-6)
++                                logger.info(
++                                    "PLE table: warm-loaded %.1f GiB into hugepage pinned RAM "
++                                    "from %s in %.2f s (%.1f GiB/s, %d threads; skipping safetensors)",
++                                    nbytes / 2**30,
++                                    cache_path,
++                                    elapsed,
++                                    (nbytes / 2**30) / elapsed,
++                                    num_threads,
++                                )
++                            else:
++                                logger.warning(
++                                    "PLE table: pinned fast-cache short read (%d != %d); "
++                                    "falling back to safetensors",
++                                    bytes_read,
++                                    nbytes,
++                                )
++                        except Exception as exc:
++                            logger.warning(
++                                "PLE table: pinned fast-cache pread failed (%s); "
++                                "falling back to safetensors",
++                                exc,
++                            )
++                            ready_path = ple_table_ready_path(cache_path)
++                            try:
++                                if os.path.exists(ready_path):
++                                    os.remove(ready_path)
++                            except OSError:
++                                pass
++                table._sglang_ple_pinned_cache_path = cache_path
++                table._sglang_ple_file_reused = reused
++                table._sglang_ple_file_nbytes = nbytes
++                table._sglang_ple_file_fingerprint = fingerprint
++        return table
++
+     table_dir = os.path.expanduser(table_dir or envs.SGLANG_QWEN4_PLE_FILE_DIR.get())
+     os.makedirs(table_dir, exist_ok=True)
+     path = os.path.join(table_dir, ple_table_file_name(shape, dtype, tag))
+-    if not os.path.exists(path) or os.path.getsize(path) != nbytes:
+-        # Sparse: only pages that get written take disk space.
+-        with open(path, "wb") as f:
+-            f.truncate(nbytes)
+-    logger.info(
+-        "PLE table: file-backed mmap %s (%.1f GiB, %s)", path, nbytes / 2**30, dtype
++    reuse_enabled = os.environ.get("QUASAR_PLE_FILE_REUSE", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
+     )
++    reused = reuse_enabled and is_ple_file_table_ready(path, nbytes, fingerprint)
++    if not reused:
++        ready_path = ple_table_ready_path(path)
++        if os.path.exists(ready_path):
++            try:
++                os.remove(ready_path)
++            except OSError:
++                pass
++        if not os.path.exists(path) or os.path.getsize(path) != nbytes:
++            # Sparse: only pages that get written take disk space.
++            with open(path, "wb") as f:
++                f.truncate(nbytes)
++    if reused:
++        logger.info(
++            "PLE table: reusing verified persistent mmap %s (%.1f GiB, %s; skipping rewrite)",
++            path,
++            nbytes / 2**30,
++            dtype,
++        )
++    else:
++        logger.info(
++            "PLE table: file-backed mmap %s (%.1f GiB, %s)", path, nbytes / 2**30, dtype
++        )
+     storage = torch.from_file(path, shared=True, size=nbytes, dtype=torch.uint8)
+     _madvise_random(storage, nbytes)
+     table = storage.view(dtype).view(*[int(d) for d in shape])
+     table._sglang_ple_file_path = path  # consumed by PleFilePrefetcher
++    table._sglang_ple_file_reused = reused
++    table._sglang_ple_file_nbytes = nbytes
++    table._sglang_ple_file_fingerprint = fingerprint
+     return table
+ 
+ 
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index 69c5af6d..05622e1c 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -1477,12 +1477,47 @@ class MambaPool:
+         """Warm the cache-hit-only fused COW kernel during pool initialization."""
+         if not self._conv_fuse_ok or self.mamba_cache.conv[0].shape[1] < 2:
+             return
++        desc = self._conv_slot_desc
++        fast_prewarm = os.environ.get("QUASAR_FAST_PREWARM", "1").strip().lower() not in (
++            "0",
++            "false",
++            "no",
++            "off",
++        )
++        _wg_cache = None
++        _mamba_tag = "mamba_slot_copy"
++        _mamba_fp = (
++            f"fb={int(desc.max_feat_blocks)}|nl={int(desc.num_layers)}"
++            f"|nt={int(desc.ptr.numel())}"
++        )
++        if fast_prewarm:
++            try:
++                from quasar.kernels import wide_gemm as _wg_cache
++
++                if _wg_cache.is_prewarm_cache_valid(
++                    desc.ptr.device, _mamba_tag, fingerprint=_mamba_fp
++                ):
++                    logger.info(
++                        "Quasar: skipped cached fused Mamba slot copy prewarm (QUASAR_FAST_PREWARM=1)"
++                    )
++                    return
++            except ImportError:
++                _wg_cache = None
+         from sglang.srt.mem_cache.mamba_slot_fused import (
+             warmup_fused_copy_conv_slots,
+         )
+ 
+         started = time.perf_counter()
+-        warmup_fused_copy_conv_slots(self._conv_slot_desc)
++        warmup_fused_copy_conv_slots(desc)
++        if _wg_cache is None and fast_prewarm:
++            try:
++                from quasar.kernels import wide_gemm as _wg_cache
++            except ImportError:
++                _wg_cache = None
++        if _wg_cache is not None:
++            _wg_cache.mark_prewarm_cache_valid(
++                desc.ptr.device, _mamba_tag, fingerprint=_mamba_fp
++            )
+         logger.info(
+             "Warmed fused Mamba slot copy kernel in %.3f ms",
+             (time.perf_counter() - started) * 1000,
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 35c1f5e6..227e873d 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1516,24 +1516,84 @@ class ModelRunner:
+         """Warm the sampling path after graph initialization."""
+         if getattr(self, "device", None) == "cuda":
+             try:
+-                import flashinfer
+-
+-                vocab_size = int(self.model_config.vocab_size)
+-                probs = torch.full(
+-                    (1, vocab_size),
+-                    1.0 / max(vocab_size, 1),
+-                    dtype=torch.float32,
+-                    device="cuda",
++                import glob as _q_glob
++                import os as _q_os
++
++                fast_prewarm = _q_os.environ.get("QUASAR_FAST_PREWARM", "1").strip().lower() not in (
++                    "0",
++                    "false",
++                    "no",
++                    "off",
+                 )
+-                top_ks = torch.tensor([20], dtype=torch.int32, device="cuda")
+-                top_ps = torch.tensor([0.95], dtype=torch.float32, device="cuda")
+-                min_ps = torch.tensor([0.05], dtype=torch.float32, device="cuda")
+-                flashinfer.sampling.top_k_top_p_sampling_from_probs(
+-                    probs, top_ks, top_ps, filter_apply_order="joint"
+-                )
+-                flashinfer.sampling.top_p_sampling_from_probs(probs, top_ps)
+-                flashinfer.sampling.min_p_sampling_from_probs(probs, min_ps)
+-                torch.cuda.synchronize()
++                skip_fi_sampling = False
++                _wg_cache = None
++                _fi_dev = torch.device("cuda")
++                _fi_fp = f"v={int(self.model_config.vocab_size)}"
++                if fast_prewarm:
++                    fi_roots = []
++                    for _env_k, _sub in (
++                        ("FLASHINFER_WORKSPACE_BASE", ""),
++                        ("XDG_CACHE_HOME", "flashinfer"),
++                        ("SGLANG_CACHE_DIR", _q_os.path.join("..", "flashinfer")),
++                    ):
++                        _val = _q_os.environ.get(_env_k, "").strip()
++                        if _val:
++                            fi_roots.append(_q_os.path.join(_val, _sub) if _sub else _val)
++                    fi_roots.extend(
++                        [
++                            "/cache/flashinfer",
++                            _q_os.path.expanduser("~/.cache/flashinfer"),
++                        ]
++                    )
++                    for _root in fi_roots:
++                        if _q_os.path.isdir(_root) and (
++                            _q_glob.glob(_q_os.path.join(_root, "**", "*sampling*.so"), recursive=True)
++                            or _q_glob.glob(_q_os.path.join(_root, "**", "sampling", "*.so"), recursive=True)
++                        ):
++                            skip_fi_sampling = True
++                            break
++                    if not skip_fi_sampling:
++                        try:
++                            from quasar.kernels import wide_gemm as _wg_cache
++
++                            if _wg_cache.is_prewarm_cache_valid(
++                                _fi_dev, "fi_sampling", fingerprint=_fi_fp
++                            ):
++                                skip_fi_sampling = True
++                        except ImportError:
++                            _wg_cache = None
++                if skip_fi_sampling:
++                    logger.info(
++                        "Quasar: skipped cached FlashInfer sampling prewarm (QUASAR_FAST_PREWARM=1)"
++                    )
++                else:
++                    import flashinfer
++
++                    vocab_size = int(self.model_config.vocab_size)
++                    probs = torch.full(
++                        (1, vocab_size),
++                        1.0 / max(vocab_size, 1),
++                        dtype=torch.float32,
++                        device="cuda",
++                    )
++                    top_ks = torch.tensor([20], dtype=torch.int32, device="cuda")
++                    top_ps = torch.tensor([0.95], dtype=torch.float32, device="cuda")
++                    min_ps = torch.tensor([0.05], dtype=torch.float32, device="cuda")
++                    flashinfer.sampling.top_k_top_p_sampling_from_probs(
++                        probs, top_ks, top_ps, filter_apply_order="joint"
++                    )
++                    flashinfer.sampling.top_p_sampling_from_probs(probs, top_ps)
++                    flashinfer.sampling.min_p_sampling_from_probs(probs, min_ps)
++                    torch.cuda.synchronize()
++                    if _wg_cache is None:
++                        try:
++                            from quasar.kernels import wide_gemm as _wg_cache
++                        except ImportError:
++                            _wg_cache = None
++                    if _wg_cache is not None:
++                        _wg_cache.mark_prewarm_cache_valid(
++                            _fi_dev, "fi_sampling", fingerprint=_fi_fp
++                        )
+             except Exception as exc:
+                 logger.debug("Quasar FlashInfer sampling prewarm skipped: %s", exc)
+             self._prewarm_mistral5_short_prefill()
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index 784b4a5e..75268d80 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -439,6 +439,9 @@ def prepare_model_config_for_construction(
+         model_config.hf_text_config.ple_offload_backend = (
+             get_exec().offload.ple_offload_backend
+         )
++        model_config.hf_text_config.ple_offload_model_path = (
++            get_model().model_path
++        )
+         if get_exec().offload.ple_offload_backend != "file":
+             model_config.hf_text_config.ple_offload_dir = (
+                 get_exec().offload.ple_offload_dir
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index 12a69a00..18a514ee 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -634,8 +634,18 @@ class DefaultModelLoader(BaseModelLoader):
+         extra weights; the model's load_weights still owns mapping and loading.
+         """
+ 
++        reused_ple_prefixes: Tuple[str, ...] = ()
++        """PLE module prefixes already warm-loaded from fast cache (pure-PLE shard skip)."""
++
+         @classmethod
+         def init_new(cls, model_config: ModelConfig, model):
++            reused_ple_prefixes: Tuple[str, ...] = ()
++            try:
++                from sglang.srt.layers.ple_host_table import get_reused_ple_prefixes
++
++                reused_ple_prefixes = get_reused_ple_prefixes(model)
++            except Exception:
++                reused_ple_prefixes = ()
+             return cls(
+                 model_config.model_path,
+                 model_config.revision,
+@@ -649,6 +659,7 @@ class DefaultModelLoader(BaseModelLoader):
+                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
+                 ),
+                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
++                reused_ple_prefixes=reused_ple_prefixes,
+             )
+ 
+     @dataclasses.dataclass(frozen=True)
+@@ -827,10 +838,26 @@ class DefaultModelLoader(BaseModelLoader):
+ 
+         return hf_folder, hf_weights_files, use_safetensors
+ 
+-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
++    def _select_safetensors_files(
++        self,
++        source: Source,
++        files: List[str],
++        hf_folder: Optional[str] = None,
++    ) -> List[str]:
+         # Prefixing and draft layer remapping happen after file iteration.
+         if source.prefix or self.load_config.draft_model_idx is not None:
+             return files
++        if source.reused_ple_prefixes and hf_folder:
++            from sglang.srt.layers.ple_host_table import (
++                filter_reused_pure_ple_safetensors_files,
++            )
++
++            files = filter_reused_pure_ple_safetensors_files(
++                hf_weights_files=files,
++                hf_folder=hf_folder,
++                index_file=source.safetensors_index_file or SAFE_WEIGHTS_INDEX_NAME,
++                reused_ple_prefixes=source.reused_ple_prefixes,
++            )
+         return filter_safetensors_files_by_weight_name(
+             hf_weights_files=files,
+             is_unused_weight=source.is_unused_weight,
+@@ -865,7 +892,7 @@ class DefaultModelLoader(BaseModelLoader):
+                 )
+             if use_safetensors:
+                 hf_weights_files = self._select_safetensors_files(
+-                    source=source, files=hf_weights_files
++                    source=source, files=hf_weights_files, hf_folder=hf_folder
+                 )
+         else:
+             hf_folder = resolved_source.hf_folder
+@@ -1107,7 +1134,7 @@ class DefaultModelLoader(BaseModelLoader):
+                 )
+             if use_safetensors:
+                 weight_files = self._select_safetensors_files(
+-                    source=source, files=weight_files
++                    source=source, files=weight_files, hf_folder=hf_folder
+                 )
+             resolved_sources.append(
+                 DefaultModelLoader.ResolvedSource(
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index facd6fed..747539bf 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -105,9 +105,13 @@ from sglang.srt.layers.ple_host_table import (
+     PLE_FILE_PREFETCH_MIN_ROWS,
+     advise_rows_willneed,
+     allocate_ple_host_table,
++    compute_ple_checkpoint_fingerprint,
+     device_faults_pageable_pages,
+     make_ple_file_prefetcher,
+     make_ple_file_rss_trimmer,
++    mark_ple_file_table_ready,
++    persist_pinned_ple_cache,
++    ple_pinned_fast_cache_enabled,
+ )
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+@@ -1020,6 +1024,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                 ngram_embedding,
+                 backend=getattr(config, "ple_offload_backend", "pinned"),
+                 table_dir=getattr(config, "ple_offload_dir", None),
++                model_path=getattr(config, "ple_offload_model_path", None),
++                ple_layer_index=self.ple_layer_index,
+             )
+         self.ngram_embedding = ngram_embedding
+ 
+@@ -1304,6 +1310,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         *,
+         backend: str = "pinned",
+         table_dir: Optional[str] = None,
++        model_path: Optional[str] = None,
++        ple_layer_index: int = 0,
+     ) -> None:
+         nn.Module.__init__(self)
+         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
+@@ -1326,6 +1334,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         self.quant_method = None
+ 
+         source_weight = embedding.weight
++        layer_prefix = f"ple{ple_layer_index}_" if ple_layer_index > 0 else ""
++        ple_fingerprint = (
++            compute_ple_checkpoint_fingerprint(model_path)
++            if (
++                backend == "file"
++                or (backend == "pinned" and ple_pinned_fast_cache_enabled())
++            )
++            else None
++        )
+         host_table = allocate_ple_host_table(
+             shape=source_weight.shape,
+             dtype=source_weight.dtype,
+@@ -1333,12 +1350,30 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+             table_dir=table_dir,
+             # Each TP rank holds a different vocabulary shard of the same shape.
+             tag=(
+-                f"rows{self.shard_indices.org_vocab_start_index}"
++                f"{layer_prefix}rows{self.shard_indices.org_vocab_start_index}"
+                 f"-{self.shard_indices.org_vocab_end_index}"
+             ),
++            fingerprint=ple_fingerprint,
+         )
+         # CUDA prefill gathers may stage file-backed rows on the host.
+         table_path = getattr(host_table, "_sglang_ple_file_path", None)
++        self._ple_file_path = table_path
++        self._ple_pinned_cache_path = getattr(
++            host_table, "_sglang_ple_pinned_cache_path", None
++        )
++        self._ple_file_reused = bool(
++            getattr(host_table, "_sglang_ple_file_reused", False)
++        )
++        self._ple_file_nbytes = int(
++            getattr(
++                host_table,
++                "_sglang_ple_file_nbytes",
++                host_table.numel() * host_table.element_size(),
++            )
++        )
++        self._ple_file_fingerprint = getattr(
++            host_table, "_sglang_ple_file_fingerprint", None
++        )
+         if table_path is not None:
+             try:
+                 from quasar.runtime.memlock import host_mlock_enabled, mlock_tensor
+@@ -1362,6 +1397,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         cpu_weight = nn.Parameter(host_table, requires_grad=False)
+         for name, value in vars(source_weight).items():
+             setattr(cpu_weight, name, value)
++        cpu_weight._sglang_ple_file_reused = self._ple_file_reused
+         cpu_weight.weight_loader = self.weight_loader
+         self.register_parameter("weight", cpu_weight)
+         self._npu_uva_table = None
+@@ -2546,18 +2582,19 @@ class Qwen4ExpLayerExtensionMixin:
+             use_mix=True,
+             use_combine=True,
+         )
++        self._gated_residual_state = GatedResidualState(
++            expand=self._widen_streams,
++            attn_mix=self._attn_mix,
++            ffn_mix=self._ffn_mix,
++            attn_combine=self._attn_combine,
++            ffn_combine=self._ffn_combine,
++            # The PLE embedding is computed for every row.
++            attn_reads_every_row=_has_ple(layer_id, config),
++        )
+         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
+             config,
+             layer_id,
+-            GatedResidualState(
+-                expand=self._widen_streams,
+-                attn_mix=self._attn_mix,
+-                ffn_mix=self._ffn_mix,
+-                attn_combine=self._attn_combine,
+-                ffn_combine=self._ffn_combine,
+-                # The PLE embedding is computed for every row.
+-                attn_reads_every_row=_has_ple(layer_id, config),
+-            ).residual_ops(),
++            self._gated_residual_state.residual_ops(),
+             linear_attention=linear_attention,
+         )
+ 
+@@ -2902,6 +2939,11 @@ class Qwen4ExpLinearDecoderLayer(
+             else:
+                 hidden_states = self.linear_attn(hidden_states, forward_batch)
+ 
++        if kwargs.get("skip_ffn", False):
++            self._gated_residual_state.clear_coefficients()
++            residual_batch.clear(forward_batch)
++            return hidden_states
++
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+         return self._run_ffn_stage(hidden_states, forward_batch)
+ 
+@@ -3149,6 +3191,11 @@ class Qwen4ExpAttentionDecoderLayer(
+                     forward_batch=forward_batch,
+                 )
+ 
++        if kwargs.get("skip_ffn", False):
++            self._gated_residual_state.clear_coefficients()
++            residual_batch.clear(forward_batch)
++            return hidden_states
++
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+         return self._run_ffn_stage(hidden_states, forward_batch)
+ 
+@@ -3262,7 +3309,42 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         def build_method():
+             class QuasarOnlineRowwiseFp8LinearMethod(Fp8LinearMethod):
+                 def process_weights_after_loading(self, module) -> None:
+-                    super().process_weights_after_loading(module)
++                    used_fast = False
++                    if (
++                        not getattr(self, "block_quant", False)
++                        and not getattr(self, "is_checkpoint_fp8_serialized", True)
++                        and (
++                            getattr(self, "cutlass_fp8_supported", False)
++                            or getattr(self, "use_marlin", False)
++                        )
++                        and isinstance(getattr(module, "weight", None), torch.Tensor)
++                        and module.weight.is_cuda
++                        and module.weight.dim() == 2
++                        and module.weight.dtype in (torch.bfloat16, torch.float16)
++                    ):
++                        try:
++                            from quasar.kernels.sm120_online_fp8 import (
++                                _get_qfuse_rowwise_quant_op,
++                                quantize_rowwise_fp8_fast,
++                            )
++
++                            if _get_qfuse_rowwise_quant_op() is not None:
++                                qweight, row_scale = quantize_rowwise_fp8_fast(
++                                    module.weight.data
++                                )
++                                module.weight = torch.nn.Parameter(
++                                    qweight.t(), requires_grad=False
++                                )
++                                module.weight_scale = torch.nn.Parameter(
++                                    row_scale.reshape(1, -1).contiguous(),
++                                    requires_grad=False,
++                                )
++                                module.input_scale = None
++                                used_fast = True
++                        except Exception:
++                            used_fast = False
++                    if not used_fast:
++                        super().process_weights_after_loading(module)
+                     if w8a16_gemv_enabled():
+                         from quasar.kernels import wide_gemm as _hw
+                         from quasar.kernels.w8a16_gemv import prealloc
+@@ -3360,6 +3442,82 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 )
+                 break
+ 
++    def _can_skip_nonterminal_last_mlp(
++        self,
++        forward_batch: ForwardBatch,
++        *,
++        last_layer_idx: int,
++        shards_rows: bool,
++    ) -> bool:
++        """Return True iff the final layer's MoE/MLP & final_norm are strictly dead.
++
++        Only fires on intermediate chunked-prefill chunks where no request finishes
++        prefill, no prompt logprobs/pooling/final hidden states are needed, and no
++        aux tap reads after layer ``last_layer_idx``'s attention.
++        """
++        if os.environ.get("QUASAR_SKIP_NONTERMINAL_LAST_MLP", "1").strip().lower() in (
++            "0",
++            "false",
++            "no",
++            "off",
++        ):
++            return False
++        if (
++            not self.pp_group.is_last_rank
++            or last_layer_idx != self.config.num_hidden_layers - 1
++        ):
++            return False
++        if forward_batch.forward_mode != ForwardMode.EXTEND:
++            return False
++        if forward_batch.is_extend_in_batch:
++            return False
++        parallel = get_parallel()
++        if (
++            shards_rows
++            or parallel.tp_size != 1
++            or parallel.attn_dp_size != 1
++            or parallel.moe_ep_size != 1
++            or parallel.attn_cp_size != 1
++            or get_forward().sp_active
++            or get_is_capture_mode()
++            or is_in_breakable_cuda_graph()
++            or forward_batch.full_prefill_cuda_graph_capture
++            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
++        ):
++            return False
++        if forward_batch.contains_last_prefill_chunk:
++            return False
++        extend_is_final = forward_batch.extend_is_final_cpu
++        if not extend_is_final or any(extend_is_final):
++            return False
++        if (
++            forward_batch.return_logprob
++            or forward_batch.return_pooled_hidden_states
++            or forward_batch.return_hidden_states_before_norm
++            or forward_batch.token_indices_to_pool is not None
++            or forward_batch.multi_item_delimiter_indices is not None
++            or getattr(self, "_quasar_needs_final_hidden", False)
++        ):
++            return False
++        _dflash_completed_ids = getattr(self, "_dflash_completed_layer_ids", ())
++        _layers_to_capture = getattr(self, "layers_to_capture", None) or ()
++        needs_last_layer_hidden = bool(
++            self.capture_final_mix
++            or (last_layer_idx in _dflash_completed_ids)
++            or ((last_layer_idx + 1) in _layers_to_capture)
++        )
++        if needs_last_layer_hidden:
++            return False
++        capture = forward_batch.capture_hidden_mode
++        if capture is not None and capture.need_capture():
++            has_aux_only = bool(_dflash_completed_ids or _layers_to_capture)
++            if not has_aux_only:
++                return False
++        last_layer = self.layers[last_layer_idx]
++        if last_layer.attn_boundary.uses_row_transport(forward_batch):
++            return False
++        return True
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -3432,10 +3590,19 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             hidden_states.shape[0] >= 256
+             or (hidden_states.shape[0] == 1 and self.hidden_size <= 2560)
+         )
++        skip_last_ffn = (
++            self.end_layer > self.start_layer
++            and self._can_skip_nonterminal_last_mlp(
++                forward_batch,
++                last_layer_idx=self.end_layer - 1,
++                shards_rows=shards_rows,
++            )
++        )
+         prepared_norm = None
+         try:
+             for i in range(self.start_layer, self.end_layer):
+                 layer = self.layers[i]
++                is_skip_ffn_layer = skip_last_ffn and (i == self.end_layer - 1)
+                 if i + 1 < self.end_layer:
+                     next_ple = self.layers[i + 1].ple
+                     if next_ple is not None:
+@@ -3480,7 +3647,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                         and (breakable_ple or ple_batch is not None)
+                     ):
+                         defer_to_ple = True
+-                elif self.pp_group.is_last_rank and _completed_hc_ok:
++                elif self.pp_group.is_last_rank and _completed_hc_ok and not is_skip_ffn_layer:
+                     next_norm = self.hyper_connection_mixer.hc_norm
+                 with (
+                     get_global_expert_distribution_recorder().with_current_layer(i),
+@@ -3498,6 +3665,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                             if getattr(layer, "_is_layer_to_capture", False)
+                             else None
+                         ),
++                        skip_ffn=is_skip_ffn_layer,
+                     )
+ 
+                 prepared_norm = norms.output
+@@ -3535,14 +3703,17 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             # already wrote them, so to_pp sends no separate residual.
+             return residual_batch.to_pp(hidden_states, forward_batch)
+ 
+-        hc_hidden_states = hidden_states
+-        hidden_states = residual_batch.final_norm(
+-            hidden_states,
+-            forward_batch,
+-            _MixStreams(self.hyper_connection_mixer, prepared_norm),
+-        )
+-        if self.capture_final_mix:
+-            aux_hidden_states.capture(hidden_states)
++        if skip_last_ffn:
++            hc_hidden_states = None
++        else:
++            hc_hidden_states = hidden_states
++            hidden_states = residual_batch.final_norm(
++                hidden_states,
++                forward_batch,
++                _MixStreams(self.hyper_connection_mixer, prepared_norm),
++            )
++            if self.capture_final_mix:
++                aux_hidden_states.capture(hidden_states)
+         if shards_rows:
+             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
+             # Only hidden-state capture reads the streams; gather them for it.
+@@ -3766,13 +3937,25 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         get_embedding: bool = False,
+         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+     ):
+-        output = super().forward(
+-            input_ids=input_ids,
+-            positions=positions,
+-            forward_batch=forward_batch,
+-            get_embedding=get_embedding,
+-            pp_proxy_tensors=pp_proxy_tensors,
++        self.model._quasar_needs_final_hidden = bool(
++            get_embedding
++            or self.capture_hc_with_aux
++            or getattr(
++                getattr(self, "logits_processor", None),
++                "keep_last_hidden_states",
++                False,
++            )
+         )
++        try:
++            output = super().forward(
++                input_ids=input_ids,
++                positions=positions,
++                forward_batch=forward_batch,
++                get_embedding=get_embedding,
++                pp_proxy_tensors=pp_proxy_tensors,
++            )
++        finally:
++            self.model._quasar_needs_final_hidden = False
+         hc_hidden_states = self.model.last_hc_hidden_states
+         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
+             if not self.capture_aux_hidden_states:
+@@ -3926,6 +4109,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             if ple_mod is None:
+                 return False
+             emb = ple_mod.ngram_embedding
++            if getattr(emb, "_ple_file_reused", False):
++                loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
++                return True
+             if (
+                 loaded_weight.dtype == torch.float8_e4m3fn
+                 and emb.weight.dtype != torch.float8_e4m3fn
+@@ -4171,6 +4357,36 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                         continue
+             loaded_params.add(name)
+ 
++        for mod_prefix, ple_mod in ple_modules.items():
++            emb = ple_mod.ngram_embedding
++            if not isinstance(emb, Qwen4ExpPinnedHostEmbedding):
++                continue
++            weight_key = f"{mod_prefix}.ngram_embedding.weight"
++            if getattr(emb, "_ple_file_reused", False):
++                loaded_shard_params.add(weight_key)
++                continue
++            table_path = getattr(emb, "_ple_file_path", None)
++            if table_path and weight_key in loaded_shard_params:
++                mark_ple_file_table_ready(
++                    table_path,
++                    int(
++                        getattr(
++                            emb,
++                            "_ple_file_nbytes",
++                            emb.weight.numel() * emb.weight.element_size(),
++                        )
++                    ),
++                    getattr(emb, "_ple_file_fingerprint", None),
++                )
++            else:
++                pinned_cache_path = getattr(emb, "_ple_pinned_cache_path", None)
++                if pinned_cache_path and weight_key in loaded_shard_params:
++                    persist_pinned_ple_cache(
++                        emb.weight.data,
++                        pinned_cache_path,
++                        getattr(emb, "_ple_file_fingerprint", None),
++                    )
++
+         loaded_params.update(loaded_buffers)
+         loaded_params.update(loaded_shard_params)
+ 
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 765fffa3..85f23385 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -2097,9 +2097,106 @@ class DFlashWorkerV2(BaseSpecWorker):
+             "included). " + sized
+         )
+ 
++    def _dflash_prewarm_cache_path(self, device: torch.device) -> Optional[str]:
++        cache_root = (
++            os.environ.get("SGLANG_CACHE_DIR", "").strip()
++            or (
++                os.path.join(os.environ["XDG_CACHE_HOME"].strip(), "sglang")
++                if os.environ.get("XDG_CACHE_HOME", "").strip()
++                else ""
++            )
++            or ("/cache/sglang" if os.path.isdir("/cache") else "")
++            or os.path.expanduser("~/.cache/sglang")
++        )
++        if not cache_root:
++            return None
++        try:
++            maj, minor = torch.cuda.get_device_capability(device)
++            sm = f"sm{maj}{minor}"
++        except Exception:
++            sm = "sm_unknown"
++        cuda_ver = str(getattr(torch.version, "cuda", None) or "nocuda").replace(".", "_")
++        return os.path.join(cache_root, f"quasar_dflash_sampling_prewarm_{sm}_{cuda_ver}.json")
++
+     def prewarm_sampling(self) -> SamplingPrewarmResult:
+         """Rehearse the non-greedy verify path so an undersized graph-pool
+         borrow surfaces at startup rather than under traffic."""
++        fast_prewarm = os.environ.get("QUASAR_FAST_PREWARM", "1").strip().lower() not in (
++            "0",
++            "false",
++            "no",
++            "off",
++        )
++        can_fast_dflash = (
++            fast_prewarm
++            and self._hosts_draft
++            and is_cuda()
++            and not is_hip()
++            and is_dflash_sampling_verify_available()
++        )
++        _df_cache_path = None
++        _df_cache_fp = ""
++        if can_fast_dflash:
++            try:
++                import json as _q_json
++
++                block_size_f = int(self.block_size)
++                vocab_size_f = int(self.model_config.vocab_size)
++                bs_f = self._prewarm_batch_size(block_size_f)
++                rows_f = bs_f * block_size_f
++                shared_out_f = self._verify_logits_shared_output(rows_f)
++                sel_k_f = (
++                    int(self.selector.top_k)
++                    if (self.selector is not None and self._selector_sampling_enabled)
++                    else 0
++                )
++                _df_cache_fp = (
++                    f"v={vocab_size_f}|b={block_size_f}|bs={bs_f}"
++                    f"|sel={sel_k_f}|sh={int(shared_out_f is not None)}"
++                    f"|tp1={int(top_p_one_call())}"
++                    f"|spv={int(self._sparse_verify is not None)}"
++                )
++                _df_cache_path = self._dflash_prewarm_cache_path(self.device)
++                _wg_ok = False
++                try:
++                    from quasar.kernels import wide_gemm as _wg_cache
++
++                    _, _tdir = _wg_cache._resolve_prewarm_cache_paths()
++                    _wg_ok = _wg_cache._triton_cache_nonempty(_tdir)
++                except Exception:
++                    _wg_ok = False
++                if _df_cache_path and _wg_ok and os.path.isfile(_df_cache_path):
++                    with open(_df_cache_path, "r", encoding="utf-8") as _fh:
++                        _meta = _q_json.load(_fh)
++                    if (
++                        _meta.get("version") == 1
++                        and _meta.get("fingerprint") == _df_cache_fp
++                        and bool(_meta.get("borrowing")) == bool(graph_pool_borrow_enabled())
++                    ):
++                        # Always preallocate lightweight chain verify GPU buffers.
++                        resolved_dev = torch.device(
++                            "cuda",
++                            self.device.index
++                            if isinstance(self.device, torch.device) and self.device.index is not None
++                            else torch.cuda.current_device(),
++                        )
++                        _get_or_create_chain_verify_buffers(
++                            bs=bs_f, draft_token_num=block_size_f, device=resolved_dev
++                        )
++                        result = SamplingPrewarmResult(
++                            sampling_input_bytes=int(_meta["sampling_input_bytes"]),
++                            sampling_headroom_bytes=int(_meta["sampling_headroom_bytes"]),
++                        )
++                        self.model_runner.sampling_prewarm_result = result
++                        logger.info(
++                            "Quasar: skipped cached DFLASH sampling pre-warm "
++                            "(QUASAR_FAST_PREWARM=1, bs=%d headroom=%d B)",
++                            bs_f,
++                            result.sampling_headroom_bytes,
++                        )
++                        return result
++            except Exception as exc:
++                logger.debug("Quasar DFLASH fast prewarm cache read skipped: %s", exc)
+         if self._hosts_draft and is_cuda() and not is_hip():
+             try:
+                 for dt in (torch.float32, torch.bfloat16):
+@@ -2108,37 +2205,52 @@ class DFlashWorkerV2(BaseSpecWorker):
+             except Exception as exc:
+                 logger.debug("DFLASH sampling_argmax prewarm skipped: %s", exc)
+         if self._hosts_draft and is_cuda() and top_p_one_call():
+-            try:
+-                from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+-                    top_p_probs,
+-                )
++            _skip_tp1 = False
++            if fast_prewarm:
++                try:
++                    from sglang.kernels.ops.speculative.dspark.dspark_accept import (
++                        _has_cached_dspark_top_p_so,
++                    )
+ 
+-                tic = time.perf_counter()
+-                dummy_logits = torch.zeros(
+-                    (1, 256), dtype=torch.float32, device=self.device
+-                )
+-                dummy_temps = torch.ones((1, 1), dtype=torch.float32, device=self.device)
+-                dummy_top_ps = torch.full(
+-                    (1,), 0.95, dtype=torch.float32, device=self.device
+-                )
+-                top_p_probs(
+-                    logits=dummy_logits,
+-                    temperatures=dummy_temps,
+-                    top_ps=dummy_top_ps,
+-                    rows_per_request=1,
+-                )
+-                torch.cuda.synchronize()
++                    _skip_tp1 = _has_cached_dspark_top_p_so()
++                except Exception:
++                    _skip_tp1 = False
++            if _skip_tp1:
+                 logger.info(
+-                    "Quasar DFlash one-call top-p kernel ready in %.1f s.",
+-                    time.perf_counter() - tic,
+-                )
+-            except Exception as exc:
+-                disable_top_p_one_call()
+-                logger.warning(
+-                    "Quasar DFlash one-call top-p prewarm failed; falling back to "
+-                    "separate softmax + top-p renorm: %s",
+-                    exc,
++                    "Quasar: skipped cached DFlash one-call top-p prewarm (QUASAR_FAST_PREWARM=1)"
+                 )
++            else:
++                try:
++                    from sglang.kernels.ops.speculative.dspark.top_p_probs import (
++                        top_p_probs,
++                    )
++
++                    tic = time.perf_counter()
++                    dummy_logits = torch.zeros(
++                        (1, 256), dtype=torch.float32, device=self.device
++                    )
++                    dummy_temps = torch.ones((1, 1), dtype=torch.float32, device=self.device)
++                    dummy_top_ps = torch.full(
++                        (1,), 0.95, dtype=torch.float32, device=self.device
++                    )
++                    top_p_probs(
++                        logits=dummy_logits,
++                        temperatures=dummy_temps,
++                        top_ps=dummy_top_ps,
++                        rows_per_request=1,
++                    )
++                    torch.cuda.synchronize()
++                    logger.info(
++                        "Quasar DFlash one-call top-p kernel ready in %.1f s.",
++                        time.perf_counter() - tic,
++                    )
++                except Exception as exc:
++                    disable_top_p_one_call()
++                    logger.warning(
++                        "Quasar DFlash one-call top-p prewarm failed; falling back to "
++                        "separate softmax + top-p renorm: %s",
++                        exc,
++                    )
+         # gfx950 prewarms the sampler without graph-pool borrowing; KV is sized before capture.
+         if (
+             not self._hosts_draft
+@@ -2293,6 +2405,28 @@ class DFlashWorkerV2(BaseSpecWorker):
+             sampling_headroom_bytes=peak_bytes + sampling_input_bytes,
+         )
+         self.model_runner.sampling_prewarm_result = result
++        if can_fast_dflash and _df_cache_path and _df_cache_fp:
++            try:
++                import json as _q_json
++
++                os.makedirs(os.path.dirname(_df_cache_path), exist_ok=True)
++                _tmp = f"{_df_cache_path}.tmp.{os.getpid()}"
++                with open(_tmp, "w", encoding="utf-8") as _fh:
++                    _q_json.dump(
++                        {
++                            "version": 1,
++                            "fingerprint": _df_cache_fp,
++                            "borrowing": bool(graph_pool_borrow_enabled()),
++                            "sampling_input_bytes": int(result.sampling_input_bytes),
++                            "sampling_headroom_bytes": int(result.sampling_headroom_bytes),
++                            "peak_bytes": int(peak_bytes),
++                        },
++                        _fh,
++                        sort_keys=True,
++                    )
++                os.replace(_tmp, _df_cache_path)
++            except Exception:
++                pass
+         logger.info(
+             "DFLASH sampling pre-warm: borrowing=%s bs=%d peak=%d B headroom=%d B",
+             graph_pool_borrow_enabled(),

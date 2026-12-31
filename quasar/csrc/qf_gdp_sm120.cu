@@ -36,8 +36,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace qf_gdp_sm120 {
+
+inline bool gdp_stream_states_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = std::getenv("QUASAR_GDP_STREAM_STATES");
+        if (!env || env[0] == '\0') {
+            cached = 1;
+        } else {
+            cached = (env[0] != '0' && env[0] != 'f' && env[0] != 'F' &&
+                      env[0] != 'n' && env[0] != 'N') ? 1 : 0;
+        }
+    }
+    return cached != 0;
+}
 
 using bf16 = __nv_bfloat16;
 using bf162 = __nv_bfloat162;
@@ -75,9 +90,35 @@ __device__ __forceinline__ float4 load_f4(const float* p) {
     return r;
 }
 
+__device__ __forceinline__ float4 load_f4_ca(const float* p) {
+    float4 r;
+    asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                 : "l"(p));
+    return r;
+}
+
 __device__ __forceinline__ void store_f4(float* p, float4 v) {
     asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
                  :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ void store_f4_wb(float* p, float4 v) {
+    asm volatile("st.global.wb.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ void store_f4_cs(float* p, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ void store_u2_cs(void* p, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};"
+                 :: "l"(p), "r"(v.x), "r"(v.y)
                  : "memory");
 }
 
@@ -110,8 +151,34 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
+// NaN-safe SM120 PTX fast-math sigmoid & SiLU (ex2.approx.ftz + rcp.approx.ftz).
+// Clamping the exponent input to [-88, 88] keeps |x * log2(e)| <= 126.96 < 128 so
+// ex2 is always finite and 0 * inf NaN is impossible (matches qf_gdp_prefill_sm120.cu).
 __device__ __forceinline__ float sigmoid_f32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float xc = fminf(fmaxf(x, -88.0f), 88.0f);
+    float e, inv;
+    const float neg_x_log2e = xc * (-1.4426950408889634f);
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(neg_x_log2e));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(1.0f + e));
+    return inv;
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
+}
+
+__device__ __forceinline__ float fast_silu_f32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float x_lo = fmaxf(x, -88.0f);
+    const float xc = fminf(x_lo, 88.0f);
+    float e, inv;
+    const float neg_x_log2e = xc * (-1.4426950408889634f);
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(neg_x_log2e));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(1.0f + e));
+    return x_lo * inv;
+#else
+    return x / (1.0f + expf(-x));
+#endif
 }
 
 // Match prepare_gdp / causal_conv1d_update tap arithmetic: BF16 product -> FP32 accumulate -> SiLU -> BF16 round.
@@ -125,7 +192,7 @@ __device__ __forceinline__ float conv4_step_bf16(
     s0 = s1;
     s1 = s2;
     s2 = x;
-    float silu = acc / (1.0f + expf(-acc));
+    float silu = fast_silu_f32(acc);
     return __bfloat162float(__float2bfloat16_rn(silu));
 }
 
@@ -141,8 +208,8 @@ __device__ __forceinline__ float2 conv4_step_bf162(
     s0 = s1;
     s1 = s2;
     s2 = x;
-    float y0 = __bfloat162float(__float2bfloat16_rn(a0 / (1.0f + expf(-a0))));
-    float y1 = __bfloat162float(__float2bfloat16_rn(a1 / (1.0f + expf(-a1))));
+    float y0 = __bfloat162float(__float2bfloat16_rn(fast_silu_f32(a0)));
+    float y1 = __bfloat162float(__float2bfloat16_rn(fast_silu_f32(a1)));
     return make_float2(y0, y1);
 }
 
@@ -322,7 +389,9 @@ __device__ __forceinline__ void store_win2_dedup4(
     p2[0] = __high2bfloat16(x0);      p2[1] = __high2bfloat16(s0);
     p2[2] = __high2bfloat16(s1);      p2[3] = __high2bfloat16(s2);
     uint2* dst = reinterpret_cast<uint2*>(win_slot + static_cast<int64_t>(c0) * 6);
-    dst[0] = d0; dst[1] = d1; dst[2] = d2;
+    store_u2_cs(dst + 0, d0);
+    store_u2_cs(dst + 1, d1);
+    store_u2_cs(dst + 2, d2);
 }
 
 __device__ __forceinline__ void store_win4_dedup4(
@@ -459,7 +528,7 @@ __global__ void __launch_bounds__(256, 2) gdp_fused_decode_kernel(
     float4 s[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        s[r] = load_f4(st_head + static_cast<int64_t>(r) * s_s2);
+        s[r] = load_f4_ca(st_head + static_cast<int64_t>(r) * s_s2);
     }
 
     const float alpha = smem_alpha;
@@ -527,7 +596,7 @@ __global__ void __launch_bounds__(256, 2) gdp_fused_decode_kernel(
     }
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        store_f4(st_head + static_cast<int64_t>(r) * s_s2, s[r]);
+        store_f4_wb(st_head + static_cast<int64_t>(r) * s_s2, s[r]);
     }
 }
 
@@ -535,7 +604,7 @@ __global__ void __launch_bounds__(256, 2) gdp_fused_decode_kernel(
 // Regime 1B: Single-Kernel SMEM-Fused Verify (V==64, is_verify, B>=3)
 // Grid: (num_heads, batch), Block: 256 threads (8 warps), <=80 regs, 0 spills -> 3 CTAs/SM!
 // ============================================================================
-template <int kN, bool kHasWindow, bool kDedup>
+template <int kN, bool kHasWindow, bool kDedup, bool kStreamStates>
 __global__ void __launch_bounds__(256, 3) gdp_fused_verify_kernel(
     const bf16* __restrict__ mixed_qkv,
     const bf16* __restrict__ a_in,
@@ -726,7 +795,7 @@ __global__ void __launch_bounds__(256, 3) gdp_fused_verify_kernel(
     float4 s[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        s[r] = load_f4(st_head + static_cast<int64_t>(r) * s_s2);
+        s[r] = load_f4_ca(st_head + static_cast<int64_t>(r) * s_s2);
     }
 
     const int64_t sc_row = load_index(scratch_rows, sc_rows_i64, seq);
@@ -801,7 +870,11 @@ __global__ void __launch_bounds__(256, 3) gdp_fused_verify_kernel(
         float* sc_step = sc_head + static_cast<int64_t>(step) * sc_s1;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            store_f4(sc_step + static_cast<int64_t>(r) * sc_s3, s[r]);
+            if constexpr (kStreamStates) {
+                store_f4_cs(sc_step + static_cast<int64_t>(r) * sc_s3, s[r]);
+            } else {
+                store_f4(sc_step + static_cast<int64_t>(r) * sc_s3, s[r]);
+            }
         }
     }
 }
@@ -1004,7 +1077,7 @@ __global__ void __launch_bounds__(32) gdp_prep_8way_kernel(
     pdl_trigger(kPdl);
 }
 
-template <int kN, bool kVerify, bool kPdl>
+template <int kN, bool kVerify, bool kPdl, bool kStreamStates>
 __global__ void __launch_bounds__(32) gdp_state_1w4r_kernel(
     const float* __restrict__ q_buf,
     const float* __restrict__ k_buf,
@@ -1058,7 +1131,7 @@ __global__ void __launch_bounds__(32) gdp_state_1w4r_kernel(
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         s[r] = (full4 || (v_base + r < head_v_dim))
-                   ? load_f4(st_head + static_cast<int64_t>(r) * s_s2)
+                   ? load_f4_ca(st_head + static_cast<int64_t>(r) * s_s2)
                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
@@ -1128,7 +1201,11 @@ __global__ void __launch_bounds__(32) gdp_state_1w4r_kernel(
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 if (full4 || (v_base + r < head_v_dim)) {
-                    store_f4(sc_step + static_cast<int64_t>(r) * sc_s3, s[r]);
+                    if constexpr (kStreamStates) {
+                        store_f4_cs(sc_step + static_cast<int64_t>(r) * sc_s3, s[r]);
+                    } else {
+                        store_f4(sc_step + static_cast<int64_t>(r) * sc_s3, s[r]);
+                    }
                 }
             }
         }
@@ -1138,7 +1215,7 @@ __global__ void __launch_bounds__(32) gdp_state_1w4r_kernel(
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             if (full4 || (v_base + r < head_v_dim)) {
-                store_f4(st_head + static_cast<int64_t>(r) * s_s2, s[r]);
+                store_f4_wb(st_head + static_cast<int64_t>(r) * s_s2, s[r]);
             }
         }
     }
@@ -1246,12 +1323,12 @@ struct GdpLaunchArgs {
     cudaStream_t stream;
 };
 
-template <int kN, bool kHasWin, bool kDed>
+template <int kN, bool kHasWin, bool kDed, bool kStreamStates>
 inline void launch_gdp_fused_verify(const GdpLaunchArgs& p) {
     const size_t smem_bytes =
         static_cast<size_t>(p.steps) * (kN * 128 + 128 + kN * 64 + 1 + kN) * sizeof(float);
     launch_with_pdl(
-        gdp_fused_verify_kernel<kN, kHasWin, kDed>,
+        gdp_fused_verify_kernel<kN, kHasWin, kDed, kStreamStates>,
         dim3(static_cast<unsigned>(p.num_heads), static_cast<unsigned>(p.batch)),
         dim3(256),
         smem_bytes,
@@ -1271,7 +1348,7 @@ inline void launch_gdp_fused_verify(const GdpLaunchArgs& p) {
         p.num_heads, p.steps, p.q_scale);
 }
 
-template <int kN, bool kHasWin, bool kDed, bool kVer, bool kPdl>
+template <int kN, bool kHasWin, bool kDed, bool kVer, bool kPdl, bool kStreamStates>
 inline void launch_gdp_2stage(const GdpLaunchArgs& p) {
     launch_with_pdl(
         gdp_prep_8way_kernel<kN, kHasWin, kDed, kPdl>,
@@ -1294,7 +1371,7 @@ inline void launch_gdp_2stage(const GdpLaunchArgs& p) {
 
     const int v_tiles = (p.head_v_dim + 3) / 4;
     launch_with_pdl(
-        gdp_state_1w4r_kernel<kN, kVer, kPdl>,
+        gdp_state_1w4r_kernel<kN, kVer, kPdl, kStreamStates>,
         dim3(static_cast<unsigned>(p.batch),
              static_cast<unsigned>(p.num_heads),
              static_cast<unsigned>(v_tiles)),
@@ -1311,8 +1388,8 @@ inline void launch_gdp_2stage(const GdpLaunchArgs& p) {
         p.num_heads, p.head_v_dim, p.steps);
 }
 
-template <int kN>
-inline void dispatch_gdp_n(
+template <int kN, bool kStreamStates>
+inline void dispatch_gdp_n_stream(
     const GdpLaunchArgs& p, bool use_fused, bool is_verify, bool has_window, bool dedup, bool pdl) {
     if (use_fused) {
         if (!is_verify && !has_window && p.steps == 1) {
@@ -1334,10 +1411,10 @@ inline void dispatch_gdp_n(
             return;
         }
         if (has_window) {
-            if (dedup) launch_gdp_fused_verify<kN, true, true>(p);
-            else       launch_gdp_fused_verify<kN, true, false>(p);
+            if (dedup) launch_gdp_fused_verify<kN, true, true, kStreamStates>(p);
+            else       launch_gdp_fused_verify<kN, true, false, kStreamStates>(p);
         } else {
-            launch_gdp_fused_verify<kN, false, false>(p);
+            launch_gdp_fused_verify<kN, false, false, kStreamStates>(p);
         }
         return;
     }
@@ -1345,35 +1422,45 @@ inline void dispatch_gdp_n(
     if (pdl) {
         if (is_verify) {
             if (has_window) {
-                if (dedup) launch_gdp_2stage<kN, true, true, true, true>(p);
-                else       launch_gdp_2stage<kN, true, false, true, true>(p);
+                if (dedup) launch_gdp_2stage<kN, true, true, true, true, kStreamStates>(p);
+                else       launch_gdp_2stage<kN, true, false, true, true, kStreamStates>(p);
             } else {
-                launch_gdp_2stage<kN, false, false, true, true>(p);
+                launch_gdp_2stage<kN, false, false, true, true, kStreamStates>(p);
             }
         } else {
             if (has_window) {
-                if (dedup) launch_gdp_2stage<kN, true, true, false, true>(p);
-                else       launch_gdp_2stage<kN, true, false, false, true>(p);
+                if (dedup) launch_gdp_2stage<kN, true, true, false, true, false>(p);
+                else       launch_gdp_2stage<kN, true, false, false, true, false>(p);
             } else {
-                launch_gdp_2stage<kN, false, false, false, true>(p);
+                launch_gdp_2stage<kN, false, false, false, true, false>(p);
             }
         }
     } else {
         if (is_verify) {
             if (has_window) {
-                if (dedup) launch_gdp_2stage<kN, true, true, true, false>(p);
-                else       launch_gdp_2stage<kN, true, false, true, false>(p);
+                if (dedup) launch_gdp_2stage<kN, true, true, true, false, kStreamStates>(p);
+                else       launch_gdp_2stage<kN, true, false, true, false, kStreamStates>(p);
             } else {
-                launch_gdp_2stage<kN, false, false, true, false>(p);
+                launch_gdp_2stage<kN, false, false, true, false, kStreamStates>(p);
             }
         } else {
             if (has_window) {
-                if (dedup) launch_gdp_2stage<kN, true, true, false, false>(p);
-                else       launch_gdp_2stage<kN, true, false, false, false>(p);
+                if (dedup) launch_gdp_2stage<kN, true, true, false, false, false>(p);
+                else       launch_gdp_2stage<kN, true, false, false, false, false>(p);
             } else {
-                launch_gdp_2stage<kN, false, false, false, false>(p);
+                launch_gdp_2stage<kN, false, false, false, false, false>(p);
             }
         }
+    }
+}
+
+template <int kN>
+inline void dispatch_gdp_n(
+    const GdpLaunchArgs& p, bool use_fused, bool is_verify, bool has_window, bool dedup, bool pdl) {
+    if (gdp_stream_states_enabled()) {
+        dispatch_gdp_n_stream<kN, true>(p, use_fused, is_verify, has_window, dedup, pdl);
+    } else {
+        dispatch_gdp_n_stream<kN, false>(p, use_fused, is_verify, has_window, dedup, pdl);
     }
 }
 

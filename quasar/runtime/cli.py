@@ -409,6 +409,7 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         "QUASAR_PLE_FILE_REUSE": "1",
         "QUASAR_SUFFIX_PROPOSER": "auto",
         "QUASAR_SKIP_CACHED_PREWARM": "1",
+        "QUASAR_FAST_PREWARM": "1",
         "QUASAR_WIDE_LMHEAD": "1" if is_sm120 else "0",
         "QUASAR_WIDE_FP8LIN": "1" if is_sm120 else "0",
         "QUASAR_HC_WIDE": "1" if is_sm120 else "0",
@@ -479,6 +480,44 @@ def _build_native_runtime_env(hw) -> dict[str, str]:
         if venv_cu13[0] not in cur_ld.split(":"):
             env["LD_LIBRARY_PATH"] = f"{venv_cu13[0]}:{cur_ld}" if cur_ld else venv_cu13[0]
     return env
+
+
+def _is_dir_writable(path: str) -> bool:
+    """Return True if ``path`` (or its nearest existing ancestor) is writable without mutating disk."""
+    if not path:
+        return False
+    cur = os.path.abspath(os.path.expanduser(path))
+    while True:
+        if os.path.exists(cur):
+            return os.path.isdir(cur) and os.access(cur, os.W_OK)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _resolve_writable_ple_cache_dir(
+    runtime_env: dict[str, str], explicit_dir: str | None = None
+) -> str | None:
+    """Locate a writable persistent cache directory for ``--ple-offload-backend file``."""
+    candidates: list[str] = []
+    if explicit_dir:
+        candidates.append(explicit_dir)
+    if runtime_env.get("SGLANG_QWEN4_PLE_FILE_DIR", "").strip():
+        candidates.append(runtime_env["SGLANG_QWEN4_PLE_FILE_DIR"].strip())
+    if runtime_env.get("SGLANG_CACHE_DIR", "").strip():
+        candidates.append(os.path.join(runtime_env["SGLANG_CACHE_DIR"].strip(), "ple"))
+    if runtime_env.get("XDG_CACHE_HOME", "").strip():
+        candidates.append(
+            os.path.join(runtime_env["XDG_CACHE_HOME"].strip(), "sglang", "ple")
+        )
+    if os.path.isdir("/cache") and os.access("/cache", os.W_OK):
+        candidates.append("/cache/sglang/ple")
+    candidates.append(os.path.expanduser("~/.cache/sglang/ple"))
+    for cand in candidates:
+        if _is_dir_writable(cand):
+            return os.path.abspath(os.path.expanduser(cand))
+    return None
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -772,14 +811,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
     )
     explicit_prefill_graph = getattr(args, "prefill_cuda_graph_bs", None)
+    env_prefill_graph = runtime_env.get("QUASAR_PREFILL_CUDA_GRAPH_BS", "").strip()
     if explicit_prefill_graph is None:
-        if (
+        if env_prefill_graph and env_prefill_graph.lower() != "auto":
+            resolved_prefill_graph_bs = _parse_prefill_cuda_graph_bs(env_prefill_graph)
+        elif (
             profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
             and resolved_chunked_prefill == 4096
         ):
-            # Cover 100% of 1..256 cold prompts with <=2x padding (zero eager Python fallback -> <28ms TTFT)
-            # plus full 4096 chunked-prefill chunks in the same 4-bucket budget.
-            resolved_prefill_graph_bs = [64, 128, 256, 4096]
+            # Cover 1..256 cold prompts (<=64 -> 64, 65..256 -> 256) plus full 4096 chunks
+            # in 3 buckets (dropping redundant 128 cuts prefill graph capture time & VRAM by 25%).
+            resolved_prefill_graph_bs = [64, 256, 4096]
         elif (
             profile in _qwen4_35b_4k_profiles
             and resolved_chunked_prefill == 4096
@@ -796,6 +838,37 @@ def cmd_serve(args: argparse.Namespace) -> int:
         or tok.startswith(("--cuda-graph-bs-prefill=", "--cuda-graph-backend-prefill="))
         for tok in extra
     )
+
+    explicit_ple_backend = getattr(args, "ple_offload_backend", None)
+    env_ple_backend = runtime_env.get("QUASAR_PLE_OFFLOAD_BACKEND", "").strip().lower()
+    if env_ple_backend not in ("pinned", "file"):
+        env_ple_backend = ""
+    resolved_ple_backend = (
+        explicit_ple_backend
+        or env_ple_backend
+        or getattr(plan, "ple_offload_backend", None)
+    )
+    if (
+        ple_offload
+        and not is_generic
+        and resolved_ple_backend == "file"
+        and "--ple-offload-backend" not in extra
+    ):
+        writable_ple_dir = _resolve_writable_ple_cache_dir(
+            runtime_env, explicit_dir=getattr(args, "ple_offload_dir", None)
+        )
+        if writable_ple_dir is None:
+            if not explicit_ple_backend and not env_ple_backend:
+                print(
+                    "[quasar] WARN: auto-selected `--ple-offload-backend file` has no writable cache dir; "
+                    "falling back to `pinned`.",
+                    file=sys.stderr,
+                )
+                resolved_ple_backend = "pinned"
+        elif not getattr(args, "ple_offload_dir", None) and not runtime_env.get(
+            "SGLANG_QWEN4_PLE_FILE_DIR", ""
+        ).strip():
+            runtime_env["SGLANG_QWEN4_PLE_FILE_DIR"] = writable_ple_dir
 
     cmd = [
         sys.executable,
@@ -920,14 +993,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 *(
                     [
                         "--ple-offload-backend",
-                        getattr(args, "ple_offload_backend", None) or plan.ple_offload_backend,
+                        resolved_ple_backend,
                     ]
                     if (
                         ple_offload
                         and (
-                            getattr(args, "ple_offload_backend", None)
-                            or getattr(plan, "ple_offload_backend", None) == "file"
+                            explicit_ple_backend
+                            or env_ple_backend
+                            or resolved_ple_backend == "file"
                         )
+                        and resolved_ple_backend in ("pinned", "file")
                         and "--ple-offload-backend" not in extra
                     )
                     else []

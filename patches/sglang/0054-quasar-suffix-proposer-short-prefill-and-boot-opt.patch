@@ -154,7 +154,7 @@ index 84726ef1..facd6fed 100644
              not _is_npu
              and table_path is not None
 diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
-index 0b2f9dc3..4beaa8c9 100644
+index 0b2f9dc3..2df46f0f 100644
 --- a/python/sglang/srt/speculative/dflash_worker_v2.py
 +++ b/python/sglang/srt/speculative/dflash_worker_v2.py
 @@ -856,6 +856,7 @@ class DFlashWorkerV2(BaseSpecWorker):
@@ -165,7 +165,7 @@ index 0b2f9dc3..4beaa8c9 100644
  
      @property
      def has_bound_runtime(self) -> bool:
-@@ -4043,6 +4044,58 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -4043,6 +4044,57 @@ class DFlashWorkerV2(BaseSpecWorker):
              torch.cuda.current_stream(self.device).wait_event(self._aux_done)
              self._aux_pending = False
  
@@ -203,7 +203,6 @@ index 0b2f9dc3..4beaa8c9 100644
 +            or batch.has_grammar
 +            or SIMULATE_ACC_LEN > 0
 +            or self.corrector is not None
-+            or self._verify_planner is not None
 +            or self._megakernel_dflash_runtime is not None
 +            or get_parallel().attn_dp_enabled
 +            or get_parallel().tp_group.world_size != 1
@@ -224,7 +223,7 @@ index 0b2f9dc3..4beaa8c9 100644
      def _should_skip_draft_forward(self, batch: ScheduleBatch) -> bool:
          """Skip the draft forward when every request needs at most one final token."""
          if (
-@@ -4716,6 +4769,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -4716,6 +4768,10 @@ class DFlashWorkerV2(BaseSpecWorker):
  
          if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
              self._note_non_decode_step()
@@ -235,7 +234,7 @@ index 0b2f9dc3..4beaa8c9 100644
              if hasattr(self.draft_model, "update_hot_vocab_from_reqs"):
                  self.draft_model.update_hot_vocab_from_reqs(batch.reqs, is_extend=True)
              self._wait_for_fused_hicache_load(batch)
-@@ -5227,6 +5284,15 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -5227,6 +5283,15 @@ class DFlashWorkerV2(BaseSpecWorker):
  
          self._join_aux()
          skip_draft_forward = self._should_skip_draft_forward(batch)
@@ -251,7 +250,7 @@ index 0b2f9dc3..4beaa8c9 100644
          if skip_draft_forward:
              draft_out = None
              draft_logits_output = None
-@@ -5238,7 +5304,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -5238,7 +5303,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                  draft_out = self.draft_model_runner.forward(forward_batch)
              draft_logits_output = draft_out.logits_output
  
@@ -262,7 +261,21 @@ index 0b2f9dc3..4beaa8c9 100644
              draft_next = block_ids[:, :1].expand(bs, int(self.block_size) - 1)
          elif (
              self.corrector is not None
-@@ -5789,6 +5857,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -5441,7 +5508,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+             draft_tokens[:, 0].copy_(block_ids[:, 0])
+             draft_tokens[:, 1:].copy_(draft_next)
+ 
+-        verify_width = self._select_adaptive_verify_width(batch=batch, bs=bs)
++        if suffix_draft_next is not None:
++            verify_width = min(
++                int(self.block_size), int(suffix_draft_next.shape[1]) + 1
++            )
++        else:
++            verify_width = self._select_adaptive_verify_width(batch=batch, bs=bs)
+         (
+             verify_draft_tokens,
+             verify_positions,
+@@ -5789,6 +5861,10 @@ class DFlashWorkerV2(BaseSpecWorker):
              bonus_tokens=accept.bonus_tokens,
              new_seq_lens=accept.new_seq_lens,
          )
@@ -273,7 +286,7 @@ index 0b2f9dc3..4beaa8c9 100644
  
          return GenerationBatchResult(
              logits_output=logits_output,
-@@ -5837,6 +5909,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+@@ -5837,6 +5913,8 @@ class DFlashWorkerV2(BaseSpecWorker):
          self._info_dumper.note_non_decode_step()
          if self._verify_planner is not None:
              self._verify_planner.note_non_decode_step()

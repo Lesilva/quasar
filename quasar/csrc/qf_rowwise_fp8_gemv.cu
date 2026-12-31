@@ -1962,3 +1962,372 @@ at::Tensor rowwise_fp8_w8a16_gemv(
     }
     return y;
 }
+
+// ============================================================================
+// SINGLE-PASS AOT CUDA ROWWISE-FP8 WEIGHT QUANTIZER (WARM-BOOT FAST PATH)
+// ============================================================================
+//
+// Quantizes a 2D contiguous BF16/FP16 weight [N, K] into:
+//   - w_fp8     [N, K] float8_e4m3fn
+//   - row_scale [N]    float32
+// matching quasar/kernels/sm120_online_fp8.py exact math:
+//   scale[r] = max(amax(|w[r, :]|), 1e-8f) / 448.0f
+//   w_fp8[r, c] = fp8_e4m3fn(clamp(w[r, c] / scale[r], -448.0f, 448.0f))
+//
+// Kernel dispatch:
+//   1. K % 8 == 0 && K <= 1024 (aligned): 1 warp/row, 4 warps/CTA, TRUE 1-PASS
+//      register-cached (<= 4 uint4/lane, zero __syncthreads(), zero global re-read).
+//   2. K % 8 == 0 && 1024 < K <= 4096 (aligned): 1 CTA (256 threads)/row, TRUE 1-PASS
+//      register-cached (<= 2 uint4/thread = 8 regs, LDG.128 + STG.64, zero re-read).
+//   3. K % 8 == 0 && K > 4096 (aligned): 1 CTA (256 threads)/row, 2-pass L1-cached
+//      vectorized LDG.128 + STG.64.
+//   4. Arbitrary K / unaligned fallback: 1 CTA (256 threads)/row scalar 2-pass.
+namespace rowwise_fp8_quant {
+
+template <bool IS_BF16>
+__device__ __forceinline__ float2 unpack_half2_to_f32x2(uint32_t pair) {
+    if constexpr (IS_BF16) {
+        return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
+    } else {
+        return __half22float2(*reinterpret_cast<__half2 const*>(&pair));
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float load_scalar_to_f32(void const* base, int64_t idx) {
+    if constexpr (IS_BF16) {
+        return __bfloat162float(reinterpret_cast<__nv_bfloat16 const*>(base)[idx]);
+    } else {
+        return __half2float(reinterpret_cast<__half const*>(base)[idx]);
+    }
+}
+
+__device__ __forceinline__ uint16_t f32x2_to_e4m3x2_sat(float lo, float hi) {
+    uint16_t out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(hi), "f"(lo));
+#else
+    out = static_cast<uint16_t>(
+        __nv_cvt_float2_to_fp8x2(make_float2(lo, hi), __NV_SATFINITE, __NV_E4M3));
+#endif
+    return out;
+}
+
+__device__ __forceinline__ uint8_t f32_to_e4m3_sat(float v) {
+    float const clamped = fminf(fmaxf(v, -448.0f), 448.0f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(clamped));
+    return static_cast<uint8_t>(packed & 0xFFu);
+#else
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3));
+#endif
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float uint4_absmax(uint4 const& v) {
+    float2 const f0 = unpack_half2_to_f32x2<IS_BF16>(v.x);
+    float2 const f1 = unpack_half2_to_f32x2<IS_BF16>(v.y);
+    float2 const f2 = unpack_half2_to_f32x2<IS_BF16>(v.z);
+    float2 const f3 = unpack_half2_to_f32x2<IS_BF16>(v.w);
+    float m0 = fmaxf(fabsf(f0.x), fabsf(f0.y));
+    float m1 = fmaxf(fabsf(f1.x), fabsf(f1.y));
+    float m2 = fmaxf(fabsf(f2.x), fabsf(f2.y));
+    float m3 = fmaxf(fabsf(f3.x), fabsf(f3.y));
+    return fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint2 quantize_uint4_to_e4m3x8(uint4 const& v, float inv_scale) {
+    float2 const f0 = unpack_half2_to_f32x2<IS_BF16>(v.x);
+    float2 const f1 = unpack_half2_to_f32x2<IS_BF16>(v.y);
+    float2 const f2 = unpack_half2_to_f32x2<IS_BF16>(v.z);
+    float2 const f3 = unpack_half2_to_f32x2<IS_BF16>(v.w);
+
+    uint16_t const p0 = f32x2_to_e4m3x2_sat(
+        fminf(fmaxf(f0.x * inv_scale, -448.0f), 448.0f),
+        fminf(fmaxf(f0.y * inv_scale, -448.0f), 448.0f));
+    uint16_t const p1 = f32x2_to_e4m3x2_sat(
+        fminf(fmaxf(f1.x * inv_scale, -448.0f), 448.0f),
+        fminf(fmaxf(f1.y * inv_scale, -448.0f), 448.0f));
+    uint16_t const p2 = f32x2_to_e4m3x2_sat(
+        fminf(fmaxf(f2.x * inv_scale, -448.0f), 448.0f),
+        fminf(fmaxf(f2.y * inv_scale, -448.0f), 448.0f));
+    uint16_t const p3 = f32x2_to_e4m3x2_sat(
+        fminf(fmaxf(f3.x * inv_scale, -448.0f), 448.0f),
+        fminf(fmaxf(f3.y * inv_scale, -448.0f), 448.0f));
+
+    return make_uint2(
+        static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+        static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+}
+
+__device__ __forceinline__ float warp_reduce_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+template <int BLOCK_THREADS>
+__device__ __forceinline__ float block_reduce_max(float v) {
+    constexpr int kWarps = BLOCK_THREADS / 32;
+    __shared__ float s_warp[kWarps];
+    int const lane = threadIdx.x & 31;
+    int const warp = threadIdx.x >> 5;
+    v = warp_reduce_max(v);
+    if (lane == 0) s_warp[warp] = v;
+    __syncthreads();
+    float out = (threadIdx.x < kWarps) ? s_warp[threadIdx.x] : 0.0f;
+    if (warp == 0) {
+        out = warp_reduce_max(out);
+        if (lane == 0) s_warp[0] = out;
+    }
+    __syncthreads();
+    return s_warp[0];
+}
+
+// Kernel 1: True 1-pass register-cached warp-per-row (K % 8 == 0 && K <= 1024).
+template <bool IS_BF16, int WARPS_PER_CTA, int MAX_ITERS>
+__global__ void __launch_bounds__(WARPS_PER_CTA * 32) quantize_rowwise_fp8_warp_reg_kernel(
+        uint4 const* __restrict__ w_vec,
+        uint2* __restrict__ out_vec,
+        float* __restrict__ scales,
+        int64_t n,
+        int k_vec) {
+    int const warp = threadIdx.x >> 5;
+    int const lane = threadIdx.x & 31;
+    int64_t const row = static_cast<int64_t>(blockIdx.x) * WARPS_PER_CTA + warp;
+    if (row >= n) return;
+
+    uint4 const* const src = w_vec + row * static_cast<int64_t>(k_vec);
+    uint2* const dst = out_vec + row * static_cast<int64_t>(k_vec);
+
+    uint4 cached[MAX_ITERS];
+    float local_max = 0.0f;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        int const idx = lane + it * 32;
+        if (idx < k_vec) {
+            uint4 const v = src[idx];
+            cached[it] = v;
+            local_max = fmaxf(local_max, uint4_absmax<IS_BF16>(v));
+        }
+    }
+
+    float const amax = warp_reduce_max(local_max);
+    float const scale = __fdiv_rn(fmaxf(amax, 1e-8f), 448.0f);
+    float const inv_scale = __fdiv_rn(1.0f, scale);
+    if (lane == 0) scales[row] = scale;
+
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        int const idx = lane + it * 32;
+        if (idx < k_vec) {
+            dst[idx] = quantize_uint4_to_e4m3x8<IS_BF16>(cached[it], inv_scale);
+        }
+    }
+}
+
+// Kernel 2: True 1-pass register-cached CTA-per-row (K % 8 == 0 && 1024 < K <= 4096).
+template <bool IS_BF16, int BLOCK_THREADS, int MAX_ITERS>
+__global__ void __launch_bounds__(BLOCK_THREADS) quantize_rowwise_fp8_block_reg_kernel(
+        uint4 const* __restrict__ w_vec,
+        uint2* __restrict__ out_vec,
+        float* __restrict__ scales,
+        int64_t n,
+        int k_vec) {
+    int64_t const row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n) return;
+
+    uint4 const* const src = w_vec + row * static_cast<int64_t>(k_vec);
+    uint2* const dst = out_vec + row * static_cast<int64_t>(k_vec);
+
+    uint4 cached[MAX_ITERS];
+    float local_max = 0.0f;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        int const idx = static_cast<int>(threadIdx.x) + it * BLOCK_THREADS;
+        if (idx < k_vec) {
+            uint4 const v = src[idx];
+            cached[it] = v;
+            local_max = fmaxf(local_max, uint4_absmax<IS_BF16>(v));
+        }
+    }
+
+    float const amax = block_reduce_max<BLOCK_THREADS>(local_max);
+    float const scale = __fdiv_rn(fmaxf(amax, 1e-8f), 448.0f);
+    float const inv_scale = __fdiv_rn(1.0f, scale);
+    if (threadIdx.x == 0) scales[row] = scale;
+
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        int const idx = static_cast<int>(threadIdx.x) + it * BLOCK_THREADS;
+        if (idx < k_vec) {
+            dst[idx] = quantize_uint4_to_e4m3x8<IS_BF16>(cached[it], inv_scale);
+        }
+    }
+}
+
+// Kernel 3: L1-cached vectorized 2-pass CTA-per-row (K % 8 == 0 && K > 4096).
+template <bool IS_BF16, int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS) quantize_rowwise_fp8_block_2pass_kernel(
+        uint4 const* __restrict__ w_vec,
+        uint2* __restrict__ out_vec,
+        float* __restrict__ scales,
+        int64_t n,
+        int k_vec) {
+    int64_t const row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n) return;
+
+    uint4 const* const src = w_vec + row * static_cast<int64_t>(k_vec);
+    uint2* const dst = out_vec + row * static_cast<int64_t>(k_vec);
+
+    float local_max = 0.0f;
+    for (int idx = static_cast<int>(threadIdx.x); idx < k_vec; idx += BLOCK_THREADS) {
+        local_max = fmaxf(local_max, uint4_absmax<IS_BF16>(src[idx]));
+    }
+
+    float const amax = block_reduce_max<BLOCK_THREADS>(local_max);
+    float const scale = __fdiv_rn(fmaxf(amax, 1e-8f), 448.0f);
+    float const inv_scale = __fdiv_rn(1.0f, scale);
+    if (threadIdx.x == 0) scales[row] = scale;
+
+    for (int idx = static_cast<int>(threadIdx.x); idx < k_vec; idx += BLOCK_THREADS) {
+        dst[idx] = quantize_uint4_to_e4m3x8<IS_BF16>(src[idx], inv_scale);
+    }
+}
+
+// Kernel 4: Generic arbitrary-K / unaligned fallback.
+template <bool IS_BF16, int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS) quantize_rowwise_fp8_generic_kernel(
+        void const* __restrict__ w_in,
+        uint8_t* __restrict__ out_fp8,
+        float* __restrict__ scales,
+        int64_t n,
+        int64_t k) {
+    int64_t const row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n) return;
+
+    int64_t const row_base = row * k;
+    float local_max = 0.0f;
+    for (int64_t c = static_cast<int64_t>(threadIdx.x); c < k; c += BLOCK_THREADS) {
+        local_max = fmaxf(local_max, fabsf(load_scalar_to_f32<IS_BF16>(w_in, row_base + c)));
+    }
+
+    float const amax = block_reduce_max<BLOCK_THREADS>(local_max);
+    float const scale = __fdiv_rn(fmaxf(amax, 1e-8f), 448.0f);
+    float const inv_scale = __fdiv_rn(1.0f, scale);
+    if (threadIdx.x == 0) scales[row] = scale;
+
+    for (int64_t c = static_cast<int64_t>(threadIdx.x); c < k; c += BLOCK_THREADS) {
+        float const v = load_scalar_to_f32<IS_BF16>(w_in, row_base + c);
+        out_fp8[row_base + c] = f32_to_e4m3_sat(v * inv_scale);
+    }
+}
+
+template <bool IS_BF16>
+inline void launch_quantize_rowwise_fp8(
+        cudaStream_t stream,
+        void const* w_ptr,
+        uint8_t* out_ptr,
+        float* scale_ptr,
+        int64_t n,
+        int64_t k) {
+    bool const aligned_vec8 =
+        (k > 0) && ((k & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u) &&
+        (k <= (static_cast<int64_t>(INT32_MAX) * 8));
+
+    if (aligned_vec8) {
+        int const k_vec = static_cast<int>(k >> 3);
+        auto const* w_v = reinterpret_cast<uint4 const*>(w_ptr);
+        auto* out_v = reinterpret_cast<uint2*>(out_ptr);
+        if (k <= 1024) {
+            constexpr int kWarpsPerCta = 4;
+            dim3 const grid(static_cast<unsigned int>((n + kWarpsPerCta - 1) / kWarpsPerCta));
+            dim3 const block(kWarpsPerCta * 32);
+            if (k <= 256) {
+                quantize_rowwise_fp8_warp_reg_kernel<IS_BF16, kWarpsPerCta, 1>
+                    <<<grid, block, 0, stream>>>(w_v, out_v, scale_ptr, n, k_vec);
+            } else if (k <= 512) {
+                quantize_rowwise_fp8_warp_reg_kernel<IS_BF16, kWarpsPerCta, 2>
+                    <<<grid, block, 0, stream>>>(w_v, out_v, scale_ptr, n, k_vec);
+            } else {
+                quantize_rowwise_fp8_warp_reg_kernel<IS_BF16, kWarpsPerCta, 4>
+                    <<<grid, block, 0, stream>>>(w_v, out_v, scale_ptr, n, k_vec);
+            }
+        } else if (k <= 4096) {
+            dim3 const grid(static_cast<unsigned int>(n));
+            dim3 const block(256);
+            if (k <= 2048) {
+                quantize_rowwise_fp8_block_reg_kernel<IS_BF16, 256, 1>
+                    <<<grid, block, 0, stream>>>(w_v, out_v, scale_ptr, n, k_vec);
+            } else {
+                quantize_rowwise_fp8_block_reg_kernel<IS_BF16, 256, 2>
+                    <<<grid, block, 0, stream>>>(w_v, out_v, scale_ptr, n, k_vec);
+            }
+        } else {
+            dim3 const grid(static_cast<unsigned int>(n));
+            dim3 const block(256);
+            quantize_rowwise_fp8_block_2pass_kernel<IS_BF16, 256>
+                <<<grid, block, 0, stream>>>(w_v, out_v, scale_ptr, n, k_vec);
+        }
+    } else {
+        dim3 const grid(static_cast<unsigned int>(n));
+        dim3 const block(256);
+        quantize_rowwise_fp8_generic_kernel<IS_BF16, 256>
+            <<<grid, block, 0, stream>>>(w_ptr, out_ptr, scale_ptr, n, k);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+}  // namespace rowwise_fp8_quant
+
+std::tuple<at::Tensor, at::Tensor> qf_quantize_rowwise_fp8_sm120(const at::Tensor& w) {
+    TORCH_CHECK(w.is_cuda(), "qf_quantize_rowwise_fp8_sm120: w must be a CUDA tensor");
+    TORCH_CHECK(w.dim() == 2, "qf_quantize_rowwise_fp8_sm120: w must be 2D [N, K]");
+    TORCH_CHECK(
+        w.scalar_type() == at::kBFloat16 || w.scalar_type() == at::kHalf,
+        "qf_quantize_rowwise_fp8_sm120: w must be BF16 or FP16");
+
+    at::Tensor w_contig = w.is_contiguous() ? w : w.contiguous();
+    int64_t const n = w_contig.size(0);
+    int64_t const k = w_contig.size(1);
+
+    c10::cuda::CUDAGuard const guard(w_contig.device());
+    at::Tensor w_fp8 = at::empty(
+        {n, k}, w_contig.options().dtype(at::kFloat8_e4m3fn));
+    at::Tensor row_scale = at::empty(
+        {n}, w_contig.options().dtype(at::kFloat));
+
+    if (n == 0) {
+        return std::make_tuple(w_fp8, row_scale);
+    }
+    if (k == 0) {
+        row_scale.fill_(1e-8f / 448.0f);
+        return std::make_tuple(w_fp8, row_scale);
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (w_contig.scalar_type() == at::kBFloat16) {
+        rowwise_fp8_quant::launch_quantize_rowwise_fp8<true>(
+            stream,
+            w_contig.data_ptr(),
+            reinterpret_cast<uint8_t*>(w_fp8.data_ptr()),
+            row_scale.data_ptr<float>(),
+            n,
+            k);
+    } else {
+        rowwise_fp8_quant::launch_quantize_rowwise_fp8<false>(
+            stream,
+            w_contig.data_ptr(),
+            reinterpret_cast<uint8_t*>(w_fp8.data_ptr()),
+            row_scale.data_ptr<float>(),
+            n,
+            k);
+    }
+    return std::make_tuple(w_fp8, row_scale);
+}

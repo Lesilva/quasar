@@ -602,9 +602,9 @@ index 7de6722e..c11de263 100644
 +    rt_moe = _get_quasar_runtime_moe_mod()
 +    if rt_moe is None or not rt_moe.persistent_hc_moe_enabled():
 +        return None
-+    if m > 16:
++    if m > 128:
 +        # Prefill warmup (e.g. M=4096) may be the only non-capturing call before
-+        # CUDA-Graph capture: prealloc once here so M=1..16 capture never allocates.
++        # CUDA-Graph capture: prealloc once here so M=1..128 capture never allocates.
 +        if (
 +            hidden_states.is_cuda
 +            and not rt_moe.persistent_hc_moe_is_preallocated(hidden_states.device)

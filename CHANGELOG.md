@@ -4,6 +4,44 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.50.0] - 2026-12-31
+
+### Highlights
+- **NemoChonk-Nano-95B All-Time `350 W` Prefill (`22,332 tok/s` @ `103.4K` / `22,486` @ `67K` / `19,962` @ `314K`) & Wide Suffix Code-Edit (`378.5 tok/s`, `+36%`) (`qf_gdp_prefill_sm120.cu`, `qf_persistent_shortcut_moe_sm120.cu`, `qf_gdp_sm120.cu`, `qf_moe_mxfp4_c2_sparse.cu`, `0057`, `0059`, `0064`)**:
+  - Eliminated Stage-B lane-0 spin overhead, replaced IEEE `expf`/`fdiv` with PTX `ex2.approx.ftz` + `rcp.approx.ftz`, removed Stage-B `V` L2 eviction, and enabled CUDA-Graph-safe Stage-B cross-stream overlap in `qf_gdp_prefill_sm120.cu` — cutting Cold-L2 GDP prefill latency by **`-20.2%` (`578.6 → 461.8 µs`)** and combining with SDSA short-sequence skip (`0057`) and non-terminal last-layer MLP skip (`0062`) to push **`103.4K` cold prefill to `22,331.6 tok/s` (`4.630 s`, `+5.6%` vs `v0.49.0`)**, **`83.0K` to `22,344.6 tok/s` (`3.715 s`)**, **`66.9K` to `22,486.4 tok/s` (`2.977 s`)**, and **`313.7K` to `19,961.6 tok/s` (`15.714 s`)** — overtaking same-GPU 350 W Hyperflare `v0.8.0` (`21,882 / 22,154 tok/s`) across the board.
+  - Upgraded **Persistent Shortcut MoE** to full Tensor-Core `mxf8f6f4` dense projections (`8,752 B` SMEM keeping `4 CTAs/SM = 752 CTAs`, `compute-sanitizer` `0` errors: **`1.26×` @ `M=1`**, **`2.01×` @ `M=8`**, **`1.83×` @ `M=16`**) and enabled streaming `st.global.cs` scratch writes + PTX `fast_silu` in `qf_gdp_sm120.cu`, lifting live `C2` Agg to `560.9` (`311.3` decode), `C4` to `816.1`, and `16K` Coding Agent `C8 T3` to **`1,191.6 tok/s`**.
+  - Added **Wide Lossless Suffix Copy-Verify (`0.000000` KLD)** with live hardware/pool safety caps (`W <= 8` on GDP, `W <= 16` on GDN ReplaySSM, `W <= 32` on Transformer) and an opt-in **64K Coding/Multilingual FR-Spec draft vocabulary tool** (`quasar/tools/frspec_map.py`, `QUASAR_MISTRAL5_FRSPEC_64K=1`), pushing NemoChonk deterministic code-edit decode to **`378.5 tok/s` (`+36%` over standard `C1`)**.
+  - Added **Compact-Sparse C2 MXFP4 MoE** (`qf_moe_mxfp4_c2_sparse.cu`, bit-exact in-place repack `max_abs_err=0.0`, `cos >= 0.9999998`, `2.1×` faster FC2 at `M=16` under 90% `clamped_relu2` sparsity) for low-batch dynamic sparsity research and opt-in tuning.
+- **Native SM120 FP8-KV Tile-Union QSA Prefill (`37,489 tok/s` @ `128K`, `+13.6%`), Default BF16 Indexer & `Qwen4-35B` All-Time `38,528 tok/s` `128K` / `40 s` Warm Boot (`qsa_sm120_fp4_verify.cu`, `qf_persistent_hc_moe_sm120.cu`, `moe.py`, `0047`, `0055`, `0061`, `0063`)**:
+  - Added a dedicated SM120 AOT PTX **FP8-KV Tile-Union QSA Prefill kernel** (`m16n8k32.f32`, L2-swizzled `dim3(tiles, stripes)`, `L2::256B` split-KV `cp.async`, fused `sigmoid(gate)`) and promoted `QUASAR_QSA_BF16_INDEXER=1` to default alongside the 188-SM Split-K BF16 paged decode indexer (`0063`), pushing **`Qwen4-35B-8M` Native FP8-KV** `128K` prefill to **`37,489.0 tok/s` (`3.414 s`, `TPOT 1.93 ms`, within `2.7%` of NVFP4!)**, **`C1` decode to `634.3 tok/s` (`TPOT 1.58 ms`)**, **`C16 T=0.7` to `2,397.6 tok/s`**, and warm boot to **`39 s`**.
+  - Extended `qf_persistent_hc_moe_sm120.cu` to `kHcMaxM=128` (`0` extra SMEM), removed the legacy `m > 16` Python gate in `0047`, and calibrated exact silicon-verified crossover thresholds in `quasar/runtime/moe.py` (**Qwen4 `M=1..32`**, **Agent-Venus `M=1..16`**, overridable up to `128` via `QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M`), pushing **`Qwen4-35B-8M DFlash2 NVFP4`** to **`40 s` warm boot (`-17 s`)**, **`C2 703.9`**, **`C4 1,098.3`**, **`C16 T=0.0 2,556.0` / `T=0.7 2,455.7`**, and a new **`128K` cold prefill record of `38,527.5–38,543.7 tok/s` (`3.323 s`)**.
+- **Agent-Venus-125B Fast Pinned PLE Warm Boot (`135 s → 105–108 s`, `-27 s`, Zero Decode Page Faults) & New `T=0.7` Concurrency Record (`1,148 tok/s`, `+8.3%`) (`qf_ple_fast_loader.cpp`, `qf_moe_zen_prefill.cu`, `0060`, `0062`)**:
+  - Added a C++ parallel pinned-RAM PLE allocator & loader (`qf_ple_fast_loader.cpp`, host-safe THP defrag check avoiding Linux `[madvise]` compaction stalls: **`47.7 GiB` allocated in `4.57 s`** + **24-thread `.ple.bin` warm load in `6.93 s` at `6.9 GiB/s`**) combined with **pure-PLE safetensors shard skipping** (`0062`: skips 15 pure-PLE shards = **`44.7 GiB`** on warm boot), cutting **`Agent-Venus-125B` warm boot from `131–135 s` to `105–108 s`** with zero HMM decode page faults.
+  - Wired fused `dspark_top_p_probs` (`0060`) into `EAGLEWorkerV2` and added direct-argmax `qf_screened_lm_head_greedy`, pushing **`Agent-Venus-125B` `C16 T=0.7` to `1,148.0 tok/s` (`+8.3%` vs `v0.49.0`)** with near-zero `T=0.7` penalty at `C8` (`793.5` vs `796.4` at `T=0.0`), while silicon-tuning `qf_moe_zen_prefill.cu` auto-selection (`BM=64` on `E=512` Venus for `+8.5%` prefill MoE, `BM=128` on `E=256` Qwen4).
+- **Upstream SGLang Stability & Performance Packs (`0058`, `0065`)**:
+  - Backported 5/5 late-December upstream SGLang improvements cleanly (`65/65` sequential patches): padded shared-expert row masking (`#63315`), LiteTopK `3×2048` TMA ring buffer (`#62202`, SMEM `43.1 → 34.9 KB`), DFlash Triton recompile fix (`#62075`), FP4 LiteTopK 2-group banked emission (`#58154`), and NVFP4 SDSA KV & index keys support (`#57869`), plus cached warm-boot prewarm skipping (`0062`).
+
+### Live `v0.49.0 → v0.50.0` Improvements (`1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.49.0` | **`v0.50.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B` 6.96M** `103.4K` / `83.0K` / `66.9K` Cold Prefill | `21,142.7` / `21,349.1` / — | **`22,331.6` (`4.63 s`) / `22,344.6` / `22,486.4 tok/s`** | **`+5.6%` (`+1,189 tok/s`) · sweeps 350 W Hyperflare `v0.8.0`!** |
+| **`NemoChonk-Nano-95B` 6.96M** `det_c1` Code-Edit / `16K` Agent `C8 T3` | `313.5` / `1,156.5` | **`378.5 tok/s` (`+36%` vs C1) / `1,191.6 tok/s`** | **Wide Lossless Suffix Verify · `1.94×` Hyperflare Agent!** |
+| **`Qwen4-35B-8M` DFlash2 NVFP4** Warm Boot / `128K` Prefill / `C16 T=0.7` | `57 s` / `38,218.9` / `2,406` | **`40 s` / `38,527.5–38,543.7 tok/s` (`3.32 s`) / `2,455.7`** | **`-17 s` warm boot · all-time `128K` (`+68.7%` vs Upstream)!** |
+| **`Qwen4-35B-8M` DFlash2 Native FP8-KV** Boot / `C1` / `128K` / `C16 T=0.7` | `45 s` / `433.2` / `32,991.8` / `2,180` | **`39 s` / `634.3` (`1.58 ms`) / `37,489.0 tok/s` / `2,397.6`** | **`+13.6%` `128K` (within `2.7%` of NVFP4!) · `+10%` `C16 T=0.7`!** |
+| **`Agent-Venus-125B` 512K** Warm Boot / `C16 T=0.7` / `C8 T=0.7` | `130–135 s` / `1,060–1,118` / `795` | **`105–108 s` / `1,148.0 tok/s` / `793.5`** | **`-27 s` warm boot (skips `44.7 GiB` PLE) · `+8.3%` `C16 T=0.7`!** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.50.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.49.0] - 2026-12-30
 
 ### Highlights

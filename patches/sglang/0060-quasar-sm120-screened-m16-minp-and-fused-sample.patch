@@ -1,0 +1,1389 @@
+diff --git a/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh b/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh
+index 001f8ef3..306d3f26 100644
+--- a/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh
++++ b/python/sglang/kernels/jit/csrc/speculative/dspark_top_p_probs.cuh
+@@ -58,11 +58,13 @@ struct SliceStats {
+ struct Params {
+   const float* logits;        // [rows][logits_stride]
+   const float* temperatures;  // one per `rows_per_request` rows
+-  const float* top_ps;        // one per `rows_per_request` rows; nullptr for the softmax alone
++  const float* top_ps;        // one per `rows_per_request` rows; nullptr when top-p is unused
++  const float* min_ps;        // one per `rows_per_request` rows; nullptr when min-p is unused
+   float* probs;               // [rows][vocab]: softmax, then the renormalized kept set
+   SliceStats* stats;          // [rows][num_slices]
+   float* kept;                // [rows][num_slices]
+   float* row_top_p;           // [rows]
++  float* row_min_p_thresh;    // [rows]: min_p * max_prob (0.0 when min_p <= 0)
+   const air::Counter<float>* counters;
+   int64_t logits_stride;
+   uint32_t vocab;
+@@ -170,9 +172,12 @@ __global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant
+   __shared__ SliceStats s_stats[kMaxSlices];
+   __shared__ float s_terms[kMaxSlices];
+   __shared__ float s_row[2];
++  __shared__ float s_warp[kNumWarps];
++  __shared__ float s_block;
+   const uint32_t row = blockIdx.y;
+   const uint32_t part = blockIdx.x;
+-  const float temperature = p.temperatures[row / p.rows_per_request];
++  const uint32_t req = row / p.rows_per_request;
++  const float temperature = p.temperatures[req];
+ 
+   // Load the row's slice stats in parallel; thread 0 then folds them in index order.
+   if (threadIdx.x < p.num_slices) s_stats[threadIdx.x] = p.stats[row * p.num_slices + threadIdx.x];
+@@ -198,6 +203,23 @@ __global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant
+   }
+   __syncthreads();
+   const float row_sum = s_row[1];
++  const bool row_valid = (row_max != kNegInf && row_sum > 0.0f);
++
++  float min_p_prob_thresh = 0.0f;
++  float min_p_logit_thresh = kNegInf;
++  const bool has_min_p_only = (p.top_ps == nullptr && p.min_ps != nullptr);
++  bool apply_min_p_mask = false;
++  if (p.min_ps != nullptr) {
++    const float min_p = p.min_ps[req];
++    if (min_p > 0.0f && row_valid) {
++      min_p_prob_thresh = __fmul_rn(min_p, __fdiv_rn(1.0f, row_sum));
++      min_p_logit_thresh = __fadd_rn(row_max, logf(min_p));
++      apply_min_p_mask = has_min_p_only;
++    }
++    if (part == 0 && threadIdx.x == 0) {
++      p.row_min_p_thresh[row] = min_p_prob_thresh;
++    }
++  }
+ 
+   const float* logits = p.logits + row * p.logits_stride;
+   float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
+@@ -209,18 +231,56 @@ __global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant
+     const uint32_t i = begin + threadIdx.x + k * kThreads;
+     values[k] = i < end ? logits[i] : 0.0f;
+   }
++  float thread_kept = 0.0f;
+ #pragma unroll
+   for (uint32_t k = 0; k < kCached; ++k) {
+     const uint32_t i = begin + threadIdx.x + k * kThreads;
+-    if (i < end) probs[i] = __fdiv_rn(scaled_exp(values[k], temperature, row_max), row_sum);
++    if (i < end) {
++      float prob = 0.0f;
++      if (row_valid) {
++        if (!apply_min_p_mask) {
++          prob = __fdiv_rn(scaled_exp(values[k], temperature, row_max), row_sum);
++        } else {
++          const float scaled = __fdiv_rn(values[k], temperature);
++          if (scaled >= __fsub_rn(min_p_logit_thresh, 1e-4f)) {
++            const float p_val = __fdiv_rn(expf(__fsub_rn(scaled, row_max)), row_sum);
++            prob = p_val >= min_p_prob_thresh ? p_val : 0.0f;
++          }
++        }
++      }
++      probs[i] = prob;
++      if (has_min_p_only) thread_kept = __fadd_rn(thread_kept, prob);
++    }
+   }
+   for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
+-    probs[i] = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
++    float prob = 0.0f;
++    if (row_valid) {
++      if (!apply_min_p_mask) {
++        prob = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
++      } else {
++        const float scaled = __fdiv_rn(logits[i], temperature);
++        if (scaled >= __fsub_rn(min_p_logit_thresh, 1e-4f)) {
++          const float p_val = __fdiv_rn(expf(__fsub_rn(scaled, row_max)), row_sum);
++          prob = p_val >= min_p_prob_thresh ? p_val : 0.0f;
++        }
++      }
++    }
++    probs[i] = prob;
++    if (has_min_p_only) thread_kept = __fadd_rn(thread_kept, prob);
++  }
++  if (has_min_p_only) {
++    const float slice_kept = block_sum(thread_kept, s_warp, &s_block);
++    if (threadIdx.x == 0) p.kept[row * p.num_slices + part] = slice_kept;
+   }
+ }
+ 
+ SGL_DEVICE float row_threshold(const Params& p, uint32_t row) {
+-  return air::twiddleOut<float>(p.counters[row].kthValueBits, false);
++  float threshold =
++      p.top_ps != nullptr ? air::twiddleOut<float>(p.counters[row].kthValueBits, false) : 0.0f;
++  if (p.min_ps != nullptr) {
++    threshold = fmaxf(threshold, p.row_min_p_thresh[row]);
++  }
++  return threshold;
+ }
+ 
+ /// \brief One block per (slice, row): the slice's probability mass at or above the threshold.
+@@ -298,7 +358,7 @@ inline uint32_t num_slices(uint32_t vocab) {
+ 
+ /// \brief Byte offsets of the workspace regions, each aligned for its type.
+ struct Layout {
+-  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, row_top_p, total;
++  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, row_top_p, row_min_p_thresh, total;
+ 
+   Layout(uint32_t rows, uint32_t vocab) {
+     using HistT = air::HisT<true, float>;
+@@ -316,6 +376,7 @@ struct Layout {
+     stats = take(sizeof(SliceStats) * num_slices(vocab) * rows);
+     kept = take(sizeof(float) * num_slices(vocab) * rows);
+     row_top_p = take(sizeof(float) * rows);
++    row_min_p_thresh = take(sizeof(float) * rows);
+     total = take(0);
+   }
+ };
+@@ -328,13 +389,14 @@ struct DSparkTopPProbsKernel {
+   }
+ 
+   /**
+-   * \brief `probs` gets the renormalized kept set. With `top_ps` absent, stop after the
+-   *        softmax (what the threshold is then taken on).
++   * \brief `probs` gets the renormalized kept set for top-p, min-p, or joint top-p + min-p.
++   *        With both `top_ps` and `min_ps` absent, stop after the softmax.
+    */
+   static void
+   run(tvm::ffi::TensorView logits,
+       tvm::ffi::TensorView temperatures,
+       tvm::ffi::Optional<tvm::ffi::TensorView> top_ps,
++      tvm::ffi::Optional<tvm::ffi::TensorView> min_ps,
+       tvm::ffi::TensorView probs,
+       tvm::ffi::TensorView workspace,
+       int64_t rows_per_request) {
+@@ -364,6 +426,12 @@ struct DSparkTopPProbsKernel {
+           .with_dtype<float>()
+           .verify(top_ps.value());
+     }
++    if (min_ps.has_value()) {
++      TensorMatcher({B})  //
++          .with_device<kDLCUDA>(device_)
++          .with_dtype<float>()
++          .verify(min_ps.value());
++    }
+     TensorMatcher({W})  //
+         .with_device<kDLCUDA>(device_)
+         .with_dtype<uint8_t>()
+@@ -394,10 +462,12 @@ struct DSparkTopPProbsKernel {
+         .logits = static_cast<const float*>(logits.data_ptr()),
+         .temperatures = static_cast<const float*>(temperatures.data_ptr()),
+         .top_ps = top_ps.has_value() ? static_cast<const float*>(top_ps.value().data_ptr()) : nullptr,
++        .min_ps = min_ps.has_value() ? static_cast<const float*>(min_ps.value().data_ptr()) : nullptr,
+         .probs = static_cast<float*>(probs.data_ptr()),
+         .stats = reinterpret_cast<SliceStats*>(ws + layout.stats),
+         .kept = reinterpret_cast<float*>(ws + layout.kept),
+         .row_top_p = reinterpret_cast<float*>(ws + layout.row_top_p),
++        .row_min_p_thresh = reinterpret_cast<float*>(ws + layout.row_min_p_thresh),
+         .counters = counters,
+         .logits_stride = logits.stride(0),
+         .vocab = vocab,
+@@ -411,28 +481,30 @@ struct DSparkTopPProbsKernel {
+     const auto grid = dim3{slices, rows};
+     LaunchKernel(grid, kThreads, stream)(slice_stats_kernel, params);
+     LaunchKernel(grid, kThreads, stream)(softmax_kernel, params);
+-    if (!top_ps.has_value()) return;
+-
+-    // FlashInfer's deterministic AIR top-p, as its own launcher runs it, up to the threshold.
+-    const auto radix_blocks = init_once(std::make_tuple(rows, vocab, device.device_id), [&] {
+-      return air::CalcAirTopPBlockNum<true, float>(
+-          static_cast<int>(rows), static_cast<int>(vocab), static_cast<int>(runtime::get_sm_count(device.device_id)));
+-    });
+-    LaunchKernel(rows, 256, stream)(
+-        air::AirTopPRenormInitKernel<float, HistT>,
+-        counters,
+-        static_cast<int>(vocab),
+-        static_cast<const float*>(params.probs),
+-        params.row_top_p,
+-        0.0f,
+-        histograms,
+-        count_histograms);
+-    for (int pass = 0; pass < air::NUM_PASSES<float>; ++pass) {
+-      LaunchKernel(dim3{radix_blocks, rows}, air::BLOCK_SIZE, stream)(
+-          air::AirTopPRenormRadixKernel<true, float>, counters, histograms, count_histograms, pass, buf1, buf2);
+-    }
++    if (!top_ps.has_value() && !min_ps.has_value()) return;
+ 
+-    LaunchKernel(grid, kThreads, stream)(kept_sum_kernel, params);
++    if (top_ps.has_value()) {
++      // FlashInfer's deterministic AIR top-p, as its own launcher runs it, up to the threshold.
++      const auto radix_blocks = init_once(std::make_tuple(rows, vocab, device.device_id), [&] {
++        return air::CalcAirTopPBlockNum<true, float>(
++            static_cast<int>(rows), static_cast<int>(vocab), static_cast<int>(runtime::get_sm_count(device.device_id)));
++      });
++      LaunchKernel(rows, 256, stream)(
++          air::AirTopPRenormInitKernel<float, HistT>,
++          counters,
++          static_cast<int>(vocab),
++          static_cast<const float*>(params.probs),
++          params.row_top_p,
++          0.0f,
++          histograms,
++          count_histograms);
++      for (int pass = 0; pass < air::NUM_PASSES<float>; ++pass) {
++        LaunchKernel(dim3{radix_blocks, rows}, air::BLOCK_SIZE, stream)(
++            air::AirTopPRenormRadixKernel<true, float>, counters, histograms, count_histograms, pass, buf1, buf2);
++      }
++
++      LaunchKernel(grid, kThreads, stream)(kept_sum_kernel, params);
++    }
+     LaunchKernel(grid, kThreads, stream)(renorm_kernel, params);
+   }
+ };
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+index b2565ecb..cd4aed41 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+@@ -357,18 +357,20 @@ def _accept_sampling_core(
+     if target_probs is None:
+         assert sampling_info.temperatures is not None
+         if (
+-            sampling_info.facts.need_top_p
++            (sampling_info.facts.need_top_p or sampling_info.facts.need_min_p)
+             and not sampling_info.facts.need_top_k
+-            and not sampling_info.facts.need_min_p
++            and getattr(sampling_info, "request_filtered_rows", None) is None
+             and _one_call_takes(target_logits)
+         ):
+             from sglang.kernels.ops.speculative.dspark.top_p_probs import top_p_probs
+ 
+-            assert sampling_info.top_ps is not None
++            top_ps = sampling_info.top_ps if sampling_info.facts.need_top_p else None
++            min_ps = sampling_info.min_ps if sampling_info.facts.need_min_p else None
+             target_probs = top_p_probs(
+                 logits=target_logits,
+                 temperatures=sampling_info.temperatures,
+-                top_ps=sampling_info.top_ps,
++                top_ps=top_ps,
++                min_ps=min_ps,
+                 rows_per_request=verify_num_draft_tokens,
+             ).view(bs, verify_num_draft_tokens, -1)
+         elif plain or (
+diff --git a/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py b/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py
+index 05ea9aa9..5324a369 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py
++++ b/python/sglang/kernels/ops/speculative/dspark/top_p_probs.py
+@@ -13,7 +13,7 @@ with top-p only, on row-contiguous FP32 logits (``dspark_accept.top_p_one_call``
+ from __future__ import annotations
+ 
+ import os
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Optional
+ 
+ import torch
+ 
+@@ -85,10 +85,12 @@ def _workspace(device: torch.device, nbytes: int) -> torch.Tensor:
+     size when it is too small, so a batch size climbing one step at a time reallocates
+     O(log) times, and it never shrinks.
+ 
+-    Inside a graph-pool borrow scope (such as DFlash2 verify probabilities), a cached
+-    buffer that is already large enough is reused; otherwise an ephemeral buffer is
+-    allocated from the active pool and NOT retained in ``_WORKSPACES`` so it is freed
+-    before the next CUDA graph replay."""
++    Inside a CUDA graph capture or graph-pool borrow scope (such as EAGLE post-verify
++    graphs or DFlash2 verify probabilities), a fresh buffer is allocated from the
++    active pool and NOT retained in ``_WORKSPACES`` so it never aliases a growable
++    eager buffer or outlives the scope."""
++    if torch.cuda.is_current_stream_capturing():
++        return torch.empty(nbytes, dtype=torch.uint8, device=device)
+     workspace = _WORKSPACES.get(device)
+     if workspace is not None and workspace.numel() >= nbytes:
+         return workspace
+@@ -120,6 +122,7 @@ def _run(
+     temperatures,
+     top_ps,
+     rows_per_request,
++    min_ps=None,
+ ) -> torch.Tensor:
+     rows, vocab = logits.shape
+     module = _jit_module()
+@@ -138,10 +141,18 @@ def _run(
+             top_ps_1d = top_ps_1d.contiguous()
+         if top_ps_1d.dtype != torch.float32:
+             top_ps_1d = top_ps_1d.to(dtype=torch.float32)
++    min_ps_1d = None
++    if min_ps is not None:
++        min_ps_1d = min_ps.reshape(-1)
++        if not min_ps_1d.is_contiguous():
++            min_ps_1d = min_ps_1d.contiguous()
++        if min_ps_1d.dtype != torch.float32:
++            min_ps_1d = min_ps_1d.to(dtype=torch.float32)
+     module.run(
+         logits,
+         temps_1d,
+         top_ps_1d,
++        min_ps_1d,
+         probs,
+         workspace,
+         rows_per_request,
+@@ -153,13 +164,14 @@ def top_p_probs(
+     *,
+     logits: torch.Tensor,
+     temperatures: torch.Tensor,
+-    top_ps: torch.Tensor,
++    top_ps: Optional[torch.Tensor] = None,
++    min_ps: Optional[torch.Tensor] = None,
+     rows_per_request: int,
+ ) -> torch.Tensor:
+-    """FP32 ``[rows, vocab]``: ``softmax(logits / T)`` cut at top-p and renormalized.
+-    ``temperatures`` and ``top_ps`` hold one value per request, a request being
++    """FP32 ``[rows, vocab]``: ``softmax(logits / T)`` cut at top-p and/or min-p and renormalized.
++    ``temperatures``, ``top_ps``, and ``min_ps`` hold one value per request, a request being
+     ``rows_per_request`` consecutive rows."""
+-    return _run(logits, temperatures, top_ps, rows_per_request)
++    return _run(logits, temperatures, top_ps, rows_per_request, min_ps=min_ps)
+ 
+ 
+ def top_p_probs_softmax(
+@@ -169,4 +181,4 @@ def top_p_probs_softmax(
+     rows_per_request: int,
+ ) -> torch.Tensor:
+     """The probabilities `top_p_probs` takes its threshold on, for tests."""
+-    return _run(logits, temperatures, None, rows_per_request)
++    return _run(logits, temperatures, None, rows_per_request, min_ps=None)
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index cdbc564e..f00590e9 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -268,6 +268,9 @@ class LogitsProcessorOutput:
+     hidden_states_token_indices: Optional[torch.Tensor] = None
+     # None means next_token_logits is the full [rows, V] logits.
+     next_token_logits_layout: Optional[LogitsLayout] = None
++    # Quasar SM120 direct-argmax Screened Verify/Decode token IDs ([rows], int64).
++    # Populated when qf_screened_lm_head_greedy skips [M, V] HBM logits writes.
++    quasar_greedy_token_ids: Optional[torch.Tensor] = None
+ 
+     # Post-norm last-layer hidden states of every token, kept under full capture
+     # when `hidden_states` holds the aux hidden states
+@@ -498,9 +501,11 @@ class LogitsMetadata:
+     # logits / LAST capture (e.g. single-layer QSA MTP KV-only fast path).
+     rows_already_pruned: bool = False
+ 
+-    # Quasar SM120 Screened Verify/Decode lm_head eligibility (strictly greedy or
+-    # explicit top-mass band; never enabled for T>0/logprobs/grammar/penalties).
++    # Quasar SM120 Screened Verify/Decode lm_head eligibility & optional dynamic
++    # logit band margin (strictly greedy or exact T>0 min_p / explicit band).
+     screened_lm_head_eligible: bool = False
++    screened_band_margin: Optional[float] = None
++    screened_direct_argmax: bool = False
+ 
+     @classmethod
+     def from_forward_batch(cls, forward_batch: ForwardBatch):
+@@ -539,11 +544,15 @@ class LogitsMetadata:
+             draft_extend_select_index = None
+ 
+         screened_lm_head_eligible = False
++        screened_band_margin = None
++        screened_direct_argmax = False
+         if forward_mode.is_target_verify() or forward_mode.is_decode():
+             try:
+                 from quasar.kernels.screened_lm_head_sm120 import (
++                    QUASAR_SCREENED_GREEDY_VARIANT,
+                     QUASAR_SCREENED_VARIANT,
+-                    batch_allows_screened_lm_head,
++                    batch_allows_screened_direct_argmax,
++                    compute_screened_band_margin,
+                     screened_lm_head_enabled,
+                 )
+             except ImportError:
+@@ -555,13 +564,23 @@ class LogitsMetadata:
+                 )
+ 
+                 if get_is_capture_mode():
+-                    screened_lm_head_eligible = (
+-                        get_capture_logits_variant() == QUASAR_SCREENED_VARIANT
+-                    )
++                    cap_variant = get_capture_logits_variant()
++                    if cap_variant == QUASAR_SCREENED_GREEDY_VARIANT:
++                        screened_lm_head_eligible = True
++                        screened_direct_argmax = True
++                        screened_band_margin = 0.0
++                    elif cap_variant == QUASAR_SCREENED_VARIANT:
++                        screened_lm_head_eligible = True
+                 else:
+-                    screened_lm_head_eligible = batch_allows_screened_lm_head(
+-                        forward_batch
+-                    )
++                    if batch_allows_screened_direct_argmax(forward_batch):
++                        screened_lm_head_eligible = True
++                        screened_direct_argmax = True
++                        screened_band_margin = 0.0
++                    else:
++                        screened_band_margin = compute_screened_band_margin(
++                            forward_batch
++                        )
++                        screened_lm_head_eligible = screened_band_margin is not None
+ 
+         return cls(
+             forward_mode=forward_mode,
+@@ -598,6 +617,8 @@ class LogitsMetadata:
+             mm_input_embeds=forward_batch.mm_input_embeds,
+             draft_extend_select_index=draft_extend_select_index,
+             screened_lm_head_eligible=screened_lm_head_eligible,
++            screened_band_margin=screened_band_margin,
++            screened_direct_argmax=screened_direct_argmax,
+         )
+ 
+     def compute_dp_attention_metadata(self):
+@@ -1073,6 +1094,23 @@ class LogitsProcessor(nn.Module):
+                     mm_input_embeds=logits_metadata.mm_input_embeds,
+                 )
+             # Compute logits for both input and sampled tokens.
++            if (
++                self.beam_trie_output_head is None
++                and sample_indices is None
++                and logits_metadata.screened_direct_argmax
++            ):
++                greedy_ids = self._try_get_screened_greedy_token_ids(
++                    pruned_states, lm_head, logits_metadata
++                )
++                if greedy_ids is not None:
++                    return LogitsProcessorOutput(
++                        next_token_logits=None,
++                        next_token_logits_layout=None,
++                        hidden_states=hidden_states_to_store,
++                        last_hidden_states=last_hidden_states_to_store,
++                        mm_input_embeds=logits_metadata.mm_input_embeds,
++                        quasar_greedy_token_ids=greedy_ids,
++                    )
+             beam_normalizer = None
+             if self.beam_trie_output_head is None:
+                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+@@ -1636,6 +1674,78 @@ class LogitsProcessor(nn.Module):
+             logits[..., self.valid_vocab_size :] = float("-inf")
+         return logits
+ 
++    def _try_get_screened_greedy_token_ids(
++        self,
++        hidden_states: torch.Tensor,
++        lm_head: VocabParallelEmbedding,
++        logits_metadata: LogitsMetadata,
++    ) -> Optional[torch.Tensor]:
++        """Direct-argmax Screened Verify/Decode fast path (zero [M, V] HBM write)."""
++        if (
++            self.is_draft
++            or self.verify_lm_head is not None
++            or self._is_lm_head_vp(lm_head)
++            or self.do_tensor_parallel_all_gather
++            or self.do_tensor_parallel_all_gather_dp_attn
++            or self.final_logit_softcapping
++            or (self.logit_scale is not None and self.logit_scale <= 0)
++            or getattr(lm_head, "tp_size", 1) != 1
++            or getattr(lm_head, "bias", None) is not None
++            or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
++            or should_apply_lm_head_quant_method(
++                lm_head, getattr(lm_head, "quant_method", None)
++            )
++            or not (
++                logits_metadata.forward_mode.is_target_verify()
++                or logits_metadata.forward_mode.is_decode()
++            )
++            or is_batch_invariant_mode_enabled()
++            or torch.compiler.is_compiling()
++            or not hidden_states.is_cuda
++            or hidden_states.ndim != 2
++            or hidden_states.dtype != torch.bfloat16
++            or getattr(lm_head, "weight", None) is None
++            or (
++                self.valid_vocab_size is not None
++                and self.valid_vocab_size < int(lm_head.weight.shape[0])
++            )
++        ):
++            return None
++        try:
++            from quasar.kernels.screened_lm_head_sm120 import (
++                extract_rowwise_scale,
++                maybe_get_screened_lm_head,
++                screened_lm_head_direct_argmax_enabled,
++                screened_lm_head_greedy,
++                screened_lm_head_greedy_max_m,
++            )
++        except ImportError:
++            return None
++        if not screened_lm_head_direct_argmax_enabled():
++            return None
++        is_fp8 = lm_head.weight.dtype == torch.float8_e4m3fn
++        if not (
++            1
++            <= int(hidden_states.shape[0])
++            <= screened_lm_head_greedy_max_m(is_fp8=is_fp8)
++        ):
++            return None
++        screened_w = maybe_get_screened_lm_head(lm_head)
++        if screened_w is None:
++            return None
++        w_scale = (
++            extract_rowwise_scale(lm_head, lm_head.weight)
++            if screened_w.is_fp8_exact
++            else None
++        )
++        argmax_ids, _, _ = screened_lm_head_greedy(
++            hidden_states,
++            lm_head.weight,
++            screened_w,
++            w_scale=w_scale,
++        )
++        return argmax_ids
++
+     def _get_logits(
+         self,
+         hidden_states: torch.Tensor,
+@@ -1739,7 +1849,11 @@ class LogitsProcessor(nn.Module):
+             if (
+                 screened_lm_head_enabled is not None
+                 and screened_lm_head_enabled()
+-                and 1 <= int(hidden_states.shape[0]) <= screened_lm_head_max_m()
++                and 1
++                <= int(hidden_states.shape[0])
++                <= screened_lm_head_max_m(
++                    is_fp8=(lm_head.weight.dtype == torch.float8_e4m3fn)
++                )
+             ):
+                 screened_w = maybe_get_screened_lm_head(lm_head)
+                 if screened_w is not None:
+@@ -1759,6 +1873,15 @@ class LogitsProcessor(nn.Module):
+                         if (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+                         else torch.bfloat16
+                     )
++                    eff_band_margin = logits_metadata.screened_band_margin
++                    if (
++                        eff_band_margin is not None
++                        and eff_band_margin > 0.0
++                        and self.logit_scale is not None
++                        and self.logit_scale > 0
++                        and self.logit_scale != 1.0
++                    ):
++                        eff_band_margin = eff_band_margin / float(self.logit_scale)
+                     logits = screened_lm_head_logits(
+                         hidden_states,
+                         lm_head.weight,
+@@ -1766,6 +1889,7 @@ class LogitsProcessor(nn.Module):
+                         w_scale=w_scale,
+                         out=logits_buffer,
+                         out_dtype=out_dtype,
++                        band_margin=eff_band_margin,
+                     )
+         if logits is None:
+             if keeps_lm_head_dtype:
+@@ -1917,8 +2041,12 @@ class LogitsProcessor(nn.Module):
+             )
+         )
+ 
+-    def is_deferred_shard(self, logits: torch.Tensor) -> bool:
+-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
++    def is_deferred_shard(self, logits: Optional[torch.Tensor]) -> bool:
++        return (
++            self.defer_verify_gather
++            and logits is not None
++            and logits.shape[-1] < self.vocab_size
++        )
+ 
+     def finish_deferred_gather(
+         self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
+index 5af32696..55e09bd1 100644
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -176,13 +176,22 @@ class Sampler(nn.Module):
+             logprob_logits: Optional pre-watermark logits for returned log probabilities.
+         """
+         logits = logits_output.next_token_logits
++        quasar_greedy_ids = getattr(logits_output, "quasar_greedy_token_ids", None)
+         _trace_e2e_sampler(
+             "forward_enter",
+-            logits_shape=tuple(logits.shape),
++            logits_shape=(
++                tuple(logits.shape)
++                if logits is not None
++                else (
++                    tuple(quasar_greedy_ids.shape)
++                    if quasar_greedy_ids is not None
++                    else None
++                )
++            ),
+             all_greedy=sampling_info.facts.all_greedy,
+         )
+ 
+-        if _is_hip and logits.shape[0] == 0:
++        if _is_hip and logits is not None and logits.shape[0] == 0:
+             return torch.empty((0,), dtype=torch.int64, device=logits.device)
+ 
+         target_logprobs = None
+@@ -205,7 +214,9 @@ class Sampler(nn.Module):
+ 
+         if sampling_info.facts.all_greedy:
+             _trace_e2e_sampler("greedy_enter")
+-            if _use_aiter and not _disable_aiter_greedy_sample:
++            if quasar_greedy_ids is not None and not return_logprob:
++                batch_next_token_ids = quasar_greedy_ids
++            elif _use_aiter and not _disable_aiter_greedy_sample:
+                 batch_next_token_ids = torch.empty(
+                     logits.shape[0], device=logits.device, dtype=torch.int32
+                 )
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 278162ad..0acd52ef 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -295,6 +295,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+     _verify_logits_processor: Optional[LogitsProcessor] = None
+     # Quasar SM120 Screened Verify/Decode dual-graph token cap (0 = disabled).
+     _quasar_screened_max_m: int = 0
++    _quasar_screened_greedy_max_m: int = 0
++    _quasar_screened_has_min_p_graph: bool = False
++    _quasar_screened_max_graph_bs: int = 4
++    _quasar_screened_logit_scale: Optional[float] = None
+     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
+     _metadata_glue: Optional[MetadataGlueGraph] = None
+     _draft_metadata_glue = False
+@@ -471,6 +475,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             else (None,)
+         )
+         self._quasar_screened_max_m = 0
++        self._quasar_screened_greedy_max_m = 0
++        self._quasar_screened_has_min_p_graph = False
++        self._quasar_screened_max_graph_bs = 4
++        self._quasar_screened_logit_scale = None
+         if (
+             self._verify_logits_processor is None
+             and not model_runner.is_draft_worker
+@@ -480,12 +488,54 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         ):
+             try:
+                 from quasar.kernels.screened_lm_head_sm120 import (
++                    can_dynamic_device_band_margin,
++                    get_target_lm_head_is_fp8,
++                    get_target_lm_head_logit_scale,
+                     prepare_screened_lm_head_for_model,
++                    screened_lm_head_band_margin,
++                    screened_lm_head_direct_argmax_enabled,
++                    screened_lm_head_greedy_max_m,
++                    screened_lm_head_max_graph_bs,
++                    screened_lm_head_min_p_enabled,
+                 )
+ 
+                 self._quasar_screened_max_m = prepare_screened_lm_head_for_model(
+                     model_runner.model
+                 )
++                if self._quasar_screened_max_m > 0:
++                    self._quasar_screened_max_graph_bs = screened_lm_head_max_graph_bs()
++                    self._quasar_screened_logit_scale = get_target_lm_head_logit_scale(
++                        model_runner.model
++                    )
++                    self._quasar_screened_has_min_p_graph = (
++                        screened_lm_head_min_p_enabled()
++                        and can_dynamic_device_band_margin()
++                    )
++                    spec_alg = model_runner.spec_algorithm
++                    will_be_ragged = (
++                        ragged_verify_compact_graphs_enabled(spec_alg)
++                        and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
++                    )
++                    direct_argmax_mode_ok = (
++                        not will_be_ragged
++                        and not getattr(self, "is_dllm", False)
++                        and getattr(model_runner, "sampling_observer", None) is None
++                        and getattr(model_runner, "uocr_greedy_graph", None) is None
++                        and (
++                            self.capture_forward_mode == ForwardMode.DECODE
++                            or spec_alg.is_eagle()
++                            or spec_alg.is_dflash()
++                        )
++                    )
++                    if (
++                        direct_argmax_mode_ok
++                        and screened_lm_head_direct_argmax_enabled()
++                        and screened_lm_head_band_margin() == 0.0
++                    ):
++                        is_fp8 = get_target_lm_head_is_fp8(model_runner.model)
++                        self._quasar_screened_greedy_max_m = (
++                            screened_lm_head_greedy_max_m(is_fp8=is_fp8)
++                        )
+             except ImportError:
+                 pass
+ 
+@@ -839,24 +889,50 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             if padded or processor.verify_uses_vocab_shards(forward_batch):
+                 return VERIFY_VOCAB_SHARDS
+             return VERIFY_FULL_LOGITS
+-        if self._quasar_screened_max_m > 0:
++        if self._quasar_screened_max_m > 0 or self._quasar_screened_greedy_max_m > 0:
+             eff_tokens = (
+                 num_tokens
+                 if num_tokens is not None
+                 else forward_batch.batch_size * self.captured_req_width
+             )
+-            if 1 <= eff_tokens <= self._quasar_screened_max_m:
++            eff_bs = eff_tokens // max(1, self.captured_req_width)
++            cap_greedy = (
++                self._quasar_screened_greedy_max_m > 0
++                and 1 <= eff_tokens <= self._quasar_screened_greedy_max_m
++                and eff_bs <= self._quasar_screened_max_graph_bs
++            )
++            cap_logits = (
++                self._quasar_screened_max_m > 0
++                and 1 <= eff_tokens <= self._quasar_screened_max_m
++                and eff_bs <= self._quasar_screened_max_graph_bs
++                and (not cap_greedy or self._quasar_screened_has_min_p_graph)
++            )
++            if cap_greedy or cap_logits:
+                 from quasar.kernels.screened_lm_head_sm120 import (
+                     QUASAR_EXACT_VARIANT,
++                    QUASAR_SCREENED_GREEDY_VARIANT,
+                     QUASAR_SCREENED_VARIANT,
+-                    batch_allows_screened_lm_head,
++                    batch_allows_screened_direct_argmax,
++                    can_dynamic_device_band_margin,
++                    compute_screened_band_margin,
+                 )
+ 
+-                return (
+-                    QUASAR_SCREENED_VARIANT
+-                    if batch_allows_screened_lm_head(forward_batch)
+-                    else QUASAR_EXACT_VARIANT
+-                )
++                if (
++                    cap_greedy
++                    and getattr(self.model_runner, "sampling_observer", None) is None
++                    and batch_allows_screened_direct_argmax(forward_batch)
++                ):
++                    return QUASAR_SCREENED_GREEDY_VARIANT
++                if cap_logits:
++                    band_margin = compute_screened_band_margin(
++                        forward_batch,
++                        logit_scale=self._quasar_screened_logit_scale,
++                    )
++                    if band_margin is not None and (
++                        band_margin == 0.0 or can_dynamic_device_band_margin()
++                    ):
++                        return QUASAR_SCREENED_VARIANT
++                return QUASAR_EXACT_VARIANT
+         return None
+ 
+     def _replay_pads_rows(self, *, raw_bs: int, bs: int, is_ragged: bool) -> bool:
+@@ -1513,19 +1589,31 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                     for attention_variant in attention_variants:
+                         _set_capture_attention_variant(attention_variant)
+                         num_tokens = bs * self.captured_req_width
+-                        if (
++                        cap_greedy = (
++                            self._quasar_screened_greedy_max_m > 0
++                            and 1 <= num_tokens <= self._quasar_screened_greedy_max_m
++                            and bs <= self._quasar_screened_max_graph_bs
++                        )
++                        cap_logits = (
+                             self._quasar_screened_max_m > 0
+                             and 1 <= num_tokens <= self._quasar_screened_max_m
+-                        ):
++                            and bs <= self._quasar_screened_max_graph_bs
++                            and (not cap_greedy or self._quasar_screened_has_min_p_graph)
++                        )
++                        if cap_greedy or cap_logits:
+                             from quasar.kernels.screened_lm_head_sm120 import (
+                                 QUASAR_EXACT_VARIANT,
++                                QUASAR_SCREENED_GREEDY_VARIANT,
+                                 QUASAR_SCREENED_VARIANT,
+                             )
+ 
+-                            logits_variants = (
+-                                QUASAR_SCREENED_VARIANT,
+-                                QUASAR_EXACT_VARIANT,
+-                            )
++                            variants = []
++                            if cap_greedy:
++                                variants.append(QUASAR_SCREENED_GREEDY_VARIANT)
++                            if cap_logits:
++                                variants.append(QUASAR_SCREENED_VARIANT)
++                            variants.append(QUASAR_EXACT_VARIANT)
++                            logits_variants = tuple(variants)
+                         else:
+                             logits_variants = self.logits_graph_variants
+                         for logits_variant in logits_variants:
+@@ -2255,6 +2343,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
+                 self._publish_read_done(in_graph=False)
+ 
++            if self._quasar_screened_max_m > 0 and (
++                getattr(self._replay_graph_key, "logits_variant", None)
++                == "quasar_screened"
++            ):
++                from quasar.kernels.screened_lm_head_sm120 import (
++                    compute_screened_band_margin,
++                    set_screened_band_margin,
++                )
++
++                band_margin = compute_screened_band_margin(
++                    forward_batch,
++                    logit_scale=self._quasar_screened_logit_scale,
++                )
++                set_screened_band_margin(
++                    0.0 if band_margin is None else band_margin,
++                    self.device,
++                )
++
+             output = self.backend.replay(self._replay_graph_key, forward_batch)
+ 
+             if shared_read_ends is SharedReadEnds.IN_REPLAY:
+@@ -2296,6 +2402,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                     if output.last_hidden_states is not None
+                     else None
+                 ),
++                quasar_greedy_token_ids=(
++                    output.quasar_greedy_token_ids[: self.raw_num_token]
++                    if getattr(output, "quasar_greedy_token_ids", None) is not None
++                    else None
++                ),
+             )
+         else:
+             assert isinstance(output, PPProxyTensors)
+diff --git a/python/sglang/srt/sampling/sampling_batch_info.py b/python/sglang/srt/sampling/sampling_batch_info.py
+index a8259942..25acbedd 100644
+--- a/python/sglang/srt/sampling/sampling_batch_info.py
++++ b/python/sglang/srt/sampling/sampling_batch_info.py
+@@ -53,6 +53,10 @@ class SamplingFacts(msgspec.Struct, frozen=True):
+     npu_top_k_top_p_eligible: bool = False
+     # The largest top_k, or None when some row samples from the whole vocabulary.
+     max_top_k: Optional[int] = None
++    # Host-side bounds across non-greedy rows (top_k > 1) when min_p is active;
++    # 0.0 when all rows are greedy or min_p is unused (zero GPU sync).
++    max_non_greedy_temp: float = 0.0
++    min_non_greedy_min_p: float = 0.0
+ 
+     # Which stages run this step, each set when some row has one.
+     grammar: bool = False
+@@ -67,7 +71,14 @@ class SamplingFacts(msgspec.Struct, frozen=True):
+ 
+     @classmethod
+     def from_top_ks(
+-        cls, lo: int, hi: int, *, need_top_p: bool, need_min_p: bool
++        cls,
++        lo: int,
++        hi: int,
++        *,
++        need_top_p: bool,
++        need_min_p: bool,
++        max_non_greedy_temp: float = 0.0,
++        min_non_greedy_min_p: float = 0.0,
+     ) -> SamplingFacts:
+         """The param facts of rows whose top_ks span [lo, hi]."""
+         return cls(
+@@ -78,6 +89,8 @@ class SamplingFacts(msgspec.Struct, frozen=True):
+             need_min_p=need_min_p,
+             npu_top_k_top_p_eligible=lo >= 1 and hi <= 1024,
+             max_top_k=hi if lo >= 1 and hi < TOP_K_ALL else None,
++            max_non_greedy_temp=max_non_greedy_temp,
++            min_non_greedy_min_p=min_non_greedy_min_p,
+         )
+ 
+     @property
+diff --git a/python/sglang/srt/sampling/sampling_params_pool.py b/python/sglang/srt/sampling/sampling_params_pool.py
+index 9c648c23..d49b5c8c 100644
+--- a/python/sglang/srt/sampling/sampling_params_pool.py
++++ b/python/sglang/srt/sampling/sampling_params_pool.py
+@@ -154,6 +154,8 @@ class SamplingParamsPool:
+         # The pool the table's penalty indices point into.
+         self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
+         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
++        self.temperatures_host = np.ones(num_rows, dtype=np.float32)
++        self.min_ps_host = np.zeros(num_rows, dtype=np.float32)
+         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
+         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
+         self.has_seed_host = np.zeros(num_rows, dtype=bool)
+@@ -179,9 +181,13 @@ class SamplingParamsPool:
+         penalty_indices = [
+             -1 if r.penalty_index is None else r.penalty_index for r in reqs
+         ]
++        temps = [p.temperature for p in params]
++        min_ps = [p.min_p for p in params]
+         self.top_ks_host[slots] = top_ks
++        self.temperatures_host[slots] = temps
++        self.min_ps_host[slots] = min_ps
+         self.uses_top_p_host[slots] = [p.top_p != 1.0 for p in params]
+-        self.uses_min_p_host[slots] = [p.min_p > 0 for p in params]
++        self.uses_min_p_host[slots] = [p > 0 for p in min_ps]
+         self.has_seed_host[slots] = [p.sampling_seed is not None for p in params]
+         self.penalty_indices_host[slots] = penalty_indices
+         store = self.logit_bias_store
+@@ -202,10 +208,10 @@ class SamplingParamsPool:
+         )
+         host_values[-1] = slots
+         host_floats = host_values.view(np.float32)
+-        host_floats[self.table.TEMPERATURE] = [p.temperature for p in params]
++        host_floats[self.table.TEMPERATURE] = temps
+         host_floats[self.table.TOP_P] = [p.top_p for p in params]
+         host_values[self.table.TOP_K] = top_ks
+-        host_floats[self.table.MIN_P] = [p.min_p for p in params]
++        host_floats[self.table.MIN_P] = min_ps
+         host_values[self.table.PENALTY_INDEX] = penalty_indices
+         deterministic = _deterministic()
+         seeds = np.array([_seed(r, deterministic) for r in reqs], dtype=np.int64)
+@@ -239,6 +245,13 @@ class SamplingParamsPool:
+             seeds = _join_seed_halves(
+                 values[self.table.SEED_LO], values[self.table.SEED_HI]
+             )
++        need_min_p = bool(self.uses_min_p_host[slots].any())
++        max_non_greedy_temp = 0.0
++        min_non_greedy_min_p = 0.0
++        if need_min_p and hi > 1:
++            non_greedy = top_ks > 1
++            max_non_greedy_temp = float(self.temperatures_host[slots][non_greedy].max())
++            min_non_greedy_min_p = float(self.min_ps_host[slots][non_greedy].min())
+         return SamplingRows(
+             temperatures=floats[self.table.TEMPERATURE].view(-1, 1),
+             top_ps=floats[self.table.TOP_P],
+@@ -248,7 +261,9 @@ class SamplingParamsPool:
+                 lo,
+                 hi,
+                 need_top_p=bool(self.uses_top_p_host[slots].any()),
+-                need_min_p=bool(self.uses_min_p_host[slots].any()),
++                need_min_p=need_min_p,
++                max_non_greedy_temp=max_non_greedy_temp,
++                min_non_greedy_min_p=min_non_greedy_min_p,
+             ),
+             sampling_seeds=seeds,
+             penalties=PenaltyRows.build(
+diff --git a/python/sglang/srt/sampling/sampling_pipeline.py b/python/sglang/srt/sampling/sampling_pipeline.py
+index 87e57261..211deb5f 100644
+--- a/python/sglang/srt/sampling/sampling_pipeline.py
++++ b/python/sglang/srt/sampling/sampling_pipeline.py
+@@ -98,9 +98,17 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
+         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
+         if observer is not None and not observer.is_active(sampling_info):
+             observer = None
+-        observer_state = _adjust_before_watermark(
+-            logits_output.next_token_logits, sampling_info, observer=observer
+-        )
++        if (
++            logits_output.next_token_logits is None
++            and getattr(logits_output, "quasar_greedy_token_ids", None) is not None
++            and observer is None
++            and not sampling_info.facts.edits_logits
++        ):
++            observer_state = None
++        else:
++            observer_state = _adjust_before_watermark(
++                logits_output.next_token_logits, sampling_info, observer=observer
++            )
+ 
+         watermark = (
+             self.watermark.bind_sample(forward_batch)
+@@ -127,12 +135,13 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
+             next_token_ids = graph_token_ids
+ 
+         if next_token_ids is None:
+-            _adjust_after_watermark(
+-                logits_output.next_token_logits,
+-                sampler_info,
+-                logprob_logits=logprob_logits,
+-                uncommitted_output_ids=uncommitted_output_ids,
+-            )
++            if logits_output.next_token_logits is not None:
++                _adjust_after_watermark(
++                    logits_output.next_token_logits,
++                    sampler_info,
++                    logprob_logits=logprob_logits,
++                    uncommitted_output_ids=uncommitted_output_ids,
++                )
+             next_token_ids = self.sampler(
+                 logits_output,
+                 sampler_info,
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index b4e351eb..0d513661 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -1453,12 +1453,12 @@ def build_speculative_verify_target_probs(
+     from sglang.srt.utils import is_cuda
+ 
+     facts = sampling_info.facts
+-    # The one-call chain applies top-p only, so top-k and min-p rows step aside.
++    # The one-call chain supports top-p, min-p, and joint top-p + min-p; top-k steps aside.
+     if (
+         one_call_top_p
+-        and facts.need_top_p
++        and (facts.need_top_p or facts.need_min_p)
+         and not facts.need_top_k
+-        and not facts.need_min_p
++        and getattr(sampling_info, "request_filtered_rows", None) is None
+     ):
+         from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+             can_top_p_probs,
+@@ -1469,7 +1469,8 @@ def build_speculative_verify_target_probs(
+             target_probs = top_p_probs(
+                 logits=next_token_logits,
+                 temperatures=sampling_info.temperatures,
+-                top_ps=sampling_info.top_ps,
++                top_ps=sampling_info.top_ps if facts.need_top_p else None,
++                min_ps=sampling_info.min_ps if facts.need_min_p else None,
+                 rows_per_request=draft_token_num,
+             )
+             return target_probs.view(bs, draft_token_num, -1)
+diff --git a/python/sglang/srt/speculative/dflash_verify_epilogue.py b/python/sglang/srt/speculative/dflash_verify_epilogue.py
+index ea5c1844..08ff3cdd 100644
+--- a/python/sglang/srt/speculative/dflash_verify_epilogue.py
++++ b/python/sglang/srt/speculative/dflash_verify_epilogue.py
+@@ -140,11 +140,15 @@ class DFlashVerifyEpilogue:
+         self,
+         *,
+         candidates: torch.Tensor,
+-        logits: torch.Tensor,
++        logits: Optional[torch.Tensor],
+         prefix_lens: torch.Tensor,
++        target_predict: Optional[torch.Tensor] = None,
+     ) -> None:
+         bs, verify_width = candidates.shape
+-        target_predict = sampling_argmax(logits).view(bs, verify_width)
++        if target_predict is None:
++            target_predict = sampling_argmax(logits).view(bs, verify_width)
++        else:
++            target_predict = target_predict.view(bs, verify_width)
+         if candidates.is_cuda:
+             _compute_dflash_accept_bonus_triton_unchecked(
+                 candidates=candidates,
+@@ -175,11 +179,15 @@ class DFlashVerifyEpilogue:
+             or getattr(runner, "ragged_verify_mode", False)
+         ):
+             return
+-        if not isinstance(out, LogitsProcessorOutput) or out.next_token_logits is None:
++        if not isinstance(out, LogitsProcessorOutput):
+             return
++        greedy_ids = getattr(out, "quasar_greedy_token_ids", None)
+         logits = out.next_token_logits
++        if logits is None and greedy_ids is None:
++            return
+         if (
+-            self._target_logits_processor is not None
++            logits is not None
++            and self._target_logits_processor is not None
+             and self._target_logits_processor.is_deferred_shard(logits)
+         ):
+             return
+@@ -190,7 +198,10 @@ class DFlashVerifyEpilogue:
+         verify_width = num_tokens_i // bs
+         if verify_width < 2 or verify_width > self.block_size:
+             return
+-        if logits.ndim != 2 or logits.shape[0] != num_tokens_i:
++        if greedy_ids is not None:
++            if greedy_ids.ndim != 1 or greedy_ids.shape[0] != num_tokens_i:
++                return
++        elif logits.ndim != 2 or logits.shape[0] != num_tokens_i:
+             return
+         if (
+             forward_batch.input_ids is None
+@@ -215,6 +226,7 @@ class DFlashVerifyEpilogue:
+                 candidates=candidates,
+                 logits=logits,
+                 prefix_lens=prefix_lens,
++                target_predict=greedy_ids,
+             )
+         if capturing and can_skip:
+             self._captured_keys.add((bs, verify_width))
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 2df46f0f..765fffa3 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -5700,6 +5700,11 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     target_predict = target_lp.deferred_argmax(logits).view(
+                         bs, verify_width
+                     )
++            elif (
++                getattr(logits_output, "quasar_greedy_token_ids", None) is not None
++                and info.facts.all_greedy
++            ):
++                target_predict = logits_output.quasar_greedy_token_ids
+             folded_greedy = (
+                 fold_greedy_eligible
+                 and can_run_cuda_graph
+diff --git a/python/sglang/srt/speculative/eagle_post_verify_graphs.py b/python/sglang/srt/speculative/eagle_post_verify_graphs.py
+index c75baddc..9f88f975 100644
+--- a/python/sglang/srt/speculative/eagle_post_verify_graphs.py
++++ b/python/sglang/srt/speculative/eagle_post_verify_graphs.py
+@@ -229,6 +229,14 @@ class EaglePostVerifyGraphs:
+             or (batch.return_logprob and is_vocab_sharded)
+         ):
+             return None
++        greedy_ids = getattr(logits_output, "quasar_greedy_token_ids", None)
++        use_direct_argmax = (
++            greedy_ids is not None
++            and info.facts.all_greedy
++            and not batch.return_logprob
++        )
++        if not use_direct_argmax and logits_output.next_token_logits is None:
++            return None
+         return (
+             len(batch.seq_lens),
+             bool(info.facts.all_greedy),
+@@ -239,10 +247,16 @@ class EaglePostVerifyGraphs:
+             batch.mamba_track_indices is not None,
+             verify_input.draft_token_num,
+             verify_input.max_tree_depth,
+-            # the graphs read the verify logits in place; a runner may own several
+-            logits_output.next_token_logits.data_ptr(),
++            # the graphs read the verify logits (or direct-argmax ids) in place;
++            # a runner may own several
++            (
++                greedy_ids.data_ptr()
++                if use_direct_argmax
++                else logits_output.next_token_logits.data_ptr()
++            ),
+             # shards borrow the full logits storage, so the pointer alone is ambiguous
+             is_vocab_sharded,
++            use_direct_argmax,
+         )
+ 
+     def _make_slot(
+@@ -273,6 +287,9 @@ class EaglePostVerifyGraphs:
+             return_logprob=bool(batch.return_logprob),
+             logits=logits_output.next_token_logits,
+             logits_layout=logits_output.next_token_logits_layout,
++            quasar_greedy_token_ids=getattr(
++                logits_output, "quasar_greedy_token_ids", None
++            ),
+             staged=staged,
+             device=batch.device,
+             forward_mode=batch.forward_mode,
+@@ -384,6 +401,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
+     logits_output = LogitsProcessorOutput(
+         next_token_logits=slot.logits,
+         next_token_logits_layout=slot.logits_layout,
++        quasar_greedy_token_ids=slot.quasar_greedy_token_ids,
+     )
+     predict, accept_lens, accept_index = eagle_sample(
+         verify_view,
+@@ -401,7 +419,10 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
+     layout = logits_output.next_token_logits_layout
+     sampled_vocab = (
+         0
+-        if layout is not None and layout.kind == "vocab"
++        if (
++            (layout is not None and layout.kind == "vocab")
++            or logits_output.next_token_logits is None
++        )
+         else logits_output.next_token_logits.shape[-1]
+     )
+     return predict, accept_lens, accept_index, sampled_vocab
+diff --git a/python/sglang/srt/speculative/eagle_utils.py b/python/sglang/srt/speculative/eagle_utils.py
+index 783d44dd..92de38fe 100644
+--- a/python/sglang/srt/speculative/eagle_utils.py
++++ b/python/sglang/srt/speculative/eagle_utils.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import copy
+ import logging
+ import math
++import os
+ from contextlib import contextmanager
+ from functools import partial
+ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
+@@ -86,6 +87,47 @@ def _fused_accept_enabled() -> bool:
+     return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+ 
+ 
++def _quasar_eagle_dspark_top_p_enabled() -> bool:
++    return os.environ.get("QUASAR_EAGLE_DSPARK_TOP_P", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++        "",
++    )
++
++
++def _eagle_one_call_top_p_takes(
++    next_token_logits: torch.Tensor,
++    bs: int,
++    draft_token_num: int,
++    sampling_info: SamplingBatchInfo,
++) -> bool:
++    if (
++        not _is_cuda
++        or bs <= 0
++        or draft_token_num <= 0
++        or next_token_logits is None
++        or next_token_logits.shape[0] != bs * draft_token_num
++        or sampling_info.temperatures is None
++        or sampling_info.temperatures.numel() != bs
++    ):
++        return False
++    facts = sampling_info.facts
++    if facts.need_top_p and (
++        sampling_info.top_ps is None or sampling_info.top_ps.numel() != bs
++    ):
++        return False
++    if facts.need_min_p and (
++        sampling_info.min_ps is None or sampling_info.min_ps.numel() != bs
++    ):
++        return False
++    from sglang.kernels.ops.speculative.dspark.dspark_accept import top_p_one_call
++    from sglang.kernels.ops.speculative.dspark.top_p_probs import can_top_p_probs
++
++    return top_p_one_call() and can_top_p_probs(next_token_logits)
++
++
+ def per_step_draft_out_cache_loc(
+     out_cache_loc: torch.Tensor,
+     batch_size: int,
+@@ -963,7 +1005,11 @@ def _tree_accept(
+ 
+     device = batch.device
+     bs = len(batch.seq_lens)
+-    predict_shape = list(next_token_logits.shape)[:-1]
++    quasar_greedy_ids = getattr(logits_output, "quasar_greedy_token_ids", None)
++    if next_token_logits is not None:
++        predict_shape = list(next_token_logits.shape)[:-1]
++    else:
++        predict_shape = [bs * verify_input.draft_token_num]
+     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
+     greedy = _verify_uses_greedy(
+         is_all_greedy=sampling_info.facts.all_greedy,
+@@ -1001,7 +1047,11 @@ def _tree_accept(
+     # The generic fused chain acceptance writes every verify output itself.
+     chain = _chain_accept_applies(
+         verify_input=verify_input,
+-        logits=next_token_logits,
++        logits=(
++            next_token_logits
++            if next_token_logits is not None
++            else quasar_greedy_ids
++        ),
+         simulated_acc_len=simulated_acc_len,
+         simulate_acc_len=SIMULATE_ACC_LEN,
+         simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+@@ -1021,11 +1071,12 @@ def _tree_accept(
+     target_predict = None
+     accept_lens = None
+     if greedy:
+-        target_predict = (
+-            sampling_argmax(next_token_logits)
+-            if sharded_predict is None
+-            else sharded_predict
+-        )
++        if sharded_predict is not None:
++            target_predict = sharded_predict
++        elif quasar_greedy_ids is not None:
++            target_predict = quasar_greedy_ids
++        else:
++            target_predict = sampling_argmax(next_token_logits)
+         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
+         if fused_verify:
+             accept_lens, accept_index = _chain_accept(
+@@ -1177,6 +1228,35 @@ def _tree_accept(
+                     sampling_info,
+                     verify_input.draft_token_num,
+                 )  # (bs * num_draft_tokens, vocab_size)
++            elif (
++                _quasar_eagle_dspark_top_p_enabled()
++                and not sampling_info.facts.need_top_k
++                and getattr(sampling_info, "request_filtered_rows", None) is None
++                and _eagle_one_call_top_p_takes(
++                    next_token_logits,
++                    bs,
++                    verify_input.draft_token_num,
++                    sampling_info,
++                )
++            ):
++                from sglang.kernels.ops.speculative.dspark.top_p_probs import (
++                    top_p_probs,
++                )
++
++                target_probs = top_p_probs(
++                    logits=next_token_logits,
++                    temperatures=sampling_info.temperatures,
++                    top_ps=(
++                        sampling_info.top_ps if sampling_info.facts.need_top_p else None
++                    ),
++                    min_ps=(
++                        sampling_info.min_ps if sampling_info.facts.need_min_p else None
++                    ),
++                    rows_per_request=verify_input.draft_token_num,
++                )  # (bs * num_draft_tokens, vocab_size)
++                maybe_detect_nan(
++                    target_probs, "v2 verify: target_probs after dspark_top_p_probs"
++                )
+             else:
+                 target_probs = sampling_softmax(
+                     next_token_logits,
+@@ -1301,7 +1381,11 @@ def _tree_accept(
+                         next_token_logits = logits_output.gather_vocab_shard()
+                         vocab_shard = None
+                 if bonus_predict is None:
+-                    bonus_predict = sampling_argmax(next_token_logits)
++                    bonus_predict = (
++                        quasar_greedy_ids
++                        if quasar_greedy_ids is not None
++                        else sampling_argmax(next_token_logits)
++                    )
+                 target_predict = bonus_predict.reshape(bs, verify_input.draft_token_num)
+         if chain:
+             accept_lens, accept_index = _chain_accept(
+@@ -1364,7 +1448,7 @@ def _chain_accept_applies(
+     This requires CUDA, a chain draft whose tree width is the accept width, an
+     injected length (if any) already on the device, and no watermark.
+     """
+-    if not _fused_accept_enabled() or not logits.is_cuda or _is_hip or watermark:
++    if not _fused_accept_enabled() or logits is None or not logits.is_cuda or _is_hip or watermark:
+         return False
+     if verify_input.tree_topk != 1:
+         return False
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 6d51caa9..301e1a43 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -321,7 +321,7 @@ class EagleDraftWorker:
+             try:
+                 import os as _q_os
+ 
+-                if _q_os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "0").strip().lower() in (
++                if _q_os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "1").strip().lower() in (
+                     "1",
+                     "true",
+                     "yes",
+@@ -331,10 +331,11 @@ class EagleDraftWorker:
+                         prealloc as _prealloc_fds,
+                     )
+ 
+-                    _prealloc_fds(
+-                        torch.device("cuda", torch.cuda.current_device()),
+-                        max_bs=max(32, int(get_schedule().max_running_requests or 32)),
+-                    )
++                    _fds_dev = torch.device("cuda", torch.cuda.current_device())
++                    _prealloc_fds(_fds_dev, max_bs=32)
++                    _max_req_bs = max(32, int(get_schedule().max_running_requests or 32))
++                    if _max_req_bs != 32:
++                        _prealloc_fds(_fds_dev, max_bs=_max_req_bs)
+             except Exception as _e:
+                 logger.warning("Quasar: fused_draft_sample prealloc skipped: %s", _e)
+ 
+@@ -2568,3 +2569,25 @@ class EAGLEWorkerV2(BaseSpecWorker):
+             simulated_acc_len_rng=self._simulated_acc_len_rng,
+             sparse_bonus_argmax=max_top_k is not None,
+         )
++
++    def prewarm_sampling(self):
++        import os as _q_os
++
++        from sglang.srt.utils import is_cuda as _q_is_cuda
++
++        if (
++            _q_is_cuda()
++            and _q_os.environ.get("QUASAR_EAGLE_DSPARK_TOP_P", "1").strip().lower()
++            not in ("0", "false", "no", "off", "")
++        ):
++            try:
++                from sglang.kernels.ops.speculative.dspark.dspark_accept import (
++                    prewarm_top_p_accept,
++                )
++
++                prewarm_top_p_accept()
++            except Exception as _exc:
++                logger.debug(
++                    "Quasar EAGLE dspark top_p_probs prewarm skipped: %s", _exc
++                )
++        return super().prewarm_sampling()
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 87ee72d9..6a5a08a5 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -259,7 +259,7 @@ def draft_top1_proposal(
+ 
+ 
+ def _quasar_fused_draft_sample_enabled() -> bool:
+-    return os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "0").strip().lower() in (
++    return os.environ.get("QUASAR_FUSED_DRAFT_SAMPLE", "1").strip().lower() in (
+         "1",
+         "true",
+         "yes",
