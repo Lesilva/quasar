@@ -1,0 +1,185 @@
+# Quasar 0067: SM120 Fast Multi-Threaded Parallel Safetensors Loader (QUASAR_FAST_WEIGHT_LOADER=1)
+# - Hooks DefaultModelLoader._get_weights_iterator to stream .safetensors checkpoints
+#   through quasar.runtime.fast_safetensors.fast_safetensors_weights_iterator when
+#   QUASAR_FAST_WEIGHT_LOADER is enabled (default 1 on CUDA, default 24 pread threads).
+# - Covers both HuggingFace/ModelOpt (load_format=auto, e.g. Agent-Venus / Qwen4Exp)
+#   and Mistral native (load_format=mistral, e.g. NemoChonk / MistralLarge5) safetensors.
+# - Passes skip_key_pred for already warm-loaded PLE prefixes so reused PLE slices in
+#   mixed safetensors shards are skipped during header parsing before reading a single
+#   byte from disk.
+# - Preserves clean fallback to stock safetensors_weights_iterator on any exception.
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index 18a514ee..104397b6 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -981,6 +981,99 @@ class DefaultModelLoader(BaseModelLoader):
+                 )
+                 use_multithread = False
+ 
++            _quasar_fast_iter = None
++            if (
++                self.load_config.load_format != LoadFormat.FASTSAFETENSORS
++                and row_fp8_precision not in ("fp8", "nvfp4")
++                and hf_weights_files
++                and all(
++                    str(f).lower().endswith(".safetensors")
++                    for f in hf_weights_files
++                )
++            ):
++                try:
++                    from quasar.runtime.fast_safetensors import (
++                        fast_safetensors_weights_iterator,
++                        fast_weight_loader_enabled,
++                    )
++
++                    if fast_weight_loader_enabled():
++                        _ple_skip_fn = None
++                        _reused_ple = getattr(source, "reused_ple_prefixes", ())
++                        if (
++                            _reused_ple
++                            and not source.prefix
++                            and self.load_config.draft_model_idx is None
++                        ):
++                            _reused_set = set(_reused_ple)
++                            _ple_re = re.compile(
++                                r"\.ngram_embedding\.shard_\d+\.weight$"
++                            )
++
++                            def _ple_skip_fn(key: str) -> bool:
++                                if ".ngram_embedding.shard_" not in key:
++                                    return False
++                                if _ple_re.search(key) is None:
++                                    return False
++                                norm_key = (
++                                    key.replace("model.language_model.", "model.")
++                                    if "language_model" in key
++                                    else key
++                                )
++                                return (
++                                    norm_key[
++                                        : norm_key.index(".ngram_embedding.shard_")
++                                    ]
++                                    in _reused_set
++                                )
++
++                        _unused_fn = getattr(source, "is_unused_weight", None)
++                        if _unused_fn is not None and (
++                            source.prefix
++                            or (
++                                self.load_config.draft_model_idx is not None
++                                and not getattr(
++                                    _unused_fn, "_quasar_raw_key_filter", False
++                                )
++                            )
++                        ):
++                            _unused_fn = None
++
++                        if _ple_skip_fn is not None and _unused_fn is not None:
++                            _skip_key_pred = lambda key, _a=_ple_skip_fn, _b=_unused_fn: (
++                                _a(key) or _b(key)
++                            )
++                        else:
++                            _skip_key_pred = _ple_skip_fn or _unused_fn
++
++                        _fast_kwargs = {
++                            "skip_key_pred": _skip_key_pred,
++                            "drop_cache_after_load": weight_loader_drop_cache_after_load,
++                            "enable_tqdm": (
++                                not torch.distributed.is_initialized()
++                                or torch.distributed.get_rank() == 0
++                            ),
++                        }
++                        if extra_config.get("num_threads") is not None:
++                            _fast_kwargs["num_threads"] = int(
++                                extra_config["num_threads"]
++                            )
++                        _quasar_fast_iter = fast_safetensors_weights_iterator(
++                            hf_weights_files,
++                            **_fast_kwargs,
++                        )
++                    else:
++                        logger.debug(
++                            "Quasar fast safetensors loader disabled via QUASAR_FAST_WEIGHT_LOADER"
++                        )
++                except Exception as exc:
++                    logger.warning(
++                        "Quasar fast safetensors loader unavailable (%s); "
++                        "falling back to stock safetensors loader",
++                        exc,
++                    )
++                    _quasar_fast_iter = None
++
+             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
+                 enable_gds = extra_config.get("enable_gds", True)
+                 weights_iterator = fastsafetensors_weights_iterator(
+@@ -1017,6 +1110,38 @@ class DefaultModelLoader(BaseModelLoader):
+                         else None
+                     ),
+                 )
++            elif _quasar_fast_iter is not None:
++
++                def _safe_quasar_fast_iter(
++                    _fast_it=_quasar_fast_iter,
++                    _files=hf_weights_files,
++                    _disable_mmap=weight_loader_disable_mmap,
++                    _prefetch=start_iterator_prefetch,
++                    _prefetch_threads=prefetch_num_threads,
++                    _drop_cache=weight_loader_drop_cache_after_load,
++                ):
++                    yielded_any = False
++                    try:
++                        for _k, _v in _fast_it:
++                            yielded_any = True
++                            yield _k, _v
++                    except Exception as exc:
++                        if yielded_any:
++                            raise
++                        logger.warning(
++                            "Quasar fast safetensors loader failed before first yield (%s); "
++                            "falling back to stock safetensors_weights_iterator",
++                            exc,
++                        )
++                        yield from safetensors_weights_iterator(
++                            _files,
++                            disable_mmap=_disable_mmap,
++                            prefetch=_prefetch,
++                            prefetch_num_threads=_prefetch_threads,
++                            drop_cache_after_load=_drop_cache,
++                        )
++
++                weights_iterator = _safe_quasar_fast_iter()
+             elif use_multithread:
+                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
+                     hf_weights_files,
+diff --git a/python/sglang/srt/models/mistral_large_5.py b/python/sglang/srt/models/mistral_large_5.py
+index f4a5cd77..f4fa91ee 100644
+--- a/python/sglang/srt/models/mistral_large_5.py
++++ b/python/sglang/srt/models/mistral_large_5.py
+@@ -425,6 +425,13 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
+         )
+         self.post_load_weights()
+ 
++    def _is_unused_checkpoint_weight(name: str) -> bool:
++        return name.startswith(("mtp_", "mtp_layers."))
++
++    _is_unused_checkpoint_weight._quasar_raw_key_filter = True
++    is_unused_checkpoint_weight = staticmethod(_is_unused_checkpoint_weight)
++    del _is_unused_checkpoint_weight
++
+     def post_load_weights(self) -> None:
+         self.model.language_model.prepare_inference_gates()
+         if self.has_vision:
+@@ -597,6 +604,13 @@ class MistralLarge5MTP(nn.Module):
+     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+         self.lm_head = target_lm_head
+ 
++    def _is_unused_checkpoint_weight(name: str) -> bool:
++        return not name.startswith(("mtp_", "mtp_layers."))
++
++    _is_unused_checkpoint_weight._quasar_raw_key_filter = True
++    is_unused_checkpoint_weight = staticmethod(_is_unused_checkpoint_weight)
++    del _is_unused_checkpoint_weight
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+         params_dict = {
+             name: param

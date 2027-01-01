@@ -23,6 +23,7 @@ accuracy + CUDA-Graph replay stability + Cold-L2 speedup benchmark suite for:
 
 Environment controls:
   - ``QUASAR_PERSISTENT_SHORTCUT_MOE`` (default ``"0"``): opt-in Shortcut persistent kernel (S=4096 verified cos>=0.99999; multi-kernel PDL TC baseline currently faster at 82–144 us).
+  - ``QUASAR_PERSISTENT_SHORTCUT_MOE_MIN_M`` (default ``"1"``) & ``QUASAR_PERSISTENT_SHORTCUT_MOE_MAX_M`` (default ``"16"``): token-count dispatch window ``[min_m, max_m]`` (e.g. ``MIN_M=4, MAX_M=16`` for NemoChonk ``C1/C2/C4`` verify steps without regressing ``M=1`` draft steps).
   - ``QUASAR_PERSISTENT_SHORTCUT_V2`` (default ``"1"``): 4-CTA/SM (752-CTA) Shortcut v2 megakernel (set ``"0"`` for v1 3-CTA/SM).
   - ``QUASAR_PERSISTENT_HC_MOE`` (default ``"1"``): toggle Qwen4/Venus persistent kernel.
   - ``QUASAR_PERSISTENT_HC_MOE_WITH_SHARED`` (default ``"1"``): toggle fused Shared Expert variant.
@@ -114,6 +115,37 @@ def _get_ext():
 # ============================================================================
 def persistent_shortcut_v2_enabled() -> bool:
     return _env_flag("QUASAR_PERSISTENT_SHORTCUT_V2", "1")
+
+
+def resolve_persistent_shortcut_moe_m_range() -> tuple[int, int]:
+    """Return configured ``(min_m, max_m)`` token-count range for Persistent Shortcut MoE.
+
+    Controlled by ``QUASAR_PERSISTENT_SHORTCUT_MOE_MIN_M`` (default ``1``) and
+    ``QUASAR_PERSISTENT_SHORTCUT_MOE_MAX_M`` (default ``16``). Allows gating
+    dispatch to e.g. ``MIN_M=4, MAX_M=16`` for NemoChonk verify steps without
+    regressing ``M=1`` draft steps.
+    """
+    raw_min = os.environ.get("QUASAR_PERSISTENT_SHORTCUT_MOE_MIN_M", "").strip().lower()
+    if not raw_min or raw_min == "auto":
+        min_m = 1
+    else:
+        try:
+            min_m = int(raw_min)
+        except ValueError:
+            min_m = 1
+        min_m = max(1, min(MAX_PERSISTENT_M, min_m))
+
+    raw_max = os.environ.get("QUASAR_PERSISTENT_SHORTCUT_MOE_MAX_M", "").strip().lower()
+    if not raw_max or raw_max == "auto":
+        max_m = MAX_PERSISTENT_M
+    else:
+        try:
+            max_m = int(raw_max)
+        except ValueError:
+            max_m = MAX_PERSISTENT_M
+        max_m = max(0, min(MAX_PERSISTENT_M, max_m))
+
+    return min_m, max_m
 
 
 def persistent_shortcut_moe_enabled() -> bool:
@@ -235,7 +267,8 @@ def can_use_persistent_shortcut_moe(
     ):
         return False
     m = int(x.shape[0])
-    if m < 1 or m > MAX_PERSISTENT_M:
+    min_m, max_m = resolve_persistent_shortcut_moe_m_range()
+    if m < min_m or m > max_m:
         return False
     dev = x.device
     if (
@@ -590,12 +623,11 @@ def try_persistent_shortcut_moe_with_shared(
         return None
 
     m = int(routed_input.shape[0])
-    if m > MAX_PERSISTENT_M:
+    min_m, max_m = resolve_persistent_shortcut_moe_m_range()
+    if m < min_m or m > max_m:
         dev_idx = routed_input.device.index or 0
         if dev_idx not in _SHORTCUT_PREALLOC_DEVS and not torch.cuda.is_current_stream_capturing():
             persistent_shortcut_moe_prealloc(routed_input)
-        return None
-    if m < 1:
         return None
 
     experts = getattr(moe, "experts", None)

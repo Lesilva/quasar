@@ -1,0 +1,261 @@
+# Quasar 0068: Late-Dec 31 Upstream SGLang SM120 Pack + Penny Royal #513 SSM Ckpt Retention
+# - SGLang #63552 (python/sglang/kernels/ops/gemm/__init__.py):
+#   Widen SM120 rowwise torch._scaled_mm N cap from (NUM_SMS // 3) * 128 to
+#   (NUM_SMS // 2) * 128 (12,032 on 188-SM RTX PRO 6000; 1.39x-1.61x over
+#   CUTLASS Cooperative on mid-N decode projections).
+# - SGLang #61060 (python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh):
+#   Unlock two-pass TopKSplit on SM120 (SGL_CUDA_ARCH 1200..1299 where cluster
+#   DSMEM is disabled) for S >= 64K and small B (<= 32) so 187 of 188 SMs are
+#   not left idle on long-context sparse-attention top-k selection.
+# - SGLang #60357 (python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py):
+#   Guard nvfp4_moe_lowm_sm120 dispatch against paged_expert_info is not None
+#   and apply_router_weight_on_input == True.
+# - Penny Royal #513 (python/sglang/srt/arg_groups/overrides.py,
+#   python/sglang/srt/mem_cache/unified_cache/components/mamba.py):
+#   Retain prompt-end Mamba/SSM checkpoints in normal LRU/state_cost eviction
+#   order instead of eagerly tombstoning them when generation inserts a later
+#   tail checkpoint on multi-turn branched conversations (e.g. coding agents
+#   stripping [THINK]...[/THINK] reasoning and branching from prompt-end).
+#   Controlled by QUASAR_RETAIN_PROMPT_END_SSM_CKPT (default "1").
+diff --git a/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh b/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
+index 0f6528f6..a35dc3b6 100644
+--- a/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
++++ b/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
+@@ -21,6 +21,14 @@
+ #include <cooperative_groups.h>
+ #endif
+ 
++// SGLang #61060: enable two-pass TopKSplit on SM120 (which disables cluster DSMEM)
++// as well as ROCm so long-context (S >= 64K) small-batch decode uses all SMs.
++#if defined(USE_ROCM) || (!SUPPORT_CLUSTER && defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH >= 1200 && SGL_CUDA_ARCH < 1300)
++#define SUPPORT_TOPK_SPLIT 1
++#else
++#define SUPPORT_TOPK_SPLIT 0
++#endif
++
+ #include <dlpack/dlpack.h>
+ #include <tvm/ffi/container/tensor.h>
+ 
+@@ -30,7 +38,7 @@
+ #include <cstdint>
+ #include <iterator>
+ 
+-#ifdef USE_ROCM
++#if SUPPORT_TOPK_SPLIT
+ #include <mutex>
+ #include <type_traits>
+ #include <utility>
+@@ -974,8 +982,8 @@ CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_const
+ 
+ #endif  // SUPPORT_CLUSTER
+ 
+-#ifdef USE_ROCM
+-// Split path (ROCm): no clusters/DSMEM on CDNA, so a row spans blocks over two launches with the
++#if SUPPORT_TOPK_SPLIT
++// Split path (ROCm & SM120): no clusters/DSMEM, so a row spans blocks over two launches with the
+ // kernel boundary as the barrier: hist accumulates chunk histograms in global memory, select appends
+ // candidates, and the last block resolves ties and re-zeroes the row (so the scratch is single-stream).
+ 
+@@ -989,7 +997,12 @@ constexpr uint32_t kSplitBlocks = 64;
+ /// Shortest row worth splitting: the second launch and the once-per-row
+ /// epilogue have to be covered, and their cost tracks the batch, not the spread.
+ inline constexpr uint32_t split_floor(uint32_t batch_size) {
++#ifdef USE_ROCM
+   return batch_size <= 8 ? 40960 : batch_size <= 16 ? 49152 : batch_size <= 32 ? 65536 : 114688;
++#else
++  // SM120 (#61060): engage two-pass TopKSplit for S >= 64K and small B so 187 SMs aren't left idle.
++  return batch_size <= 16 ? 65535 : batch_size <= 32 ? 98304 : 131072;
++#endif
+ }
+ 
+ /// A cache line each: rows reserve their output slots with atomics on these,
+@@ -1268,23 +1281,36 @@ struct SplitResources {
+   SplitResources() = default;  // the "no split path here" state
+ 
+   explicit SplitResources(int device_id) {
++#ifdef USE_ROCM
+     hipDeviceProp_t prop{};
+     if (hipGetDeviceProperties(&prop, device_id) != hipSuccess) {
+       (void)hipGetLastError();  // do not leave it for the next launch to trip on
+       return;
+     }
++#else
++    cudaDeviceProp prop{};
++    if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
++      (void)cudaGetLastError();
++      return;
++    }
++#endif
+     cu = prop.multiProcessorCount;
+     max_rows = std::max<uint32_t>(cu / kSplitMin, 1);
++#ifndef USE_ROCM
++    // Keep SM120 two-pass split scratch bounded (<= 1 MiB) and scoped to small batches.
++    max_rows = std::min<uint32_t>(max_rows, 32u);
++#endif
+ 
+     const size_t hist_bytes = static_cast<size_t>(max_rows) * TopKSplit::kHistSize * sizeof(uint32_t);
+     const size_t ctr_bytes = static_cast<size_t>(max_rows) * sizeof(SplitCounters);
+     const size_t tie_bytes = static_cast<size_t>(max_rows) * TopKSplit::kMaxNumTie * sizeof(impl::TieValue);
+ 
+     int prev = 0;
+-    (void)hipGetDevice(&prev);
+-    (void)hipSetDevice(device_id);
+     void* base = nullptr;
+     const auto total = hist_bytes + ctr_bytes + tie_bytes;
++#ifdef USE_ROCM
++    (void)hipGetDevice(&prev);
++    (void)hipSetDevice(device_id);
+     // Zeroed once here; from then on each launch leaves the histogram clean.
+     const bool ok = hipMalloc(&base, total) == hipSuccess && hipMemset(base, 0, total) == hipSuccess;
+     (void)hipSetDevice(prev);
+@@ -1293,6 +1319,18 @@ struct SplitResources {
+       cu = 0;  // the caller falls back to one block per row
+       return;
+     }
++#else
++    (void)cudaGetDevice(&prev);
++    (void)cudaSetDevice(device_id);
++    // Zeroed once here; from then on each launch leaves the histogram clean.
++    const bool ok = cudaMalloc(&base, total) == cudaSuccess && cudaMemset(base, 0, total) == cudaSuccess;
++    (void)cudaSetDevice(prev);
++    if (!ok) {
++      (void)cudaGetLastError();
++      cu = 0;  // the caller falls back to one block per row
++      return;
++    }
++#endif
+     auto* p = static_cast<char*>(base);
+     ws.hist = reinterpret_cast<uint32_t*>(p);
+     p += hist_bytes;
+@@ -1328,7 +1366,7 @@ inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice devic
+   ws.floor = floor;
+   return {split, ws};
+ }
+-#endif  // USE_ROCM
++#endif  // SUPPORT_TOPK_SPLIT
+ 
+ template <bool kUsePDL>
+ struct TopKKernel {
+@@ -1442,9 +1480,9 @@ struct TopKKernel {
+         }
+       }
+     }
+-#elif defined(USE_ROCM)
+-    // Split dispatch. One block per row leaves a long row latency bound on one
+-    // CU however idle the rest is; split_plan decides where a second launch pays.
++#elif SUPPORT_TOPK_SPLIT
++    // Split dispatch (ROCm & SM120). One block per row leaves a long row latency bound
++    // on one CU/SM however idle the rest is; split_plan decides where a second launch pays.
+     // PDL stays off: the hist -> select kernel boundary is the barrier.
+     if constexpr (kMode != TopKMode::KPOOL) {
+       if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
+diff --git a/python/sglang/kernels/ops/gemm/__init__.py b/python/sglang/kernels/ops/gemm/__init__.py
+index 88aa8899..3cef148f 100644
+--- a/python/sglang/kernels/ops/gemm/__init__.py
++++ b/python/sglang/kernels/ops/gemm/__init__.py
+@@ -185,8 +185,10 @@ def _sm120_torch_fp8_max_n(device: torch.device) -> int:
+     props = torch.cuda.get_device_properties(device)
+     if (props.major, props.minor) != (12, 0) or get_cuda_version() < (12, 8):
+         return 0
+-    # Limit 128-column CUTLASS tiles to one third of the available SMs.
+-    return props.multi_processor_count // 3 * 128
++    # SGLang #63552: widen SM120 rowwise torch._scaled_mm N cap from (NUM_SMS // 3) * 128
++    # to (NUM_SMS // 2) * 128 (12,032 on 188-SM PRO 6000; 1.39x-1.61x over CUTLASS Cooperative
++    # on mid-N decode projections).
++    return props.multi_processor_count // 2 * 128
+ 
+ 
+ def _quasar_prefill_fp8_fusion_enabled() -> bool:
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index 2252e3dc..db835583 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -24,6 +24,7 @@ from __future__ import annotations
+ import json
+ import logging
+ import math
++import os
+ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+ 
+ from sglang.srt.arg_groups import model_override_base
+@@ -280,12 +281,32 @@ def mamba_extra_buffer_lazy_of(cfg: Any) -> bool:
+     )
+ 
+ 
++def _retain_prompt_end_ssm_ckpt_enabled() -> bool:
++    """Penny Royal #513: keep prompt-end Mamba/SSM checkpoints in normal eviction order."""
++    return os.environ.get("QUASAR_RETAIN_PROMPT_END_SSM_CKPT", "1").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
+ def mamba_path_state_cap_of(cfg: Any) -> int:
+     """The per-path Mamba state cap the tree enforces."""
+     if cfg.mamba_max_states_per_path is not None:
+         return cfg.mamba_max_states_per_path
+     if cfg.hybrid_cache_checkpoints_level >= 3:
+         return -1
++    # Penny Royal #513: under default level-2 "both" policy, do not enforce the
++    # eager 2-per-path cap (which counts ancestor forks and immediately tombstones
++    # the current turn's prompt-end checkpoint once generation appends a tail
++    # checkpoint). Leaving cap unlimited (-1) keeps prompt-end checkpoints in
++    # normal LRU/state_cost eviction order across both Python and Rust tree cores.
++    if (
++        cfg.hybrid_cache_checkpoint_policy == "both"
++        and _retain_prompt_end_ssm_ckpt_enabled()
++    ):
++        return -1
+     return 2 if cfg.hybrid_cache_checkpoint_policy == "both" else 1
+ 
+ 
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+index 4512f4cc..b2b05c98 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+@@ -505,6 +505,8 @@ def fused_marlin_moe(
+         and gemm1_alpha is None
+         and clamp_limit is None
+         and not no_combine
++        and not apply_router_weight_on_input
++        and paged_expert_info is None
+         and routed_scaling_factor in (None, 1.0)
+     ):
+         from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
+diff --git a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+index f1da40df..24d0cce0 100644
+--- a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ import heapq
+ import math
++import os
+ from dataclasses import replace
+ from typing import TYPE_CHECKING, Callable, Optional, Sequence
+ 
+@@ -558,7 +559,21 @@ class MambaComponent(TreeComponent):
+                 seen_fork_below = True
+             node = node.parent
+ 
+-        excess = len(holders) - cap
++        # Penny Royal #513: do not let protected ancestor fork checkpoints inflate
++        # `excess` and eagerly evict the current turn's prompt-end checkpoint when
++        # generation inserts a tail checkpoint; let normal LRU/state_cost order evict it.
++        retain_prompt_end = os.environ.get(
++            "QUASAR_RETAIN_PROMPT_END_SSM_CKPT", "1"
++        ).strip().lower() not in ("0", "false", "no", "off")
++        if retain_prompt_end:
++            eligible_count = sum(
++                1
++                for holder, protects_fork in holders
++                if len(holder.children) <= 1 and not protects_fork
++            )
++            excess = eligible_count - cap
++        else:
++            excess = len(holders) - cap
+         if excess <= 0:
+             return
+ 

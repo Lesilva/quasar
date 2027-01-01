@@ -1163,6 +1163,15 @@ int64_t qf_ple_pwrite_parallel(
     const at::Tensor& src,
     int64_t num_threads);
 
+at::Tensor qf_alloc_pinned_u8(int64_t nbytes);
+int64_t qf_pread_ranges_parallel(
+    const std::string& path,
+    const at::Tensor& dst_u8,
+    const std::vector<int64_t>& file_offsets,
+    const std::vector<int64_t>& dst_offsets,
+    const std::vector<int64_t>& lengths,
+    int64_t num_threads);
+
 bool qf_moe_mxfp4_c2_sparse_prealloc(
     const at::Tensor& like,
     int64_t max_m);
@@ -1196,6 +1205,56 @@ at::Tensor qf_moe_mxfp4_c2_sparse_fused(
     bool pdl,
     const c10::optional<at::Tensor>& fc2_norm_weight,
     double fc2_norm_eps);
+
+at::Tensor qf_moe_mxfp4_c2_unionk_down_tc(
+    const at::Tensor& act_bf16,
+    const at::Tensor& w2_km,
+    const at::Tensor& w2_sf_km,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& expert_offsets,
+    const c10::optional<at::Tensor>& sorted_route_ids);
+
+at::Tensor qf_moe_mxfp4_c2_unionk_down_marlin_tc(
+    const at::Tensor& act_bf16,
+    const at::Tensor& w2_marlin,
+    const at::Tensor& w2_scale_marlin,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& expert_offsets,
+    const c10::optional<at::Tensor>& sorted_route_ids);
+
+at::Tensor qf_moe_mxfp4_c2_unionk_fused_marlin(
+    const at::Tensor& x,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2_marlin,
+    const at::Tensor& w2_scale_marlin,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight,
+    double fc2_norm_eps);
+
+at::Tensor qf_moe_mxfp4_prefill_w4a8_sparse(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    int64_t variant,
+    bool use_sparse_mask);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
@@ -1885,4 +1944,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("clamp_limit") = 16.0, py::arg("out_bf16") = c10::nullopt,
           py::arg("pdl") = true, py::arg("fc2_norm_weight") = c10::nullopt,
           py::arg("fc2_norm_eps") = 0.0);
+    m.def("qf_alloc_pinned_u8", &qf_alloc_pinned_u8,
+          "Allocate a 1D uint8 CUDA host-pinned staging tensor via cudaHostAlloc",
+          py::arg("nbytes"));
+    m.def("qf_pread_ranges_parallel", &qf_pread_ranges_parallel,
+          "Coalesced multi-threaded 4 MiB chunked pread() of byte ranges directly into a contiguous CPU/pinned uint8 tensor",
+          py::arg("path"), py::arg("dst_u8"),
+          py::arg("file_offsets"), py::arg("dst_offsets"), py::arg("lengths"),
+          py::arg("num_threads") = 16);
+    m.def("qf_moe_mxfp4_c2_unionk_down_tc", &qf_moe_mxfp4_c2_unionk_down_tc,
+          "SM120/SM121 AOT PDL Union-K Compacted BF16 Tensor-Core FC2 (mma.m16n8k16, M=16..128)",
+          py::arg("act_bf16"), py::arg("w2_km"), py::arg("w2_sf_km"),
+          py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("out_bf16") = c10::nullopt, py::arg("pdl") = true,
+          py::arg("expert_offsets") = c10::nullopt, py::arg("sorted_route_ids") = c10::nullopt);
+    m.def("qf_moe_mxfp4_c2_unionk_down_marlin_tc", &qf_moe_mxfp4_c2_unionk_down_marlin_tc,
+          "SM120/SM121 AOT PDL Resident-Marlin Direct-Read Union-K BF16 Tensor-Core FC2 (0 B extra weight VRAM)",
+          py::arg("act_bf16"), py::arg("w2_marlin"), py::arg("w2_scale_marlin"),
+          py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("out_bf16") = c10::nullopt, py::arg("pdl") = true,
+          py::arg("expert_offsets") = c10::nullopt, py::arg("sorted_route_ids") = c10::nullopt);
+    m.def("qf_moe_mxfp4_c2_unionk_fused_marlin", &qf_moe_mxfp4_c2_unionk_fused_marlin,
+          "SM120/SM121 AOT PDL end-to-end Resident-Marlin GEMM1 + clamped_relu2 -> Union-K BF16-TC FC2 + TopK sum (+ optional RMSNorm, 0 B extra weight VRAM)",
+          py::arg("x"), py::arg("w1"), py::arg("w1_scale"),
+          py::arg("w2_marlin"), py::arg("w2_scale_marlin"),
+          py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("clamp_limit") = 16.0, py::arg("out_bf16") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("fc2_norm_weight") = c10::nullopt,
+          py::arg("fc2_norm_eps") = 0.0);
+    m.def("qf_moe_mxfp4_prefill_w4a8_sparse", &qf_moe_mxfp4_prefill_w4a8_sparse,
+          "SM120/SM121 AOT PDL Resident-Marlin Block-Sparse W4A8 TC Prefill MoE (mxf8f6f4)",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
+          py::arg("clamp_limit") = 16.0, py::arg("out_opt") = c10::nullopt,
+          py::arg("pdl") = true, py::arg("variant") = 0, py::arg("use_sparse_mask") = true);
 }

@@ -1,0 +1,166 @@
+diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
+index 9b1e8272..ecc7e0a9 100644
+--- a/python/sglang/srt/models/nemotron_shortcut.py
++++ b/python/sglang/srt/models/nemotron_shortcut.py
+@@ -244,6 +244,49 @@ except ImportError:
+     _quasar_route_mistral5 = None
+     _quasar_mxfp4_supports_fc2_norm = None
+ 
++try:
++    from quasar.kernels.mxfp4_c2_sparse_sm120 import (
++        can_use_c2_unionk_fused_marlin as _can_use_quasar_c2_unionk_fused_marlin,
++        mxfp4_c2_unionk_fused_marlin as _quasar_c2_unionk_fused_marlin,
++        prealloc as _quasar_c2_sparse_prealloc,
++        unionk_decode_enabled as _quasar_c2_unionk_decode_enabled,
++    )
++except ImportError:
++    _can_use_quasar_c2_unionk_fused_marlin = None
++    _quasar_c2_unionk_fused_marlin = None
++    _quasar_c2_sparse_prealloc = None
++    _quasar_c2_unionk_decode_enabled = None
++
++try:
++    from quasar.kernels.persistent_decode_sm120 import (
++        persistent_shortcut_moe_prealloc as _quasar_persistent_shortcut_prealloc,
++        persistent_shortcut_moe_with_shared_enabled as _quasar_persistent_shortcut_enabled,
++        resolve_persistent_shortcut_moe_m_range as _quasar_persistent_shortcut_m_range,
++    )
++except ImportError:
++    _quasar_persistent_shortcut_prealloc = None
++    _quasar_persistent_shortcut_enabled = None
++    _quasar_persistent_shortcut_m_range = None
++
++
++def _should_use_quasar_persistent_shortcut(
++    moe: NemotronShortcutMoE, num_tokens: int
++) -> bool:
++    if (
++        _quasar_persistent_shortcut_enabled is None
++        or _quasar_persistent_shortcut_m_range is None
++        or not moe._is_mistral5
++        or moe.reduce_routed
++        or moe.gather_tokens
++        or not _quasar_persistent_shortcut_enabled()
++        or batch_invariant_or_deterministic()
++        or torch.compiler.is_compiling()
++        or select_experts_hooks_enabled(moe.topk.topk_config)
++    ):
++        return False
++    min_m, max_m = _quasar_persistent_shortcut_m_range()
++    return min_m <= num_tokens <= max_m
++
+ 
+ def _quasar_env_flag(name: str, default: str = "1") -> bool:
+     return os.environ.get(name, default).strip().lower() not in _QUASAR_C1_OFF
+@@ -710,6 +753,35 @@ def _try_mistral5_fused_moe_fc2_norm(
+     ):
+         return None
+     csf_w1_p = getattr(moe.experts, "_quasar_inline_csf_w1_payload", None)
++    if (
++        csf_w1_p is None
++        and _can_use_quasar_c2_unionk_fused_marlin is not None
++        and _quasar_c2_unionk_fused_marlin is not None
++        and _can_use_quasar_c2_unionk_fused_marlin(
++            latent,
++            moe.experts.w13_weight,
++            moe.experts.w13_weight_scale,
++            moe.experts.w2_weight,
++            moe.experts.w2_weight_scale,
++            topk_ids,
++            topk_weights,
++            decode_gated=True,
++        )
++    ):
++        out = _quasar_c2_unionk_fused_marlin(
++            latent,
++            moe.experts.w13_weight,
++            moe.experts.w13_weight_scale,
++            moe.experts.w2_weight,
++            moe.experts.w2_weight_scale,
++            topk_ids,
++            topk_weights,
++            clamp_limit=cfg.gemm1_clamp_limit,
++            fc2_norm_weight=fc2_norm_w,
++            fc2_norm_eps=moe.fc2_norm.variance_epsilon,
++        )
++        out._quasar_fc2_normed = True
++        return out
+     csf_kwargs = (
+         {
+             "w1_sf_payload": csf_w1_p,
+@@ -1776,7 +1848,12 @@ class ShortcutMoELayer(nn.Module):
+                 streams, mixer(mixer_input, forward_batch)
+             )
+         raw_shared = self.moe_residual_connection.read(streams)
+-        if not self.moe.gather_tokens:
++        if (
++            not self.moe.gather_tokens
++            and not _should_use_quasar_persistent_shortcut(
++                self.moe, int(routed_input.shape[0])
++            )
++        ):
+             shared_out = _try_mistral5_rmsnorm_mlp(
+                 self.moe.shared_experts, self.pre_moe_layernorm, raw_shared
+             )
+@@ -1928,6 +2005,14 @@ class ShortcutMoELayer(nn.Module):
+             extra.record_stream(main)
+             return update, extra
+ 
++        # When opt-in Persistent Shortcut MoE v2/v3 is range-gated active for this M
++        # (e.g. QUASAR_PERSISTENT_SHORTCUT_MOE=1, MIN_M=4, MAX_M=5 for C1 verify), keep
++        # execution on the main stream so the single-launch fused routed+shared kernel fires.
++        if comm is None and _should_use_quasar_persistent_shortcut(
++            self.moe, int(routed.shape[0])
++        ):
++            alt = None
++
+         # A breakable graph can end a segment inside the mixer. Fork after
+         # that boundary so the reduction and both expert branches still overlap.
+         defer_route = alt is not None and is_in_breakable_cuda_graph()
+@@ -2065,6 +2150,14 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
+             return residual + (extra + update)
+         # Nano routes the pre-attention residual. Flash must wait for attention
+         # and can only overlap the two expert branches.
++        use_persistent_shortcut = (
++            routed_input is not None
++            and _should_use_quasar_persistent_shortcut(
++                self.moe, int(routed_input.shape[0])
++            )
++        )
++        if use_persistent_shortcut:
++            alt = None
+         if alt is not None and routed_input is not None:
+             local = _route_async(self.moe, routed_input, alt)
+         if not mode.is_idle():
+@@ -2073,7 +2166,11 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
+                 forward_batch,
+                 output_rows=output_rows,
+             )
+-        if routed_input is not None and not self.moe.gather_tokens:
++        if (
++            routed_input is not None
++            and not self.moe.gather_tokens
++            and not use_persistent_shortcut
++        ):
+             update = _try_mistral5_rmsnorm_mlp(
+                 self.moe.shared_experts, self.pre_moe_layernorm, residual
+             )
+@@ -2408,6 +2505,18 @@ class NemotronShortcutTextModel(nn.Module):
+                         and _quasar_env_flag("QUASAR_MISTRAL5_NORM_MXFP8", "1")
+                     ):
+                         _quasar_mxfp8_prealloc(module.gate.weight)
++                    if (
++                        _quasar_c2_sparse_prealloc is not None
++                        and _quasar_c2_unionk_decode_enabled is not None
++                        and _quasar_c2_unionk_decode_enabled()
++                    ):
++                        _quasar_c2_sparse_prealloc(module.gate.weight)
++                    if (
++                        _quasar_persistent_shortcut_prealloc is not None
++                        and _quasar_persistent_shortcut_enabled is not None
++                        and _quasar_persistent_shortcut_enabled()
++                    ):
++                        _quasar_persistent_shortcut_prealloc(module.gate.weight)
+                     break
+ 
+     def _forward_wide(self, streams, forward_batch, comm):

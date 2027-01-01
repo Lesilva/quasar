@@ -16,6 +16,8 @@ Environment controls:
   - ``QUASAR_MXFP4_MOE_PDL`` (default ``"1"``): enable SM120 Programmatic Dependent Launch.
   - ``QUASAR_MXFP4_INLINE_CSF`` (default ``"0"`` on >=90 GB GPUs; set ``"1"`` or ``"auto"``): enable inline Marlin
     ``G=64`` CSF scale decompression for both decode and prefill (``0 B`` scratch, ``0-ULP``).
+  - ``QUASAR_MXFP4_C2_UNIONK_DECODE`` (default ``"1"``): Resident-Marlin Union-K
+    BF16-TC sparse FC2 dispatch for decode ``M in [32, 128]`` (0 B extra weight VRAM).
 """
 
 from __future__ import annotations
@@ -322,6 +324,10 @@ def prealloc(
     )
     if ok:
         _PREALLOC_DEVICES.add(like.device.index or 0)
+    if _env_flag("QUASAR_MXFP4_C2_UNIONK_DECODE", "1") and hasattr(
+        ext, "qf_moe_mxfp4_c2_sparse_prealloc"
+    ):
+        ext.qf_moe_mxfp4_c2_sparse_prealloc(like, max(int(max_m_cap), MAX_SUPPORTED_M))
     return ok
 
 
@@ -716,6 +722,34 @@ def mxfp4_moe_relu2_sm120(
         )
 
     _log_active_once(m, int(w1.shape[0]), use_csf=use_csf)
+
+    if (
+        not use_csf
+        and _env_flag("QUASAR_MXFP4_C2_UNIONK_DECODE", "1")
+        and int(w1.shape[0]) <= 2048
+        and hasattr(ext, "qf_moe_mxfp4_c2_unionk_fused_marlin")
+    ):
+        from quasar.kernels.mxfp4_c2_sparse_sm120 import (
+            mxfp4_c2_unionk_fused_marlin,
+            unionk_decode_m_range,
+        )
+
+        uk_min_m, uk_max_m = unionk_decode_m_range()
+        if uk_min_m <= m <= uk_max_m:
+            return mxfp4_c2_unionk_fused_marlin(
+                hidden_states,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                clamp_limit=clim,
+                out=out,
+                pdl=use_pdl,
+                fc2_norm_weight=fc2_norm_weight,
+                fc2_norm_eps=float(fc2_norm_eps) if fc2_norm_weight is not None else 0.0,
+            )
 
     dec_variant = _decode_variant()
     if use_csf:

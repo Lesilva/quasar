@@ -525,28 +525,70 @@ def _ingest_rowwise_weight(
             "SM120 online FP8 checkpoint shape mismatch: "
             f"expected {tuple(parameter.shape)}, got {tuple(loaded_weight.shape)}"
         )
-    if loaded_weight.dtype != torch.bfloat16:
+    if loaded_weight.dtype not in (torch.bfloat16, torch.float16):
         raise RuntimeError(
-            "SM120 online FP8 HyperConnection ingest requires BF16 checkpoint "
+            "SM120 online FP8 HyperConnection ingest requires BF16/FP16 checkpoint "
             f"weights, got {loaded_weight.dtype}"
         )
-    destination = target_device
-    if destination is None:
-        destination = torch.device("cuda", torch.cuda.current_device())
-    # Quantize the checkpoint shard on CPU, then transfer only FP8 values and
-    # row scales. This is why HC weights are born on meta: their full BF16 copy
-    # never becomes resident device state.
-    source = (
-        loaded_weight
-        if loaded_weight.device.type == "cpu"
-        else loaded_weight.to(device="cpu")
+    destination = (
+        torch.device(target_device)
+        if target_device is not None
+        else torch.device("cuda", torch.cuda.current_device())
     )
-    quantized, scale = quantize_rowwise_fp8(source)
-    new_parameter = torch.nn.Parameter(
-        quantized.to(device=destination), requires_grad=False
+    _quantize = (
+        quantize_rowwise_fp8
+        if loaded_weight.dtype == torch.bfloat16
+        else quantize_rowwise_fp8_fast
     )
-    _copy_parameter_attrs(parameter, new_parameter)
-    setattr(new_parameter, _SCALE_ATTR, scale.to(device=destination))
+    use_gpu_quant = (
+        destination.type == "cuda"
+        and torch.cuda.is_available()
+        and _env_bool("QUASAR_GPU_ROWWISE_INGEST", True)
+    )
+    new_parameter: torch.nn.Parameter | None = None
+    if use_gpu_quant:
+        gpu_source: torch.Tensor | None = None
+        try:
+            # Stage the BF16/FP16 checkpoint tensor onto GPU briefly so AOT
+            # qf_quantize_rowwise_fp8_sm120 runs at HBM bandwidth (~1 ms vs
+            # slow CPU FP32 quantization), then immediately drop the temporary
+            # BF16 tensor so only FP8 values + FP32 row scales stay resident.
+            if loaded_weight.device == destination:
+                quantized, scale = _quantize(loaded_weight)
+            else:
+                gpu_source = loaded_weight.to(
+                    device=destination,
+                    non_blocking=loaded_weight.is_pinned(),
+                )
+                quantized, scale = _quantize(gpu_source)
+            new_parameter = torch.nn.Parameter(quantized, requires_grad=False)
+            _copy_parameter_attrs(parameter, new_parameter)
+            setattr(new_parameter, _SCALE_ATTR, scale)
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            if gpu_source is not None:
+                del gpu_source
+                gpu_source = None
+            torch.cuda.empty_cache()
+            new_parameter = None
+        finally:
+            if gpu_source is not None:
+                del gpu_source
+
+    if new_parameter is None:
+        # CPU fallback when destination is not CUDA (or temporary GPU staging OOMs).
+        source = (
+            loaded_weight
+            if loaded_weight.device.type == "cpu"
+            else loaded_weight.to(device="cpu")
+        )
+        quantized, scale = _quantize(source)
+        new_parameter = torch.nn.Parameter(
+            quantized.to(device=destination), requires_grad=False
+        )
+        _copy_parameter_attrs(parameter, new_parameter)
+        setattr(new_parameter, _SCALE_ATTR, scale.to(device=destination))
     # Future reloads must call the same quantizing loader rather than copying
     # BF16 values directly into the resident FP8 tensor with stale scales.
     new_parameter.weight_loader = functools.partial(

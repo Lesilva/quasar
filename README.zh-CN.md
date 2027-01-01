@@ -113,7 +113,7 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 
 ---
 
-## 实测生产性能（`Quasar v0.50.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
+## 实测生产性能（`Quasar v0.51.0`，1× RTX PRO 6000 Blackwell 96 GB，350 W 功耗墙，0 报错）
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 实测跑分卡" width="49%" />
@@ -133,14 +133,14 @@ quasar bench --suite long --out bench.json --card bench.svg --power-w 350 --kv-p
 | **C16 `T=0.0` 聚合 / TTFT / ITL95** | `1,571.5`（`265 / 18.3 ms`） | `1,941–1,947`（`467–470 / 14.9 ms`） | **`2,556.0 tok/s`（`135 / 13.0 ms`）** 🏆 | **`+62.6%`（ITL95 `-29%`）** | **`+31.3%`（TTFT 快 `3.5×` · ITL95 `-13%`）** |
 | **C16 `T=0.7` 聚合 / TTFT / ITL95** | `1,742.0`（`98 / 18.8 ms`） | `1,907–1,938`（`453–456 / 14.8 ms`） | **`2,455.7 tok/s`（`127 / 12.9 ms`, FP8 `2,398`）** 🏆 | **`+41.0%`（ITL95 `-31%`）** | **`+26.7%`（TTFT 快 `3.6×` · 最低尾延迟！）** |
 
-| 核心指标（`NemoChonk-Nano-95B` 与 `Agent-Venus-125B`，真 SSE） | 纯净原生 SGLang `main` (`0bcaed99`/`e605`) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.50.0`** | Quasar 实测优势 |
+| 核心指标（`NemoChonk-Nano-95B` 与 `Agent-Venus-125B`，真 SSE） | 纯净原生 SGLang `main` (`0bcaed99`/`e605`) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.51.0`** | Quasar 实测优势 |
 |---|---:|---:|---:|---|
-| **`NemoChonk-Nano-95B` · 103.4K / 83.0K / 66.9K 预填充** | SM12x 无法启动 | `18,566` / `19,070` / `— tok/s` | **`22,331.6`（`4.63 s`）/ `22,344.6` / `22,486.4 tok/s`** 🏆 | **350 W 全面反超 Hyperflare `v0.8.0`（`21,882 / 22,154`）与 Basalt `+20.3%`！** |
-| **`NemoChonk-Nano-95B` · `det_c1` 代码编辑 / C8 / C16** | SM12x 无法启动 | `474.5` / `1,095.6` / `1,394.0` | **`378.5`（`+36%`）/ `1,187.8` / `1,695.3–1,759.7 tok/s`** 🏆 | **宽无损 Suffix 验证 · `C16` 领先 Hyperflare `v0.8.0` `+43%` / Basalt `+22%`！** |
+| **`NemoChonk-Nano-95B` · 热启动 / 103.4K / 66.9K 预填充** | SM12x 无法启动 | `2 s` API / `18,566` / `— tok/s` | **`45 s` / `22,064–22,332`（`4.63–4.68 s`）/ `22,486 tok/s`** 🏆 | **24 线程并行加载 + MTP 跳过（`0.53 s`）· 350 W 全面反超 Hyperflare 与 Basalt `+20%`！** |
+| **`NemoChonk-Nano-95B` · `det_c1` 代码编辑 / C8 / C16** | SM12x 无法启动 | `474.5` / `1,095.6` / `1,394.0` | **`378.5`（`+36%`）/ `1,163–1,188` / `1,766.6 tok/s`** 🏆 | **零额外显存 Union-K TC 稀疏 C2 · `C16` 超 Hyperflare `+49%` / 超 Basalt `+26.7%`！** |
 | **`NemoChonk-Nano-95B` · 16K Agent `C4 T3` / `C8 T3`** | SM12x 无法启动 | `687.1` / `885.0` | **`807.4`（`11.84×`）/ `1,191.6 tok/s`** 🏆 | **全 6/6 轮横扫（C4 `+17.5%` / C8 `+34.6%` · Hyperflare `1.94×`！）** |
-| **`Agent-Venus-125B` (512K) · 热启动 / `C16 T=0.7` / `128K`** | `—` / `250.5` / `5,839` | — | **`105–108 s`（`-27 s`）/ `1,148.0`（`T=0: 1,173.8`）/ `17,342 tok/s`** 🏆 | **Pinned PLE 并行热载（`6.9 GiB/s` + 跳过 `44.7 GiB`）· `C16 T=0.7` 原生 `4.58×`！** |
+| **`Agent-Venus-125B` (512K) · 热启动 / `C16 T=0.0` / `128K`** | `—` / `275.5` / `5,839` | — | **`62 s`（快 `1.72×`！）/ `1,208.4`（`T=0.7: 1,145–1,148`）/ `17,928 tok/s`** 🏆 | **24 线程并行加载（`4.71 GiB/s`）+ 高 KV 档 `1.74M`（空闲 ViT `0 B`）· `C16` 原生 `4.39×`！** |
 
-> **客观小结**：在同机 **350 W PL Linux + 真 SSE** 面对 **Hyperflare `v0.8.0`**、**Basalt `v0.12.0`（`d5f512f9`）**、**Penny Royal `v3.5.4`** 与 **纯净原生 SGLang `main`** 时，**`Quasar v0.50.0`** 在三大旗舰模型的 **冷预填充、并发吞吐、KV 容量与多轮 Coding Agent** 全线登顶：`NemoChonk-Nano-95B` 达 **`103.4K 22,331.6 tok/s`（`4.63 s`）、`66.9K 22,486.4`、`313.7K 19,961.6`、`det_c1` 代码编辑 `378.5`（`+36%`）**，全面反超同机 350 W Hyperflare `v0.8.0`；`Qwen4-35B` 刷新 **`128K 38,528`（NVFP4）/ `37,489`（原生 FP8-KV）与 `39–40 s` 热启动**；`Agent-Venus-125B` 热启动压至 **`105–108 s`** 且 **`C16 T=0.7` 达 `1,148.0 tok/s`（`+8.3%` vs `v0.49.0`）**。**Basalt `v0.12.0`** 在冷启（`2–3 s` API）与单路 C1 保持优势，**Hyperflare `v0.8.1`** 在 **600 W 功耗墙**下借助稀疏 C2 拥有更高峰值吞吐。完整对比见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+> **客观小结**：在同机 **350 W PL Linux + 真 SSE** 面对 **Hyperflare `v0.8.0`**、**Basalt `v0.12.0`（`d5f512f9`）**、**Penny Royal `v3.5.4`** 与 **纯净原生 SGLang `main`** 时，**`Quasar v0.51.0`** 在三大旗舰模型的 **冷预填充、并发吞吐、KV 容量与多轮 Coding Agent** 全线登顶：`NemoChonk-Nano-95B` 热启动缩至 **`45 s`**（`-30.8%`）、默认零额外显存 Union-K TC 稀疏 C2 将 **`C16` 推至 `1,766.6 tok/s`**，配合 `103K 22,064–22,332`、`det_c1 378.5`、`Agent C8 T3 1,192` 全面领先；`Agent-Venus-125B` 热启动压至 **`62 s`**（提速 `1.72×`）、**`C16` 破 `1,208.4 tok/s`**、`128K 17,928 tok/s`，并新增 **`agent-venus-125b-high-kv`（`1.74M` KV、空闲 ViT 显存 `0 B`）**；`Qwen4-35B` 保持 **`128K 38,528`（NVFP4）/ `37,489`（原生 FP8-KV）与 `39–40 s` 热启动**；同时彻底修复 RTX PRO 6000D 84 GB 长上下文多模态 OOM（[#5](https://github.com/Lesilva/quasar/issues/5)，Pixtral SDPA 峰值显存降 `16.4×–23.9×`）。完整对比见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ### A. `Qwen4-35B-A3B-NVFP4`（原生 1M 上下文，96K FR-Spec + NVFP4 草稿头 + FP8 Draft Ring）
 

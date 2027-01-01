@@ -1,0 +1,376 @@
+# Quasar SM120 dynamic zero-idle-VRAM ViT offload + per-image vision batching:
+#   - Hook Qwen4ExpForConditionalGeneration.load_weights (and MistralLarge5ForConditionalGeneration
+#     post_load_weights) to offload vision towers to pinned host RAM when
+#     QUASAR_VIT_DYNAMIC_OFFLOAD=1 (0 B idle GPU VRAM; 2-slot double-buffered block streaming).
+#   - Disable ViTCudaGraphRunner allocation and capture when QUASAR_VIT_DYNAMIC_OFFLOAD=1.
+#   - Unstack multi-image vision encoding (QUASAR_VIT_PER_IMAGE=1, default) for Pixtral
+#     (VisionTransformer + MistralLarge5Vision, omitting the redundant O(N^2) dense attention
+#     mask for single-image SDPA) and Qwen3-VL / Qwen4-Exp so multi-turn VLM histories never OOM.
+diff --git a/python/sglang/srt/models/mistral_large_5.py b/python/sglang/srt/models/mistral_large_5.py
+index f3b8bc4e..f4a5cd77 100644
+--- a/python/sglang/srt/models/mistral_large_5.py
++++ b/python/sglang/srt/models/mistral_large_5.py
+@@ -20,6 +20,7 @@ reordering head-major GDP projections into Householder-slot-major ``in_proj`` /
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from array import array
+ from collections.abc import Iterable
+ from dataclasses import fields
+@@ -278,6 +279,20 @@ def _vision_encoder_args(vision_config: PretrainedConfig) -> VisionEncoderArgs:
+     return VisionEncoderArgs(**{k: v for k, v in config.items() if k in names})
+ 
+ 
++def _quasar_vit_per_image_enabled() -> bool:
++    try:
++        from quasar.runtime.vit_offload import vit_per_image_enabled
++
++        return vit_per_image_enabled()
++    except ImportError:
++        return os.environ.get("QUASAR_VIT_PER_IMAGE", "1").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        )
++
++
+ class MistralLarge5Vision(nn.Module):
+     """Pixtral encoder, pre-projector RMSNorm, 2x2 patch merger, and GELU adapter."""
+ 
+@@ -303,8 +318,25 @@ class MistralLarge5Vision(nn.Module):
+             self.args, dim=text_hidden, gelu_approximate="tanh" if tanh else "none"
+         )
+ 
++    def _forward_single_image(self, image: torch.Tensor) -> torch.Tensor:
++        features = self.vision_encoder([image])
++        features = self.pre_mm_projector_norm(features.view(-1, features.shape[-1]))
++        patch = self.args.patch_size
++        grid = [(image.shape[-2] // patch, image.shape[-1] // patch)]
++        features = self.patch_merger(features, image_sizes=grid)
++        return self.vision_language_adapter(features)
++
+     def forward(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+         images = [item.feature for item in items]
++        if _quasar_vit_per_image_enabled() and (
++            len(images) > 1 or any(img.shape[0] > 1 for img in images)
++        ):
++            outs = [
++                self._forward_single_image(image[b : b + 1])
++                for image in images
++                for b in range(image.shape[0])
++            ]
++            return torch.cat(outs, dim=0)
+         features = self.vision_encoder(images)
+         features = self.pre_mm_projector_norm(features.view(-1, features.shape[-1]))
+         patch = self.args.patch_size
+@@ -395,6 +427,17 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
+ 
+     def post_load_weights(self) -> None:
+         self.model.language_model.prepare_inference_gates()
++        if self.has_vision:
++            try:
++                from quasar.runtime.vit_offload import (
++                    offload_vision_tower_to_pinned_cpu,
++                    vit_dynamic_offload_enabled,
++                )
++
++                if vit_dynamic_offload_enabled():
++                    offload_vision_tower_to_pinned_cpu(self)
++            except ImportError:
++                pass
+         try:
+             from quasar.kernels.mxfp8_prefill_sm120 import (
+                 maybe_quantize_mistral5_latent_mxfp8,
+diff --git a/python/sglang/srt/models/pixtral.py b/python/sglang/srt/models/pixtral.py
+index 50eb1ba9..1a761cc7 100644
+--- a/python/sglang/srt/models/pixtral.py
++++ b/python/sglang/srt/models/pixtral.py
+@@ -17,6 +17,7 @@ Using mistral-community/pixtral-12b as reference.
+ """
+ 
+ import itertools
++import os
+ from array import array
+ from dataclasses import dataclass, fields
+ from typing import Iterable, List, Optional, Set, Tuple, Union
+@@ -58,6 +59,20 @@ from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
+ PATCH_MERGE = "patch_merge"
+ 
+ 
++def _quasar_vit_per_image_enabled() -> bool:
++    try:
++        from quasar.runtime.vit_offload import vit_per_image_enabled
++
++        return vit_per_image_enabled()
++    except ImportError:
++        return os.environ.get("QUASAR_VIT_PER_IMAGE", "1").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        )
++
++
+ # Vision encoder
+ @dataclass
+ class VisionEncoderArgs:
+@@ -474,18 +489,10 @@ class VisionTransformer(nn.Module):
+ 
+         return self._freqs_cis
+ 
+-    def forward(
++    def _forward_images(
+         self,
+         images: list[torch.Tensor],
+     ) -> torch.Tensor:
+-        """
+-        Args:
+-            images: list of N_img images of variable sizes,
+-                each of shape (B, C, H, W)
+-        Returns:
+-            image_features: tensor of token features for
+-                all tokens of all images of shape (N_toks, D)
+-        """
+         patch_embeds_list = [self.patch_conv(img.to(self.dtype)) for img in images]
+ 
+         patch_embeds = [p.flatten(2).permute(0, 2, 1) for p in patch_embeds_list]
+@@ -500,12 +507,36 @@ class VisionTransformer(nn.Module):
+         positions = position_meshgrid(patch_embeds_list).to(self.device)
+         freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
+ 
+-        # pass through Transformer with a block diagonal mask delimiting images
+-        mask = _get_pixtral_attention_mask(
+-            [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
+-        )
++        # Single-image SDPA attends across all patches of that image, so an
++        # all-zero dense [N, N] mask is redundant and wastes O(N^2) VRAM.
++        if len(patch_embeds_list) == 1:
++            mask = None
++        else:
++            # pass through Transformer with a block diagonal mask delimiting images
++            mask = _get_pixtral_attention_mask(
++                [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
++            )
+         return self.transformer(patch_embeds, mask=mask, freqs_cis=freqs_cis)
+ 
++    def forward(
++        self,
++        images: list[torch.Tensor],
++    ) -> torch.Tensor:
++        """
++        Args:
++            images: list of N_img images of variable sizes,
++                each of shape (B, C, H, W)
++        Returns:
++            image_features: tensor of token features for
++                all tokens of all images of shape (N_toks, D)
++        """
++        if len(images) > 1 and _quasar_vit_per_image_enabled():
++            return torch.cat(
++                [self._forward_images([img]) for img in images],
++                dim=1,
++            )
++        return self._forward_images(images)
++
+ 
+ def position_meshgrid(
+     patch_embeds_list: list[torch.Tensor],
+@@ -765,7 +796,7 @@ class Attention(nn.Module):
+     def forward(
+         self,
+         x: torch.Tensor,
+-        mask: torch.Tensor,
++        mask: Optional[torch.Tensor],
+         freqs_cis: torch.Tensor,
+     ) -> torch.Tensor:
+         batch, patches, _ = x.shape
+@@ -798,7 +829,7 @@ class TransformerBlock(nn.Module):
+     def forward(
+         self,
+         x: torch.Tensor,
+-        mask: torch.Tensor,
++        mask: Optional[torch.Tensor],
+         freqs_cis: torch.Tensor,
+     ) -> torch.Tensor:
+         attention_norm_x = self.attention_norm(x.view(-1, x.shape[-1]))
+@@ -822,7 +853,7 @@ class Transformer(nn.Module):
+     def forward(
+         self,
+         x: torch.Tensor,
+-        mask: torch.Tensor,
++        mask: Optional[torch.Tensor],
+         freqs_cis: torch.Tensor | None,
+     ) -> torch.Tensor:
+         for layer in self.layers:
+diff --git a/python/sglang/srt/models/qwen3_vl.py b/python/sglang/srt/models/qwen3_vl.py
+index 623051d0..59f5dec0 100644
+--- a/python/sglang/srt/models/qwen3_vl.py
++++ b/python/sglang/srt/models/qwen3_vl.py
+@@ -16,6 +16,7 @@
+ 
+ import dataclasses
+ import logging
++import os
+ import re
+ from array import array
+ from collections import defaultdict
+@@ -119,6 +120,34 @@ from sglang.srt.utils import (
+ 
+ _is_npu = is_npu()
+ graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
++
++
++def _quasar_vit_dynamic_offload_enabled() -> bool:
++    try:
++        from quasar.runtime.vit_offload import vit_dynamic_offload_enabled
++
++        return vit_dynamic_offload_enabled()
++    except ImportError:
++        return os.environ.get("QUASAR_VIT_DYNAMIC_OFFLOAD", "0").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        )
++
++
++def _quasar_vit_per_image_enabled() -> bool:
++    try:
++        from quasar.runtime.vit_offload import vit_per_image_enabled
++
++        return vit_per_image_enabled()
++    except ImportError:
++        return os.environ.get("QUASAR_VIT_PER_IMAGE", "1").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        )
+ if _is_npu:
+     from sglang.srt.hardware_backend.npu.graph_runner.vit_npu_graph_runner import (
+         ViTNpuGraphRunner,
+@@ -728,7 +757,11 @@ class Qwen3VLMoeVisionModel(nn.Module):
+             self._geometry_cache = BoundedVisionGeometryCache()
+             for param in self.pos_embed.parameters():
+                 _wrap_param_weight_loader(param, self.clear_geometry_cache)
+-        self.graph_runners = graph_runners_dict[self.device.type](self)
++        self.graph_runners = (
++            None
++            if _quasar_vit_dynamic_offload_enabled()
++            else graph_runners_dict[self.device.type](self)
++        )
+ 
+     def clear_geometry_cache(self) -> None:
+         self._pos_embed_load_version += 1
+@@ -1186,11 +1219,39 @@ class Qwen3VLMoeVisionModel(nn.Module):
+         x: torch.Tensor,
+         grid_thw: torch.Tensor,
+     ) -> torch.Tensor:
+-        if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
++        if (
++            envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
++            and self.graph_runners is not None
++            and not _quasar_vit_dynamic_offload_enabled()
++        ):
+             if _is_npu:
+                 return self.forward_with_npu_graph(x, grid_thw)
+             return self.forward_with_cuda_graph(x, grid_thw)
+ 
++        if (
++            _quasar_vit_per_image_enabled()
++            and isinstance(grid_thw, torch.Tensor)
++            and grid_thw.ndim == 2
++            and grid_thw.shape[0] > 1
++        ):
++            grid_list = grid_thw.tolist()
++            token_counts = [int(t) * int(h) * int(w) for t, h, w in grid_list]
++            if sum(token_counts) == x.shape[0]:
++                outs = []
++                offset = 0
++                for idx, count in enumerate(token_counts):
++                    x_i = x[offset : offset + count]
++                    offset += count
++                    outs.append(self._forward_eager(x_i, grid_thw[idx : idx + 1]))
++                return torch.cat(outs, dim=0)
++
++        return self._forward_eager(x, grid_thw)
++
++    def _forward_eager(
++        self,
++        x: torch.Tensor,
++        grid_thw: torch.Tensor,
++    ) -> torch.Tensor:
+         x = x.to(device=self.device, dtype=self.dtype, non_blocking=True)
+         x = self.patch_embed(x)
+ 
+@@ -1682,6 +1743,18 @@ class Qwen3VLForConditionalGeneration(nn.Module):
+ 
+     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+         require_vision_tower(self.visual, type(self).__name__)
++        if (
++            not self.use_data_parallel
++            and len(items) > 1
++            and _quasar_vit_per_image_enabled()
++        ):
++            return torch.cat(
++                [
++                    self._get_visual_feature([item], item.image_grid_thw)
++                    for item in items
++                ],
++                dim=0,
++            )
+         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
+         return self._get_visual_feature(items, image_grid_thw)
+ 
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 747539bf..c168d6af 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -4438,6 +4438,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         except ImportError:
+             pass
+ 
++        try:
++            from quasar.runtime.vit_offload import (
++                offload_vision_tower_to_pinned_cpu,
++                vit_dynamic_offload_enabled,
++            )
++
++            if vit_dynamic_offload_enabled() and self.visual is not None:
++                offload_vision_tower_to_pinned_cpu(self)
++        except ImportError:
++            pass
++
+         if (
+             isinstance(self.pooler, JointSchemaPooler)
+             and not is_partial_weight_update()
+diff --git a/python/sglang/srt/multimodal/vit_cuda_graph_runner.py b/python/sglang/srt/multimodal/vit_cuda_graph_runner.py
+index 53ba7bd9..77d8fa21 100644
+--- a/python/sglang/srt/multimodal/vit_cuda_graph_runner.py
++++ b/python/sglang/srt/multimodal/vit_cuda_graph_runner.py
+@@ -17,6 +17,7 @@
+ from __future__ import annotations
+ 
+ import inspect
++import os
+ from contextlib import nullcontext
+ from typing import Dict, Hashable, List, Optional, Tuple
+ 
+@@ -454,6 +455,15 @@ class ViTCudaGraphRunner:
+         output_indices: Optional[torch.Tensor] = None,
+         attention_layout_key: Optional[Hashable] = None,
+     ) -> torch.Tensor:
++        if os.environ.get("QUASAR_VIT_DYNAMIC_OFFLOAD", "0").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
++        ):
++            raise RuntimeError(
++                "ViTCudaGraphRunner is disabled when QUASAR_VIT_DYNAMIC_OFFLOAD=1."
++            )
+         # x: [seq_len, hidden] -> [S, B=1, H]
+         x_3d = x.unsqueeze(1)
+         graph_key = self._get_graph_key(

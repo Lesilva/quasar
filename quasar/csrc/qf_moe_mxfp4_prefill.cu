@@ -51,11 +51,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include "qf_csf_scales_sm120.cuh"
 
@@ -633,6 +636,135 @@ __device__ __forceinline__ void mma_mxfp4_fp8_kgroup(
     mma_w_slice_fp8<kMGroups, kFullM, 3>(acc, q0.w, q1.w, sfa_23, b0, b1, sfb0, sfb1, active_mg);
 }
 
+// Block-sparse masked variants for Regime 2 (Resident-Marlin Block-Sparse W4A8 TC Prefill).
+// mg_mask is warp-uniform (bit mg == 1 iff any row in m_group mg has nonzero activation in this kg).
+template <int kMGroups>
+__device__ __forceinline__ void load_b_tile_fp8_masked(
+    uint32_t (&b0)[kMGroups],
+    uint32_t (&b1)[kMGroups],
+    const uint8_t* sx,
+    int ld_row,
+    int col_off,
+    uint8_t mg_mask) {
+    if (mg_mask & 0x03u) {
+        ldmatrix_x4(b0[0], b1[0], b0[1], b1[1], smem_u32(sx + ld_row * kXStrideB + col_off));
+    }
+    if constexpr (kMGroups >= 4) {
+        if (mg_mask & 0x0Cu) {
+            ldmatrix_x4(b0[2], b1[2], b0[3], b1[3], smem_u32(sx + (ld_row + 16) * kXStrideB + col_off));
+        }
+    }
+    if constexpr (kMGroups >= 6) {
+        if (mg_mask & 0x30u) {
+            ldmatrix_x4(b0[4], b1[4], b0[5], b1[5], smem_u32(sx + (ld_row + 32) * kXStrideB + col_off));
+        }
+    }
+    if constexpr (kMGroups >= 8) {
+        if (mg_mask & 0xC0u) {
+            ldmatrix_x4(b0[6], b1[6], b0[7], b1[7], smem_u32(sx + (ld_row + 48) * kXStrideB + col_off));
+        }
+    }
+}
+
+template <int kMGroups, int kW>
+__device__ __forceinline__ void mma_w_slice_fp8_masked(
+    float (&acc)[kMGroups][4][4],
+    uint32_t q0w,
+    uint32_t q1w,
+    uint32_t sfa,
+    const uint32_t (&b0)[kMGroups],
+    const uint32_t (&b1)[kMGroups],
+    uint32_t sfb0,
+    uint32_t sfb1,
+    uint8_t mg_mask) {
+    const uint32_t a0 = ((q0w << 2) & 0x003C003Cu) | ((q0w << 6) & 0x3C003C00u);
+    const uint32_t a1 = ((q0w >> 6) & 0x003C003Cu) | ((q0w >> 2) & 0x3C003C00u);
+    const uint32_t a2 = ((q1w << 2) & 0x003C003Cu) | ((q1w << 6) & 0x3C003C00u);
+    const uint32_t a3 = ((q1w >> 6) & 0x003C003Cu) | ((q1w >> 2) & 0x3C003C00u);
+    constexpr int kBidA = kW & 1;
+    constexpr uint8_t kAllMask = static_cast<uint8_t>((1u << kMGroups) - 1u);
+
+    if (mg_mask == kAllMask) {
+        if constexpr (kMGroups >= 4) {
+            mma_mxf8f6f4_e2m1_e4m3_x4<kBidA>(
+                acc[0][kW], acc[1][kW], acc[2][kW], acc[3][kW],
+                a0, a1, a2, a3,
+                b0[0], b1[0], b0[1], b1[1], b0[2], b1[2], b0[3], b1[3],
+                sfa, sfb0);
+        } else {
+            mma_mxf8f6f4_e2m1_e4m3_x2<kBidA, 0, 1>(
+                acc[0][kW], acc[1][kW],
+                a0, a1, a2, a3,
+                b0[0], b1[0], b0[1], b1[1],
+                sfa, sfb0);
+        }
+        if constexpr (kMGroups == 6) {
+            mma_mxf8f6f4_e2m1_e4m3_x2<kBidA, 0, 1>(
+                acc[4][kW], acc[5][kW],
+                a0, a1, a2, a3,
+                b0[4], b1[4], b0[5], b1[5],
+                sfa, sfb1);
+        } else if constexpr (kMGroups >= 8) {
+            mma_mxf8f6f4_e2m1_e4m3_x4<kBidA>(
+                acc[4][kW], acc[5][kW], acc[6][kW], acc[7][kW],
+                a0, a1, a2, a3,
+                b0[4], b1[4], b0[5], b1[5], b0[6], b1[6], b0[7], b1[7],
+                sfa, sfb1);
+        }
+    } else {
+        if (mg_mask & (1u << 0)) {
+            mma_mxf8f6f4_e2m1_e4m3<kBidA, 0>(acc[0][kW], a0, a1, a2, a3, b0[0], b1[0], sfa, sfb0);
+        }
+        if (mg_mask & (1u << 1)) {
+            mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[1][kW], a0, a1, a2, a3, b0[1], b1[1], sfa, sfb0);
+        }
+        if constexpr (kMGroups >= 4) {
+            if (mg_mask & (1u << 2)) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[2][kW], a0, a1, a2, a3, b0[2], b1[2], sfa, sfb0);
+            }
+            if (mg_mask & (1u << 3)) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[3][kW], a0, a1, a2, a3, b0[3], b1[3], sfa, sfb0);
+            }
+        }
+        if constexpr (kMGroups >= 6) {
+            if (mg_mask & (1u << 4)) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 0>(acc[4][kW], a0, a1, a2, a3, b0[4], b1[4], sfa, sfb1);
+            }
+            if (mg_mask & (1u << 5)) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 1>(acc[5][kW], a0, a1, a2, a3, b0[5], b1[5], sfa, sfb1);
+            }
+        }
+        if constexpr (kMGroups >= 8) {
+            if (mg_mask & (1u << 6)) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 2>(acc[6][kW], a0, a1, a2, a3, b0[6], b1[6], sfa, sfb1);
+            }
+            if (mg_mask & (1u << 7)) {
+                mma_mxf8f6f4_e2m1_e4m3<kBidA, 3>(acc[7][kW], a0, a1, a2, a3, b0[7], b1[7], sfa, sfb1);
+            }
+        }
+    }
+}
+
+template <int kMGroups>
+__device__ __forceinline__ void mma_mxfp4_fp8_kgroup_masked(
+    float (&acc)[kMGroups][4][4],
+    const uint4& q0,
+    const uint4& q1,
+    const uint2& sv,
+    int t,
+    const uint32_t (&b0)[kMGroups],
+    const uint32_t (&b1)[kMGroups],
+    uint32_t sfb0,
+    uint32_t sfb1,
+    uint8_t mg_mask) {
+    const uint32_t sfa_01 = (t & 1) ? (sv.x >> 16) : sv.x;
+    const uint32_t sfa_23 = (t & 1) ? (sv.y >> 16) : sv.y;
+    mma_w_slice_fp8_masked<kMGroups, 0>(acc, q0.x, q1.x, sfa_01, b0, b1, sfb0, sfb1, mg_mask);
+    mma_w_slice_fp8_masked<kMGroups, 1>(acc, q0.y, q1.y, sfa_01, b0, b1, sfb0, sfb1, mg_mask);
+    mma_w_slice_fp8_masked<kMGroups, 2>(acc, q0.z, q1.z, sfa_23, b0, b1, sfb0, sfb1, mg_mask);
+    mma_w_slice_fp8_masked<kMGroups, 3>(acc, q0.w, q1.w, sfa_23, b0, b1, sfb0, sfb1, mg_mask);
+}
+
 // ============================================================================
 // Stage 0 (W4A8): Dynamic MXFP8 Quantization of x [M, 768] in Marlin-permuted K32 order
 // ============================================================================
@@ -979,7 +1111,7 @@ constexpr size_t w4a8_up_smem_bytes() {
     return static_cast<size_t>(kBodyBytes + kBM * sizeof(int));
 }
 
-template <int kBM, int kNWarps, int kStages>
+template <int kBM, int kNWarps, int kStages, bool kSparseMask = false>
 constexpr size_t w4a8_dn_smem_bytes() {
     constexpr int kStageBytes = kBM * kXStrideB + 128;
     constexpr int kMainBytes = kStages * kStageBytes;
@@ -988,13 +1120,14 @@ constexpr size_t w4a8_dn_smem_bytes() {
     constexpr int kPassRows = w4a8_dn_pass_rows<kBM, kNWarps>();
     constexpr int kOutBytes = kPassRows * kOutStride * sizeof(bf16);
     constexpr int kBodyBytes = (kMainBytes > kOutBytes) ? kMainBytes : kOutBytes;
-    return static_cast<size_t>(kBodyBytes + kBM * (sizeof(int) + sizeof(float)));
+    constexpr int kSparseBytes = kSparseMask ? 256 : 0;  // s_mg_mask[128] + s_active_ks[64] + s_num_ks (4B)
+    return static_cast<size_t>(kBodyBytes + kBM * (sizeof(int) + sizeof(float)) + kSparseBytes);
 }
 
 // ============================================================================
 // Stage 2 (W4A8): Fused GEMM1 + Clamped-ReLU^2 + Marlin-permuted MXFP8 Quant
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, int kEvictMode = 0, bool kUseCsf = false>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, int kEvictMode = 0, bool kUseCsf = false, bool kEmitSparseMask = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefill_kernel(
     const uint8_t* __restrict__ x_q,
     const uint8_t* __restrict__ x_sf,
@@ -1009,7 +1142,8 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
     const int* __restrict__ d_tile_count,
     const int* __restrict__ d_slot_tok,
     float clamp_limit,
-    float inv_clamp_limit) {
+    float inv_clamp_limit,
+    uint8_t* __restrict__ tile_kg_mg_mask) {
     static_assert(kStages == 3 || kStages == 4, "kStages must be 3 or 4");
     constexpr int kThreads = kNWarps * 32;
     constexpr int kMGroups = kBM / 8;
@@ -1206,6 +1340,9 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
     constexpr int kPassMG = kPassRows / 8;
     const int active_mg = min(kMGroups, (count + 7) >> 3);
 
+    uint8_t mask_g0 = 0u;
+    uint8_t mask_g1 = 0u;
+
 #pragma unroll
     for (int pass = 0; pass < kPasses; ++pass) {
         const int p_row0 = pass * kPassRows;
@@ -1217,6 +1354,8 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
             const int mg = pass * kPassMG + lm;
             if (mg < active_mg) {
                 const int lr_base = lm * 8;
+                bool any_nz0 = false;
+                bool any_nz1 = false;
 #pragma unroll
                 for (int rbit = 0; rbit < 2; ++rbit) {
                     const int lrow = lr_base + 2 * t + rbit;
@@ -1234,6 +1373,13 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
 
+                        if constexpr (kEmitSparseMask) {
+                            if (lrow < p_rows && amax > 1e-30f) {
+                                if (grp == 0) any_nz0 = true;
+                                else any_nz1 = true;
+                            }
+                        }
+
                         uint8_t sf_u8;
                         float inv_scale;
                         compute_ue8m0_e4m3_scale(amax, sf_u8, inv_scale);
@@ -1249,6 +1395,14 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
                                 s_out_sf[lrow * kSfStride + n_warp * 2 + grp] = sf_u8;
                             }
                         }
+                    }
+                }
+                if constexpr (kEmitSparseMask) {
+                    if (__ballot_sync(0xffffffffu, any_nz0) != 0u) {
+                        mask_g0 |= static_cast<uint8_t>(1u << mg);
+                    }
+                    if (__ballot_sync(0xffffffffu, any_nz1) != 0u) {
+                        mask_g1 |= static_cast<uint8_t>(1u << mg);
                     }
                 }
             }
@@ -1278,13 +1432,21 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) up_relu2_w4a8_prefil
         if (pass + 1 < kPasses) __syncthreads();
     }
 
+    if constexpr (kEmitSparseMask) {
+        if (lane == 0) {
+            uint8_t* m_dst = tile_kg_mg_mask + static_cast<int64_t>(tile) * kDownKGroups + sf_col_base + n_warp * 2;
+            m_dst[0] = mask_g0;
+            m_dst[1] = mask_g1;
+        }
+    }
+
     pdl_trigger<kPdl>();
 }
 
 // ============================================================================
 // Stage 3 (W4A8): Fused GEMM2 + topk_weights Prefill Kernel
 // ============================================================================
-template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, int kEvictMode = 0, bool kUseCsf = false>
+template <int kBM, int kNWarps, int kStages, bool kCacheL1, int kMinBlocks, bool kPdl, int kEvictMode = 0, bool kUseCsf = false, bool kSparseMask = false>
 __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_kernel(
     const uint8_t* __restrict__ act_q,
     const uint8_t* __restrict__ act_sf,
@@ -1297,7 +1459,8 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
     const int* __restrict__ d_tile_offset,
     const int* __restrict__ d_tile_count,
     const int* __restrict__ d_slot_route,
-    const float* __restrict__ d_slot_weight) {
+    const float* __restrict__ d_slot_weight,
+    const uint8_t* __restrict__ tile_kg_mg_mask) {
     static_assert(kStages == 3 || kStages == 4, "kStages must be 3 or 4");
     constexpr int kThreads = kNWarps * 32;
     constexpr int kMGroups = kBM / 8;
@@ -1359,6 +1522,36 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
     const int ld_col = (lane & 8) << 1;
     float acc[kMGroups][4][4] = {};
 
+    // When kSparseMask is enabled, preload s_mg_mask[128] (one 128B L2 cache line) and
+    // compact active k_stages (where mask[2*ks] | mask[2*ks+1] != 0) into s_active_ks[64]
+    // using warp-0 __ballot_sync + __popc (zero global atomics, zero extra kernel launches).
+    uint8_t* s_mg_mask = nullptr;
+    uint8_t* s_active_ks = nullptr;
+    int n_ks = kDownKStages;
+    if constexpr (kSparseMask) {
+        s_mg_mask = smem + kBodyBytes + kBM * (sizeof(int) + sizeof(float));
+        s_active_ks = s_mg_mask + kDownKGroups;
+        int* s_num_ks = reinterpret_cast<int*>(s_active_ks + kDownKStages);
+        if (tid < kDownKGroups) {
+            s_mg_mask[tid] = __ldg(tile_kg_mg_mask + static_cast<int64_t>(tile) * kDownKGroups + tid);
+        }
+        __syncthreads();
+        if (n_warp == 0) {
+            const bool act0 = (s_mg_mask[2 * lane] | s_mg_mask[2 * lane + 1]) != 0u;
+            const bool act1 = (s_mg_mask[2 * (lane + 32)] | s_mg_mask[2 * (lane + 32) + 1]) != 0u;
+            const uint32_t m0 = __ballot_sync(0xffffffffu, act0);
+            const uint32_t m1 = __ballot_sync(0xffffffffu, act1);
+            const int c0 = __popc(m0);
+            const int c1 = __popc(m1);
+            const uint32_t lt_mask = (1u << lane) - 1u;
+            if (act0) s_active_ks[__popc(m0 & lt_mask)] = static_cast<uint8_t>(lane);
+            if (act1) s_active_ks[c0 + __popc(m1 & lt_mask)] = static_cast<uint8_t>(lane + 32);
+            if (lane == 0) *s_num_ks = c0 + c1;
+        }
+        __syncthreads();
+        n_ks = *s_num_ks;
+    }
+
     auto run_mainloop = [&](auto full_tag) {
         constexpr bool kFullM = decltype(full_tag)::value;
         const int active_mg = kFullM ? kMGroups : min(kMGroups, (count + 7) >> 3);
@@ -1371,24 +1564,29 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             uint8_t* sx = smem + st * kStageBytes;
             uint8_t* ssf = sx + kStageXBytes;
             constexpr int kXChunks = kBM * 4;
+            const uint8_t stage_mg_mask = kSparseMask
+                ? static_cast<uint8_t>(s_mg_mask[ks * 2] | s_mg_mask[ks * 2 + 1])
+                : static_cast<uint8_t>(0xFFu);
 #pragma unroll
             for (int idx = tid; idx < kXChunks; idx += kThreads) {
                 if (kFullM || idx < load_chunks) {
                     const int row = idx >> 2;
-                    const int c = idx & 3;
-                    if constexpr (kFullM) {
-                        const uint8_t* src = act_q_tile + static_cast<int64_t>(row) * kInter + ks * kStageK + c * 16;
-                        if constexpr (kNWarps == 12 && kEvictMode != 0) {
-                            cp_async16_evict_first(sx + row * kXStrideB + c * 16, src, act_evict_policy);
+                    if (!kSparseMask || (stage_mg_mask & (1u << (row >> 3))) != 0u) {
+                        const int c = idx & 3;
+                        if constexpr (kFullM) {
+                            const uint8_t* src = act_q_tile + static_cast<int64_t>(row) * kInter + ks * kStageK + c * 16;
+                            if constexpr (kNWarps == 12 && kEvictMode != 0) {
+                                cp_async16_evict_first(sx + row * kXStrideB + c * 16, src, act_evict_policy);
+                            } else {
+                                cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
+                            }
                         } else {
-                            cp_async16_l2_256(sx + row * kXStrideB + c * 16, src);
-                        }
-                    } else {
-                        const uint8_t* src = act_q_tile + static_cast<int64_t>(row < count ? row : 0) * kInter + ks * kStageK + c * 16;
-                        if constexpr (kNWarps == 12 && kEvictMode != 0) {
-                            cp_async16_pred_evict_first(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0, act_evict_policy);
-                        } else {
-                            cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                            const uint8_t* src = act_q_tile + static_cast<int64_t>(row < count ? row : 0) * kInter + ks * kStageK + c * 16;
+                            if constexpr (kNWarps == 12 && kEvictMode != 0) {
+                                cp_async16_pred_evict_first(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0, act_evict_policy);
+                            } else {
+                                cp_async16_pred_l2_256(sx + row * kXStrideB + c * 16, src, (row < count) ? 16 : 0);
+                            }
                         }
                     }
                 }
@@ -1396,7 +1594,8 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             cp_commit();
             if (tid < kBM) {
                 uint16_t sf2 = 0x7F7Fu;
-                if (kFullM || tid < count) {
+                if ((kFullM || tid < count) &&
+                    (!kSparseMask || (stage_mg_mask & (1u << (tid >> 3))) != 0u)) {
                     sf2 = __ldg(reinterpret_cast<const uint16_t*>(
                         act_sf_tile + static_cast<int64_t>(tid) * kDownKGroups + ks * 2));
                 }
@@ -1407,74 +1606,173 @@ __global__ void __launch_bounds__(kNWarps * 32, kMinBlocks) down_w4a8_prefill_ke
             }
         };
 
+        if constexpr (kSparseMask) {
+            if (n_ks <= 0) return;
+
 #pragma unroll
-        for (int st = 0; st < kStages - 1; ++st) {
-            issue_stage(st, st);
-        }
-
-        uint4 q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base, w_policy);
-        uint4 q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + kWStep1, w_policy);
-        uint2 sv_c = kUseCsf
-            ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
-            : ldg_scale<kCacheL1, kEvictMode>(s_warp_base, w_policy);
-
-#pragma unroll 1
-        for (int ks = 0; ks < kDownKStages; ++ks) {
-            if (ks + (kStages - 2) < kDownKStages) {
-                cp_wait<kStages - 2>();
-            } else {
-                const int rem = kDownKStages - 1 - ks;
-                if (rem == 0) cp_wait<0>();
-                else if (rem == 1) cp_wait<1>();
-                else cp_wait<2>();
-            }
-            __syncthreads();
-
-            const int next_ks = ks + (kStages - 1);
-            if (next_ks < kDownKStages) {
-                issue_stage(next_ks, next_ks % kStages);
-            }
-
-            const uint8_t* sx = smem + (ks % kStages) * kStageBytes;
-            const uint8_t* ssf = sx + kStageXBytes;
-            const int kg0 = ks * 2;
-
-            uint4 q0_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
-            uint4 q1_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
-            uint2 sv_n = make_uint2(0u, 0u);
-            if constexpr (!kUseCsf) {
-                sv_n = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden, w_policy);
-            }
-            {
-                uint32_t b0[kMGroups], b1[kMGroups];
-                load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, active_mg);
-                const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
-                const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
-                warp_sync_barrier();
-                mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, active_mg);
-            }
-            if constexpr (kUseCsf) {
-                sv_n = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kDownNTiles);
-            }
-
-            if (ks + 1 < kDownKStages) {
-                q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2, w_policy);
-                q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1, w_policy);
-                if constexpr (!kUseCsf) {
-                    sv_c = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden, w_policy);
+            for (int st = 0; st < kStages - 1; ++st) {
+                if (st < n_ks) {
+                    issue_stage(static_cast<int>(s_active_ks[st]), st);
                 }
             }
-            {
-                uint32_t b0[kMGroups], b1[kMGroups];
-                load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, 32 + ld_col, active_mg);
-                const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
-                const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
-                warp_sync_barrier();
-                mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, active_mg);
+
+            const int kg0_init = static_cast<int>(s_active_ks[0]) * 2;
+            uint8_t mask0_c = s_mg_mask[kg0_init];
+            uint4 q0_c = make_uint4(0u, 0u, 0u, 0u);
+            uint4 q1_c = make_uint4(0u, 0u, 0u, 0u);
+            uint2 sv_c = make_uint2(0u, 0u);
+            if (mask0_c != 0u) {
+                q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0_init) * kWStep2, w_policy);
+                q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0_init) * kWStep2 + kWStep1, w_policy);
+                sv_c = kUseCsf
+                    ? load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0_init) * kDownNTiles)
+                    : ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0_init) * kHidden, w_policy);
             }
-            if constexpr (kUseCsf) {
+
+#pragma unroll 1
+            for (int i = 0; i < n_ks; ++i) {
+                if (i + (kStages - 2) < n_ks) {
+                    cp_wait<kStages - 2>();
+                } else {
+                    const int rem = n_ks - 1 - i;
+                    if (rem == 0) cp_wait<0>();
+                    else if (rem == 1) cp_wait<1>();
+                    else cp_wait<2>();
+                }
+                __syncthreads();
+
+                const int next_i = i + (kStages - 1);
+                if (next_i < n_ks) {
+                    issue_stage(static_cast<int>(s_active_ks[next_i]), next_i % kStages);
+                }
+
+                const uint8_t* sx = smem + (i % kStages) * kStageBytes;
+                const uint8_t* ssf = sx + kStageXBytes;
+                const int kg0 = static_cast<int>(s_active_ks[i]) * 2;
+                const uint8_t mask1 = s_mg_mask[kg0 + 1];
+
+                uint4 q0_n = make_uint4(0u, 0u, 0u, 0u);
+                uint4 q1_n = make_uint4(0u, 0u, 0u, 0u);
+                uint2 sv_n = make_uint2(0u, 0u);
+                if (mask1 != 0u) {
+                    q0_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
+                    q1_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
+                    if constexpr (!kUseCsf) {
+                        sv_n = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden, w_policy);
+                    }
+                }
+                if (mask0_c != 0u) {
+                    uint32_t b0[kMGroups] = {}, b1[kMGroups] = {};
+                    load_b_tile_fp8_masked<kMGroups>(b0, b1, sx, ld_row, ld_col, mask0_c);
+                    const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
+                    const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
+                    warp_sync_barrier();
+                    mma_mxfp4_fp8_kgroup_masked<kMGroups>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, mask0_c);
+                }
+                if constexpr (kUseCsf) {
+                    if (mask1 != 0u) {
+                        sv_n = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kDownNTiles);
+                    }
+                }
+
+                uint8_t mask0_next = 0u;
+                int kg0_next = 0;
+                if (i + 1 < n_ks) {
+                    kg0_next = static_cast<int>(s_active_ks[i + 1]) * 2;
+                    mask0_next = s_mg_mask[kg0_next];
+                    if (mask0_next != 0u) {
+                        q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0_next) * kWStep2, w_policy);
+                        q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0_next) * kWStep2 + kWStep1, w_policy);
+                        if constexpr (!kUseCsf) {
+                            sv_c = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0_next) * kHidden, w_policy);
+                        }
+                    }
+                }
+                if (mask1 != 0u) {
+                    uint32_t b0[kMGroups] = {}, b1[kMGroups] = {};
+                    load_b_tile_fp8_masked<kMGroups>(b0, b1, sx, ld_row, 32 + ld_col, mask1);
+                    const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
+                    const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
+                    warp_sync_barrier();
+                    mma_mxfp4_fp8_kgroup_masked<kMGroups>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, mask1);
+                }
+                if constexpr (kUseCsf) {
+                    if (i + 1 < n_ks && mask0_next != 0u) {
+                        sv_c = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0_next) * kDownNTiles);
+                    }
+                }
+                mask0_c = mask0_next;
+            }
+        } else {
+#pragma unroll
+            for (int st = 0; st < kStages - 1; ++st) {
+                issue_stage(st, st);
+            }
+
+            uint4 q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base, w_policy);
+            uint4 q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + kWStep1, w_policy);
+            uint2 sv_c = kUseCsf
+                ? load_marlin_csf_u64(s2, s2_off, sf_g_base)
+                : ldg_scale<kCacheL1, kEvictMode>(s_warp_base, w_policy);
+
+#pragma unroll 1
+            for (int ks = 0; ks < kDownKStages; ++ks) {
+                if (ks + (kStages - 2) < kDownKStages) {
+                    cp_wait<kStages - 2>();
+                } else {
+                    const int rem = kDownKStages - 1 - ks;
+                    if (rem == 0) cp_wait<0>();
+                    else if (rem == 1) cp_wait<1>();
+                    else cp_wait<2>();
+                }
+                __syncthreads();
+
+                const int next_ks = ks + (kStages - 1);
+                if (next_ks < kDownKStages) {
+                    issue_stage(next_ks, next_ks % kStages);
+                }
+
+                const uint8_t* sx = smem + (ks % kStages) * kStageBytes;
+                const uint8_t* ssf = sx + kStageXBytes;
+                const int kg0 = ks * 2;
+
+                uint4 q0_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2, w_policy);
+                uint4 q1_n = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 1) * kWStep2 + kWStep1, w_policy);
+                uint2 sv_n = make_uint2(0u, 0u);
+                if constexpr (!kUseCsf) {
+                    sv_n = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 1) * kHidden, w_policy);
+                }
+                {
+                    uint32_t b0[kMGroups], b1[kMGroups];
+                    load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, ld_col, active_mg);
+                    const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + g * 8);
+                    const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + g * 8 + 4) : 0u;
+                    warp_sync_barrier();
+                    mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_c, q1_c, sv_c, t, b0, b1, sfb0, sfb1, active_mg);
+                }
+                if constexpr (kUseCsf) {
+                    sv_n = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 1) * kDownNTiles);
+                }
+
                 if (ks + 1 < kDownKStages) {
-                    sv_c = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 2) * kDownNTiles);
+                    q0_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2, w_policy);
+                    q1_c = ldg_weight<kCacheL1, kEvictMode>(w_warp_base + static_cast<int64_t>(kg0 + 2) * kWStep2 + kWStep1, w_policy);
+                    if constexpr (!kUseCsf) {
+                        sv_c = ldg_scale<kCacheL1, kEvictMode>(s_warp_base + static_cast<int64_t>(kg0 + 2) * kHidden, w_policy);
+                    }
+                }
+                {
+                    uint32_t b0[kMGroups], b1[kMGroups];
+                    load_b_tile_fp8<kMGroups, kFullM>(b0, b1, sx, ld_row, 32 + ld_col, active_mg);
+                    const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8);
+                    const uint32_t sfb1 = (kMGroups > 4) ? *reinterpret_cast<const uint32_t*>(ssf + 64 + g * 8 + 4) : 0u;
+                    warp_sync_barrier();
+                    mma_mxfp4_fp8_kgroup<kMGroups, kFullM>(acc, q0_n, q1_n, sv_n, t, b0, b1, sfb0, sfb1, active_mg);
+                }
+                if constexpr (kUseCsf) {
+                    if (ks + 1 < kDownKStages) {
+                        sv_c = load_marlin_csf_u64(s2, s2_off, sf_g_base + static_cast<int64_t>(kg0 + 2) * kDownNTiles);
+                    }
                 }
             }
         }
@@ -2719,7 +3017,7 @@ inline void launch_bf16_pipeline(
 template <int kBM,
           int kUpNW, int kUpSt, bool kUpL1, int kUpMinB,
           int kDnNW, int kDnSt, bool kDnL1, int kDnMinB,
-          bool kPdl, int kUpEvict = 0, int kDnEvict = 0, bool kUseCsf = false>
+          bool kPdl, int kUpEvict = 0, int kDnEvict = 0, bool kUseCsf = false, bool kSparseMask = false>
 inline void launch_w4a8_pipeline(
     int tokens,
     int routes,
@@ -2747,6 +3045,7 @@ inline void launch_w4a8_pipeline(
     int* d_slot_tok,
     int* d_slot_route,
     float* d_slot_weight,
+    uint8_t* tile_kg_mg_mask,
     float clim,
     float inv_clim,
     cudaStream_t stream) {
@@ -2785,7 +3084,7 @@ inline void launch_w4a8_pipeline(
     constexpr size_t kUpSmem = w4a8_up_smem_bytes<kBM, kUpNW, kUpSt>();
     constexpr int kUpNBlocks = kUpNTiles / kUpNW;
     launch_with_pdl(
-        up_relu2_w4a8_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl, kUpEvict, kUseCsf>,
+        up_relu2_w4a8_prefill_kernel<kBM, kUpNW, kUpSt, kUpL1, kUpMinB, kPdl, kUpEvict, kUseCsf, kSparseMask>,
         dim3(static_cast<unsigned>(kUpNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kUpNW * 32)),
         kUpSmem,
@@ -2793,19 +3092,20 @@ inline void launch_w4a8_pipeline(
         kPdl,
         xq_ptr, xsf_ptr, w1_ptr, s1_ptr, s1_off_ptr, actq_ptr, actsf_ptr,
         d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok,
-        clim, inv_clim);
+        clim, inv_clim, tile_kg_mg_mask);
 
-    constexpr size_t kDnSmem = w4a8_dn_smem_bytes<kBM, kDnNW, kDnSt>();
+    constexpr size_t kDnSmem = w4a8_dn_smem_bytes<kBM, kDnNW, kDnSt, kSparseMask>();
     constexpr int kDnNBlocks = kDownNTiles / kDnNW;
     launch_with_pdl(
-        down_w4a8_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl, kDnEvict, kUseCsf>,
+        down_w4a8_prefill_kernel<kBM, kDnNW, kDnSt, kDnL1, kDnMinB, kPdl, kDnEvict, kUseCsf, kSparseMask>,
         dim3(static_cast<unsigned>(kDnNBlocks), static_cast<unsigned>(max_tiles)),
         dim3(static_cast<unsigned>(kDnNW * 32)),
         kDnSmem,
         stream,
         kPdl,
         actq_ptr, actsf_ptr, w2_ptr, s2_ptr, s2_off_ptr, routed_ptr,
-        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_route, d_slot_weight);
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_route, d_slot_weight,
+        static_cast<const uint8_t*>(tile_kg_mg_mask));
 
     launch_with_pdl(
         sum_prefill_kernel<kPdl>,
@@ -3005,7 +3305,7 @@ inline void dispatch_bf16_variant(
     }
 }
 
-template <bool kPdl, bool kUseCsf = false>
+template <bool kPdl, bool kUseCsf = false, bool kSparseMask = false>
 inline void dispatch_w4a8_variant(
     int v,
     int tokens,
@@ -3034,42 +3334,43 @@ inline void dispatch_w4a8_variant(
     int* d_slot_tok,
     int* d_slot_route,
     float* d_slot_weight,
+    uint8_t* tile_kg_mg_mask,
     float clim,
     float inv_clim,
     cudaStream_t stream) {
     switch (v) {
         case 11:
             // BM=16, Up(8W BN=512, 3st, L1F, CS), Down(12W BN=768, 3st, L1F) — 0 spills
-            launch_w4a8_pipeline<16, 8, 3, false, 2, 12, 3, false, 1, kPdl, 0, 0, kUseCsf>(
+            launch_w4a8_pipeline<16, 8, 3, false, 2, 12, 3, false, 1, kPdl, 0, 0, kUseCsf, kSparseMask>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, tile_kg_mg_mask, clim, inv_clim, stream);
             break;
         case 12:
             // BM=32, Up(8W BN=512, 4st, L1F, CS), Down(12W BN=768, 3st, L1F) — 128/151 regs, 0 spills
-            launch_w4a8_pipeline<32, 8, 4, false, 2, 12, 3, false, 1, kPdl, 0, 0, kUseCsf>(
+            launch_w4a8_pipeline<32, 8, 4, false, 2, 12, 3, false, 1, kPdl, 0, 0, kUseCsf, kSparseMask>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, tile_kg_mg_mask, clim, inv_clim, stream);
             break;
         case 13:
             // BM=48, Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(12W BN=768, 4st, SelEvictL2, 1 CTA/SM, 25.2 KB SMEM)
             // Cuts act_q HBM reads in half (336 MB -> 168 MB) + keeps routed [63 MB] hot in L2!
-            launch_w4a8_pipeline<48, 4, 4, false, 3, 12, 4, false, 1, kPdl, 2, 2, kUseCsf>(
+            launch_w4a8_pipeline<48, 4, 4, false, 3, 12, 4, false, 1, kPdl, 2, 2, kUseCsf, kSparseMask>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, tile_kg_mg_mask, clim, inv_clim, stream);
             break;
         case 14:
             // BM=64, Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(6W BN=384, 4st, SelEvictL2) — 0 spills
-            launch_w4a8_pipeline<64, 4, 4, false, 2, 6, 4, false, 1, kPdl, 2, 2, kUseCsf>(
+            launch_w4a8_pipeline<64, 4, 4, false, 2, 6, 4, false, 1, kPdl, 2, 2, kUseCsf, kSparseMask>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, tile_kg_mg_mask, clim, inv_clim, stream);
             break;
         case 15:
             // BM=96 (2M x 4N = 8W, kWarpM=48, BN=256, 4st, SelEvictL2, CS) — >75% experts in 1 weight pass at M=4096!
@@ -3098,11 +3399,11 @@ inline void dispatch_w4a8_variant(
         case 18:
             // BM=48 Up(4W BN=256, 4st, SelEvictL2, CS, 1-pass), Down(6W BN=384, 4st, SelEvictL2)
             // with 4x QMMA bar.warp.sync scheduling & selective L2::evict_first on single-tile experts.
-            launch_w4a8_pipeline<48, 4, 4, false, 3, 6, 4, false, 2, kPdl, 2, 2, kUseCsf>(
+            launch_w4a8_pipeline<48, 4, 4, false, 3, 6, 4, false, 2, kPdl, 2, 2, kUseCsf, kSparseMask>(
                 tokens, routes, num_experts, x_ptr, xq_ptr, xsf_ptr, ids_ptr, w_ptr,
                 w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr, actq_ptr, actsf_ptr,
                 routed_ptr, out_ptr, part_cnt, d_num_tiles, d_tile_expert, d_tile_offset,
-                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, clim, inv_clim, stream);
+                d_tile_count, d_slot_tok, d_slot_route, d_slot_weight, tile_kg_mg_mask, clim, inv_clim, stream);
             break;
         default:
             TORCH_CHECK(false, "mxfp4_moe_relu2_prefill: unsupported W4A8 variant ", v);
@@ -3111,6 +3412,102 @@ inline void dispatch_w4a8_variant(
 
 inline int64_t align256(int64_t n) {
     return (n + 255) & ~int64_t(255);
+}
+
+inline bool prefill_sparse_mask_env_enabled() {
+    const char* env = std::getenv("QUASAR_MXFP4_PREFILL_SPARSE_MASK");
+    if (!env || env[0] == '\0') return false;
+    return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N');
+}
+
+inline bool prefill_log_sparsity_env_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("QUASAR_MXFP4_LOG_SPARSITY");
+        if (!env || env[0] == '\0') return false;
+        return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N');
+    }();
+    return enabled;
+}
+
+inline std::atomic<bool>& prefill_sparsity_logged_flag() {
+    static std::atomic<bool> logged{false};
+    return logged;
+}
+
+inline void log_prefill_sparsity_stats(
+    int tokens,
+    int num_experts,
+    int variant,
+    int bm,
+    int max_tiles_alloc,
+    bool user_sparse_mask,
+    const int* d_num_tiles,
+    const int* d_tile_count,
+    const uint8_t* d_tile_kg_mg_mask,
+    cudaStream_t stream) {
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+    int num_tiles = 0;
+    C10_CUDA_CHECK(cudaMemcpy(&num_tiles, d_num_tiles, sizeof(int), cudaMemcpyDeviceToHost));
+    if (num_tiles <= 0 || num_tiles > max_tiles_alloc) {
+        return;
+    }
+
+    std::vector<int> h_counts(static_cast<size_t>(num_tiles));
+    std::vector<uint8_t> h_masks(static_cast<size_t>(num_tiles) * kDownKGroups);
+    C10_CUDA_CHECK(cudaMemcpy(
+        h_counts.data(), d_tile_count, static_cast<size_t>(num_tiles) * sizeof(int), cudaMemcpyDeviceToHost));
+    C10_CUDA_CHECK(cudaMemcpy(
+        h_masks.data(), d_tile_kg_mg_mask, h_masks.size(), cudaMemcpyDeviceToHost));
+
+    int64_t total_rows = 0;
+    int64_t total_kstages = static_cast<int64_t>(num_tiles) * kDownKStages;
+    int64_t active_kstages = 0;
+    int64_t total_kgroups = static_cast<int64_t>(num_tiles) * kDownKGroups;
+    int64_t active_kgroups = 0;
+    int64_t total_mg_slots = 0;
+    int64_t active_mg_slots = 0;
+    int64_t total_stage_mg_slots = 0;
+    int64_t active_stage_mg_slots = 0;
+
+    for (int t = 0; t < num_tiles; ++t) {
+        const int cnt = std::max(0, std::min(bm, h_counts[static_cast<size_t>(t)]));
+        total_rows += cnt;
+        const int valid_mg = (cnt + 7) >> 3;
+        const uint8_t valid_bits = (valid_mg >= 8) ? 0xFFu : static_cast<uint8_t>((1u << valid_mg) - 1u);
+        total_mg_slots += static_cast<int64_t>(valid_mg) * kDownKGroups;
+        total_stage_mg_slots += static_cast<int64_t>(valid_mg) * kDownKStages;
+
+        const uint8_t* mrow = h_masks.data() + static_cast<size_t>(t) * kDownKGroups;
+        for (int ks = 0; ks < kDownKStages; ++ks) {
+            const uint8_t m0 = static_cast<uint8_t>(mrow[ks * 2] & valid_bits);
+            const uint8_t m1 = static_cast<uint8_t>(mrow[ks * 2 + 1] & valid_bits);
+            const uint8_t ms = static_cast<uint8_t>(m0 | m1);
+            if (ms != 0u) ++active_kstages;
+            if (m0 != 0u) ++active_kgroups;
+            if (m1 != 0u) ++active_kgroups;
+            active_mg_slots += __builtin_popcount(static_cast<unsigned>(m0)) +
+                               __builtin_popcount(static_cast<unsigned>(m1));
+            active_stage_mg_slots += __builtin_popcount(static_cast<unsigned>(ms));
+        }
+    }
+
+    const double avg_rows = (num_tiles > 0) ? (static_cast<double>(total_rows) / num_tiles) : 0.0;
+    const double ks_pct = (total_kstages > 0) ? (100.0 * active_kstages / total_kstages) : 0.0;
+    const double kg_pct = (total_kgroups > 0) ? (100.0 * active_kgroups / total_kgroups) : 0.0;
+    const double mg_pct = (total_mg_slots > 0) ? (100.0 * active_mg_slots / total_mg_slots) : 0.0;
+    const double smg_pct = (total_stage_mg_slots > 0) ? (100.0 * active_stage_mg_slots / total_stage_mg_slots) : 0.0;
+
+    std::fprintf(
+        stderr,
+        "[Quasar MXFP4 Prefill Sparsity] T=%d E=%d v=%d BM=%d tiles=%d avg_rows=%.1f sparse_mask=%d | "
+        "k_stage(64ch) active=%.2f%% (%lld/%lld) | k_group(32ch) active=%.2f%% (%lld/%lld) | "
+        "mg(8x32) active=%.2f%% (%lld/%lld) | stage_mg(8x64) active=%.2f%% (%lld/%lld)\n",
+        tokens, num_experts, variant, bm, num_tiles, avg_rows, user_sparse_mask ? 1 : 0,
+        ks_pct, static_cast<long long>(active_kstages), static_cast<long long>(total_kstages),
+        kg_pct, static_cast<long long>(active_kgroups), static_cast<long long>(total_kgroups),
+        mg_pct, static_cast<long long>(active_mg_slots), static_cast<long long>(total_mg_slots),
+        smg_pct, static_cast<long long>(active_stage_mg_slots), static_cast<long long>(total_stage_mg_slots));
+    std::fflush(stderr);
 }
 
 inline bool prefill_scratch_cache_enabled() {
@@ -3189,7 +3586,8 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     double clamp_limit,
     const c10::optional<at::Tensor>& out_opt,
     bool pdl,
-    int64_t variant) {
+    int64_t variant,
+    bool use_sparse_mask) {
     using namespace qf_moe_mxfp4_prefill;
 
     TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dtype() == torch::kBFloat16,
@@ -3290,7 +3688,26 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     const int64_t off_routed = off_slot_w + align256(static_cast<int64_t>(routes) * static_cast<int64_t>(sizeof(float)));
     const int64_t after_routed = off_routed + align256(static_cast<int64_t>(routes) * kHidden * static_cast<int64_t>(sizeof(bf16)));
 
-    int64_t off_xq = 0, off_xsf = 0, off_actq = 0, off_actsf = 0, off_act = 0;
+    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
+    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+    const bool sparse_mask_supported =
+        (!kUseCsf) && is_w4a8 && (v == 11 || v == 12 || v == 13 || v == 14 || v == 18);
+    bool do_log_sparsity = false;
+    if (sparse_mask_supported && tokens >= 2048 && prefill_log_sparsity_env_enabled() &&
+        !prefill_sparsity_logged_flag().load(std::memory_order_relaxed)) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing =
+            (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+        if (!capturing && !prefill_sparsity_logged_flag().exchange(true, std::memory_order_acq_rel)) {
+            do_log_sparsity = true;
+        }
+    }
+
+    const bool active_sparse = sparse_mask_supported && (use_sparse_mask || do_log_sparsity);
+
+    int64_t off_xq = 0, off_xsf = 0, off_actq = 0, off_actsf = 0, off_act = 0, off_sparse_mask = 0;
     int64_t total_scratch_bytes = 0;
     if (is_w4a8) {
         off_xq = after_routed;
@@ -3298,14 +3715,14 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
         off_actq = off_xsf + align256(static_cast<int64_t>(tokens) * kUpKGroups);
         off_actsf = off_actq + align256(static_cast<int64_t>(routes) * kInter);
         total_scratch_bytes = off_actsf + align256(static_cast<int64_t>(routes) * kDownKGroups);
+        if (active_sparse) {
+            off_sparse_mask = total_scratch_bytes;
+            total_scratch_bytes += align256(static_cast<int64_t>(max_tiles_alloc) * kDownKGroups);
+        }
     } else {
         off_act = after_routed;
         total_scratch_bytes = off_act + align256(static_cast<int64_t>(routes) * kInter * static_cast<int64_t>(sizeof(bf16)));
     }
-
-    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
-    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
 
     // Grow-only CUDA-graph-safe per-device scratch cache (capped at 512 MiB) packed into
     // one 256B-aligned buffer, eliminating 7 x 28 = 196 at::empty calls per 4K chunk.
@@ -3337,26 +3754,59 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
         uint8_t* x_sf_ptr = scratch_base + off_xsf;
         uint8_t* act_q_ptr = scratch_base + off_actq;
         uint8_t* act_sf_ptr = scratch_base + off_actsf;
+        uint8_t* sparse_mask_ptr = active_sparse ? (scratch_base + off_sparse_mask) : nullptr;
+
+        if constexpr (!kUseCsf) {
+            if (active_sparse) {
+                if (pdl) {
+                    dispatch_w4a8_variant<true, false, true>(
+                        v, tokens, routes, num_experts,
+                        x_ptr, x_q_ptr, x_sf_ptr,
+                        ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
+                        act_q_ptr, act_sf_ptr,
+                        routed_ptr, out_ptr,
+                        part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+                        d_slot_tok, d_slot_route, slot_w_ptr, sparse_mask_ptr,
+                        clim, inv_clim, stream);
+                } else {
+                    dispatch_w4a8_variant<false, false, true>(
+                        v, tokens, routes, num_experts,
+                        x_ptr, x_q_ptr, x_sf_ptr,
+                        ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
+                        act_q_ptr, act_sf_ptr,
+                        routed_ptr, out_ptr,
+                        part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+                        d_slot_tok, d_slot_route, slot_w_ptr, sparse_mask_ptr,
+                        clim, inv_clim, stream);
+                }
+                if (do_log_sparsity) {
+                    log_prefill_sparsity_stats(
+                        tokens, num_experts, v, bm, max_tiles_alloc, use_sparse_mask,
+                        d_num_tiles, d_tile_count, sparse_mask_ptr, stream);
+                }
+                return out;
+            }
+        }
 
         if (pdl) {
-            dispatch_w4a8_variant<true, kUseCsf>(
+            dispatch_w4a8_variant<true, kUseCsf, false>(
                 v, tokens, routes, num_experts,
                 x_ptr, x_q_ptr, x_sf_ptr,
                 ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 act_q_ptr, act_sf_ptr,
                 routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
-                d_slot_tok, d_slot_route, slot_w_ptr,
+                d_slot_tok, d_slot_route, slot_w_ptr, static_cast<uint8_t*>(nullptr),
                 clim, inv_clim, stream);
         } else {
-            dispatch_w4a8_variant<false, kUseCsf>(
+            dispatch_w4a8_variant<false, kUseCsf, false>(
                 v, tokens, routes, num_experts,
                 x_ptr, x_q_ptr, x_sf_ptr,
                 ids_ptr, w_ptr, w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
                 act_q_ptr, act_sf_ptr,
                 routed_ptr, out_ptr,
                 part_cnt, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
-                d_slot_tok, d_slot_route, slot_w_ptr,
+                d_slot_tok, d_slot_route, slot_w_ptr, static_cast<uint8_t*>(nullptr),
                 clim, inv_clim, stream);
         }
     } else {
@@ -3400,7 +3850,28 @@ at::Tensor mxfp4_moe_relu2_prefill(
         x, topk_ids, topk_weights,
         w1, w1_scale, c10::nullopt,
         w2, w2_scale, c10::nullopt,
-        clamp_limit, out_opt, pdl, variant);
+        clamp_limit, out_opt, pdl, variant,
+        qf_moe_mxfp4_prefill::prefill_sparse_mask_env_enabled());
+}
+
+at::Tensor qf_moe_mxfp4_prefill_w4a8_sparse(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2,
+    const at::Tensor& w2_scale,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_opt,
+    bool pdl,
+    int64_t variant,
+    bool use_sparse_mask) {
+    return mxfp4_moe_relu2_prefill_impl<false>(
+        x, topk_ids, topk_weights,
+        w1, w1_scale, c10::nullopt,
+        w2, w2_scale, c10::nullopt,
+        clamp_limit, out_opt, pdl, variant, use_sparse_mask);
 }
 
 at::Tensor mxfp4_moe_relu2_prefill_csf(
@@ -3421,5 +3892,5 @@ at::Tensor mxfp4_moe_relu2_prefill_csf(
         x, topk_ids, topk_weights,
         w1, w1_sf_payload, w1_sf_offsets,
         w2, w2_sf_payload, w2_sf_offsets,
-        clamp_limit, out_opt, pdl, variant);
+        clamp_limit, out_opt, pdl, variant, false);
 }

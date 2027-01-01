@@ -37,7 +37,9 @@ _PROFILE_ALIASES = {
     "agent-venus-125b": "agent-venus-125b",
     "agent-venus-125b-256k": "agent-venus-125b",
     "agent-venus-125b-512k": "agent-venus-125b-512k",
+    "agent-venus-125b-high-kv": "agent-venus-125b-high-kv",
     "venus-125b": "agent-venus-125b",
+    "venus-125b-high-kv": "agent-venus-125b-high-kv",
     "agent-venus-35b": "agent-venus-35b",
     "agent-venus-35b-1m": "agent-venus-35b",
     "agent-venus-35b-8m": "agent-venus-35b-8m",
@@ -136,6 +138,14 @@ _RUN_CATALOG: dict[str, dict[str, object]] = {
     "agent-venus-125b-512k": {
         "repo": "wzy2786/Agent-Venus-125BA6B-NVFP4",
         "profile": "agent-venus-125b-512k",
+        "served_name": "agent-venus-125b",
+        "spec_algo": "nextn",
+        "draft_repo": None,
+        "dflash_block_size": None,
+    },
+    "agent-venus-125b-high-kv": {
+        "repo": "wzy2786/Agent-Venus-125BA6B-NVFP4",
+        "profile": "agent-venus-125b-high-kv",
         "served_name": "agent-venus-125b",
         "spec_algo": "nextn",
         "draft_repo": None,
@@ -292,7 +302,7 @@ def detect_quantization(model_path: str, profile: str) -> str | None:
         return None
     except (OSError, ValueError):
         # Missing config.json (e.g. offline --dry-run): preserve NVFP4 default only for named Qwen NVFP4 profiles.
-        if profile in ("agent-venus-125b", "agent-venus-125b-512k"):
+        if profile in ("agent-venus-125b", "agent-venus-125b-512k", "agent-venus-125b-high-kv"):
             return "modelopt_mixed"
         if profile in (
             "qwen38-512k",
@@ -350,7 +360,24 @@ def cmd_info(_args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    return run_doctor(gpu_tier=args.gpu_tier, tp_size=args.tp, share=args.share)
+    rc = run_doctor(gpu_tier=args.gpu_tier, tp_size=args.tp, share=args.share)
+    if getattr(args, "plan_41f", False):
+        from quasar.runtime.deepseek41_offload import format_deepseek41_doctor_section
+
+        hw = detect_hardware(gpu_tier=args.gpu_tier, tp_size=args.tp)
+        host_ram_gb = (
+            float(args.host_ram_gb)
+            if getattr(args, "host_ram_gb", None) is not None
+            else (hw.host_ram_gib if hw.host_ram_gib > 0.0 else 128.0)
+        )
+        print(
+            format_deepseek41_doctor_section(
+                vram_gb=hw.total_vram_gib,
+                host_ram_gb=host_ram_gb,
+                expert_bpw=getattr(args, "bpw", None),
+            )
+        )
+    return rc
 
 
 def cmd_build_kernels(_args: argparse.Namespace) -> int:
@@ -614,7 +641,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if not os.path.isfile(root_jinja) and os.path.isfile(compat_jinja):
             extra.extend(["--chat-template", compat_jinja])
     if (
-        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k")
+        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k", "agent-venus-125b-high-kv")
         and context_length > 262144
         and "--json-model-override-args" not in extra
     ):
@@ -756,6 +783,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if str(max_running_requests) not in decode_bs:
         decode_bs.append(str(max_running_requests))
     runtime_env = _build_native_runtime_env(hw)
+    profile_env_defaults = getattr(plan, "env_defaults", ())
+    for _ek, _ev in profile_env_defaults:
+        runtime_env.setdefault(_ek, _ev)
     auto_disable_fi_autotune = (
         (
             hw.is_sm120
@@ -764,6 +794,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "qwen38-512k",
                 "agent-venus-125b",
                 "agent-venus-125b-512k",
+                "agent-venus-125b-high-kv",
                 "agent-venus-35b",
                 "agent-venus-35b-8m",
                 "qwen4-35b-1m",
@@ -780,7 +811,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
         and "--disable-flashinfer-autotune" not in extra
     )
     auto_drop_cache = (
-        profile in ("qwen38-512k", "agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
+        profile
+        in (
+            "qwen38-512k",
+            "agent-venus-125b",
+            "agent-venus-125b-512k",
+            "agent-venus-125b-high-kv",
+            "mistral5-nano",
+        )
         and "--weight-loader-drop-cache-after-load" not in extra
     )
     _high_vram_4k_profiles = (
@@ -788,6 +826,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "qwen4-flash-next",
         "agent-venus-125b",
         "agent-venus-125b-512k",
+        "agent-venus-125b-high-kv",
         "mistral5-nano",
     )
     _qwen4_35b_4k_profiles = (
@@ -816,7 +855,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if env_prefill_graph and env_prefill_graph.lower() != "auto":
             resolved_prefill_graph_bs = _parse_prefill_cuda_graph_bs(env_prefill_graph)
         elif (
-            profile in ("agent-venus-125b", "agent-venus-125b-512k", "mistral5-nano")
+            profile in ("agent-venus-125b", "agent-venus-125b-512k", "agent-venus-125b-high-kv", "mistral5-nano")
             and resolved_chunked_prefill == 4096
         ):
             # Cover 1..256 cold prompts (<=64 -> 64, 65..256 -> 256) plus full 4096 chunks
@@ -839,13 +878,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
         for tok in extra
     )
 
+    explicit_ple_io_raw = (getattr(args, "ple_io", None) or "").strip().lower()
+    explicit_ple_io = explicit_ple_io_raw if explicit_ple_io_raw in ("pinned", "file", "direct") else ""
+    env_ple_io = runtime_env.get("QUASAR_PLE_IO", "").strip().lower()
+    if env_ple_io not in ("pinned", "file", "direct"):
+        env_ple_io = ""
+    resolved_ple_io = explicit_ple_io or env_ple_io
+    if resolved_ple_io:
+        runtime_env["QUASAR_PLE_IO"] = resolved_ple_io
+
     explicit_ple_backend = getattr(args, "ple_offload_backend", None)
     env_ple_backend = runtime_env.get("QUASAR_PLE_OFFLOAD_BACKEND", "").strip().lower()
     if env_ple_backend not in ("pinned", "file"):
         env_ple_backend = ""
+    ple_io_backend = (
+        "file"
+        if resolved_ple_io == "direct"
+        else (resolved_ple_io if resolved_ple_io in ("pinned", "file") else None)
+    )
     resolved_ple_backend = (
         explicit_ple_backend
         or env_ple_backend
+        or ple_io_backend
         or getattr(plan, "ple_offload_backend", None)
     )
     if (
@@ -858,7 +912,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             runtime_env, explicit_dir=getattr(args, "ple_offload_dir", None)
         )
         if writable_ple_dir is None:
-            if not explicit_ple_backend and not env_ple_backend:
+            if not explicit_ple_backend and not env_ple_backend and not ple_io_backend:
                 print(
                     "[quasar] WARN: auto-selected `--ple-offload-backend file` has no writable cache dir; "
                     "falling back to `pinned`.",
@@ -977,7 +1031,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         "--linear-replayssm-cache-len",
                         "16"
                         if (
-                            profile in ("agent-venus-125b", "agent-venus-125b-512k")
+                            profile in ("agent-venus-125b", "agent-venus-125b-512k", "agent-venus-125b-high-kv")
                             and spec_algo != "dflash"
                         )
                         else "32",
@@ -1000,6 +1054,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         and (
                             explicit_ple_backend
                             or env_ple_backend
+                            or ple_io_backend
                             or resolved_ple_backend == "file"
                         )
                         and resolved_ple_backend in ("pinned", "file")
@@ -1115,6 +1170,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "1"
     elif getattr(args, "dflash_draft_kv_ring", None) is False:
         runtime_env["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING"] = "0"
+    if resolved_ple_io:
+        print(f"[quasar] PLE I/O mode: {resolved_ple_io} (QUASAR_PLE_IO={resolved_ple_io})", flush=True)
+    if profile_env_defaults:
+        env_summary = " ".join(f"{k}={runtime_env.get(k, v)}" for k, v in profile_env_defaults)
+        print(f"[quasar] Profile env: {env_summary}", flush=True)
     print("[quasar] Launching:", " ".join(_redact_launch_cmd(cmd)), flush=True)
     if args.dry_run:
         return 0
@@ -1233,6 +1293,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_mamba_cache_size=None,
         context_length=None,
         ple_resident=None,
+        ple_io=getattr(args, "ple_io", "auto"),
         ple_offload_token_embedding=None,
         hicache_size=args.hicache_size,
         hicache_nvme=args.hicache_nvme,
@@ -1441,6 +1502,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print an anonymized Markdown diagnostic bundle safe to paste into GitHub Issues.",
     )
+    p_doc.add_argument(
+        "--plan-41f",
+        action="store_true",
+        default=False,
+        help="Print single-GPU DeepSeek-V4.1-Flash (552B/16B active) VRAM + Host-RAM + Direct-NVMe Engram feasibility plan.",
+    )
+    p_doc.add_argument(
+        "--bpw",
+        type=float,
+        default=None,
+        help="Optional routed-expert quantization bpw for --plan-41f (e.g. 1.75, 2.25, 2.65; default: auto-recommend).",
+    )
+    p_doc.add_argument(
+        "--host-ram-gb",
+        type=float,
+        default=None,
+        help="Optional host RAM override in GiB for --plan-41f what-if sizing (default: detected host RAM).",
+    )
     p_doc.set_defaults(func=cmd_doctor)
 
     p_build = sub.add_parser("build-kernels", help="AOT-compile SM12x CUDA kernels (qf_moe + qf_moe_tc)")
@@ -1488,6 +1567,12 @@ def main(argv: list[str] | None = None) -> int:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Keep PLE embedding resident on GPU (default: off for qwen38-512k, on for qwen4-35b-1m).",
+    )
+    p_serve.add_argument(
+        "--ple-io",
+        choices=("auto", "pinned", "file", "direct"),
+        default="auto",
+        help="Engram / PLE I/O mode: auto (default), pinned (host RAM), file (sparse mmap), or direct (Direct-NVMe pread/O_DIRECT streaming; sets QUASAR_PLE_IO=direct).",
     )
     p_serve.add_argument(
         "--ple-offload-backend",
@@ -1644,6 +1729,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--draft-model-path", default=None)
     p_run.add_argument("--dflash-block-size", type=int, default=None)
     p_run.add_argument("--adaptive-verify-widths", default=None, help="Optional DFlash2 adaptive verify widths (e.g. '4,6,8')")
+    p_run.add_argument(
+        "--ple-io",
+        choices=("auto", "pinned", "file", "direct"),
+        default="auto",
+        help="Engram / PLE I/O mode: auto (default), pinned, file, or direct (sets QUASAR_PLE_IO=direct).",
+    )
     p_run.add_argument("--hicache-size", type=int, default=None)
     p_run.add_argument("--hicache-nvme", default=None, help="Optional L3 NVMe fast_file HiCache directory")
     p_run.add_argument("--hicache-nvme-workers", type=int, default=8)

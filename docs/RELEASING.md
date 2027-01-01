@@ -13,13 +13,14 @@ Every tagged release (`vX.Y.Z`) must follow this checklist so GitHub Releases, R
 
 ## 2. Pre-Tag File Checklist
 Before running `git tag -a vX.Y.Z -m "Quasar vX.Y.Z"`:
-1. **Version bump**: Update `quasar/__init__.py` (`__version__`) and `pyproject.toml` (`version`).
-2. **Release notes**: Add a polished `## [vX.Y.Z] - YYYY-MM-DD` section at the top of `CHANGELOG.md`. The GitHub Release workflow (`.github/workflows/release.yml`) automatically extracts this section as the GitHub Release body.
-3. **READMEs**: Update both `README.md` and `README.zh-CN.md`:
+1. **GitHub Issues & PRs triage**: Check open Issues (`gh issue list --state open`) and PRs (`gh pr list --state open`) to resolve or account for community bug reports and contributions before cutting the release.
+2. **Version bump**: Update `quasar/__init__.py` (`__version__`) and `pyproject.toml` (`version`).
+3. **Release notes**: Add a polished `## [vX.Y.Z] - YYYY-MM-DD` section at the top of `CHANGELOG.md`. The GitHub Release workflow (`.github/workflows/release.yml`) automatically extracts this section as the GitHub Release body.
+4. **READMEs**: Update both `README.md` and `README.zh-CN.md`:
    - Current version badge/heading and benchmark summary tables (no stale `v0.19.x` numbers).
    - `Releases & Production Status` highlights and repo layout counts (if changed).
-4. **Docs**: Update `docs/BENCHMARKS.md` (latest verified scorecards) and `docs/ROADMAP.md` (mark released milestone).
-5. **Tests**: Run `python3 tests/test_quasar_repo.py` and confirm all sequential SGLang patches pass cleanly.
+5. **Docs**: Update `docs/BENCHMARKS.md` (latest verified scorecards) and `docs/ROADMAP.md` (mark released milestone).
+6. **Tests**: Run `python3 tests/test_quasar_repo.py` and confirm all sequential SGLang patches pass cleanly.
 
 ## 3. Post-Tag Verification
 - Confirm both **Quasar CI** and **Quasar Release** GitHub Actions workflows finish green.

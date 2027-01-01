@@ -54,6 +54,7 @@ load(
         d + "/qf_rowwise_fp8_gemv.cu",
         d + "/qf_shortcut_sm120.cu",
         d + "/qf_ple_fast_loader.cpp",
+        d + "/qf_safetensors_fast_loader.cpp",
     ],
     build_directory=bd,
     verbose=True,

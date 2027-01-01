@@ -1389,6 +1389,14 @@ def maybe_compress_moe_layer_scales(
         elif hasattr(layer, attr_name):
             setattr(layer, attr_name, sentinel)
 
+    old_tensors: list[torch.Tensor] = [s13, s2]
+    for a13, a2 in alias_attrs:
+        for attr_name in (a13, a2):
+            if attr_name:
+                old_alias = getattr(layer, attr_name, None)
+                if isinstance(old_alias, torch.Tensor):
+                    old_tensors.append(old_alias)
+
     _clear_attr(w13_attr, sentinel13)
     _clear_attr(w2_attr, sentinel2)
     for a13, a2 in alias_attrs:
@@ -1397,7 +1405,14 @@ def maybe_compress_moe_layer_scales(
         if a2:
             _clear_attr(a2, sentinel2)
 
-    del s13, s2
+    for old_t in old_tensors:
+        try:
+            if old_t.is_cuda and old_t.untyped_storage().nbytes() > 0:
+                old_t.untyped_storage().resize_(0)
+        except Exception:
+            pass
+    del s13, s2, old_tensors
+    gc.collect()
     torch.cuda.empty_cache()
 
     stats = _CSF_SUMMARY_STATS.setdefault(kind, [0, 0, 0])

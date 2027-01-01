@@ -4,6 +4,49 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.51.0] - 2026-12-31
+
+### Highlights
+- **Fast Multi-Threaded Safetensors Loader & MTP Unused-Key Pre-Filtering — Up to `1.72×` Faster Warm Boot (`Agent-Venus-125B`: `105–108 s → 62 s`, `NemoChonk-Nano-95B`: `65 s → 45 s`)**:
+  - Added a native C++ 24-thread `pread` safetensors loader with a `2 × 512 MiB` pinned host ring buffer (`qf_safetensors_fast_loader.cpp`, `fast_safetensors.py`) delivering **`4.71–5.12 GiB/s`** sustained checkpoint streaming, plus mount-path-agnostic PLE cache fingerprinting and GPU AOT rowwise-FP8 weight ingest.
+  - Added bidirectional unused-key pre-filtering for `MistralLarge5ForConditionalGeneration` and `MistralLarge5MTP` so the draft model skips 36,202 non-MTP target weights before disk read (`1.75 GiB` loaded in **`0.53 s`**), slashing **`NemoChonk-Nano-95B` warm boot from `65 s → 45 s` (`-30.8%`)** and **`Agent-Venus-125B` 512K warm boot from `105–108 s → 62 s` (`1.72×` faster)**.
+- **Zero-Extra-VRAM Resident-Marlin Union-K BF16-TC Sparse C2 MoE (Default ON) — `NemoChonk-Nano-95B` New `C16 1,766.6 tok/s` Record**:
+  - Implemented **Resident-Marlin Direct-Read Union-K BF16 Tensor-Core Sparse C2** (`qf_moe_mxfp4_c2_sparse.cu`, `QUASAR_MXFP4_C2_UNIONK_DECODE=1` default for `M=32..128`): reads resident Marlin MXFP4 weights directly with **`0 B` extra weight VRAM**, zero SMEM / zero `__syncthreads()` in the K-loop, **`cos = 1.0000000`**, and `1.50×–1.72×` Cold-L2 speedup under `clamped_relu2` sparsity.
+  - Live `NemoChonk-Nano-95B` (`mistral5-nano`) gains with `0 B` extra VRAM: **`C16 T=0.0 1,766.6 tok/s` (`+71.3 tok/s / +4.2%` vs `v0.50.0`)**, **`C4 T=0.0 830.6`**, **`C8 T=0.7 1,131.3 tok/s` (`+5.3%`)**, **`103.3K` cold prefill `22,064.3 tok/s` (`4.68 s`)**, and **`4,057 MiB` free VRAM**.
+- **Dynamic Zero-Idle-VRAM ViT Offload, Per-Image Vision Unstacking & New `agent-venus-125b-high-kv` Profile (`1.74M` KV on 1× 96 GB)**:
+  - Added `quasar/runtime/vit_offload.py` with 27-block double-buffered async H2D streaming (`857.4 MiB -> pinned CPU`, **`0 B` idle GPU VRAM**, `~130.7 MiB` peak, `139.3 ms` forward).
+  - Introduced `--profile agent-venus-125b-high-kv` combining `512K YaRN`, zero-idle-VRAM dynamic ViT offload, 0-ULP `CSF-FW4` scale compression (`+1,601.8 MiB` net saved) with inline `CSF-FW4` extended to `M=1..64` (lifting High-KV `C16` `+54.5%` to `1,013.9 tok/s`), and calibrated `mem=0.96` — expanding GPU NVFP4 KV capacity by **`+17.6%` (`1.48M → 1.74M` tokens)** while preserving **`1,643–1,687 MiB` free VRAM** (`>= 1,024 MiB` headroom, zero warnings).
+  - Standard `agent-venus-125b-512k` also hit a new **`C16 T=0.0 1,208.4 tok/s`** (`+34.6` vs `v0.50.0`) and **`128K 17,928.4 tok/s` (`7.14 s`, `+587 tok/s`)** with `1,323 MiB` free VRAM.
+- **Multimodal Long-Context OOM Fix on RTX PRO 6000D 84 GB (Fixes [#5](https://github.com/Lesilva/quasar/issues/5))**:
+  - Unstacked multi-image Pixtral & Qwen3-VL/Qwen4-Exp vision encoding per image (`QUASAR_VIT_PER_IMAGE=1` default) and eliminated the redundant `O(N²)` dense Pixtral SDPA attention mask on single-image forward (`mask=None` FlashAttention SDPA) — cutting peak extra SDPA VRAM on `1540×1036` (`8,140` patches) by **`16.4×` (`268.7 → 16.4 MiB`)** and on `1540×1540` (`12,100` patches) by **`23.9×` (`582.2 → 24.4 MiB`)**.
+  - Lowered the default `mem_fraction_static` for `mistral5-nano` on the `84g` tier (`RTX PRO 6000D 84 GB`) from `0.93 → 0.90`, preserving `~4.0M` NVFP4 KV and full `1M` context with `~6.1 GiB` scratch headroom. Live-verified on `100K` text + `1723×1160` PNG (`2,090` image tokens, `HTTP 200` in `4.53 s`) and `2× 1723×1160` multi-image PNG (`HTTP 200` in `0.78 s`, `0` OOM / `0` errors).
+- **Single-Card 96 GB `DeepSeek-V4.1-Flash` (`41f`) Placement Planner & Runtime Foundations**:
+  - Added `quasar/runtime/deepseek41_offload.py`, `quasar doctor --plan-41f`, `--ple-io {auto,pinned,file,direct}`, and [docs/DEEPSEEK_V41_SINGLE_6000.md](docs/DEEPSEEK_V41_SINGLE_6000.md) for single-96 GB Blackwell memory-budget planning (`1.75 / 2.25 / 2.65 bpw`), `O_DIRECT` NVMe Engram staging, and `Direct-1` shadow-slot management.
+
+### Performance Summary (`v0.50.0 → v0.51.0`, `1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.50.0` | **`v0.51.0`** | Delta |
+|---|---:|---:|---:|
+| **`Agent-Venus-125B` 512K** Warm Boot / `C16 T=0.0` / `128K` Prefill | `105–108 s` / `1,173.8` / `17,341.7` | **`62 s` / `1,208.4` / `17,928.4 tok/s`** | **`1.72×` faster boot · new `C16` record (`+34.6`) · `+587` `128K`!** |
+| **`Agent-Venus-125B` High-KV** (`agent-venus-125b-high-kv`, `mem=0.96`) | — (std `1.48M`) | **`72 s` boot · `1.74M` KV · `1,643 MiB` free** | **`+17.6%` (`+260K`) KV · `0 B` idle ViT · `1,013.9` `C16`!** |
+| **`NemoChonk-Nano-95B` (`mistral5-nano`)** Warm Boot / `C16 T=0.0` / `C8 T=0.7` | `65 s` / `1,695.3` / `1,074.2` | **`45 s` / `1,766.6` / `1,131.3 tok/s`** | **`-20 s` (`-30.8%`) boot · `+71.3` (`+4.2%`) `C16` · `+5.3%` `C8 T=0.7`!** |
+| **Pixtral Vision SDPA Peak Extra VRAM** (`1540×1036` / `1540×1540`) | `268.7` / `582.2 MiB` | **`16.4` / `24.4 MiB`** | **`16.4×` / `23.9×` lower peak vision VRAM (Fixes [#5](https://github.com/Lesilva/quasar/issues/5))!** |
+
+### New Features & Improvements
+- **Blackwell SM12x Kernels**: Added block-sparse W4A8 MXFP4 prefill MoE (`qf_moe_mxfp4_prefill_w4a8_sparse`, opt-in, exact `0.000000` error, `1.16×–1.84×` at 50%–87.5% structured sparsity), upgraded Persistent Shortcut MoE Phase-3B to 576-CTA parallel execution (`M=1: 96.3 → 82.0 µs`, `M=4..5` faster than multi-kernel PDL TC on MXFP8-latent), and added FP8 64K FR-Spec `lm_head` packing (`384 → 192.25 MiB`).
+- **Memory & Stability**: Added prompt-end SSM checkpoint retention (`QUASAR_RETAIN_PROMPT_END_SSM_CKPT=1`) for prefix-sharing linear-attention requests, synced late-December upstream SM120 stability/performance improvements, added `mistral5-nano` to `quasar doctor`, and documented RTX PRO 6000D 84 GB sizing in [docs/HARDWARE.md](docs/HARDWARE.md).
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.51.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.50.0] - 2026-12-31
 
 ### Highlights

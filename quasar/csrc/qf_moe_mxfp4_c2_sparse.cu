@@ -206,6 +206,34 @@ __device__ __forceinline__ void ldmatrix_x4(
                  : "r"(addr));
 }
 
+__device__ __forceinline__ void ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ uint4 dequant_kmajor_8_bf16(uint32_t q, uint2 sf) {
+    const uint32_t s04 = ((sf.x & 0x000000FFu) << 7)  | ((sf.y & 0x000000FFu) << 23);
+    const uint32_t s15 = ((sf.x & 0x0000FF00u) >> 1)  | ((sf.y & 0x0000FF00u) << 15);
+    const uint32_t s26 = ((sf.x & 0x00FF0000u) >> 9)  | ((sf.y & 0x00FF0000u) << 7);
+    const uint32_t s37 = ((sf.x & 0xFF000000u) >> 17) | ((sf.y & 0xFF000000u) >> 1);
+    const uint32_t p04 = bf16x2_mul(e2m1_pair<12>(q), kBf16Exp126);
+    const uint32_t p15 = bf16x2_mul(e2m1_pair<8>(q),  kBf16Exp126);
+    const uint32_t p26 = bf16x2_mul(e2m1_pair<4>(q),  kBf16Exp126);
+    const uint32_t p37 = bf16x2_mul(e2m1_pair<0>(q),  kBf16Exp126);
+    const uint32_t w04 = bf16x2_mul(p04, s04);
+    const uint32_t w15 = bf16x2_mul(p15, s15);
+    const uint32_t w26 = bf16x2_mul(p26, s26);
+    const uint32_t w37 = bf16x2_mul(p37, s37);
+    uint4 out;
+    out.x = __byte_perm(w04, w15, 0x5410u);  // {col0, col1}
+    out.y = __byte_perm(w26, w37, 0x5410u);  // {col2, col3}
+    out.z = __byte_perm(w04, w15, 0x7632u);  // {col4, col5}
+    out.w = __byte_perm(w26, w37, 0x7632u);  // {col6, col7}
+    return out;
+}
+
 __device__ __forceinline__ void mma_m16n8k16(
     float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -250,9 +278,26 @@ __device__ __forceinline__ uint4 ldg_marlin_w(const uint32_t* p) {
     return r;
 }
 
+// Sector-exact (32B) resident-Marlin sparse weight load: omits L2::128B/256B prefetch so
+// skipped Marlin quads do not pull unused neighboring sectors across HBM/L2.
+__device__ __forceinline__ uint4 ldg_marlin_w_sparse(const uint32_t* p) {
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+
 __device__ __forceinline__ uint2 ldg_marlin_sf(const uint8_t* p) {
     uint2 r;
     asm volatile("ld.global.nc.L1::no_allocate.L2::128B.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(r.x), "=r"(r.y) : "l"(p));
+    return r;
+}
+
+// L1-cached Marlin scale load (adjacent active quads in the same kg=kt>>1 hit L1 in 4 cyc).
+__device__ __forceinline__ uint2 ldg_marlin_sf_l1(const uint8_t* p) {
+    uint2 r;
+    asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];"
                  : "=r"(r.x), "=r"(r.y) : "l"(p));
     return r;
 }
@@ -1398,6 +1443,72 @@ __device__ __forceinline__ void mma_mxfp4_group_1x(
     }
 }
 
+__device__ __forceinline__ void mma_mxfp4_tile_1x_sv_fast(
+    float (&acc0)[4][4],
+    const uint4& q,
+    const uint2& sv,
+    uint32_t b0_lo,
+    uint32_t b1_lo) {
+    const bool fs = scales_in_1_127(sv.x, sv.y);
+    const uint32_t sx_eff = fs ? (sv.x + 0x7E7E7E7Eu) : sv.x;
+    const uint32_t sy_eff = fs ? (sv.y + 0x7E7E7E7Eu) : sv.y;
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t sw = (w < 2) ? sx_eff : sy_eff;
+        const uint32_t sl = (w & 1) ? e8m0_scale_bf16x2<1>(sw) : e8m0_scale_bf16x2<0>(sw);
+        const uint32_t sh = (w & 1) ? e8m0_scale_bf16x2<3>(sw) : e8m0_scale_bf16x2<2>(sw);
+        uint32_t v0 = e2m1_pair<12>(qw[w]);
+        uint32_t v1 = e2m1_pair<4>(qw[w]);
+        uint32_t v2 = e2m1_pair<8>(qw[w]);
+        uint32_t v3 = e2m1_pair<0>(qw[w]);
+        if (!fs) {
+            v0 = bf16x2_mul(v0, kBf16Exp126);
+            v1 = bf16x2_mul(v1, kBf16Exp126);
+            v2 = bf16x2_mul(v2, kBf16Exp126);
+            v3 = bf16x2_mul(v3, kBf16Exp126);
+        }
+        const uint32_t aw[4] = {
+            bf16x2_mul(v0, sl), bf16x2_mul(v1, sh), bf16x2_mul(v2, sl), bf16x2_mul(v3, sh)};
+        mma_m16n8k16(acc0[w], aw, b0_lo, b1_lo);
+    }
+}
+
+__device__ __forceinline__ void mma_mxfp4_tile_2x_sv_fast(
+    float (&acc0)[4][4],
+    float (&acc1)[4][4],
+    const uint4& q,
+    const uint2& sv,
+    uint32_t b0_lo,
+    uint32_t b1_lo,
+    uint32_t b0_hi,
+    uint32_t b1_hi) {
+    const bool fs = scales_in_1_127(sv.x, sv.y);
+    const uint32_t sx_eff = fs ? (sv.x + 0x7E7E7E7Eu) : sv.x;
+    const uint32_t sy_eff = fs ? (sv.y + 0x7E7E7E7Eu) : sv.y;
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t sw = (w < 2) ? sx_eff : sy_eff;
+        const uint32_t sl = (w & 1) ? e8m0_scale_bf16x2<1>(sw) : e8m0_scale_bf16x2<0>(sw);
+        const uint32_t sh = (w & 1) ? e8m0_scale_bf16x2<3>(sw) : e8m0_scale_bf16x2<2>(sw);
+        uint32_t v0 = e2m1_pair<12>(qw[w]);
+        uint32_t v1 = e2m1_pair<4>(qw[w]);
+        uint32_t v2 = e2m1_pair<8>(qw[w]);
+        uint32_t v3 = e2m1_pair<0>(qw[w]);
+        if (!fs) {
+            v0 = bf16x2_mul(v0, kBf16Exp126);
+            v1 = bf16x2_mul(v1, kBf16Exp126);
+            v2 = bf16x2_mul(v2, kBf16Exp126);
+            v3 = bf16x2_mul(v3, kBf16Exp126);
+        }
+        const uint32_t aw[4] = {
+            bf16x2_mul(v0, sl), bf16x2_mul(v1, sh), bf16x2_mul(v2, sl), bf16x2_mul(v3, sh)};
+        mma_m16n8k16(acc0[w], aw, b0_lo, b1_lo);
+        mma_m16n8k16(acc1[w], aw, b0_hi, b1_hi);
+    }
+}
+
 __device__ __forceinline__ void mma_mxfp4_tile_2x_sv(
     float (&acc0)[4][4],
     float (&acc1)[4][4],
@@ -1986,6 +2097,784 @@ __global__ void __launch_bounds__(kNWarps * 32, 2) c2_up_prefill_bf16_kernel(
     }
 
     pdl_trigger<kPdl>();
+}
+
+// ============================================================================
+// 8B. Regime 1 (v0.51.0): Union-K Compacted BF16 Tensor-Core FC2 (M = 16..128)
+//     Exploits union k-channel sparsity across each expert's <=16 grouped rows:
+//       - `c2_unionk_compact_kernel`: 1 CTA/slot ORs active bits across <=16 rows
+//         into 512B SMEM bitmask `k_mask[128]`, runs warp __popc + prefix scan ->
+//         `union_k_idx[slot, 0..n_act_pad-1]` (uint16, padded to mult of 16),
+//         `union_k_count[slot]`, and compact `act_compact[(offset+m), 0..n_act_pad-1]`.
+//       - `c2_unionk_down_bf16tc_kernel`: Grid (6 [* kSplitK], max_slots), 256 thr
+//         (8 warps, 1x8 over BN=128), BM=16, BN=128, BK=16, 3-stage SMEM pipeline
+//         (15.1 KiB SMEM -> >=4 CTAs/SM, 0 spills), reusing dequantized w2_km x w2_sf_km
+//         rows across all cnt tokens via native mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32.
+// ============================================================================
+
+constexpr int kUnionBM = 16;
+constexpr int kUnionBN = 128;
+constexpr int kUnionBK = 16;
+constexpr int kUnionNBlocks = kHidden / kUnionBN;  // 6 (exact)
+constexpr int kUnionAStride = 24;   // 48 B = 12 banks -> 0 bank conflicts for ldmatrix.x4
+constexpr int kUnionBStride = 136;  // 272 B = 68 banks (4 mod 32) -> 0 bank conflicts for ldmatrix.x4.trans
+constexpr int kUnionStages = 3;
+
+template <bool kPdl, bool kSortedAct>
+__global__ void __launch_bounds__(256, 4) c2_unionk_compact_kernel(
+    const bf16* __restrict__ act,
+    const int* __restrict__ d_num_tiles,
+    const int* __restrict__ d_tile_offset,
+    const int* __restrict__ d_tile_count,
+    const int* __restrict__ d_slot_route,
+    uint16_t* __restrict__ union_k_idx,
+    int* __restrict__ union_k_count,
+    bf16* __restrict__ act_compact) {
+    __shared__ int s_route[kUnionBM];
+    __shared__ uint32_t s_k_mask[128];          // 512 B = 4096 bits
+    __shared__ int s_warp_pop[4];
+    __shared__ __align__(16) uint16_t s_union_k[kInter];  // 8,192 B
+
+    const int slot = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait<kPdl>();
+
+    if (slot >= d_num_tiles[0]) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int offset = d_tile_offset[slot];
+    const int cnt = d_tile_count[slot];
+    if (cnt <= 0) {
+        if (tid == 0) union_k_count[slot] = 0;
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    if (tid < cnt) {
+        s_route[tid] = kSortedAct ? (offset + tid) : d_slot_route[offset + tid];
+    }
+    __syncthreads();
+
+    // Build 4096-bit union activity mask across all cnt tokens (2 passes x 2048 k-channels).
+    // Branchless magnitude OR across cnt rows in 4 uint32s -> 4-lane warp shuffle -> s_k_mask[128].
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int k_chunk = pass * 2048 + tid * 8;
+        uint32_t or0 = 0u, or1 = 0u, or2 = 0u, or3 = 0u;
+#pragma unroll 1
+        for (int m = 0; m < cnt; ++m) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                act + static_cast<int64_t>(s_route[m]) * kInter + k_chunk);
+            or0 |= (raw.x & 0x7FFF7FFFu);
+            or1 |= (raw.y & 0x7FFF7FFFu);
+            or2 |= (raw.z & 0x7FFF7FFFu);
+            or3 |= (raw.w & 0x7FFF7FFFu);
+        }
+        uint32_t b8 = 0u;
+        if (or0 & 0x0000FFFFu) b8 |= (1u << 0);
+        if (or0 & 0xFFFF0000u) b8 |= (1u << 1);
+        if (or1 & 0x0000FFFFu) b8 |= (1u << 2);
+        if (or1 & 0xFFFF0000u) b8 |= (1u << 3);
+        if (or2 & 0x0000FFFFu) b8 |= (1u << 4);
+        if (or2 & 0xFFFF0000u) b8 |= (1u << 5);
+        if (or3 & 0x0000FFFFu) b8 |= (1u << 6);
+        if (or3 & 0xFFFF0000u) b8 |= (1u << 7);
+
+        uint32_t w32 = b8 << ((lane & 3) * 8);
+        w32 |= __shfl_xor_sync(0xffffffffu, w32, 1);
+        w32 |= __shfl_xor_sync(0xffffffffu, w32, 2);
+        if ((lane & 3) == 0) {
+            s_k_mask[k_chunk >> 5] = w32;
+        }
+    }
+    __syncthreads();
+
+    // Warp-level __popc + prefix scan over the 128 mask words (warps 0..3).
+    uint32_t my_mask = 0u;
+    int my_cnt = 0;
+    int excl_in_warp = 0;
+    if (tid < 128) {
+        my_mask = s_k_mask[tid];
+        my_cnt = __popc(my_mask);
+        int scan = my_cnt;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, scan, d);
+            if (lane >= d) scan += v;
+        }
+        excl_in_warp = scan - my_cnt;
+        if (lane == 31) {
+            s_warp_pop[warp] = scan;
+        }
+    }
+    __syncthreads();
+
+    const int n_act = s_warp_pop[0] + s_warp_pop[1] + s_warp_pop[2] + s_warp_pop[3];
+    if (tid == 0) {
+        union_k_count[slot] = n_act;
+    }
+    if (n_act == 0) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int n_act_pad = (n_act + 15) & ~15;
+
+    if (tid < 128 && my_mask != 0u) {
+        int warp_base = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (u < warp) warp_base += s_warp_pop[u];
+        }
+        int pos = warp_base + excl_in_warp;
+        const int k_base = tid * 32;
+        uint32_t mm = my_mask;
+        while (mm != 0u) {
+            const int bit = __ffs(static_cast<int>(mm)) - 1;
+            mm &= (mm - 1u);
+            s_union_k[pos++] = static_cast<uint16_t>(k_base + bit);
+        }
+    }
+    if (tid < 16) {
+        const int pad_pos = n_act + tid;
+        if (pad_pos < n_act_pad) {
+            s_union_k[pad_pos] = 0u;
+        }
+    }
+    __syncthreads();
+
+    // Vectorized store of padded union_k_idx[slot, 0..n_act_pad-1].
+    const int idx_vecs = n_act_pad >> 3;  // 8 uint16 per uint4
+    uint4* idx_dst = reinterpret_cast<uint4*>(union_k_idx + static_cast<int64_t>(slot) * kInter);
+    const uint4* idx_src = reinterpret_cast<const uint4*>(s_union_k);
+    for (int i = tid; i < idx_vecs; i += 256) {
+        idx_dst[i] = idx_src[i];
+    }
+
+    // Gather cnt x n_act_pad BF16 submatrix into compact act_compact[(offset+m), 0..n_act_pad-1].
+    // Each thread writes 2 consecutive BF16s (4B -> 128B exact cache line per warp, zero extra sync).
+    const bf16 zero_bf16 = __float2bfloat16_rn(0.0f);
+    for (int m = 0; m < cnt; ++m) {
+        const bf16* src_row = act + static_cast<int64_t>(s_route[m]) * kInter;
+        bf16* dst_row = act_compact + static_cast<int64_t>(offset + m) * kInter;
+        for (int j0 = tid * 2; j0 < n_act_pad; j0 += 512) {
+            const int j1 = j0 + 1;
+            const bf16 v0 = (j0 < n_act) ? __ldg(src_row + s_union_k[j0]) : zero_bf16;
+            const bf16 v1 = (j1 < n_act) ? __ldg(src_row + s_union_k[j1]) : zero_bf16;
+            *reinterpret_cast<__nv_bfloat162*>(dst_row + j0) = __halves2bfloat162(v0, v1);
+        }
+    }
+
+    pdl_trigger<kPdl>();
+}
+
+template <int kSplitK, bool kPdl>
+__global__ void __launch_bounds__(256, 4) c2_unionk_down_bf16tc_kernel(
+    const bf16* __restrict__ act_compact,
+    const uint16_t* __restrict__ union_k_idx,
+    const int* __restrict__ union_k_count,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ w2_km,
+    const uint8_t* __restrict__ w2_sf_km,
+    void* __restrict__ out_buf,
+    const int* __restrict__ d_num_tiles,
+    const int* __restrict__ d_tile_expert,
+    const int* __restrict__ d_tile_offset,
+    const int* __restrict__ d_tile_count,
+    const int* __restrict__ d_slot_route,
+    const float* __restrict__ d_slot_weight) {
+    // 3-stage SMEM pipeline: s_A (2,304 B) + s_B (13,056 B, reused for epilogue) + meta (128 B) = 15.1 KiB.
+    __shared__ __align__(16) uint16_t s_A_raw[kUnionStages][kUnionBM][kUnionAStride];
+    __shared__ __align__(16) uint8_t s_B_raw[kUnionStages * kUnionBK * kUnionBStride * sizeof(uint16_t)];
+    __shared__ int s_rt[kUnionBM];
+    __shared__ float s_tw[kUnionBM];
+
+    const int slot = static_cast<int>(blockIdx.y);
+    const int bx = static_cast<int>(blockIdx.x);
+    const int n_blk_idx = (kSplitK > 1) ? (bx % kUnionNBlocks) : bx;
+    const int bk = (kSplitK > 1) ? (bx / kUnionNBlocks) : 0;
+    const int n_blk = n_blk_idx * kUnionBN;  // 0, 128, 256, 384, 512, 640
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0..7 -> 1x8 warp layout over BN=128 (16 cols/warp)
+    const int lane = tid & 31;
+    const int g = lane >> 2;     // 0..7
+    const int t = lane & 3;      // 0..3
+
+    pdl_wait<kPdl>();
+
+    if (slot >= d_num_tiles[0]) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int expert = d_tile_expert[slot] & 0xFFFF;
+    const int offset = d_tile_offset[slot];
+    const int cnt = d_tile_count[slot];
+    const int n_act = union_k_count[slot];
+
+    if (tid < cnt) {
+        const int r = d_slot_route[offset + tid];
+        s_rt[tid] = r;
+        s_tw[tid] = (d_slot_weight != nullptr) ? d_slot_weight[offset + tid] : topk_weights[r];
+    }
+    __syncthreads();
+
+    const int num_k_tiles = (n_act + kUnionBK - 1) >> 4;
+    int t_beg = 0;
+    int t_end = num_k_tiles;
+    if constexpr (kSplitK > 1) {
+        const int chunk = (num_k_tiles + kSplitK - 1) / kSplitK;
+        t_beg = min(num_k_tiles, bk * chunk);
+        t_end = min(num_k_tiles, t_beg + chunk);
+    }
+    const int t_cnt = t_end - t_beg;
+
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (t_cnt > 0) {
+        const uint16_t* k_idx_row = union_k_idx + static_cast<int64_t>(slot) * kInter;
+        const int rk = tid >> 4;       // 0..15 (k row inside BK=16)
+        const int col_grp = tid & 15;  // 0..15 (8 contiguous N cols inside BN=128)
+        const int col_n = n_blk + col_grp * 8;
+        const uint8_t* w_exp_col =
+            w2_km + static_cast<int64_t>(expert) * kDownExpertBytes + (col_n >> 1);
+        const uint8_t* sf_exp_col =
+            w2_sf_km + static_cast<int64_t>(expert) * kDownSfExpertBytes + col_n;
+
+        uint16_t* s_B = reinterpret_cast<uint16_t*>(s_B_raw);
+        constexpr int kBStageElems = kUnionBK * kUnionBStride;
+
+        const int a_ld_row = lane & 15;
+        const int a_ld_col = (lane >> 4) * 8;
+        const int b_ld_rk = lane & 15;
+        const int b_ld_col = warp * 16 + ((lane >> 4) * 8);
+
+        auto issue_a = [&](int tile_idx, int st) {
+            if (tid < 32) {
+                const int row = tid >> 1;   // 0..15
+                const int half = tid & 1;   // 0..1 (8 BF16s = 16 B)
+                const bf16* src = act_compact +
+                                  static_cast<int64_t>(offset + (row < cnt ? row : 0)) * kInter +
+                                  tile_idx * kUnionBK + half * 8;
+                cp_async16_pred_l2_256(&s_A_raw[st][row][half * 8], src, (row < cnt) ? 16 : 0);
+            }
+            cp_commit();
+        };
+
+        auto load_w = [&](int tile_idx, uint32_t& q_out, uint2& sf_out) {
+            const int j = tile_idx * kUnionBK + rk;
+            if (j < n_act) {
+                const int k_orig = static_cast<int>(__ldg(k_idx_row + j));
+                q_out = load_w_u32<true>(w_exp_col + static_cast<int64_t>(k_orig) * kDownRowBytes);
+                sf_out = load_sf_u2<true>(sf_exp_col + static_cast<int64_t>(k_orig >> 5) * kHidden);
+            } else {
+                q_out = 0u;
+                sf_out = make_uint2(0u, 0u);
+            }
+        };
+
+        // Prologue: issue up to 2 stages of A via cp.async + prefetch stage 0 weights/scales.
+        issue_a(t_beg, 0);
+        if (t_cnt > 1) {
+            issue_a(t_beg + 1, 1);
+        }
+        uint32_t q_cur = 0u;
+        uint2 sf_cur = make_uint2(0u, 0u);
+        load_w(t_beg, q_cur, sf_cur);
+
+#pragma unroll 1
+        for (int it = 0; it < t_cnt; ++it) {
+            const int st = it % kUnionStages;
+
+            // Wait for s_A[st] cp.async while unpacking q_cur x sf_cur -> s_B[st].
+            if (it + 1 < t_cnt) {
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
+            }
+            uint16_t* s_B_st = s_B + st * kBStageElems;
+            *reinterpret_cast<uint4*>(s_B_st + rk * kUnionBStride + col_grp * 8) =
+                dequant_kmajor_8_bf16(q_cur, sf_cur);
+            __syncthreads();
+
+            // Safe to issue cp.async into (it + 2) % 3 = (it - 1) % 3 right after __syncthreads().
+            if (it + 2 < t_cnt) {
+                issue_a(t_beg + it + 2, (it + 2) % kUnionStages);
+            }
+
+            // Prefetch next K-tile weights/scales to overlap HBM latency with ldmatrix + MMA.
+            uint32_t q_next = 0u;
+            uint2 sf_next = make_uint2(0u, 0u);
+            if (it + 1 < t_cnt) {
+                load_w(t_beg + it + 1, q_next, sf_next);
+            }
+
+            uint32_t a_frag[4];
+            ldmatrix_x4(
+                a_frag[0], a_frag[1], a_frag[2], a_frag[3],
+                smem_u32(&s_A_raw[st][a_ld_row][a_ld_col]));
+
+            uint32_t b0_0, b1_0, b0_1, b1_1;
+            ldmatrix_x4_trans(
+                b0_0, b1_0, b0_1, b1_1,
+                smem_u32(s_B_st + b_ld_rk * kUnionBStride + b_ld_col));
+
+            mma_m16n8k16(acc0, a_frag, b0_0, b1_0);
+            mma_m16n8k16(acc1, a_frag, b0_1, b1_1);
+
+            q_cur = q_next;
+            sf_cur = sf_next;
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: reuse s_B_raw for coalesced 16B stores (handles zeroed acc cleanly when t_cnt == 0).
+    const int n0 = warp * 16 + 2 * t;
+    const int n1 = warp * 16 + 8 + 2 * t;
+
+    if constexpr (kSplitK > 1) {
+        float* s_out_f32 = reinterpret_cast<float*>(s_B_raw);
+        if (g < cnt) {
+            s_out_f32[g * kUnionBN + n0]     = acc0[0];
+            s_out_f32[g * kUnionBN + n0 + 1] = acc0[1];
+            s_out_f32[g * kUnionBN + n1]     = acc1[0];
+            s_out_f32[g * kUnionBN + n1 + 1] = acc1[1];
+        }
+        if (g + 8 < cnt) {
+            s_out_f32[(g + 8) * kUnionBN + n0]     = acc0[2];
+            s_out_f32[(g + 8) * kUnionBN + n0 + 1] = acc0[3];
+            s_out_f32[(g + 8) * kUnionBN + n1]     = acc1[2];
+            s_out_f32[(g + 8) * kUnionBN + n1 + 1] = acc1[3];
+        }
+        __syncthreads();
+        pdl_trigger<kPdl>();
+
+        // 128 FP32 = 32 float4 vectors per row.
+        const int total_vecs = cnt * 32;
+        float* partial_out = reinterpret_cast<float*>(out_buf);
+        for (int idx = tid; idx < total_vecs; idx += 256) {
+            const int row = idx >> 5;
+            const int v = idx & 31;
+            const float4 val = *reinterpret_cast<const float4*>(s_out_f32 + row * kUnionBN + v * 4);
+            *reinterpret_cast<float4*>(
+                partial_out + (static_cast<int64_t>(s_rt[row]) * kSplitK + bk) * kHidden +
+                n_blk + v * 4) = val;
+        }
+    } else {
+        bf16* s_out_bf16 = reinterpret_cast<bf16*>(s_B_raw);
+        if (g < cnt) {
+            const float tw0 = s_tw[g];
+            *reinterpret_cast<__nv_bfloat162*>(s_out_bf16 + g * kUnionBN + n0) =
+                __floats2bfloat162_rn(bf16_round(acc0[0]) * tw0, bf16_round(acc0[1]) * tw0);
+            *reinterpret_cast<__nv_bfloat162*>(s_out_bf16 + g * kUnionBN + n1) =
+                __floats2bfloat162_rn(bf16_round(acc1[0]) * tw0, bf16_round(acc1[1]) * tw0);
+        }
+        if (g + 8 < cnt) {
+            const float tw1 = s_tw[g + 8];
+            *reinterpret_cast<__nv_bfloat162*>(s_out_bf16 + (g + 8) * kUnionBN + n0) =
+                __floats2bfloat162_rn(bf16_round(acc0[2]) * tw1, bf16_round(acc0[3]) * tw1);
+            *reinterpret_cast<__nv_bfloat162*>(s_out_bf16 + (g + 8) * kUnionBN + n1) =
+                __floats2bfloat162_rn(bf16_round(acc1[2]) * tw1, bf16_round(acc1[3]) * tw1);
+        }
+        __syncthreads();
+        pdl_trigger<kPdl>();
+
+        // 128 BF16 = 16 uint4 vectors per row.
+        const int total_vecs = cnt * 16;
+        bf16* routed_out = reinterpret_cast<bf16*>(out_buf);
+        for (int idx = tid; idx < total_vecs; idx += 256) {
+            const int row = idx >> 4;
+            const int v = idx & 15;
+            const uint4 val = *reinterpret_cast<const uint4*>(s_out_bf16 + row * kUnionBN + v * 8);
+            *reinterpret_cast<uint4*>(
+                routed_out + static_cast<int64_t>(s_rt[row]) * kHidden + n_blk + v * 8) = val;
+        }
+    }
+}
+
+// ============================================================================
+// 8C. v0.51.0 Round 2: Resident-Marlin Direct-Read Union-K BF16-TC FC2 (0 B Extra VRAM!)
+//     Directly reads resident Marlin `w2 [E, 256, 1536]` int32 & `w2_scale [E, 128, 768]`
+//     without duplicating or mutating `w2` (100% shared with prefill!).
+//
+//     Key SM120 Marlin-Quad insight:
+//       In Marlin `w2`, each 16B `uint4` word at `(e, kt, n_tile, lane = 4*g + tm)` holds the
+//       EXACT 4-K-row fragment `{16*kt + 2*tm, +1, +8, +9}` for MMA lane `(g, t)` of
+//       `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` across all 4 `w` slices (8 N-cols).
+//       Because `mma.m16n8k16` pairs lane `(g, t)`'s 4 A-elements exclusively with lane `(g, t)`'s
+//       4 B-elements across `t = 0..3`, ANY 4 arbitrary active Marlin quads `(qid_0..qid_3)` pack
+//       directly into one `BK=16` MMA step with:
+//         - ZERO SMEM in the mainloop (no `s_A`, no `s_B`, no `ldmatrix.trans`!)
+//         - ZERO `__syncthreads()` in the K-loop
+//         - Sector-exact 32B `ldg_marlin_w_sparse` loads (never pulls skipped sectors)
+//         - Single-mul fast E8M0 scale fusion + L1-cached `w2_scale`
+//         - Warp-split-K inside CTA (zero global FP32 partials, direct coalesced `routed` write)
+// ============================================================================
+
+constexpr int kDownQuads = kInter / 4;  // 1024 Marlin quads (256 kt x 4 tm)
+
+template <bool kPdl, bool kSortedAct>
+__global__ void __launch_bounds__(256, 4) c2_unionk_marlin_quad_compact_kernel(
+    const bf16* __restrict__ act,
+    const int* __restrict__ d_num_tiles,
+    const int* __restrict__ d_tile_offset,
+    const int* __restrict__ d_tile_count,
+    const int* __restrict__ d_slot_route,
+    uint16_t* __restrict__ union_quad_idx,
+    int* __restrict__ union_quad_count,
+    bf16* __restrict__ act_compact) {
+    __shared__ int s_route[kUnionBM];
+    __shared__ int s_warp_cnt[8];
+    __shared__ __align__(16) uint16_t s_union_q[kDownQuads];  // 2,048 B
+
+    const int slot = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);  // 0..255 == kt
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait<kPdl>();
+
+    if (slot >= d_num_tiles[0]) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int offset = d_tile_offset[slot];
+    const int cnt = d_tile_count[slot];
+    if (cnt <= 0) {
+        if (tid == 0) union_quad_count[slot] = 0;
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    if (tid < cnt) {
+        s_route[tid] = kSortedAct ? (offset + tid) : d_slot_route[offset + tid];
+    }
+    __syncthreads();
+
+    // Thread `tid` owns `kt = tid` (16 contiguous BF16s = 4 Marlin quads):
+    //   tm=0: {k0,k1,k8,k9}   -> (r0.x, r1.x)
+    //   tm=1: {k2,k3,k10,k11} -> (r0.y, r1.y)
+    //   tm=2: {k4,k5,k12,k13} -> (r0.z, r1.z)
+    //   tm=3: {k6,k7,k14,k15} -> (r0.w, r1.w)
+    uint32_t or0 = 0u, or1 = 0u, or2 = 0u, or3 = 0u;
+#pragma unroll 1
+    for (int m = 0; m < cnt; ++m) {
+        const bf16* p = act + static_cast<int64_t>(s_route[m]) * kInter + tid * 16;
+        const uint4 r0 = *reinterpret_cast<const uint4*>(p);
+        const uint4 r1 = *reinterpret_cast<const uint4*>(p + 8);
+        or0 |= ((r0.x | r1.x) & 0x7FFF7FFFu);
+        or1 |= ((r0.y | r1.y) & 0x7FFF7FFFu);
+        or2 |= ((r0.z | r1.z) & 0x7FFF7FFFu);
+        or3 |= ((r0.w | r1.w) & 0x7FFF7FFFu);
+    }
+
+    const uint32_t q4 = (or0 != 0u ? 1u : 0u) | (or1 != 0u ? 2u : 0u) |
+                        (or2 != 0u ? 4u : 0u) | (or3 != 0u ? 8u : 0u);
+    const int my_cnt = __popc(q4);
+
+    int scan = my_cnt;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, scan, d);
+        if (lane >= d) scan += v;
+    }
+    const int excl_in_warp = scan - my_cnt;
+    if (lane == 31) {
+        s_warp_cnt[warp] = scan;
+    }
+    __syncthreads();
+
+    int warp_base = 0;
+    int n_quads = 0;
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int wc = s_warp_cnt[u];
+        if (u < warp) warp_base += wc;
+        n_quads += wc;
+    }
+
+    if (tid == 0) {
+        union_quad_count[slot] = n_quads;
+    }
+    if (n_quads == 0) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int n_quads_pad = (n_quads + 3) & ~3;
+    if (q4 != 0u) {
+        int pos = warp_base + excl_in_warp;
+        const int q_base = tid * 4;
+        if (q4 & 1u) s_union_q[pos++] = static_cast<uint16_t>(q_base + 0);
+        if (q4 & 2u) s_union_q[pos++] = static_cast<uint16_t>(q_base + 1);
+        if (q4 & 4u) s_union_q[pos++] = static_cast<uint16_t>(q_base + 2);
+        if (q4 & 8u) s_union_q[pos++] = static_cast<uint16_t>(q_base + 3);
+    }
+    if (tid < 4) {
+        const int pad_pos = n_quads + tid;
+        if (pad_pos < n_quads_pad) {
+            s_union_q[pad_pos] = 0u;
+        }
+    }
+    __syncthreads();
+
+    // Coalesced 8B (4 uint16) vectorized store of union_quad_idx[slot, 0..n_quads_pad-1].
+    const int idx_vecs = n_quads_pad >> 2;
+    uint2* idx_dst = reinterpret_cast<uint2*>(
+        union_quad_idx + static_cast<int64_t>(slot) * kDownQuads);
+    const uint2* idx_src = reinterpret_cast<const uint2*>(s_union_q);
+    for (int i = tid; i < idx_vecs; i += 256) {
+        idx_dst[i] = idx_src[i];
+    }
+
+    // Gather cnt x n_quads_pad quads into act_compact[(offset+m), 4*q .. 4*q+3] as exact
+    // `{bf16(k0), bf16(k0+1), bf16(k0+8), bf16(k0+9)}` uint2 (256B coalesced warp stores).
+    for (int m = 0; m < cnt; ++m) {
+        const bf16* src_row = act + static_cast<int64_t>(s_route[m]) * kInter;
+        uint2* dst_row = reinterpret_cast<uint2*>(
+            act_compact + static_cast<int64_t>(offset + m) * kInter);
+        for (int q = tid; q < n_quads_pad; q += 256) {
+            uint2 v = make_uint2(0u, 0u);
+            if (q < n_quads) {
+                const int qid = static_cast<int>(s_union_q[q]);
+                const int k0 = ((qid >> 2) << 4) + ((qid & 3) << 1);
+                v.x = __ldg(reinterpret_cast<const uint32_t*>(src_row + k0));
+                v.y = __ldg(reinterpret_cast<const uint32_t*>(src_row + k0 + 8));
+            }
+            dst_row[q] = v;
+        }
+    }
+
+    pdl_trigger<kPdl>();
+}
+
+template <int kNWarps, int kSK, int kMinBlocks, bool kPdl>
+__global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) c2_unionk_down_marlin_tc_kernel(
+    const bf16* __restrict__ act_compact,
+    const uint16_t* __restrict__ union_quad_idx,
+    const int* __restrict__ union_quad_count,
+    const float* __restrict__ topk_weights,
+    const uint32_t* __restrict__ w2_marlin,
+    const uint8_t* __restrict__ s2_marlin,
+    bf16* __restrict__ routed,
+    const int* __restrict__ d_num_tiles,
+    const int* __restrict__ d_tile_expert,
+    const int* __restrict__ d_tile_offset,
+    const int* __restrict__ d_tile_count,
+    const int* __restrict__ d_slot_route,
+    const float* __restrict__ d_slot_weight) {
+    constexpr int kWarps = kNWarps * kSK;
+    constexpr int kThreads = kWarps * 32;
+    constexpr int kDownNBlocks = kDownNTiles / kNWarps;
+    constexpr int64_t kWStepKt = static_cast<int64_t>(kDownNTiles) * kTileWords;  // 1536
+
+    __shared__ float red[kNWarps][kSK][8][kTileN + 4];
+    __shared__ int s_rt[kUnionBM];
+    __shared__ float s_tw[kUnionBM];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n_warp = (kNWarps == 1) ? 0 : (warp % kNWarps);
+    const int k_warp = (kNWarps == 1) ? warp : (warp / kNWarps);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int slot = static_cast<int>(blockIdx.x) / kDownNBlocks;
+    const int n_block = static_cast<int>(blockIdx.x) % kDownNBlocks;
+    const int n_tile = n_block * kNWarps + n_warp;
+
+    pdl_wait<kPdl>();
+
+    if (slot >= d_num_tiles[0]) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+
+    const int expert = d_tile_expert[slot] & 0xFFFF;
+    const int offset = d_tile_offset[slot];
+    const int cnt = d_tile_count[slot];
+    if (cnt <= 0) {
+        pdl_trigger<kPdl>();
+        return;
+    }
+    const int n_quads = union_quad_count[slot];
+    const int n_steps = (n_quads + 3) >> 2;
+
+    const int chunk = (n_steps + kSK - 1) / kSK;
+    const int step_beg = min(n_steps, k_warp * chunk);
+    const int step_end = min(n_steps, step_beg + chunk);
+
+    const uint16_t* q_idx_row = union_quad_idx + static_cast<int64_t>(slot) * kDownQuads;
+    const uint32_t* w_exp_nt =
+        w2_marlin + static_cast<int64_t>(expert) * kDownExpertWords +
+        static_cast<int64_t>(n_tile) * kTileWords + g * 16;
+    const uint8_t* s_exp_nt =
+        s2_marlin + static_cast<int64_t>(expert) * kDownKGroups * kHidden +
+        n_tile * kTileN + g * 8;
+
+    auto load_quad = [&](int q, uint4& q_out, uint2& sv_out) {
+        if (q < n_quads) {
+            const int qid = static_cast<int>(__ldg(q_idx_row + q));
+            const int kt = qid >> 2;
+            const int tm = qid & 3;
+            const int kg = qid >> 3;
+            q_out = ldg_marlin_w_sparse(w_exp_nt + static_cast<int64_t>(kt) * kWStepKt + tm * 4);
+            sv_out = ldg_marlin_sf_l1(s_exp_nt + static_cast<int64_t>(kg) * kHidden);
+        } else {
+            q_out = make_uint4(0u, 0u, 0u, 0u);
+            sv_out = make_uint2(0u, 0u);
+        }
+    };
+
+    auto store_rows = [&](int num_rows, int rt_base) {
+        constexpr int kRowPairs = kNWarps * (kTileN / 2);
+        const int total_pairs = num_rows * kRowPairs;
+        for (int idx = tid; idx < total_pairs; idx += kThreads) {
+            const int row = idx / kRowPairs;
+            const int p_all = idx % kRowPairs;
+            const int nw = p_all >> 5;
+            const int p = p_all & 31;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+#pragma unroll
+            for (int kw = 0; kw < kSK; ++kw) {
+                const float2 v = *reinterpret_cast<const float2*>(&red[nw][kw][row][p * 2]);
+                s0 += v.x;
+                s1 += v.y;
+            }
+            const float tw = s_tw[rt_base + row];
+            *reinterpret_cast<__nv_bfloat162*>(
+                routed + static_cast<int64_t>(s_rt[rt_base + row]) * kHidden +
+                (n_block * kNWarps + nw) * kTileN + p * 2) =
+                __floats2bfloat162_rn(bf16_round(s0) * tw, bf16_round(s1) * tw);
+        }
+    };
+
+    if (cnt > 8) {
+        const uint2* ac0 = reinterpret_cast<const uint2*>(
+            act_compact + static_cast<int64_t>(offset + g) * kInter);
+        const uint2* ac1 = reinterpret_cast<const uint2*>(
+            act_compact + static_cast<int64_t>(offset + (g + 8 < cnt ? g + 8 : 0)) * kInter);
+
+        float acc0[4][4] = {};
+        float acc1[4][4] = {};
+
+        if (step_beg < step_end) {
+            uint4 qw_c;
+            uint2 sv_c;
+            load_quad(step_beg * 4 + t, qw_c, sv_c);
+
+#pragma unroll 1
+            for (int step = step_beg; step < step_end; ++step) {
+                const int q_now = step * 4 + t;
+                const bool v_now = (q_now < n_quads);
+                const uint2 ab0 = v_now ? __ldg(ac0 + q_now) : make_uint2(0u, 0u);
+                const uint2 ab1 = (g + 8 < cnt && v_now) ? __ldg(ac1 + q_now) : make_uint2(0u, 0u);
+
+                uint4 qw_n = make_uint4(0u, 0u, 0u, 0u);
+                uint2 sv_n = make_uint2(0u, 0u);
+                if (step + 1 < step_end) {
+                    load_quad((step + 1) * 4 + t, qw_n, sv_n);
+                }
+
+                mma_mxfp4_tile_2x_sv_fast(acc0, acc1, qw_c, sv_c, ab0.x, ab0.y, ab1.x, ab1.y);
+                qw_c = qw_n;
+                sv_c = sv_n;
+            }
+        }
+
+        // Pass 1: rows 0..7
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = 2 * t + (i & 1);
+                const int n = w * 16 + g + (i >= 2 ? 8 : 0);
+                red[n_warp][k_warp][row][n] = acc0[w][i];
+            }
+        }
+        if (tid < cnt) {
+            const int r_id = d_slot_route[offset + tid];
+            s_rt[tid] = r_id;
+            s_tw[tid] = (d_slot_weight != nullptr) ? d_slot_weight[offset + tid] : topk_weights[r_id];
+        }
+        __syncthreads();
+        store_rows(8, 0);
+        __syncthreads();
+
+        // Pass 2: rows 8..cnt-1
+        const int rows1 = cnt - 8;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = 2 * t + (i & 1);
+                const int n = w * 16 + g + (i >= 2 ? 8 : 0);
+                if (row < rows1) {
+                    red[n_warp][k_warp][row][n] = acc1[w][i];
+                }
+            }
+        }
+        __syncthreads();
+        pdl_trigger<kPdl>();
+        store_rows(rows1, 8);
+        return;
+    }
+
+    const uint2* ac0 = reinterpret_cast<const uint2*>(
+        act_compact + static_cast<int64_t>(offset + (g < cnt ? g : 0)) * kInter);
+
+    float acc0[4][4] = {};
+    if (step_beg < step_end) {
+        uint4 qw_c;
+        uint2 sv_c;
+        load_quad(step_beg * 4 + t, qw_c, sv_c);
+
+#pragma unroll 1
+        for (int step = step_beg; step < step_end; ++step) {
+            const int q_now = step * 4 + t;
+            const uint2 ab0 = (g < cnt && q_now < n_quads) ? __ldg(ac0 + q_now) : make_uint2(0u, 0u);
+
+            uint4 qw_n = make_uint4(0u, 0u, 0u, 0u);
+            uint2 sv_n = make_uint2(0u, 0u);
+            if (step + 1 < step_end) {
+                load_quad((step + 1) * 4 + t, qw_n, sv_n);
+            }
+
+            mma_mxfp4_tile_1x_sv_fast(acc0, qw_c, sv_c, ab0.x, ab0.y);
+            qw_c = qw_n;
+            sv_c = sv_n;
+        }
+    }
+
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = 2 * t + (i & 1);
+            const int n = w * 16 + g + (i >= 2 ? 8 : 0);
+            if (row < cnt) {
+                red[n_warp][k_warp][row][n] = acc0[w][i];
+            }
+        }
+    }
+    if (tid < cnt) {
+        const int r_id = d_slot_route[offset + tid];
+        s_rt[tid] = r_id;
+        s_tw[tid] = (d_slot_weight != nullptr) ? d_slot_weight[offset + tid] : topk_weights[r_id];
+    }
+    __syncthreads();
+    pdl_trigger<kPdl>();
+    store_rows(cnt, 0);
 }
 
 // ============================================================================
@@ -2862,6 +3751,741 @@ inline void dispatch_c2_sparse_fused_core(
         tokens, num_experts, routed_ptr, ids_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
 }
 
+template <bool kPdl>
+inline void dispatch_c2_unionk_down_tc_core(
+    int tokens,
+    int num_experts,
+    const bf16* act_ptr,
+    const uint8_t* w2_km_ptr,
+    const uint8_t* w2_sf_ptr,
+    const int* ids_ptr,
+    const float* w_ptr,
+    bf16* out_ptr,
+    const bf16* fc2_norm_ptr,
+    float fc2_norm_eps,
+    const int* pre_expert_offsets,
+    const int* pre_sorted_routes,
+    const c10::Device& device,
+    const at::Tensor& like,
+    cudaStream_t stream) {
+    const int routes = tokens * kTopK;
+    const int max_slots = std::min(routes, num_experts + routes / kUnionBM);
+
+    // Split-K when max_slots < 94 to keep all 188 SM120 SMs saturated (6 * max_slots * split_k).
+    int split_k = 1;
+    if (max_slots < 32) {
+        split_k = 3;
+    } else if (max_slots < 94) {
+        split_k = 2;
+    }
+
+    const bool use_pre_grouped = (pre_expert_offsets != nullptr && pre_sorted_routes != nullptr);
+    const bool use_decode_path = (!use_pre_grouped && tokens <= kMaxDecodeTokens && num_experts <= kHistMaxExperts);
+
+    at::Tensor scratch_holder;
+    at::Tensor tmp_kv, tmp_cnt, tmp_act, tmp_routed, tmp_meta;
+
+    bf16* act_compact_ptr = nullptr;
+    uint16_t* union_k_idx_ptr = nullptr;
+    int* union_k_cnt_ptr = nullptr;
+    void* down_out_ptr = nullptr;
+    int* d_num_tiles = nullptr;
+    int* d_tile_expert = nullptr;
+    int* d_tile_offset = nullptr;
+    int* d_tile_count = nullptr;
+    const int* d_slot_route = nullptr;
+    const float* d_slot_weight = nullptr;
+
+    if (use_decode_path) {
+        const bool use_ws = ensure_decode_ws(like, tokens);
+        int max_r_eff = routes;
+        uint8_t* kv_bytes = nullptr;
+        int64_t partial_cap_bytes = 0;
+        bf16* routed_buf = nullptr;
+        float* partial_buf = nullptr;
+        int* meta_ptr = nullptr;
+
+        if (use_ws) {
+            C2DecodeWorkspace& ws = decode_ws_for_dev(device.index());
+            max_r_eff = ws.max_m * kTopK;
+            kv_bytes = reinterpret_cast<uint8_t*>(ws.active_kv.data_ptr<int>());
+            union_k_cnt_ptr = ws.active_cnt.data_ptr<int>();
+            routed_buf = reinterpret_cast<bf16*>(ws.routed.data_ptr());
+            partial_buf = reinterpret_cast<float*>(ws.act.data_ptr());
+            partial_cap_bytes = static_cast<int64_t>(max_r_eff) * kInter * sizeof(bf16);
+            meta_ptr = ws.meta.data_ptr<int>();
+        } else {
+            auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
+            auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+            tmp_kv = at::empty({routes, kInter}, opts_i32);
+            tmp_cnt = at::empty({routes}, opts_i32);
+            tmp_act = at::empty({routes, kInter}, opts_bf16);
+            tmp_routed = at::empty({routes, kHidden}, opts_bf16);
+            tmp_meta = at::empty({1 + 4 * routes}, opts_i32);
+            kv_bytes = reinterpret_cast<uint8_t*>(tmp_kv.data_ptr<int>());
+            union_k_cnt_ptr = tmp_cnt.data_ptr<int>();
+            routed_buf = reinterpret_cast<bf16*>(tmp_routed.data_ptr());
+            partial_buf = reinterpret_cast<float*>(tmp_act.data_ptr());
+            partial_cap_bytes = static_cast<int64_t>(routes) * kInter * sizeof(bf16);
+            meta_ptr = tmp_meta.data_ptr<int>();
+        }
+
+        // Partition ws.active_kv (max_r_eff * 4096 * 4 B) into:
+        //   [0] act_compact: bf16[max_r_eff, 4096]
+        //   [1] union_k_idx: uint16[max_r_eff, 4096]
+        const int64_t half_bytes = static_cast<int64_t>(max_r_eff) * kInter * sizeof(bf16);
+        act_compact_ptr = reinterpret_cast<bf16*>(kv_bytes);
+        union_k_idx_ptr = reinterpret_cast<uint16_t*>(kv_bytes + half_bytes);
+
+        if (split_k == 3 && static_cast<int64_t>(routes) * 3 * kHidden * sizeof(float) > partial_cap_bytes) {
+            split_k = 2;
+        }
+        if (split_k == 2 && static_cast<int64_t>(routes) * 2 * kHidden * sizeof(float) > partial_cap_bytes) {
+            split_k = 1;
+        }
+        down_out_ptr = (split_k > 1) ? static_cast<void*>(partial_buf) : static_cast<void*>(routed_buf);
+
+        d_num_tiles = meta_ptr;
+        d_tile_expert = d_num_tiles + 1;
+        d_tile_count = d_tile_expert + max_r_eff;
+        d_tile_offset = d_tile_count + max_r_eff;
+        int* d_slot_route_mut = d_tile_offset + max_r_eff;
+        d_slot_route = d_slot_route_mut;
+
+        launch_with_pdl(
+            c2_route_decode_hist_kernel<kUnionBM, kPdl>,
+            dim3(1),
+            dim3(512),
+            0,
+            stream,
+            kPdl,
+            ids_ptr, d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route_mut,
+            routes, num_experts);
+    } else {
+        const int64_t off_act_c = 0;
+        const int64_t off_k_idx = off_act_c + align256(static_cast<int64_t>(routes) * kInter * sizeof(bf16));
+        const int64_t off_k_cnt = off_k_idx + align256(static_cast<int64_t>(max_slots) * kInter * sizeof(uint16_t));
+        const int64_t down_bytes = (split_k > 1)
+            ? (static_cast<int64_t>(routes) * split_k * kHidden * sizeof(float))
+            : (static_cast<int64_t>(routes) * kHidden * sizeof(bf16));
+        const int64_t off_down = off_k_cnt + align256(static_cast<int64_t>(max_slots) * sizeof(int));
+        const int64_t off_meta = off_down + align256(down_bytes);
+
+        int64_t meta_elems = 1 + 3 * static_cast<int64_t>(max_slots);
+        int64_t total_bytes = 0;
+        int64_t off_slot_w = 0;
+        if (use_pre_grouped) {
+            total_bytes = off_meta + align256(meta_elems * sizeof(int));
+        } else {
+            TORCH_CHECK(num_experts <= kHistMaxExperts,
+                        "qf_moe_mxfp4_c2_unionk_down_tc: requires num_experts <= 2048");
+            meta_elems += static_cast<int64_t>(kRouteChunks) * num_experts + routes;
+            off_slot_w = off_meta + align256(meta_elems * sizeof(int));
+            total_bytes = off_slot_w + align256(static_cast<int64_t>(routes) * sizeof(float));
+        }
+
+        scratch_holder = acquire_c2_prefill_scratch(device, total_bytes, stream);
+        uint8_t* base = scratch_holder.data_ptr<uint8_t>();
+        act_compact_ptr = reinterpret_cast<bf16*>(base + off_act_c);
+        union_k_idx_ptr = reinterpret_cast<uint16_t*>(base + off_k_idx);
+        union_k_cnt_ptr = reinterpret_cast<int*>(base + off_k_cnt);
+        down_out_ptr = static_cast<void*>(base + off_down);
+
+        if (use_pre_grouped) {
+            d_num_tiles = reinterpret_cast<int*>(base + off_meta);
+            d_tile_expert = d_num_tiles + 1;
+            d_tile_offset = d_tile_expert + max_slots;
+            d_tile_count = d_tile_offset + max_slots;
+            d_slot_route = pre_sorted_routes;
+
+            launch_with_pdl(
+                c2_build_tiles_from_offsets_kernel<kUnionBM, kPdl>,
+                dim3(1),
+                dim3(256),
+                0,
+                stream,
+                kPdl,
+                pre_expert_offsets, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, num_experts);
+        } else {
+            int* part_cnt = reinterpret_cast<int*>(base + off_meta);
+            d_num_tiles = part_cnt + kRouteChunks * num_experts;
+            d_tile_expert = d_num_tiles + 1;
+            d_tile_offset = d_tile_expert + max_slots;
+            d_tile_count = d_tile_offset + max_slots;
+            int* d_slot_route_mut = d_tile_count + max_slots;
+            float* d_slot_weight_mut = reinterpret_cast<float*>(base + off_slot_w);
+            d_slot_route = d_slot_route_mut;
+            d_slot_weight = d_slot_weight_mut;
+
+            launch_with_pdl(
+                c2_route_prefill_hist_kernel<kPdl>,
+                dim3(kRouteChunks),
+                dim3(256),
+                static_cast<size_t>(num_experts) * sizeof(int),
+                stream,
+                kPdl,
+                ids_ptr, part_cnt, routes, num_experts);
+
+            launch_with_pdl(
+                c2_route_prefill_scan_scatter_kernel<kUnionBM, kPdl>,
+                dim3(kRouteChunks),
+                dim3(256),
+                static_cast<size_t>(3 * num_experts) * sizeof(int),
+                stream,
+                kPdl,
+                ids_ptr, w_ptr, part_cnt,
+                d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+                static_cast<int*>(nullptr), d_slot_route_mut, d_slot_weight_mut,
+                routes, num_experts);
+        }
+    }
+
+    // Stage A: Union-K bitmask compaction + gather into act_compact.
+    launch_with_pdl(
+        c2_unionk_compact_kernel<kPdl, false>,
+        dim3(static_cast<unsigned>(max_slots)),
+        dim3(256),
+        0,
+        stream,
+        kPdl,
+        act_ptr, d_num_tiles, d_tile_offset, d_tile_count, d_slot_route,
+        union_k_idx_ptr, union_k_cnt_ptr, act_compact_ptr);
+
+    // Stage B: BF16 Tensor-Core Union-K FC2 (mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32).
+    if (split_k == 3) {
+        launch_with_pdl(
+            c2_unionk_down_bf16tc_kernel<3, kPdl>,
+            dim3(static_cast<unsigned>(kUnionNBlocks * 3), static_cast<unsigned>(max_slots)),
+            dim3(256),
+            0,
+            stream,
+            kPdl,
+            act_compact_ptr, union_k_idx_ptr, union_k_cnt_ptr, w_ptr, w2_km_ptr, w2_sf_ptr,
+            down_out_ptr, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+            d_slot_route, d_slot_weight);
+        launch_sum_splitk<kPdl>(
+            3, tokens, num_experts, reinterpret_cast<const float*>(down_out_ptr),
+            ids_ptr, w_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
+    } else if (split_k == 2) {
+        launch_with_pdl(
+            c2_unionk_down_bf16tc_kernel<2, kPdl>,
+            dim3(static_cast<unsigned>(kUnionNBlocks * 2), static_cast<unsigned>(max_slots)),
+            dim3(256),
+            0,
+            stream,
+            kPdl,
+            act_compact_ptr, union_k_idx_ptr, union_k_cnt_ptr, w_ptr, w2_km_ptr, w2_sf_ptr,
+            down_out_ptr, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+            d_slot_route, d_slot_weight);
+        launch_sum_splitk<kPdl>(
+            2, tokens, num_experts, reinterpret_cast<const float*>(down_out_ptr),
+            ids_ptr, w_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
+    } else {
+        launch_with_pdl(
+            c2_unionk_down_bf16tc_kernel<1, kPdl>,
+            dim3(static_cast<unsigned>(kUnionNBlocks), static_cast<unsigned>(max_slots)),
+            dim3(256),
+            0,
+            stream,
+            kPdl,
+            act_compact_ptr, union_k_idx_ptr, union_k_cnt_ptr, w_ptr, w2_km_ptr, w2_sf_ptr,
+            down_out_ptr, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+            d_slot_route, d_slot_weight);
+        launch_sum_topk<kPdl>(
+            tokens, num_experts, reinterpret_cast<const bf16*>(down_out_ptr),
+            ids_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
+    }
+}
+
+template <bool kPdl>
+inline void dispatch_c2_unionk_down_marlin_tc_core(
+    int tokens,
+    int num_experts,
+    const bf16* act_ptr,
+    const uint32_t* w2_marlin_ptr,
+    const uint8_t* s2_marlin_ptr,
+    const int* ids_ptr,
+    const float* w_ptr,
+    bf16* out_ptr,
+    const bf16* fc2_norm_ptr,
+    float fc2_norm_eps,
+    const int* pre_expert_offsets,
+    const int* pre_sorted_routes,
+    const c10::Device& device,
+    const at::Tensor& like,
+    cudaStream_t stream) {
+    const int routes = tokens * kTopK;
+    const bool use_pre_grouped = (pre_expert_offsets != nullptr && pre_sorted_routes != nullptr);
+    const bool use_decode_path =
+        (!use_pre_grouped && tokens <= kMaxDecodeTokens && num_experts <= kHistMaxExperts);
+    const int tile_m = (use_decode_path && tokens <= 8) ? 8 : kUnionBM;
+    const int max_slots = std::min(routes, num_experts + routes / tile_m);
+
+    at::Tensor scratch_holder;
+    at::Tensor tmp_kv, tmp_cnt, tmp_routed, tmp_meta;
+
+    bf16* act_compact_ptr = nullptr;
+    uint16_t* union_quad_idx_ptr = nullptr;
+    int* union_quad_cnt_ptr = nullptr;
+    bf16* routed_ptr = nullptr;
+    int* d_num_tiles = nullptr;
+    int* d_tile_expert = nullptr;
+    int* d_tile_offset = nullptr;
+    int* d_tile_count = nullptr;
+    const int* d_slot_route = nullptr;
+    const float* d_slot_weight = nullptr;
+
+    if (use_decode_path) {
+        const bool use_ws = ensure_decode_ws(like, tokens);
+        int max_r_eff = routes;
+        uint8_t* kv_bytes = nullptr;
+        int* meta_ptr = nullptr;
+
+        if (use_ws) {
+            C2DecodeWorkspace& ws = decode_ws_for_dev(device.index());
+            max_r_eff = ws.max_m * kTopK;
+            kv_bytes = reinterpret_cast<uint8_t*>(ws.active_kv.data_ptr<int>());
+            union_quad_cnt_ptr = ws.active_cnt.data_ptr<int>();
+            routed_ptr = reinterpret_cast<bf16*>(ws.routed.data_ptr());
+            meta_ptr = ws.meta.data_ptr<int>();
+        } else {
+            auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
+            auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+            tmp_kv = at::empty({routes, kInter}, opts_i32);
+            tmp_cnt = at::empty({routes}, opts_i32);
+            tmp_routed = at::empty({routes, kHidden}, opts_bf16);
+            tmp_meta = at::empty({1 + 4 * routes}, opts_i32);
+            kv_bytes = reinterpret_cast<uint8_t*>(tmp_kv.data_ptr<int>());
+            union_quad_cnt_ptr = tmp_cnt.data_ptr<int>();
+            routed_ptr = reinterpret_cast<bf16*>(tmp_routed.data_ptr());
+            meta_ptr = tmp_meta.data_ptr<int>();
+        }
+
+        // Partition active_kv (max_r_eff * 4096 * 4 B) into:
+        //   [0] act_compact:    bf16[max_r_eff, 4096]
+        //   [1] union_quad_idx: uint16[max_r_eff, 1024]
+        const int64_t half_bytes = static_cast<int64_t>(max_r_eff) * kInter * sizeof(bf16);
+        act_compact_ptr = reinterpret_cast<bf16*>(kv_bytes);
+        union_quad_idx_ptr = reinterpret_cast<uint16_t*>(kv_bytes + half_bytes);
+
+        d_num_tiles = meta_ptr;
+        d_tile_expert = d_num_tiles + 1;
+        d_tile_count = d_tile_expert + max_r_eff;
+        d_tile_offset = d_tile_count + max_r_eff;
+        int* d_slot_route_mut = d_tile_offset + max_r_eff;
+        d_slot_route = d_slot_route_mut;
+
+        if (tile_m == 8) {
+            launch_with_pdl(
+                c2_route_decode_hist_kernel<8, kPdl>,
+                dim3(1),
+                dim3(512),
+                0,
+                stream,
+                kPdl,
+                ids_ptr, d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route_mut,
+                routes, num_experts);
+        } else {
+            launch_with_pdl(
+                c2_route_decode_hist_kernel<kUnionBM, kPdl>,
+                dim3(1),
+                dim3(512),
+                0,
+                stream,
+                kPdl,
+                ids_ptr, d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route_mut,
+                routes, num_experts);
+        }
+    } else {
+        const int64_t off_act_c = 0;
+        const int64_t off_q_idx = off_act_c + align256(static_cast<int64_t>(routes) * kInter * sizeof(bf16));
+        const int64_t off_q_cnt = off_q_idx + align256(static_cast<int64_t>(max_slots) * kDownQuads * sizeof(uint16_t));
+        const int64_t off_routed = off_q_cnt + align256(static_cast<int64_t>(max_slots) * sizeof(int));
+        const int64_t off_meta = off_routed + align256(static_cast<int64_t>(routes) * kHidden * sizeof(bf16));
+
+        int64_t meta_elems = 1 + 3 * static_cast<int64_t>(max_slots);
+        int64_t total_bytes = 0;
+        int64_t off_slot_w = 0;
+        if (use_pre_grouped) {
+            total_bytes = off_meta + align256(meta_elems * sizeof(int));
+        } else {
+            TORCH_CHECK(num_experts <= kHistMaxExperts,
+                        "qf_moe_mxfp4_c2_unionk_down_marlin_tc: requires num_experts <= 2048");
+            meta_elems += static_cast<int64_t>(kRouteChunks) * num_experts + routes;
+            off_slot_w = off_meta + align256(meta_elems * sizeof(int));
+            total_bytes = off_slot_w + align256(static_cast<int64_t>(routes) * sizeof(float));
+        }
+
+        scratch_holder = acquire_c2_prefill_scratch(device, total_bytes, stream);
+        uint8_t* base = scratch_holder.data_ptr<uint8_t>();
+        act_compact_ptr = reinterpret_cast<bf16*>(base + off_act_c);
+        union_quad_idx_ptr = reinterpret_cast<uint16_t*>(base + off_q_idx);
+        union_quad_cnt_ptr = reinterpret_cast<int*>(base + off_q_cnt);
+        routed_ptr = reinterpret_cast<bf16*>(base + off_routed);
+
+        if (use_pre_grouped) {
+            d_num_tiles = reinterpret_cast<int*>(base + off_meta);
+            d_tile_expert = d_num_tiles + 1;
+            d_tile_offset = d_tile_expert + max_slots;
+            d_tile_count = d_tile_offset + max_slots;
+            d_slot_route = pre_sorted_routes;
+
+            launch_with_pdl(
+                c2_build_tiles_from_offsets_kernel<kUnionBM, kPdl>,
+                dim3(1),
+                dim3(256),
+                0,
+                stream,
+                kPdl,
+                pre_expert_offsets, d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, num_experts);
+        } else {
+            int* part_cnt = reinterpret_cast<int*>(base + off_meta);
+            d_num_tiles = part_cnt + kRouteChunks * num_experts;
+            d_tile_expert = d_num_tiles + 1;
+            d_tile_offset = d_tile_expert + max_slots;
+            d_tile_count = d_tile_offset + max_slots;
+            int* d_slot_route_mut = d_tile_count + max_slots;
+            float* d_slot_weight_mut = reinterpret_cast<float*>(base + off_slot_w);
+            d_slot_route = d_slot_route_mut;
+            d_slot_weight = d_slot_weight_mut;
+
+            launch_with_pdl(
+                c2_route_prefill_hist_kernel<kPdl>,
+                dim3(kRouteChunks),
+                dim3(256),
+                static_cast<size_t>(num_experts) * sizeof(int),
+                stream,
+                kPdl,
+                ids_ptr, part_cnt, routes, num_experts);
+
+            launch_with_pdl(
+                c2_route_prefill_scan_scatter_kernel<kUnionBM, kPdl>,
+                dim3(kRouteChunks),
+                dim3(256),
+                static_cast<size_t>(3 * num_experts) * sizeof(int),
+                stream,
+                kPdl,
+                ids_ptr, w_ptr, part_cnt,
+                d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+                static_cast<int*>(nullptr), d_slot_route_mut, d_slot_weight_mut,
+                routes, num_experts);
+        }
+    }
+
+    // Stage A: Marlin-Quad Union-K compaction + exact {k0,k1,k8,k9} gather.
+    launch_with_pdl(
+        c2_unionk_marlin_quad_compact_kernel<kPdl, false>,
+        dim3(static_cast<unsigned>(max_slots)),
+        dim3(256),
+        0,
+        stream,
+        kPdl,
+        act_ptr, d_num_tiles, d_tile_offset, d_tile_count, d_slot_route,
+        union_quad_idx_ptr, union_quad_cnt_ptr, act_compact_ptr);
+
+    // Stage B: Resident-Marlin Direct-Read Union-K BF16-TC FC2 (0 SMEM mainloop).
+    if (tokens <= 24) {
+        launch_with_pdl(
+            c2_unionk_down_marlin_tc_kernel<1, 8, 3, kPdl>,
+            dim3(static_cast<unsigned>(max_slots * kDownNTiles)),
+            dim3(256),
+            0,
+            stream,
+            kPdl,
+            act_compact_ptr, union_quad_idx_ptr, union_quad_cnt_ptr, w_ptr,
+            w2_marlin_ptr, s2_marlin_ptr, routed_ptr,
+            d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+            d_slot_route, d_slot_weight);
+    } else {
+        launch_with_pdl(
+            c2_unionk_down_marlin_tc_kernel<2, 4, 3, kPdl>,
+            dim3(static_cast<unsigned>(max_slots * (kDownNTiles / 2))),
+            dim3(256),
+            0,
+            stream,
+            kPdl,
+            act_compact_ptr, union_quad_idx_ptr, union_quad_cnt_ptr, w_ptr,
+            w2_marlin_ptr, s2_marlin_ptr, routed_ptr,
+            d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+            d_slot_route, d_slot_weight);
+    }
+
+    launch_sum_topk<kPdl>(
+        tokens, num_experts, routed_ptr, ids_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
+}
+
+template <bool kPdl>
+inline void dispatch_c2_unionk_fused_marlin_core(
+    int tokens,
+    int num_experts,
+    const bf16* x_ptr,
+    const uint32_t* w1_ptr,
+    const uint8_t* s1_ptr,
+    const uint32_t* w2_marlin_ptr,
+    const uint8_t* s2_marlin_ptr,
+    const int* ids_ptr,
+    const float* w_ptr,
+    bf16* out_ptr,
+    const bf16* fc2_norm_ptr,
+    float fc2_norm_eps,
+    float clim,
+    float inv_clim,
+    const c10::Device& device,
+    const at::Tensor& like,
+    cudaStream_t stream) {
+    TORCH_CHECK(num_experts <= kHistMaxExperts,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: requires num_experts <= 2048");
+    const int routes = tokens * kTopK;
+
+    if (tokens <= kMaxDecodeTokens) {
+        const bool use_ws = ensure_decode_ws(like, tokens);
+        at::Tensor tmp_kv, tmp_cnt, tmp_act, tmp_routed, tmp_meta;
+        uint8_t* kv_bytes = nullptr;
+        int* union_quad_cnt_ptr = nullptr;
+        bf16* act_ptr = nullptr;
+        bf16* routed_ptr = nullptr;
+        int* meta_ptr = nullptr;
+        int max_r_eff = routes;
+
+        if (use_ws) {
+            C2DecodeWorkspace& ws = decode_ws_for_dev(device.index());
+            max_r_eff = ws.max_m * kTopK;
+            kv_bytes = reinterpret_cast<uint8_t*>(ws.active_kv.data_ptr<int>());
+            union_quad_cnt_ptr = ws.active_cnt.data_ptr<int>();
+            act_ptr = reinterpret_cast<bf16*>(ws.act.data_ptr());
+            routed_ptr = reinterpret_cast<bf16*>(ws.routed.data_ptr());
+            meta_ptr = ws.meta.data_ptr<int>();
+        } else {
+            auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
+            auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+            tmp_kv = at::empty({routes, kInter}, opts_i32);
+            tmp_cnt = at::empty({routes}, opts_i32);
+            tmp_act = at::empty({routes, kInter}, opts_bf16);
+            tmp_routed = at::empty({routes, kHidden}, opts_bf16);
+            tmp_meta = at::empty({1 + 4 * routes}, opts_i32);
+            kv_bytes = reinterpret_cast<uint8_t*>(tmp_kv.data_ptr<int>());
+            union_quad_cnt_ptr = tmp_cnt.data_ptr<int>();
+            act_ptr = reinterpret_cast<bf16*>(tmp_act.data_ptr());
+            routed_ptr = reinterpret_cast<bf16*>(tmp_routed.data_ptr());
+            meta_ptr = tmp_meta.data_ptr<int>();
+        }
+
+        const int64_t half_bytes = static_cast<int64_t>(max_r_eff) * kInter * sizeof(bf16);
+        bf16* act_compact_ptr = reinterpret_cast<bf16*>(kv_bytes);
+        uint16_t* union_quad_idx_ptr = reinterpret_cast<uint16_t*>(kv_bytes + half_bytes);
+
+        const int tile_m = (tokens <= 8) ? 8 : kUnionBM;
+        const int max_slots = std::min(routes, num_experts + routes / tile_m);
+        int* d_num_tiles = meta_ptr;
+        int* d_tile_expert = d_num_tiles + 1;
+        int* d_tile_count = d_tile_expert + max_r_eff;
+        int* d_tile_offset = d_tile_count + max_r_eff;
+        int* d_slot_route = d_tile_offset + max_r_eff;
+
+        // Stage 1 + 2: Route + Marlin GEMM1 + clamped_relu2_bf16 -> act [routes, 4096]
+        if (tokens <= 8) {
+            launch_with_pdl(
+                c2_route_decode_hist_kernel<8, kPdl>,
+                dim3(1),
+                dim3(512),
+                0,
+                stream,
+                kPdl,
+                ids_ptr, d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route,
+                routes, num_experts);
+
+            launch_with_pdl(
+                c2_up_decode_hybrid_kernel<1, 4, 6, false, kPdl>,
+                dim3(static_cast<unsigned>(max_slots * kUpNTiles)),
+                dim3(128),
+                0,
+                stream,
+                kPdl,
+                x_ptr, w1_ptr, s1_ptr, act_ptr,
+                d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route,
+                clim, inv_clim);
+        } else if (tokens <= 24) {
+            launch_with_pdl(
+                c2_route_decode_hist_kernel<kUnionBM, kPdl>,
+                dim3(1),
+                dim3(512),
+                0,
+                stream,
+                kPdl,
+                ids_ptr, d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route,
+                routes, num_experts);
+
+            launch_with_pdl(
+                c2_up_decode_hybrid_kernel<1, 4, 6, true, kPdl>,
+                dim3(static_cast<unsigned>(max_slots * kUpNTiles)),
+                dim3(128),
+                0,
+                stream,
+                kPdl,
+                x_ptr, w1_ptr, s1_ptr, act_ptr,
+                d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route,
+                clim, inv_clim);
+        } else {
+            launch_with_pdl(
+                c2_route_decode_hist_kernel<kUnionBM, kPdl>,
+                dim3(1),
+                dim3(512),
+                0,
+                stream,
+                kPdl,
+                ids_ptr, d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route,
+                routes, num_experts);
+
+            launch_with_pdl(
+                c2_up_decode_hybrid_kernel<2, 2, 6, true, kPdl>,
+                dim3(static_cast<unsigned>(max_slots * (kUpNTiles / 2))),
+                dim3(128),
+                0,
+                stream,
+                kPdl,
+                x_ptr, w1_ptr, s1_ptr, act_ptr,
+                d_num_tiles, d_tile_expert, d_tile_count, d_tile_offset, d_slot_route,
+                clim, inv_clim);
+        }
+
+        // Stage 3: Marlin-Quad Union-K Compaction (reusing exact same expert slots!)
+        launch_with_pdl(
+            c2_unionk_marlin_quad_compact_kernel<kPdl, false>,
+            dim3(static_cast<unsigned>(max_slots)),
+            dim3(256),
+            0,
+            stream,
+            kPdl,
+            act_ptr, d_num_tiles, d_tile_offset, d_tile_count, d_slot_route,
+            union_quad_idx_ptr, union_quad_cnt_ptr, act_compact_ptr);
+
+        // Stage 4: Resident-Marlin Direct-Read Union-K BF16-TC FC2
+        if (tokens <= 24) {
+            launch_with_pdl(
+                c2_unionk_down_marlin_tc_kernel<1, 8, 3, kPdl>,
+                dim3(static_cast<unsigned>(max_slots * kDownNTiles)),
+                dim3(256),
+                0,
+                stream,
+                kPdl,
+                act_compact_ptr, union_quad_idx_ptr, union_quad_cnt_ptr, w_ptr,
+                w2_marlin_ptr, s2_marlin_ptr, routed_ptr,
+                d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+                d_slot_route, static_cast<const float*>(nullptr));
+        } else {
+            launch_with_pdl(
+                c2_unionk_down_marlin_tc_kernel<2, 4, 3, kPdl>,
+                dim3(static_cast<unsigned>(max_slots * (kDownNTiles / 2))),
+                dim3(256),
+                0,
+                stream,
+                kPdl,
+                act_compact_ptr, union_quad_idx_ptr, union_quad_cnt_ptr, w_ptr,
+                w2_marlin_ptr, s2_marlin_ptr, routed_ptr,
+                d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+                d_slot_route, static_cast<const float*>(nullptr));
+        }
+
+        // Stage 5: Deterministic Top-K Sum (+ optional fused RMSNorm)
+        launch_sum_topk<kPdl>(
+            tokens, num_experts, routed_ptr, ids_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
+        return;
+    }
+
+    // Large-M fallback (M >= 129): 32-CTA Routing -> BF16 Up -> Quad Compact -> Marlin Union-K TC Down
+    const int max_tiles = std::min(routes, num_experts + routes / kUnionBM);
+    const int64_t meta_elems =
+        static_cast<int64_t>(kRouteChunks) * num_experts + 1 + 3 * max_tiles + 2 * routes;
+    const int64_t off_meta = 0;
+    const int64_t off_slot_w = off_meta + align256(meta_elems * sizeof(int));
+    const int64_t off_q_cnt = off_slot_w + align256(static_cast<int64_t>(routes) * sizeof(float));
+    const int64_t off_q_idx = off_q_cnt + align256(static_cast<int64_t>(max_tiles) * sizeof(int));
+    const int64_t off_routed = off_q_idx + align256(static_cast<int64_t>(max_tiles) * kDownQuads * sizeof(uint16_t));
+    const int64_t off_act = off_routed + align256(static_cast<int64_t>(routes) * kHidden * sizeof(bf16));
+    const int64_t off_act_c = off_act + align256(static_cast<int64_t>(routes) * kInter * sizeof(bf16));
+    const int64_t total_bytes = off_act_c + align256(static_cast<int64_t>(routes) * kInter * sizeof(bf16));
+
+    at::Tensor scratch = acquire_c2_prefill_scratch(device, total_bytes, stream);
+    uint8_t* base = scratch.data_ptr<uint8_t>();
+
+    auto* part_cnt = reinterpret_cast<int*>(base + off_meta);
+    auto* d_num_tiles = part_cnt + kRouteChunks * num_experts;
+    auto* d_tile_expert = d_num_tiles + 1;
+    auto* d_tile_offset = d_tile_expert + max_tiles;
+    auto* d_tile_count = d_tile_offset + max_tiles;
+    auto* d_slot_tok = d_tile_count + max_tiles;
+    auto* d_slot_route = d_slot_tok + routes;
+    auto* d_slot_weight = reinterpret_cast<float*>(base + off_slot_w);
+    auto* union_quad_cnt_ptr = reinterpret_cast<int*>(base + off_q_cnt);
+    auto* union_quad_idx_ptr = reinterpret_cast<uint16_t*>(base + off_q_idx);
+    auto* routed_ptr = reinterpret_cast<bf16*>(base + off_routed);
+    auto* act_sorted_ptr = reinterpret_cast<bf16*>(base + off_act);
+    auto* act_compact_ptr = reinterpret_cast<bf16*>(base + off_act_c);
+
+    launch_with_pdl(
+        c2_route_prefill_hist_kernel<kPdl>,
+        dim3(kRouteChunks),
+        dim3(256),
+        static_cast<size_t>(num_experts) * sizeof(int),
+        stream,
+        kPdl,
+        ids_ptr, part_cnt, routes, num_experts);
+
+    const size_t scan_smem = static_cast<size_t>(3 * num_experts) * sizeof(int);
+    launch_with_pdl(
+        c2_route_prefill_scan_scatter_kernel<kUnionBM, kPdl>,
+        dim3(kRouteChunks),
+        dim3(256),
+        scan_smem,
+        stream,
+        kPdl,
+        ids_ptr, w_ptr, part_cnt,
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+        d_slot_tok, d_slot_route, d_slot_weight,
+        routes, num_experts);
+
+    constexpr int kUpNWarps = 8;
+    constexpr int kUpStages = 4;
+    constexpr size_t kMainB = static_cast<size_t>(kUpStages) * kUnionBM * kXStride * sizeof(bf16);
+    constexpr size_t kOutB = static_cast<size_t>(16) * (kUpNWarps * kTileN + 8) * sizeof(bf16);
+    constexpr size_t kUpSmem = (kMainB > kOutB ? kMainB : kOutB) + kUnionBM * sizeof(int);
+    launch_with_pdl(
+        c2_up_prefill_bf16_kernel<kUnionBM, kUpNWarps, kUpStages, kPdl>,
+        dim3(static_cast<unsigned>(kUpNTiles / kUpNWarps), static_cast<unsigned>(max_tiles)),
+        dim3(static_cast<unsigned>(kUpNWarps * 32)),
+        kUpSmem,
+        stream,
+        kPdl,
+        x_ptr, w1_ptr, s1_ptr, act_sorted_ptr,
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count, d_slot_tok,
+        clim, inv_clim);
+
+    launch_with_pdl(
+        c2_unionk_marlin_quad_compact_kernel<kPdl, true>,
+        dim3(static_cast<unsigned>(max_tiles)),
+        dim3(256),
+        0,
+        stream,
+        kPdl,
+        act_sorted_ptr, d_num_tiles, d_tile_offset, d_tile_count, d_slot_route,
+        union_quad_idx_ptr, union_quad_cnt_ptr, act_compact_ptr);
+
+    launch_with_pdl(
+        c2_unionk_down_marlin_tc_kernel<2, 4, 3, kPdl>,
+        dim3(static_cast<unsigned>(max_tiles * (kDownNTiles / 2))),
+        dim3(256),
+        0,
+        stream,
+        kPdl,
+        act_compact_ptr, union_quad_idx_ptr, union_quad_cnt_ptr, w_ptr,
+        w2_marlin_ptr, s2_marlin_ptr, routed_ptr,
+        d_num_tiles, d_tile_expert, d_tile_offset, d_tile_count,
+        d_slot_route, d_slot_weight);
+
+    launch_sum_topk<kPdl>(
+        tokens, num_experts, routed_ptr, ids_ptr, fc2_norm_ptr, fc2_norm_eps, out_ptr, stream);
+}
+
 }  // namespace qf_moe_mxfp4_c2_sparse
 
 // ============================================================================
@@ -3136,6 +4760,328 @@ at::Tensor qf_moe_mxfp4_c2_sparse_fused(
         dispatch_c2_sparse_fused_core<false>(
             static_cast<int>(tokens64), num_experts,
             x_ptr, w1_ptr, s1_ptr, w2_km_ptr, w2_sf_ptr, ids_ptr, w_ptr, out_ptr,
+            fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim,
+            x.device(), x, stream);
+    }
+
+    return out;
+}
+
+at::Tensor qf_moe_mxfp4_c2_unionk_down_tc(
+    const at::Tensor& act_bf16,
+    const at::Tensor& w2_km,
+    const at::Tensor& w2_sf_km,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& expert_offsets,
+    const c10::optional<at::Tensor>& sorted_route_ids) {
+    using namespace qf_moe_mxfp4_c2_sparse;
+
+    TORCH_CHECK(act_bf16.is_cuda() && act_bf16.is_contiguous() &&
+                    act_bf16.dtype() == torch::kBFloat16,
+                "qf_moe_mxfp4_c2_unionk_down_tc: act_bf16 must be contiguous CUDA bf16");
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.device() == act_bf16.device() &&
+                    topk_ids.is_contiguous() && topk_ids.dtype() == torch::kInt32 &&
+                    topk_ids.dim() == 2 && topk_ids.size(1) == kTopK,
+                "qf_moe_mxfp4_c2_unionk_down_tc: topk_ids must be contiguous CUDA int32 [M, 10]");
+    const int64_t tokens64 = topk_ids.size(0);
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.device() == act_bf16.device() &&
+                    topk_weights.is_contiguous() && topk_weights.dtype() == torch::kFloat32 &&
+                    topk_weights.dim() == 2 && topk_weights.size(0) == tokens64 &&
+                    topk_weights.size(1) == kTopK,
+                "qf_moe_mxfp4_c2_unionk_down_tc: topk_weights must be contiguous CUDA float32 [M, 10]");
+
+    const int64_t routes64 = tokens64 * kTopK;
+    const bool valid_act_2d = (act_bf16.dim() == 2 && act_bf16.size(0) == routes64 && act_bf16.size(1) == kInter);
+    const bool valid_act_3d = (act_bf16.dim() == 3 && act_bf16.size(0) == tokens64 &&
+                               act_bf16.size(1) == kTopK && act_bf16.size(2) == kInter);
+    TORCH_CHECK(valid_act_2d || valid_act_3d,
+                "qf_moe_mxfp4_c2_unionk_down_tc: act_bf16 must be [M*10, 4096] or [M, 10, 4096]");
+
+    TORCH_CHECK(w2_km.is_cuda() && w2_km.device() == act_bf16.device() &&
+                    w2_km.is_contiguous() && w2_km.element_size() == 1 &&
+                    w2_km.dim() == 3 && w2_km.size(1) == kInter && w2_km.size(2) == kDownRowBytes,
+                "qf_moe_mxfp4_c2_unionk_down_tc: w2_km must be contiguous CUDA uint8 [E, 4096, 384]");
+    const int num_experts = static_cast<int>(w2_km.size(0));
+    TORCH_CHECK(num_experts >= 1, "qf_moe_mxfp4_c2_unionk_down_tc: E must be >= 1");
+    TORCH_CHECK(w2_sf_km.is_cuda() && w2_sf_km.device() == act_bf16.device() &&
+                    w2_sf_km.is_contiguous() && w2_sf_km.element_size() == 1 &&
+                    w2_sf_km.dim() == 3 && w2_sf_km.size(0) == num_experts &&
+                    w2_sf_km.size(1) == kDownKGroups && w2_sf_km.size(2) == kHidden,
+                "qf_moe_mxfp4_c2_unionk_down_tc: w2_sf_km must be contiguous CUDA uint8 [E, 128, 768]");
+
+    c10::cuda::CUDAGuard guard(act_bf16.device());
+
+    at::Tensor out;
+    if (out_bf16.has_value() && out_bf16.value().defined()) {
+        out = out_bf16.value();
+        TORCH_CHECK(out.is_cuda() && out.device() == act_bf16.device() &&
+                        out.is_contiguous() && out.dtype() == torch::kBFloat16 &&
+                        out.dim() == 2 && out.size(0) == tokens64 && out.size(1) == kHidden,
+                    "qf_moe_mxfp4_c2_unionk_down_tc: out_bf16 must be contiguous CUDA bf16 [M, 768]");
+    } else {
+        auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(act_bf16.device());
+        out = at::empty({tokens64, kHidden}, opts_bf16);
+    }
+
+    if (tokens64 == 0) {
+        return out;
+    }
+
+    const int* pre_off_ptr = nullptr;
+    const int* pre_rt_ptr = nullptr;
+    if (expert_offsets.has_value() && expert_offsets.value().defined()) {
+        TORCH_CHECK(sorted_route_ids.has_value() && sorted_route_ids.value().defined(),
+                    "qf_moe_mxfp4_c2_unionk_down_tc: sorted_route_ids is required when expert_offsets is set");
+        const auto& eo = expert_offsets.value();
+        const auto& sr = sorted_route_ids.value();
+        TORCH_CHECK(eo.is_cuda() && eo.device() == act_bf16.device() && eo.is_contiguous() &&
+                        eo.dtype() == torch::kInt32 && eo.dim() == 1 && eo.size(0) == num_experts + 1,
+                    "qf_moe_mxfp4_c2_unionk_down_tc: expert_offsets must be contiguous CUDA int32 [E+1]");
+        TORCH_CHECK(sr.is_cuda() && sr.device() == act_bf16.device() && sr.is_contiguous() &&
+                        sr.dtype() == torch::kInt32 && sr.dim() == 1 && sr.size(0) == routes64,
+                    "qf_moe_mxfp4_c2_unionk_down_tc: sorted_route_ids must be contiguous CUDA int32 [M*10]");
+        pre_off_ptr = eo.data_ptr<int>();
+        pre_rt_ptr = sr.data_ptr<int>();
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(act_bf16.device().index()).stream();
+    const auto* act_ptr = reinterpret_cast<const bf16*>(act_bf16.data_ptr());
+    const auto* w2_km_ptr = reinterpret_cast<const uint8_t*>(w2_km.data_ptr());
+    const auto* w2_sf_ptr = reinterpret_cast<const uint8_t*>(w2_sf_km.data_ptr());
+    const auto* ids_ptr = topk_ids.data_ptr<int>();
+    const auto* w_ptr = topk_weights.data_ptr<float>();
+    auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
+
+    if (pdl) {
+        dispatch_c2_unionk_down_tc_core<true>(
+            static_cast<int>(tokens64), num_experts,
+            act_ptr, w2_km_ptr, w2_sf_ptr, ids_ptr, w_ptr, out_ptr,
+            nullptr, 0.0f, pre_off_ptr, pre_rt_ptr,
+            act_bf16.device(), act_bf16, stream);
+    } else {
+        dispatch_c2_unionk_down_tc_core<false>(
+            static_cast<int>(tokens64), num_experts,
+            act_ptr, w2_km_ptr, w2_sf_ptr, ids_ptr, w_ptr, out_ptr,
+            nullptr, 0.0f, pre_off_ptr, pre_rt_ptr,
+            act_bf16.device(), act_bf16, stream);
+    }
+
+    return out;
+}
+
+at::Tensor qf_moe_mxfp4_c2_unionk_down_marlin_tc(
+    const at::Tensor& act_bf16,
+    const at::Tensor& w2_marlin,
+    const at::Tensor& w2_scale_marlin,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& expert_offsets,
+    const c10::optional<at::Tensor>& sorted_route_ids) {
+    using namespace qf_moe_mxfp4_c2_sparse;
+
+    TORCH_CHECK(act_bf16.is_cuda() && act_bf16.is_contiguous() &&
+                    act_bf16.dtype() == torch::kBFloat16,
+                "qf_moe_mxfp4_c2_unionk_down_marlin_tc: act_bf16 must be contiguous CUDA bf16");
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.device() == act_bf16.device() &&
+                    topk_ids.is_contiguous() && topk_ids.dtype() == torch::kInt32 &&
+                    topk_ids.dim() == 2 && topk_ids.size(1) == kTopK,
+                "qf_moe_mxfp4_c2_unionk_down_marlin_tc: topk_ids must be contiguous CUDA int32 [M, 10]");
+    const int64_t tokens64 = topk_ids.size(0);
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.device() == act_bf16.device() &&
+                    topk_weights.is_contiguous() && topk_weights.dtype() == torch::kFloat32 &&
+                    topk_weights.dim() == 2 && topk_weights.size(0) == tokens64 &&
+                    topk_weights.size(1) == kTopK,
+                "qf_moe_mxfp4_c2_unionk_down_marlin_tc: topk_weights must be contiguous CUDA float32 [M, 10]");
+
+    const int64_t routes64 = tokens64 * kTopK;
+    const bool valid_act_2d = (act_bf16.dim() == 2 && act_bf16.size(0) == routes64 && act_bf16.size(1) == kInter);
+    const bool valid_act_3d = (act_bf16.dim() == 3 && act_bf16.size(0) == tokens64 &&
+                               act_bf16.size(1) == kTopK && act_bf16.size(2) == kInter);
+    TORCH_CHECK(valid_act_2d || valid_act_3d,
+                "qf_moe_mxfp4_c2_unionk_down_marlin_tc: act_bf16 must be [M*10, 4096] or [M, 10, 4096]");
+
+    TORCH_CHECK(w2_marlin.is_cuda() && w2_marlin.device() == act_bf16.device() &&
+                    w2_marlin.is_contiguous() && w2_marlin.dtype() == torch::kInt32 &&
+                    w2_marlin.dim() == 3 &&
+                    w2_marlin.size(1) * w2_marlin.size(2) == kDownExpertWords,
+                "qf_moe_mxfp4_c2_unionk_down_marlin_tc: w2_marlin must be contiguous CUDA int32 [E, 256, 1536]");
+    const int num_experts = static_cast<int>(w2_marlin.size(0));
+    TORCH_CHECK(num_experts >= 1, "qf_moe_mxfp4_c2_unionk_down_marlin_tc: E must be >= 1");
+    TORCH_CHECK(w2_scale_marlin.is_cuda() && w2_scale_marlin.device() == act_bf16.device() &&
+                    w2_scale_marlin.is_contiguous() && w2_scale_marlin.element_size() == 1 &&
+                    w2_scale_marlin.dim() == 3 && w2_scale_marlin.size(0) == num_experts &&
+                    w2_scale_marlin.size(1) * w2_scale_marlin.size(2) == kDownSfExpertBytes,
+                "qf_moe_mxfp4_c2_unionk_down_marlin_tc: w2_scale_marlin must be contiguous [E, 128, 768] uint8/e8m0");
+
+    c10::cuda::CUDAGuard guard(act_bf16.device());
+
+    at::Tensor out;
+    if (out_bf16.has_value() && out_bf16.value().defined()) {
+        out = out_bf16.value();
+        TORCH_CHECK(out.is_cuda() && out.device() == act_bf16.device() &&
+                        out.is_contiguous() && out.dtype() == torch::kBFloat16 &&
+                        out.dim() == 2 && out.size(0) == tokens64 && out.size(1) == kHidden,
+                    "qf_moe_mxfp4_c2_unionk_down_marlin_tc: out_bf16 must be contiguous CUDA bf16 [M, 768]");
+    } else {
+        auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(act_bf16.device());
+        out = at::empty({tokens64, kHidden}, opts_bf16);
+    }
+
+    if (tokens64 == 0) {
+        return out;
+    }
+
+    const int* pre_off_ptr = nullptr;
+    const int* pre_rt_ptr = nullptr;
+    if (expert_offsets.has_value() && expert_offsets.value().defined()) {
+        TORCH_CHECK(sorted_route_ids.has_value() && sorted_route_ids.value().defined(),
+                    "qf_moe_mxfp4_c2_unionk_down_marlin_tc: sorted_route_ids is required when expert_offsets is set");
+        const auto& eo = expert_offsets.value();
+        const auto& sr = sorted_route_ids.value();
+        TORCH_CHECK(eo.is_cuda() && eo.device() == act_bf16.device() && eo.is_contiguous() &&
+                        eo.dtype() == torch::kInt32 && eo.dim() == 1 && eo.size(0) == num_experts + 1,
+                    "qf_moe_mxfp4_c2_unionk_down_marlin_tc: expert_offsets must be contiguous CUDA int32 [E+1]");
+        TORCH_CHECK(sr.is_cuda() && sr.device() == act_bf16.device() && sr.is_contiguous() &&
+                        sr.dtype() == torch::kInt32 && sr.dim() == 1 && sr.size(0) == routes64,
+                    "qf_moe_mxfp4_c2_unionk_down_marlin_tc: sorted_route_ids must be contiguous CUDA int32 [M*10]");
+        pre_off_ptr = eo.data_ptr<int>();
+        pre_rt_ptr = sr.data_ptr<int>();
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(act_bf16.device().index()).stream();
+    const auto* act_ptr = reinterpret_cast<const bf16*>(act_bf16.data_ptr());
+    const auto* w2_ptr = reinterpret_cast<const uint32_t*>(w2_marlin.data_ptr());
+    const auto* s2_ptr = reinterpret_cast<const uint8_t*>(w2_scale_marlin.data_ptr());
+    const auto* ids_ptr = topk_ids.data_ptr<int>();
+    const auto* w_ptr = topk_weights.data_ptr<float>();
+    auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
+
+    if (pdl) {
+        dispatch_c2_unionk_down_marlin_tc_core<true>(
+            static_cast<int>(tokens64), num_experts,
+            act_ptr, w2_ptr, s2_ptr, ids_ptr, w_ptr, out_ptr,
+            nullptr, 0.0f, pre_off_ptr, pre_rt_ptr,
+            act_bf16.device(), act_bf16, stream);
+    } else {
+        dispatch_c2_unionk_down_marlin_tc_core<false>(
+            static_cast<int>(tokens64), num_experts,
+            act_ptr, w2_ptr, s2_ptr, ids_ptr, w_ptr, out_ptr,
+            nullptr, 0.0f, pre_off_ptr, pre_rt_ptr,
+            act_bf16.device(), act_bf16, stream);
+    }
+
+    return out;
+}
+
+at::Tensor qf_moe_mxfp4_c2_unionk_fused_marlin(
+    const at::Tensor& x,
+    const at::Tensor& w1,
+    const at::Tensor& w1_scale,
+    const at::Tensor& w2_marlin,
+    const at::Tensor& w2_scale_marlin,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    double clamp_limit,
+    const c10::optional<at::Tensor>& out_bf16,
+    bool pdl,
+    const c10::optional<at::Tensor>& fc2_norm_weight,
+    double fc2_norm_eps) {
+    using namespace qf_moe_mxfp4_c2_sparse;
+
+    TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dtype() == torch::kBFloat16 &&
+                    x.dim() == 2 && x.size(1) == kHidden,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: x must be contiguous CUDA bf16 [M, 768]");
+    const int64_t tokens64 = x.size(0);
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.device() == x.device() &&
+                    topk_ids.is_contiguous() && topk_ids.dtype() == torch::kInt32 &&
+                    topk_ids.dim() == 2 && topk_ids.size(0) == tokens64 &&
+                    topk_ids.size(1) == kTopK,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: topk_ids must be contiguous CUDA int32 [M, 10]");
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.device() == x.device() &&
+                    topk_weights.is_contiguous() && topk_weights.dtype() == torch::kFloat32 &&
+                    topk_weights.dim() == 2 && topk_weights.size(0) == tokens64 &&
+                    topk_weights.size(1) == kTopK,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: topk_weights must be contiguous CUDA float32 [M, 10]");
+
+    const int num_experts = static_cast<int>(w1.size(0));
+    TORCH_CHECK(w1.is_cuda() && w1.device() == x.device() && w1.is_contiguous() &&
+                    w1.dtype() == torch::kInt32 && w1.dim() == 3 &&
+                    w1.size(1) * w1.size(2) == kUpExpertWords,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: w1 must be Marlin-packed [E, 48, 8192] int32");
+    TORCH_CHECK(w1_scale.is_cuda() && w1_scale.device() == x.device() &&
+                    w1_scale.is_contiguous() && w1_scale.element_size() == 1 &&
+                    w1_scale.dim() == 3 && w1_scale.size(0) == num_experts &&
+                    w1_scale.size(1) * w1_scale.size(2) == static_cast<int64_t>(kUpKGroups) * kInter,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: w1_scale must be contiguous [E, 24, 4096] uint8/e8m0");
+    TORCH_CHECK(w2_marlin.is_cuda() && w2_marlin.device() == x.device() &&
+                    w2_marlin.is_contiguous() && w2_marlin.dtype() == torch::kInt32 &&
+                    w2_marlin.dim() == 3 && w2_marlin.size(0) == num_experts &&
+                    w2_marlin.size(1) * w2_marlin.size(2) == kDownExpertWords,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: w2_marlin must be Marlin-packed [E, 256, 1536] int32");
+    TORCH_CHECK(w2_scale_marlin.is_cuda() && w2_scale_marlin.device() == x.device() &&
+                    w2_scale_marlin.is_contiguous() && w2_scale_marlin.element_size() == 1 &&
+                    w2_scale_marlin.dim() == 3 && w2_scale_marlin.size(0) == num_experts &&
+                    w2_scale_marlin.size(1) * w2_scale_marlin.size(2) == kDownSfExpertBytes,
+                "qf_moe_mxfp4_c2_unionk_fused_marlin: w2_scale_marlin must be contiguous [E, 128, 768] uint8/e8m0");
+
+    const bf16* fc2_norm_ptr = nullptr;
+    float fc2_norm_eps_f = 0.0f;
+    if (fc2_norm_weight.has_value() && fc2_norm_weight.value().defined()) {
+        const auto& nw = fc2_norm_weight.value();
+        TORCH_CHECK(nw.is_cuda() && nw.device() == x.device() && nw.is_contiguous() &&
+                        nw.dtype() == torch::kBFloat16 && nw.numel() == kHidden &&
+                        ((reinterpret_cast<uintptr_t>(nw.data_ptr()) & 15u) == 0u),
+                    "qf_moe_mxfp4_c2_unionk_fused_marlin: fc2_norm_weight must be 16B-aligned [768] bf16");
+        TORCH_CHECK(std::isfinite(fc2_norm_eps) && fc2_norm_eps >= 0.0,
+                    "qf_moe_mxfp4_c2_unionk_fused_marlin: fc2_norm_eps must be finite and >= 0");
+        fc2_norm_ptr = reinterpret_cast<const bf16*>(nw.data_ptr());
+        fc2_norm_eps_f = static_cast<float>(fc2_norm_eps);
+    }
+
+    c10::cuda::CUDAGuard guard(x.device());
+
+    at::Tensor out;
+    if (out_bf16.has_value() && out_bf16.value().defined()) {
+        out = out_bf16.value();
+        TORCH_CHECK(out.is_cuda() && out.device() == x.device() && out.is_contiguous() &&
+                        out.dtype() == torch::kBFloat16 && out.sizes() == x.sizes(),
+                    "qf_moe_mxfp4_c2_unionk_fused_marlin: out_bf16 must match x shape/dtype");
+    } else {
+        out = at::empty_like(x);
+    }
+
+    if (tokens64 == 0) {
+        return out;
+    }
+
+    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
+    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+    const auto* x_ptr = reinterpret_cast<const bf16*>(x.data_ptr());
+    const auto* w1_ptr = reinterpret_cast<const uint32_t*>(w1.data_ptr());
+    const auto* s1_ptr = reinterpret_cast<const uint8_t*>(w1_scale.data_ptr());
+    const auto* w2_ptr = reinterpret_cast<const uint32_t*>(w2_marlin.data_ptr());
+    const auto* s2_ptr = reinterpret_cast<const uint8_t*>(w2_scale_marlin.data_ptr());
+    const auto* ids_ptr = topk_ids.data_ptr<int>();
+    const auto* w_ptr = topk_weights.data_ptr<float>();
+    auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
+
+    if (pdl) {
+        dispatch_c2_unionk_fused_marlin_core<true>(
+            static_cast<int>(tokens64), num_experts,
+            x_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr, ids_ptr, w_ptr, out_ptr,
+            fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim,
+            x.device(), x, stream);
+    } else {
+        dispatch_c2_unionk_fused_marlin_core<false>(
+            static_cast<int>(tokens64), num_experts,
+            x_ptr, w1_ptr, s1_ptr, w2_ptr, s2_ptr, ids_ptr, w_ptr, out_ptr,
             fc2_norm_ptr, fc2_norm_eps_f, clim, inv_clim,
             x.device(), x, stream);
     }

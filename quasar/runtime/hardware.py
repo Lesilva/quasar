@@ -94,6 +94,7 @@ class ProfilePlan:
     reasoning_parser: Optional[str] = None
     is_hybrid_qwen: bool = False
     preserve_multimodal: bool = False
+    env_defaults: tuple[tuple[str, str], ...] = ()
 
 
 # Audited SM12x Day-0 model architecture matrix backed by sglang@3f85a4d3.
@@ -251,6 +252,7 @@ DAY0_PROFILE_CHOICES = (
     "qwen38-512k",
     "agent-venus-125b",
     "agent-venus-125b-512k",
+    "agent-venus-125b-high-kv",
     "agent-venus-35b",
     "agent-venus-35b-8m",
     "qwen4-35b-1m",
@@ -938,6 +940,9 @@ def _apply_kv_cache_plan_adjustments(
             elif eff_vram >= 90.0 and prof_l == "qwen4-35b-12m" and new_max_tot == 12000000:
                 new_max_tot = 5000000
                 new_mem = min(new_mem, 0.945)
+            elif eff_vram >= 90.0 and eff_vram < 140.0 and prof_l == "agent-venus-125b-high-kv" and new_max_tot == 2300000:
+                new_max_tot = 1300000
+                new_mem = min(new_mem, 0.950)
             elif eff_vram >= 90.0 and eff_vram < 140.0 and prof_l.startswith(("agent-venus-125b", "venus-125b")) and new_max_tot == 1480000:
                 new_max_tot = 850000
                 new_mem = min(new_mem, 0.955)
@@ -1263,10 +1268,10 @@ def _recommend_base_profile_plan(
                 "+ Marlin SM12x MoE + SM120 exact WY-GDP + NEXTN (FP8 draft KV)"
             )
         elif eff_vram >= 78.0:
-            max_tot, mem_frac, mamba, max_req, fits = 0, 0.93, 32, 8, True
+            max_tot, mem_frac, mamba, max_req, fits = 0, 0.90, 32, 8, True
             note = (
-                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~2.5M–3.8M NVFP4 288B Sparse-MQA KV "
-                "on 84 GB PRO 6000D + 32 GDP slots + Marlin SM12x MoE + NEXTN"
+                "Mistral 5 Nano (63.3 GB MXFP4/MXFP8, GPU-resident): ~3.9M–4.0M NVFP4 288B Sparse-MQA KV "
+                "on 84 GB PRO 6000D (mem=0.90, ~6 GiB long-context + vision headroom) + 32 GDP slots + Marlin SM12x MoE + NEXTN"
             )
         else:
             max_tot, mem_frac, mamba, max_req, fits = 0, 0.90, 16, 4, False
@@ -1675,10 +1680,22 @@ def _recommend_base_profile_plan(
             **q4_meta,
         )
 
-    # qwen38-512k / agent-venus-125b / agent-venus-125b-512k
+    # qwen38-512k / agent-venus-125b / agent-venus-125b-512k / agent-venus-125b-high-kv
     # (Qwen4Exp H=2560, 48L, E=512, top_k=10, 51B FP8 PLE: ~69.5 GiB target + ~1.35 GiB MTP w/ PLE & embed offload)
-    is_agent_venus_125b = profile in ("agent-venus-125b", "agent-venus-125b-512k")
+    is_agent_venus_125b_high_kv = profile == "agent-venus-125b-high-kv"
+    is_agent_venus_125b = profile in ("agent-venus-125b", "agent-venus-125b-512k", "agent-venus-125b-high-kv")
     q38_ctx = 262144 if profile == "agent-venus-125b" else 524288
+    q38_env_defaults: tuple[tuple[str, str], ...] = (
+        (
+            ("QUASAR_CSF_MOE_SCALES", "1"),
+            ("QUASAR_CSF_CODEC", "fw4"),
+            ("QUASAR_VIT_DYNAMIC_OFFLOAD", "1"),
+            ("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M", "64"),
+            ("QUASAR_PERSISTENT_HC_MOE_MAX_M", "64"),
+        )
+        if is_agent_venus_125b_high_kv
+        else ()
+    )
     q38_meta = {
         "ple_offload_backend": _select_ple_offload_backend(hw)[0],
         "kv_cache_dtype": "nvfp4",
@@ -1689,6 +1706,7 @@ def _recommend_base_profile_plan(
         "reasoning_parser": "qwen3",
         "is_hybrid_qwen": True,
         "preserve_multimodal": True,
+        "env_defaults": q38_env_defaults,
     }
     if eff_vram >= 140.0:
         # 2x PRO 6000D (168G), 2x PRO 5000 72G (144G), 2x PRO 6000 (192G), B200 (180G).
@@ -1709,20 +1727,20 @@ def _recommend_base_profile_plan(
             **q38_meta,
         )
     if eff_vram >= 90.0:
-        # 1x RTX PRO 6000 96G (verified 1.48M KV w/ native FP8 MTP or 1.70M w/ DFlash2), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
-        return ProfilePlan(
-            profile=profile,
-            context_length=q38_ctx,
-            max_total_tokens=1480000 if is_agent_venus_125b else 2000000,
-            mem_fraction_static=0.88 if hw.is_uma else (0.968 if is_agent_venus_125b else 0.962),
-            max_mamba_cache_size=64,
-            max_running_requests=16,
-            ple_offload=True,
-            ple_offload_token_embedding=not hw.is_uma,
-            dflash_block_size=8,
-            tp_size=tp,
-            fits=True,
-            estimated_kv_note=(
+        # 1x RTX PRO 6000 96G (verified 1.48M KV w/ native FP8 MTP, 2.30M KV w/ csf_fw4 + dynamic ViT offload,
+        # or 1.70M w/ DFlash2), 2x PRO 5000 48G (96G), 4x 5090 (128G), GB10 UMA.
+        if is_agent_venus_125b_high_kv:
+            kv_tokens_96g = 2300000
+            mem_frac_96g = 0.88 if hw.is_uma else 0.960
+            kv_note_96g = (
+                "~1.77M NVFP4 KV on 1x 96 GB (512K YaRN + csf_fw4 inline M=1..64 + zero-idle-VRAM dynamic ViT offload; >=1.1 GiB post-bench headroom)"
+                if not hw.is_uma
+                else "2.30M NVFP4 KV (128 GB UMA, 512K YaRN + csf_fw4 inline M=1..64 + dynamic ViT offload)"
+            )
+        else:
+            kv_tokens_96g = 1480000 if is_agent_venus_125b else 2000000
+            mem_frac_96g = 0.88 if hw.is_uma else (0.968 if is_agent_venus_125b else 0.962)
+            kv_note_96g = (
                 "1.48M NVFP4 KV on 1x 96 GB (256K native / 512K YaRN + tuned block-FP8 MTP + 0072 NVFP4 head + 4-bucket; >=1.5 GiB headroom)"
                 if (is_agent_venus_125b and not hw.is_uma)
                 else (
@@ -1730,7 +1748,20 @@ def _recommend_base_profile_plan(
                     if not hw.is_uma
                     else "1.5M+ NVFP4 KV (128 GB UMA)"
                 )
-            ),
+            )
+        return ProfilePlan(
+            profile=profile,
+            context_length=q38_ctx,
+            max_total_tokens=kv_tokens_96g,
+            mem_fraction_static=mem_frac_96g,
+            max_mamba_cache_size=64,
+            max_running_requests=16,
+            ple_offload=True,
+            ple_offload_token_embedding=not hw.is_uma,
+            dflash_block_size=8,
+            tp_size=tp,
+            fits=True,
+            estimated_kv_note=kv_note_96g,
             warnings=tuple(warnings),
             **q38_meta,
         )
@@ -1738,10 +1769,15 @@ def _recommend_base_profile_plan(
         # 1x RTX PRO 6000D 84 GB (or H100 80 GB): trim Mamba slots 64->32 (+1.81 GiB!)
         # 69.51 target + 2.74 native FP8 MTP (post-share) + 1.81 mamba(32) + 0.30 replay + 1.37 graphs = ~75.7 GiB
         # -> ~5.5-7.0 GiB left for NVFP4 KV (~750K-850K tokens) with >= 1.5 GiB headroom!
+        # With csf_fw4 (~7.03 GiB freed) + dynamic ViT offload (~1.2-1.5 GiB freed), high-kv unlocks ~1.55M KV on 84G.
         return ProfilePlan(
             profile=profile,
             context_length=q38_ctx,
-            max_total_tokens=850000 if is_agent_venus_125b else 1100000,
+            max_total_tokens=(
+                1550000
+                if is_agent_venus_125b_high_kv
+                else (850000 if is_agent_venus_125b else 1100000)
+            ),
             mem_fraction_static=0.945 if is_agent_venus_125b else 0.955,
             max_mamba_cache_size=32,
             max_running_requests=12,
@@ -1750,7 +1786,11 @@ def _recommend_base_profile_plan(
             dflash_block_size=4,
             tp_size=tp,
             fits=True,
-            estimated_kv_note="~750K–850K NVFP4 KV on 1x 84 GB PRO 6000D (mamba=32, max_req=12)",
+            estimated_kv_note=(
+                "~1.55M NVFP4 KV on 1x 84 GB PRO 6000D (csf_fw4 + dynamic ViT offload, mamba=32, max_req=12)"
+                if is_agent_venus_125b_high_kv
+                else "~750K–850K NVFP4 KV on 1x 84 GB PRO 6000D (mamba=32, max_req=12)"
+            ),
             warnings=tuple(warnings),
             **q38_meta,
         )
@@ -1899,6 +1939,7 @@ def format_doctor_share_markdown(gpu_tier: str = "auto", tp_size: Optional[int] 
         "qwen4-35b-1m",
         "qwen4-35b-8m",
         "qwen4-flash-next",
+        "mistral5-nano",
         "gemma4-26b",
         "glm5-flash",
         "deepseek-flash",
@@ -1967,6 +2008,7 @@ def run_doctor(gpu_tier: str = "auto", tp_size: Optional[int] = None, share: boo
         "qwen4-35b-1m",
         "qwen4-35b-8m",
         "qwen4-flash-next",
+        "mistral5-nano",
         "gemma4-26b",
         "glm5-flash",
         "deepseek-flash",

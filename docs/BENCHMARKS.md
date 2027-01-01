@@ -6,6 +6,23 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Multi-Model Head-to-Head (`Quasar v0.51.0` vs `v0.50.0` vs Peers, `2026-12-31`)
+
+**Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):
+- **Quasar `v0.51.0`** (`69/69` sequential SGLang patches + `3` FlashInfer SM120 TMA fence patches on `bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`, 34 AOT SM12x CUDA/C++ sources):
+  - `NemoChonk-Nano-95B` (`mistral5-nano`): 24-thread parallel safetensors loader (`5.12 GiB/s`) + bidirectional MTP unused-key skip (`0.53 s` draft load → **`45 s` warm boot**) + default zero-extra-VRAM Resident-Marlin Union-K BF16-TC Sparse C2 (`M=32..128`) + per-image Pixtral `mask=None` SDPA (`16.4×–23.9×` lower peak vision VRAM) + `84g` default `mem=0.90` (Fixes [#5](https://github.com/Lesilva/quasar/issues/5)).
+  - `Agent-Venus-125B` (`agent-venus-125b-512k`): 24-thread parallel safetensors loader (`4.71 GiB/s`) + warm pinned PLE (`6.9 GiB/s`) → **`62 s` warm boot** (`1.72×` faster), **`C16 1,208.4 tok/s`**, **`128K 17,928.4 tok/s`**, `1,323 MiB` free VRAM.
+  - `Agent-Venus-125B High-KV` (`agent-venus-125b-high-kv`): `512K YaRN` + `1.74M` NVFP4 KV (`+17.6%`) + zero-idle-VRAM dynamic ViT offload (`857.4 MiB -> pinned CPU`, `139.3 ms` forward) + inline `CSF-FW4` (`M=1..64`) + `mem=0.96` (`1,643–1,687 MiB` free VRAM).
+
+| Model & Profile (`Quasar v0.51.0`, `1× PRO 6000 350 W`) | Warm Boot | KV Pool (Free VRAM) | C1 Decode / C2 Agg | C4 / C8 `T=0.0` | C16 `T=0.0` / `T=0.7` | Long-Context Needle (`HIT`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`NemoChonk-Nano-95B` (`mistral5-nano`)** | **`45 s`** (`-30.8%`) | `6.47M` (`4,057 MiB`) | `267.4` / `522.6` | **`830.6`** / `1,163.1` | **`1,766.6`**🏆 / `1,506.7` (`C8 T=0.7: 1,131.3`) | **`103.3K`: `22,064.3 tok/s` (`4.68 s`, `2.08 ms` TPOT)** |
+| **`Agent-Venus-125B` (`agent-venus-125b-512k`)** | **`62 s`** (`1.72×`) | `1.48M` (`1,323 MiB`) | `250.2` / **`420.1`** | `516.1` / **`814.6`** | **`1,208.4`**🏆 / `1,144.9` | **`128K`: `17,928.4 tok/s` (`7.14 s`, `2.32 ms` TPOT)** |
+| **`Agent-Venus-125B High-KV` (`mem=0.96`, 0 B idle ViT)** | **`72 s`** | **`1.74M` (`+17.6%`, `1,643 MiB`)** | **`257.4`** / — | **`549.9`** / `735–750` | `1,013.9` (inline `CSF-FW4 M=1..64`) | `5/5 PASS` (`vl_red_blue_png 0.216 s`, `0` warnings) |
+| **`mistral5-nano --gpu-tier 84g` (`mem=0.90`, Issue #5)** | **`46 s`** | `~4.0M` on 84G (`~6.1 GiB` headroom) | — | — | — | **`96.7K + 1723×1160 PNG` (`4.53 s`) & `2× PNG` (`0.78 s`) HTTP 200** |
+
+---
+
 ## Verified Multi-Model Head-to-Head (`Quasar v0.50.0` vs `Hyperflare v0.8.0` vs `Penny Royal v3.5.4` vs `Basalt v0.12.0` vs `SGLang main`, `2026-12-31`)
 
 **Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):

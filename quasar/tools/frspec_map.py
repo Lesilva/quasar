@@ -759,6 +759,100 @@ def get_or_build_frspec_map(
     return tensor
 
 
+_FP8_E4M3_MAX = 448.0
+_FP8_SCALE_MIN = 1e-12
+
+
+def slice_and_pack_frspec_lm_head_fp8(
+    target_lm_head_weight,
+    hot_token_ids,
+    *,
+    chunk_rows: int = 4096,
+):
+    """Slice ``target_lm_head_weight`` to ``hot_token_ids`` and pack rowwise FP8.
+
+    Per Penny Royal ``#494``: slices ``[V_full, H]`` (e.g. ``262144`` / ``131072``)
+    to ``[V_hot, H]`` (e.g. ``65536``) and returns a contiguous ``torch.nn.Parameter``
+    of dtype ``torch.float8_e4m3fn`` carrying ``_sm120_rowwise_scale`` (1-D contiguous
+    ``torch.float32`` ``[V_hot]``), cutting draft ``lm_head`` DRAM read in half
+    (e.g. ``384 MiB -> 192.25 MiB`` at ``65536 x 3072``).
+
+    Handles both:
+      - Unquantized BF16 / FP16 / FP32 target weights: slices and quantizes in
+        bounded ``chunk_rows`` chunks (avoiding a full BF16 intermediate copy).
+      - Already rowwise-FP8 weights (``torch.float8_e4m3fn`` carrying
+        ``_sm120_rowwise_scale``): slices both the quantized weight and its
+        per-row FP32 scales directly with zero re-quantization loss.
+    """
+    import torch
+
+    if not isinstance(target_lm_head_weight, torch.Tensor) or target_lm_head_weight.ndim != 2:
+        raise TypeError(
+            "slice_and_pack_frspec_lm_head_fp8 expects a 2-D target lm_head weight tensor"
+        )
+
+    v_full, hidden = int(target_lm_head_weight.shape[0]), int(target_lm_head_weight.shape[1])
+    device = target_lm_head_weight.device
+    if isinstance(hot_token_ids, torch.Tensor):
+        idx = hot_token_ids.to(device=device, dtype=torch.int64).reshape(-1)
+    else:
+        idx = torch.as_tensor(list(hot_token_ids), device=device, dtype=torch.int64).reshape(-1)
+
+    v_hot = int(idx.numel())
+    if v_hot <= 0:
+        raise ValueError("hot_token_ids must be non-empty")
+    if int(idx.min().item()) < 0 or int(idx.max().item()) >= v_full:
+        raise IndexError(
+            f"hot_token_ids out of bounds for vocab_size={v_full}: "
+            f"min={int(idx.min().item())}, max={int(idx.max().item())}"
+        )
+
+    with torch.no_grad():
+        src_data = target_lm_head_weight.data
+        if src_data.dtype == torch.float8_e4m3fn:
+            src_scale = getattr(target_lm_head_weight, "_sm120_rowwise_scale", None)
+            if not isinstance(src_scale, torch.Tensor):
+                raise ValueError(
+                    "Rowwise-FP8 target_lm_head_weight is missing _sm120_rowwise_scale"
+                )
+            src_scale_1d = src_scale.reshape(-1)
+            if int(src_scale_1d.numel()) != v_full:
+                raise ValueError(
+                    f"_sm120_rowwise_scale length ({int(src_scale_1d.numel())}) != vocab_size ({v_full})"
+                )
+            q_weight = src_data.index_select(0, idx).contiguous()
+            scale_1d = (
+                src_scale_1d.to(device=device, dtype=torch.float32)
+                .index_select(0, idx)
+                .contiguous()
+            )
+        elif src_data.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            q_weight = torch.empty((v_hot, hidden), dtype=torch.float8_e4m3fn, device=device)
+            scale_1d = torch.empty((v_hot,), dtype=torch.float32, device=device)
+            step = max(1, int(chunk_rows))
+            for start in range(0, v_hot, step):
+                end = min(start + step, v_hot)
+                sub_idx = idx[start:end]
+                block = src_data.index_select(0, sub_idx).float()
+                amax = block.abs().amax(dim=1)
+                block_scale = (amax / _FP8_E4M3_MAX).clamp_min(_FP8_SCALE_MIN)
+                q_weight[start:end] = (
+                    (block / block_scale.unsqueeze(1))
+                    .clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+                    .to(torch.float8_e4m3fn)
+                )
+                scale_1d[start:end] = block_scale
+        else:
+            raise TypeError(
+                f"Unsupported target_lm_head_weight dtype {src_data.dtype}; "
+                "expected bfloat16, float16, float32, or float8_e4m3fn with _sm120_rowwise_scale"
+            )
+
+    param = torch.nn.Parameter(q_weight, requires_grad=False)
+    param._sm120_rowwise_scale = scale_1d
+    return param
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build or load a deterministic 64K Coding/Multilingual FR-Spec vocab map."

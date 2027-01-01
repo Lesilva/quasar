@@ -62,13 +62,14 @@ def test_csrc_present():
         "qf_rowwise_fp8_gemv.cu",
         "qf_shortcut_sm120.cu",
         "qf_ple_fast_loader.cpp",
+        "qf_safetensors_fast_loader.cpp",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 33 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 34 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -3743,8 +3744,30 @@ def test_mistral5_nano_profiles_and_params_json():
         p72 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="72g"))
         p48_tp2 = recommend_profile_plan("mistral5-nano", detect_hardware(gpu_tier="48g", tp_size=2))
         assert p96.fits and p96.context_length == 1048576 and p96.max_mamba_cache_size == 80
-        assert p84.fits and p84.max_mamba_cache_size == 32
+        # Issue #5: 84 GB PRO 6000D defaults to mem_fraction_static=0.90 (~4.0M KV + ~6 GiB long-ctx/vision headroom)
+        assert (
+            p84.fits
+            and p84.context_length == 1048576
+            and p84.max_mamba_cache_size == 32
+            and p84.mem_fraction_static == 0.90
+        ), p84
         assert (not p72.fits) and p48_tp2.fits
+
+        out_84g = subprocess.check_output(
+            [
+                sys.executable, "-m", "quasar.runtime.cli", "serve",
+                "--profile", "mistral5-nano", "--gpu-tier", "84g",
+                "--model-path", "/models/mistral5-nano", "--dry-run",
+            ],
+            env=env,
+            text=True,
+        )
+        assert "--mem-fraction-static 0.9" in out_84g, out_84g
+        p66_text = open(
+            os.path.join(REPO, "patches/sglang/0066-quasar-sm120-vit-dynamic-offload-and-per-image-mask.patch"),
+            encoding="utf-8",
+        ).read()
+        assert "if len(patch_embeds_list) == 1:" in p66_text and "mask = None" in p66_text, "0066 missing Pixtral mask=None O(N^2) fix"
 
         for preset in ("mistral5-nano", "nemochonk-nano"):
             assert preset in SWITCH_PRESETS
@@ -4728,6 +4751,54 @@ def test_v049_all_three_phases():
     print("[PASS] Verified v0.49.0 all-front integration (0053..0056, L2 Indexer 80 MiB, GDP norm->FP8, suffix proposer, short prefill, native FP8-KV, HC MoE M=64 & draft pruning)")
 
 
+def test_v051_all_four_tracks():
+    """Verify v0.51.0 integration: dynamic ViT offload + high-KV Venus, fast safetensors loader, TC sparse C2 (Marlin direct-read), upstream 0068, SSM ckpt retention & 41f planner."""
+    for p in (
+        "patches/sglang/0066-quasar-sm120-vit-dynamic-offload-and-per-image-mask.patch",
+        "patches/sglang/0067-quasar-sm120-fast-parallel-safetensors-loader.patch",
+        "patches/sglang/0068-quasar-upstream-20261231b-sm120-pack-and-ssm-ckpt.patch",
+        "patches/sglang/0069-quasar-sm120-nemochonk-sparse-c2-and-shortcut-v3.patch",
+        "quasar/runtime/vit_offload.py",
+        "quasar/runtime/fast_safetensors.py",
+        "quasar/runtime/deepseek41_offload.py",
+        "quasar/csrc/qf_safetensors_fast_loader.cpp",
+        "docs/DEEPSEEK_V41_SINGLE_6000.md",
+    ):
+        assert os.path.isfile(os.path.join(REPO, p)), f"Missing {p}"
+
+    bind_txt = open(os.path.join(REPO, "quasar/csrc/bind.cpp"), encoding="utf-8").read()
+    for sym in (
+        "qf_alloc_pinned_u8",
+        "qf_pread_ranges_parallel",
+        "qf_moe_mxfp4_c2_unionk_down_tc",
+        "qf_moe_mxfp4_c2_unionk_down_marlin_tc",
+        "qf_moe_mxfp4_c2_unionk_fused_marlin",
+        "qf_moe_mxfp4_prefill_w4a8_sparse",
+    ):
+        assert sym in bind_txt, f"Missing {sym} in bind.cpp"
+
+    env = dict(os.environ, PYTHONPATH=REPO)
+    r = subprocess.run(
+        [
+            sys.executable, "-m", "quasar.runtime.cli", "serve",
+            "--profile", "agent-venus-125b-high-kv", "--gpu-tier", "96g",
+            "--model-path", "/models/v", "--dry-run",
+        ],
+        env=env, text=True, capture_output=True,
+    )
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    assert "2300000" in r.stdout and "QUASAR_VIT_DYNAMIC_OFFLOAD=1" in r.stdout, r.stdout
+    assert "QUASAR_CSF_CODEC=fw4" in r.stdout and "QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M=64" in r.stdout, r.stdout
+    assert "--mem-fraction-static 0.96" in r.stdout and "--context-length 524288" in r.stdout, r.stdout
+
+    r41 = subprocess.run(
+        [sys.executable, "-m", "quasar.runtime.cli", "doctor", "--gpu-tier", "96g", "--plan-41f", "--host-ram-gb", "128"],
+        env=env, text=True, capture_output=True,
+    )
+    assert r41.returncode == 0 and "DeepSeek-V4.1-Flash" in r41.stdout, (r41.returncode, r41.stdout, r41.stderr)
+    print("[PASS] Verified v0.51.0 integration (0066..0069, dynamic ViT + 512K high-KV Venus M<=64, fast safetensors loader, Marlin Union-K TC C2, SSM ckpt retention & 41f planner)")
+
+
 if __name__ == "__main__":
     test_python_compile()
     test_csrc_present()
@@ -4765,5 +4836,6 @@ if __name__ == "__main__":
     test_kv_cache_dtype_selection_and_scaling()
     test_issue4_fixes()
     test_v049_all_three_phases()
+    test_v051_all_four_tracks()
     test_upstream_patches()
     print("ALL QUASAR REPO VERIFICATION CHECKS PASSED!")

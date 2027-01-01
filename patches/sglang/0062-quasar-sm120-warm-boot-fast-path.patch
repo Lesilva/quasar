@@ -202,7 +202,7 @@ index 8b70c80e..8876e5ea 100644
 +        h = hashlib.sha256()
 +        idx_st = os.stat(index_path)
 +        h.update(
-+            f"v1|{real_dir}|index:{idx_st.st_size}:{idx_st.st_mtime_ns}\n".encode()
++            f"v2|index:{idx_st.st_size}:{idx_st.st_mtime_ns}\n".encode()
 +        )
 +        for fname in ple_files:
 +            fpath = os.path.join(real_dir, fname)
