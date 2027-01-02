@@ -39,7 +39,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 import functools
-import gc
 import logging
 import math
 import os
@@ -296,11 +295,24 @@ _CSF_SHARED_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _CSF_SUMMARY_STATS: dict[str, list[int]] = {}  # kind -> [layers, raw_bytes, csf_bytes]
 _CSF_INLINE_SUMMARY_STATS: list[int] = [0, 0, 0]  # [layers, raw_bytes, csf_bytes]
 _CSF_INLINE_SUMMARY_LOGGED: bool = False
+_CSF_PENDING_EMPTY_CACHE: bool = False
+_CSF_EMPTY_CACHE_STRIDE: int = 16
+
+
+def flush_csf_vram_cache() -> None:
+    """Flush batched CUDA caching-allocator blocks freed by CSF scale compression."""
+    global _CSF_PENDING_EMPTY_CACHE
+    if not _CSF_PENDING_EMPTY_CACHE:
+        return
+    _CSF_PENDING_EMPTY_CACHE = False
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def log_inline_mxfp4_csf_summary(*, force: bool = False) -> None:
     """Emit a single clean summary across all inline Marlin G=64 CSF MoE layers."""
     global _CSF_INLINE_SUMMARY_LOGGED
+    flush_csf_vram_cache()
     layers, raw_bytes, csf_bytes = _CSF_INLINE_SUMMARY_STATS
     if layers <= 0 or (_CSF_INLINE_SUMMARY_LOGGED and not force):
         return
@@ -1236,6 +1248,7 @@ def maybe_compress_mxfp4_inline_csf_scales(
     _clear_attr(w13_attr, sentinel13)
     _clear_attr(w2_attr, sentinel2)
 
+    global _CSF_PENDING_EMPTY_CACHE
     for old_t in (s13, s2):
         try:
             if old_t.is_cuda and old_t.untyped_storage().nbytes() > 0:
@@ -1243,12 +1256,17 @@ def maybe_compress_mxfp4_inline_csf_scales(
         except Exception:
             pass
     del s13, s2
-    gc.collect()
-    torch.cuda.empty_cache()
 
     _CSF_INLINE_SUMMARY_STATS[0] += 1
     _CSF_INLINE_SUMMARY_STATS[1] += csf1.raw_bytes + csf2.raw_bytes
     _CSF_INLINE_SUMMARY_STATS[2] += csf1.total_bytes + csf2.total_bytes
+    # untyped_storage().resize_(0) already returns GPU memory to PyTorch's caching allocator
+    # immediately for the next layer; skip per-layer gc.collect() and batch empty_cache().
+    if (_CSF_INLINE_SUMMARY_STATS[0] % _CSF_EMPTY_CACHE_STRIDE) == 0:
+        _CSF_PENDING_EMPTY_CACHE = False
+        torch.cuda.empty_cache()
+    else:
+        _CSF_PENDING_EMPTY_CACHE = True
     return True
 
 
@@ -1405,6 +1423,7 @@ def maybe_compress_moe_layer_scales(
         if a2:
             _clear_attr(a2, sentinel2)
 
+    global _CSF_PENDING_EMPTY_CACHE
     for old_t in old_tensors:
         try:
             if old_t.is_cuda and old_t.untyped_storage().nbytes() > 0:
@@ -1412,13 +1431,18 @@ def maybe_compress_moe_layer_scales(
         except Exception:
             pass
     del s13, s2, old_tensors
-    gc.collect()
-    torch.cuda.empty_cache()
 
     stats = _CSF_SUMMARY_STATS.setdefault(kind, [0, 0, 0])
     stats[0] += 1
     stats[1] += raw_bytes
     stats[2] += csf13.total_bytes + csf2.total_bytes
+    # untyped_storage().resize_(0) returns VRAM to PyTorch's caching allocator immediately;
+    # avoid 48x synchronous full-heap gc.collect() and throttle empty_cache() to every 16 layers.
+    if (stats[0] % _CSF_EMPTY_CACHE_STRIDE) == 0:
+        _CSF_PENDING_EMPTY_CACHE = False
+        torch.cuda.empty_cache()
+    else:
+        _CSF_PENDING_EMPTY_CACHE = True
     if stats[0] == 1 or (stats[0] % 16) == 0:
         scratch_bytes = csf13.raw_bytes + csf2.raw_bytes
         net_saved_mib = (stats[1] - stats[2] - scratch_bytes) / (1024 * 1024)
@@ -2863,6 +2887,7 @@ __all__ = [
     "encode_csf_scales",
     "encode_nvfp4_16x4",
     "ensure_csf_layer_scratch",
+    "flush_csf_vram_cache",
     "fw4_enabled",
     "fw4_nvfp4_16x4_enabled",
     "fw4_scatter_enabled",

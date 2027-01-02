@@ -239,6 +239,123 @@ def _per_token_fp8_quant_streaming_kernel(
     pdl_trigger(USE_PDL)
 
 
+def _quant_1pass_warps(K: int, M: int, v2: bool) -> int:
+    if K <= 128 or _is_pow2(K):
+        bk = max(16, triton.next_power_of_2(K))
+        if v2:
+            return (
+                (4 if M <= 1024 else 2)
+                if bk <= 1024
+                else (8 if (bk >= 4096 or (bk >= 2048 and M <= 1024)) else 4)
+            )
+        return 2 if bk <= 1024 else (4 if bk <= 3072 else 8)
+    if v2:
+        return (
+            (4 if M <= 1024 else 2)
+            if K <= 1024
+            else (8 if (K > 3072 or (K >= 2560 and M <= 1024)) else 4)
+        )
+    return 2 if K <= 1024 else (4 if K <= 3072 else 8)
+
+
+def _silu_mul_fp8_warps(I: int, M: int, v2: bool) -> int:
+    if I <= 128 or _is_pow2(I):
+        bi = max(16, triton.next_power_of_2(I))
+        if v2:
+            return (4 if M <= 1024 else 2) if bi <= 1024 else (4 if bi <= 2048 else 8)
+        return 2 if bi <= 1024 else (4 if bi <= 2048 else 8)
+    if v2:
+        return (4 if M <= 1024 else 2) if I <= 1024 else (4 if I <= 2048 else 8)
+    return 2 if I <= 1024 else (4 if I <= 2048 else 8)
+
+
+def _rms_norm_gated_warps(padded: int, M: int, v2: bool) -> int:
+    if v2:
+        warps = (
+            (4 if M <= 1024 else 2)
+            if padded <= 1024
+            else (8 if (padded > 2048 or (padded == 2048 and M <= 1024)) else 4)
+        )
+        if padded > 6144:
+            warps = 16
+        return warps
+    return 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
+
+
+def _launch_per_token_fp8_quant_1pass(
+    x: torch.Tensor,
+    q: torch.Tensor,
+    s: torch.Tensor,
+    *,
+    scale_eps: float,
+    eff_pdl: bool,
+    pdl_kw: dict,
+    v2: bool,
+    warps_override: Optional[int] = None,
+) -> None:
+    M, K = x.shape
+    if K <= _ONE_PASS_MAX_K:
+        warps = (
+            int(warps_override)
+            if warps_override is not None
+            else _quant_1pass_warps(K, M, v2)
+        )
+        if K <= 128 or _is_pow2(K):
+            bk = max(16, triton.next_power_of_2(K))
+            _per_token_fp8_quant_1pass_1tile_kernel[(M,)](
+                x,
+                q,
+                s,
+                M,
+                K,
+                x.stride(0),
+                q.stride(0),
+                float(scale_eps),
+                BLOCK_K=bk,
+                HAS_MASK=(bk != K),
+                USE_PDL=eff_pdl,
+                EVICT_OUT=v2,
+                num_warps=warps,
+                **pdl_kw,
+            )
+        else:
+            t0 = _highest_pow2_lt(K)
+            rem = K - t0
+            t1 = triton.next_power_of_2(rem)
+            _per_token_fp8_quant_1pass_2tile_kernel[(M,)](
+                x,
+                q,
+                s,
+                M,
+                K,
+                x.stride(0),
+                q.stride(0),
+                float(scale_eps),
+                T0=t0,
+                T1=t1,
+                HAS_MASK1=(t1 != rem),
+                USE_PDL=eff_pdl,
+                EVICT_OUT=v2,
+                num_warps=warps,
+                **pdl_kw,
+            )
+    else:
+        _per_token_fp8_quant_streaming_kernel[(M,)](
+            x,
+            q,
+            s,
+            M,
+            K,
+            x.stride(0),
+            q.stride(0),
+            float(scale_eps),
+            BLOCK_K=2048,
+            USE_PDL=eff_pdl,
+            num_warps=8,
+            **pdl_kw,
+        )
+
+
 def per_token_fp8_quant_1pass(
     x: torch.Tensor,
     *,
@@ -287,77 +404,9 @@ def per_token_fp8_quant_1pass(
     eff_pdl = _resolve_pdl(use_pdl)
     pdl_kw = _pdl_launch_kwargs(eff_pdl)
     v2 = prefill_fp8_v2_enabled()
-    if K <= _ONE_PASS_MAX_K:
-        if K <= 128 or _is_pow2(K):
-            bk = max(16, triton.next_power_of_2(K))
-            if v2:
-                warps = (
-                    (4 if M <= 1024 else 2)
-                    if bk <= 1024
-                    else (8 if (bk >= 4096 or (bk >= 2048 and M <= 1024)) else 4)
-                )
-            else:
-                warps = 2 if bk <= 1024 else (4 if bk <= 3072 else 8)
-            _per_token_fp8_quant_1pass_1tile_kernel[(M,)](
-                x,
-                q,
-                s,
-                M,
-                K,
-                x.stride(0),
-                q.stride(0),
-                float(scale_eps),
-                BLOCK_K=bk,
-                HAS_MASK=(bk != K),
-                USE_PDL=eff_pdl,
-                EVICT_OUT=v2,
-                num_warps=warps,
-                **pdl_kw,
-            )
-        else:
-            t0 = _highest_pow2_lt(K)
-            rem = K - t0
-            t1 = triton.next_power_of_2(rem)
-            if v2:
-                warps = (
-                    (4 if M <= 1024 else 2)
-                    if K <= 1024
-                    else (8 if (K > 3072 or (K >= 2560 and M <= 1024)) else 4)
-                )
-            else:
-                warps = 2 if K <= 1024 else (4 if K <= 3072 else 8)
-            _per_token_fp8_quant_1pass_2tile_kernel[(M,)](
-                x,
-                q,
-                s,
-                M,
-                K,
-                x.stride(0),
-                q.stride(0),
-                float(scale_eps),
-                T0=t0,
-                T1=t1,
-                HAS_MASK1=(t1 != rem),
-                USE_PDL=eff_pdl,
-                EVICT_OUT=v2,
-                num_warps=warps,
-                **pdl_kw,
-            )
-    else:
-        _per_token_fp8_quant_streaming_kernel[(M,)](
-            x,
-            q,
-            s,
-            M,
-            K,
-            x.stride(0),
-            q.stride(0),
-            float(scale_eps),
-            BLOCK_K=2048,
-            USE_PDL=eff_pdl,
-            num_warps=8,
-            **pdl_kw,
-        )
+    _launch_per_token_fp8_quant_1pass(
+        x, q, s, scale_eps=scale_eps, eff_pdl=eff_pdl, pdl_kw=pdl_kw, v2=v2
+    )
     return q, s
 
 
@@ -545,6 +594,81 @@ def _fused_silu_mul_fp8_streaming_kernel(
     pdl_trigger(USE_PDL)
 
 
+def _launch_fused_silu_mul_fp8(
+    x: torch.Tensor,
+    q: torch.Tensor,
+    s: torch.Tensor,
+    *,
+    scale_eps: float,
+    eff_pdl: bool,
+    pdl_kw: dict,
+    v2: bool,
+    warps_override: Optional[int] = None,
+) -> None:
+    M = x.shape[0]
+    I = x.shape[1] // 2
+    if I <= _ONE_PASS_MAX_K:
+        warps = (
+            int(warps_override)
+            if warps_override is not None
+            else _silu_mul_fp8_warps(I, M, v2)
+        )
+        if I <= 128 or _is_pow2(I):
+            bi = max(16, triton.next_power_of_2(I))
+            _fused_silu_mul_fp8_1tile_kernel[(M,)](
+                x,
+                q,
+                s,
+                M,
+                I,
+                x.stride(0),
+                q.stride(0),
+                float(scale_eps),
+                BLOCK_I=bi,
+                HAS_MASK=(bi != I),
+                USE_PDL=eff_pdl,
+                V2=v2,
+                num_warps=warps,
+                **pdl_kw,
+            )
+        else:
+            t0 = _highest_pow2_lt(I)
+            rem = I - t0
+            t1 = triton.next_power_of_2(rem)
+            _fused_silu_mul_fp8_2tile_kernel[(M,)](
+                x,
+                q,
+                s,
+                M,
+                I,
+                x.stride(0),
+                q.stride(0),
+                float(scale_eps),
+                T0=t0,
+                T1=t1,
+                HAS_MASK1=(t1 != rem),
+                USE_PDL=eff_pdl,
+                EVICT_OUT=v2,
+                num_warps=warps,
+                **pdl_kw,
+            )
+    else:
+        _fused_silu_mul_fp8_streaming_kernel[(M,)](
+            x,
+            q,
+            s,
+            M,
+            I,
+            x.stride(0),
+            q.stride(0),
+            float(scale_eps),
+            BLOCK_I=2048,
+            USE_PDL=eff_pdl,
+            num_warps=8,
+            **pdl_kw,
+        )
+
+
 def fused_silu_mul_per_token_fp8_quant(
     x: torch.Tensor,
     *,
@@ -597,69 +721,9 @@ def fused_silu_mul_per_token_fp8_quant(
     eff_pdl = _resolve_pdl(use_pdl)
     pdl_kw = _pdl_launch_kwargs(eff_pdl)
     v2 = prefill_fp8_v2_enabled()
-    if I <= _ONE_PASS_MAX_K:
-        if I <= 128 or _is_pow2(I):
-            bi = max(16, triton.next_power_of_2(I))
-            if v2:
-                warps = (4 if M <= 1024 else 2) if bi <= 1024 else (4 if bi <= 2048 else 8)
-            else:
-                warps = 2 if bi <= 1024 else (4 if bi <= 2048 else 8)
-            _fused_silu_mul_fp8_1tile_kernel[(M,)](
-                x,
-                q,
-                s,
-                M,
-                I,
-                x.stride(0),
-                q.stride(0),
-                float(scale_eps),
-                BLOCK_I=bi,
-                HAS_MASK=(bi != I),
-                USE_PDL=eff_pdl,
-                V2=v2,
-                num_warps=warps,
-                **pdl_kw,
-            )
-        else:
-            t0 = _highest_pow2_lt(I)
-            rem = I - t0
-            t1 = triton.next_power_of_2(rem)
-            if v2:
-                warps = (4 if M <= 1024 else 2) if I <= 1024 else (4 if I <= 2048 else 8)
-            else:
-                warps = 2 if I <= 1024 else (4 if I <= 2048 else 8)
-            _fused_silu_mul_fp8_2tile_kernel[(M,)](
-                x,
-                q,
-                s,
-                M,
-                I,
-                x.stride(0),
-                q.stride(0),
-                float(scale_eps),
-                T0=t0,
-                T1=t1,
-                HAS_MASK1=(t1 != rem),
-                USE_PDL=eff_pdl,
-                EVICT_OUT=v2,
-                num_warps=warps,
-                **pdl_kw,
-            )
-    else:
-        _fused_silu_mul_fp8_streaming_kernel[(M,)](
-            x,
-            q,
-            s,
-            M,
-            I,
-            x.stride(0),
-            q.stride(0),
-            float(scale_eps),
-            BLOCK_I=2048,
-            USE_PDL=eff_pdl,
-            num_warps=8,
-            **pdl_kw,
-        )
+    _launch_fused_silu_mul_fp8(
+        x, q, s, scale_eps=scale_eps, eff_pdl=eff_pdl, pdl_kw=pdl_kw, v2=v2
+    )
     return q, s
 
 
@@ -1234,16 +1298,7 @@ def fused_rms_norm_gated_per_token_fp8_quant(
     # Check if single-pass register-resident fits within 8192 padded elements/token
     if _is_pow2(G) and (G * block_d) <= _ONE_PASS_MAX_K:
         padded = G * block_d
-        if v2:
-            warps = (
-                (4 if M <= 1024 else 2)
-                if padded <= 1024
-                else (8 if (padded > 2048 or (padded == 2048 and M <= 1024)) else 4)
-            )
-            if padded > 6144:
-                warps = 16
-        else:
-            warps = 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
+        warps = _rms_norm_gated_warps(padded, M, v2)
         _fused_rms_norm_gated_fp8_1tile_kernel[(M,)](
             x,
             z,
@@ -1278,16 +1333,7 @@ def fused_rms_norm_gated_per_token_fp8_quant(
         g1 = triton.next_power_of_2(rem_g)
         padded = (g0 + g1) * block_d
         if padded <= _ONE_PASS_MAX_K:
-            if v2:
-                warps = (
-                    (4 if M <= 1024 else 2)
-                    if padded <= 1024
-                    else (8 if (padded > 2048 or (padded == 2048 and M <= 1024)) else 4)
-                )
-                if padded > 6144:
-                    warps = 16
-            else:
-                warps = 2 if padded <= 1024 else (4 if padded <= 3072 else (8 if padded <= 6144 else 16))
+            warps = _rms_norm_gated_warps(padded, M, v2)
             _fused_rms_norm_gated_fp8_2tile_kernel[(M,)](
                 x,
                 z,
@@ -1482,16 +1528,19 @@ def prewarm(
         return []
 
     warmed: list[str] = []
-    elem_bytes = torch.empty((), dtype=dtype).element_size()
     v_dim = nv * hd if (nv > 0 and hd > 0) else 0
+    eff_pdl = _resolve_pdl()
+    pdl_kw = _pdl_launch_kwargs(eff_pdl)
+    v2 = prefill_fp8_v2_enabled()
+    # Cover all Triton M-specialization classes: div16 (16), non-div16 (17), and eq1 (1)
+    # using tiny 17-row buffers (<0.5 MiB peak) and zero per-variant sync so both cold
+    # compilation and warm disk-cache `.cubin` GPU device-load complete in <30 ms.
+    m_vals = (16, 17, 1)
+    m_alloc = 17
 
     with torch.no_grad():
         # 1. Fused GDN RMSNormGated -> per-token FP8 (strided 3D z + contiguous 2D z)
         if v_dim > 0 and act in ("swish", "silu", "sigmoid"):
-            # Peak simultaneous bytes: x (elem*v_dim) + z_parent (elem*(v_dim+hd)) + q (v_dim)
-            bytes_per_row = elem_bytes * (2 * v_dim + hd) + v_dim + 4
-            m_vals = _prewarm_m_pair(m, bytes_per_row)
-            m_alloc = max(m_vals)
             x_buf = torch.empty((m_alloc, v_dim), dtype=dtype, device=dev)
             z_parent = torch.empty((m_alloc, v_dim + hd), dtype=dtype, device=dev)
             w_buf = torch.ones(
@@ -1529,23 +1578,36 @@ def prewarm(
             warmed.append(f"rms_norm_gated_fp8({nv}x{hd},{act})")
 
         # 2. Fused SiluAndMul -> per-token FP8 (shared-expert down_proj)
+        # Warm BOTH M<=1024 and M>1024 num_warps specializations (e.g. I=640: warps=4 & 2).
         if si > 0:
-            bytes_per_row = elem_bytes * (2 * si) + si + 4
-            m_vals = _prewarm_m_pair(m, bytes_per_row)
-            m_alloc = max(m_vals)
             gu_buf = torch.empty((m_alloc, 2 * si), dtype=dtype, device=dev)
             out_q = torch.empty((m_alloc, si), dtype=torch.float8_e4m3fn, device=dev)
             out_s = torch.empty((m_alloc, 1), dtype=torch.float32, device=dev)
-            for mi in m_vals:
-                fused_silu_mul_per_token_fp8_quant(
-                    gu_buf[:mi],
-                    out_q=out_q[:mi],
-                    out_s=out_s[:mi],
+            warps_set = tuple(
+                dict.fromkeys(
+                    (
+                        _silu_mul_fp8_warps(si, 16, v2),
+                        _silu_mul_fp8_warps(si, 2048, v2),
+                    )
                 )
+            )
+            for w_cnt in warps_set:
+                for mi in m_vals:
+                    _launch_fused_silu_mul_fp8(
+                        gu_buf[:mi],
+                        out_q[:mi],
+                        out_s[:mi],
+                        scale_eps=_DEFAULT_SCALE_EPS,
+                        eff_pdl=eff_pdl,
+                        pdl_kw=pdl_kw,
+                        v2=v2,
+                        warps_override=w_cnt,
+                    )
             del gu_buf, out_q, out_s
             warmed.append(f"silu_mul_fp8({si})")
 
         # 3. Single-pass per-token FP8 quant (non-pow2 K in [2560, 8192])
+        # Warm BOTH M<=1024 and M>1024 num_warps specializations (e.g. K=2560: warps=8 & 4).
         quant_ks = sorted(
             {
                 k
@@ -1554,18 +1616,29 @@ def prewarm(
             }
         )
         for k in quant_ks:
-            bytes_per_row = elem_bytes * k + k + 4
-            m_vals = _prewarm_m_pair(m, bytes_per_row)
-            m_alloc = max(m_vals)
             x_q = torch.empty((m_alloc, k), dtype=dtype, device=dev)
             out_q = torch.empty((m_alloc, k), dtype=torch.float8_e4m3fn, device=dev)
             out_s = torch.empty((m_alloc, 1), dtype=torch.float32, device=dev)
-            for mi in m_vals:
-                per_token_fp8_quant_1pass(
-                    x_q[:mi],
-                    out_q=out_q[:mi],
-                    out_s=out_s[:mi],
+            warps_set = tuple(
+                dict.fromkeys(
+                    (
+                        _quant_1pass_warps(k, 16, v2),
+                        _quant_1pass_warps(k, 2048, v2),
+                    )
                 )
+            )
+            for w_cnt in warps_set:
+                for mi in m_vals:
+                    _launch_per_token_fp8_quant_1pass(
+                        x_q[:mi],
+                        out_q[:mi],
+                        out_s[:mi],
+                        scale_eps=_DEFAULT_SCALE_EPS,
+                        eff_pdl=eff_pdl,
+                        pdl_kw=pdl_kw,
+                        v2=v2,
+                        warps_override=w_cnt,
+                    )
             del x_q, out_q, out_s
             warmed.append(f"quant_1pass({k})")
 
@@ -1573,11 +1646,131 @@ def prewarm(
     return warmed
 
 
+def preload_for_model(
+    model: torch.nn.Module,
+    device: Optional[torch.device | str | int] = None,
+) -> list[str]:
+    """Ensure cached SM120 prefill FP8 Triton `.cubin`s are GPU-resident before serving.
+
+    When ``QUASAR_FAST_PREWARM=1`` skips startup compilation on a valid disk cache,
+    Triton's `.cubin` binaries are already on disk (zero compilation) but have not
+    yet been loaded into the CUDA context (`cuModuleLoadData`). Running a tiny
+    17-row launch pass here loads every hot specialization (`_per_token_fp8_quant_1pass_2tile_kernel`,
+    `_fused_silu_mul_fp8_2tile_kernel`, `_fused_rms_norm_gated_fp8_*`) into GPU memory
+    in <30 ms before KV pool allocation, eliminating post-startup Triton device-load
+    warnings and live C2 TTFT spikes. Idempotent via ``_PREWARMED``.
+    """
+    if not prewarm_enabled() or not torch.cuda.is_available():
+        return []
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    if dev.type != "cuda" or torch.cuda.get_device_capability(dev) != (12, 0):
+        return []
+    if torch.cuda.is_current_stream_capturing():
+        return []
+
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    hidden_size = int(getattr(text_cfg, "hidden_size", 0) or 0)
+
+    num_v_heads = 0
+    head_v_dim = 128
+    gdn_activation = "swish"
+    norm_before_gate = True
+    weight_shared = True
+    weight_dtype = torch.bfloat16
+    shared_inter = 0
+    has_gdn_fp8 = False
+    has_shared_fp8 = False
+    has_any_fp8_linear = False
+    extra_ks: set[int] = set()
+
+    try:
+        from sglang.srt.layers.quantization.fp8_utils import (
+            is_sm120_dynamic_rowwise_fp8_row_linear,
+        )
+    except Exception:
+        is_sm120_dynamic_rowwise_fp8_row_linear = None
+
+    for mod in model.modules():
+        w = getattr(mod, "weight", None)
+        if (
+            w is not None
+            and getattr(w, "dtype", None) is torch.float8_e4m3fn
+            and getattr(mod, "weight_scale", None) is not None
+        ):
+            has_any_fp8_linear = True
+            if w.ndim == 2:
+                k_in = int(w.shape[0]) if getattr(mod, "weight_scale").numel() == int(w.shape[1]) else int(w.shape[1])
+                if 2560 <= k_in <= _ONE_PASS_MAX_K and not _is_pow2(k_in):
+                    extra_ks.add(k_in)
+        if (
+            not has_gdn_fp8
+            and is_sm120_dynamic_rowwise_fp8_row_linear is not None
+            and hasattr(mod, "head_v_dim")
+            and hasattr(mod, "num_v_heads")
+            and hasattr(mod, "norm")
+            and hasattr(mod, "out_proj")
+        ):
+            try:
+                if is_sm120_dynamic_rowwise_fp8_row_linear(mod.out_proj):
+                    attn_tp = max(1, int(getattr(mod, "attn_tp_size", 1)))
+                    num_v_heads = int(mod.num_v_heads) // attn_tp
+                    head_v_dim = int(mod.head_v_dim)
+                    norm = mod.norm
+                    gdn_activation = str(getattr(norm, "activation", "swish"))
+                    norm_before_gate = bool(getattr(norm, "norm_before_gate", True))
+                    nw = getattr(norm, "weight", None)
+                    if nw is not None:
+                        weight_shared = nw.numel() == head_v_dim
+                        weight_dtype = nw.dtype
+                    has_gdn_fp8 = True
+            except Exception:
+                pass
+        if (
+            not has_shared_fp8
+            and is_sm120_dynamic_rowwise_fp8_row_linear is not None
+            and hasattr(mod, "down_proj")
+            and hasattr(mod, "gate_up_proj")
+            and hasattr(mod, "act_fn")
+        ):
+            try:
+                if is_sm120_dynamic_rowwise_fp8_row_linear(mod.down_proj):
+                    shared_inter = int(mod.down_proj.weight.shape[0])
+                    has_shared_fp8 = True
+            except Exception:
+                pass
+
+    if not (has_any_fp8_linear or has_gdn_fp8 or has_shared_fp8):
+        return []
+
+    v_dim = num_v_heads * head_v_dim if has_gdn_fp8 else 0
+    extra_ks.discard(hidden_size)
+    extra_ks.discard(v_dim)
+
+    return prewarm(
+        dev,
+        hidden_size=hidden_size if has_any_fp8_linear else 0,
+        num_v_heads=num_v_heads if has_gdn_fp8 else 0,
+        head_v_dim=head_v_dim,
+        shared_inter=shared_inter if has_shared_fp8 else 0,
+        activation=gdn_activation,
+        norm_before_gate=norm_before_gate,
+        weight_shared=weight_shared,
+        weight_dtype=weight_dtype,
+        extra_quant_ks=tuple(sorted(extra_ks)),
+    )
+
+
 __all__ = [
     "per_token_fp8_quant_1pass",
     "fused_silu_mul_per_token_fp8_quant",
     "fused_rms_norm_gated_per_token_fp8_quant",
     "prefill_fp8_v2_enabled",
+    "preload_for_model",
     "prewarm",
     "prewarm_enabled",
 ]

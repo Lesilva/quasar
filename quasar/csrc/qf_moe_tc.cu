@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "qf_csf_scales_sm120.cuh"
+
 namespace {
 
 struct alignas(32) u32x8 {
@@ -86,6 +88,43 @@ __device__ __forceinline__ uint32_t ld_sf_nc(void const* ptr) {
     uint32_t v;
     asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
+}
+
+__device__ __forceinline__ uint32_t ld_fw4_l2(void const* ptr) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];"
+                 : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+// Decode one 16x4 NVFP4 MMA scale register (`sfa`) from a preloaded warp-register
+// CSF-FW4 slot buffer `raw_pair` where `kSlotOff` is 0 (first 9-word slot in lanes 0..8)
+// or 9 (second contiguous 9-word slot in lanes 9..17). 100% bit-exact (0-ULP) to
+// `CsfFw4ScaleReader::decode_nvfp4_16x4_mma_sfa`, with HBM latency fully hidden by the
+// enclosing 2-stage (GEMM1) / 3-stage (GEMM2) software pipeline.
+template <int32_t kSlotOff>
+__device__ __forceinline__ uint32_t decode_fw4_mma_sfa_from_raw(
+        uint32_t raw_pair,
+        uint8_t const* __restrict__ overflow_raw,
+        int32_t lane,
+        int32_t grp,
+        int32_t tid_g) {
+    constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+    uint32_t const hdr = __shfl_sync(kFullMask, raw_pair, kSlotOff);
+    uint32_t const local_row = static_cast<uint32_t>(grp + ((tid_g & 1) << 3));
+    if (__builtin_expect((hdr & quasar::csf::kCsfFw4OverflowFlag) != 0u, 0)) {
+        uint32_t ov_val = 0u;
+        if (tid_g < 2) {
+            uint64_t const ov_idx = static_cast<uint64_t>(hdr >> 9);
+            ov_val = ld_fw4_l2(overflow_raw + (ov_idx << 6) + (local_row << 2));
+        }
+        return __shfl_sync(kFullMask, ov_val, (lane & ~2));
+    }
+    uint32_t const word = __shfl_sync(
+        kFullMask, raw_pair, static_cast<int>(kSlotOff + 1 + (local_row >> 1)));
+    uint32_t const m16 = (local_row & 1u) ? (word >> 16) : (word & 0xFFFFu);
+    uint32_t const base4 = (hdr & 0xFFu) * 0x01010101u;
+    return base4 + quasar::csf::csf_expand_4bit_4(m16);
 }
 
 __device__ __forceinline__ void transpose_4x4(
@@ -313,14 +352,15 @@ struct G1PipeSlot {
     uint32_t sfb0, sfb1, sfau0, sfau1, sfag0, sfag1;
 };
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void load_g1_step(
-        G1PipeSlot& s, int32_t step, bool b0_valid, bool load_sfa,
+        G1PipeSlot& s, int32_t step, bool b0_valid, bool load_sfa, int32_t lane,
         uint8_t const* B0_ptr, uint32_t const* SFB0_u32,
         uint8_t const* Wu_row0, int64_t row8_bytes, int64_t rowI_bytes,
-        uint8_t const* SFW_u_ptr, uint8_t const* SFW_g_ptr) {
+        uint8_t const* SFW_u_ptr, uint8_t const* SFW_g_ptr,
+        uint32_t const* fw4_up_lane_ptr, uint32_t const* fw4_gt_lane_ptr) {
     int32_t const kb = step * 64;
     int32_t const blk = step * 2;
-    int64_t const sf_off = static_cast<int64_t>(blk) * 512;
     s.b0 = b0_valid ? __ldg(reinterpret_cast<uint4 const*>(B0_ptr + kb)) : make_uint4(0, 0, 0, 0);
     s.sfb0 = b0_valid ? ld_sf_nc(SFB0_u32 + blk) : 0u;
     s.sfb1 = b0_valid ? ld_sf_nc(SFB0_u32 + blk + 1) : 0u;
@@ -328,35 +368,62 @@ __device__ __forceinline__ void load_g1_step(
     uint8_t const* pg0 = pu0 + rowI_bytes;
     s.wu0 = ld_w_l2(pu0);
     s.wu1 = ld_w_l2(pu0 + row8_bytes);
-    s.sfau0 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off) : 0u;
-    s.sfau1 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off + 512) : 0u;
+    if constexpr (kUseCsfFw4) {
+        // Non-blocking paired 18-lane load (slot[blk] in lanes 0..8, slot[blk+1] in lanes 9..17).
+        s.sfau0 = (lane < 18) ? ld_fw4_l2(fw4_up_lane_ptr + step * 18) : 0u;
+    } else {
+        int64_t const sf_off = static_cast<int64_t>(blk) * 512;
+        s.sfau0 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off) : 0u;
+        s.sfau1 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off + 512) : 0u;
+    }
     s.wg0 = ld_w_l2(pg0);
     s.wg1 = ld_w_l2(pg0 + row8_bytes);
-    s.sfag0 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off) : 0u;
-    s.sfag1 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off + 512) : 0u;
+    if constexpr (kUseCsfFw4) {
+        s.sfag0 = (lane < 18) ? ld_fw4_l2(fw4_gt_lane_ptr + step * 18) : 0u;
+    } else {
+        int64_t const sf_off = static_cast<int64_t>(blk) * 512;
+        s.sfag0 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off) : 0u;
+        s.sfag1 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off + 512) : 0u;
+    }
 }
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void mma_g1_step(
-        G1PipeSlot const& s, int32_t tid_g, int32_t lane,
+        G1PipeSlot const& s, int32_t grp, int32_t tid_g, int32_t lane,
+        uint8_t const* __restrict__ overflow_raw,
         float& du0, float& du1, float& du2, float& du3,
         float& dg0, float& dg1, float& dg2, float& dg3) {
     uint32_t b0_0, b1_0, b0_1, b1_1;
     transpose_4x4(s.b0, tid_g, b0_0, b1_0, b0_1, b1_1);
 
-    uint32_t const sfau0 = __shfl_sync(0xFFFFFFFFu, s.sfau0, (lane & ~2));
-    uint32_t const sfau1 = __shfl_sync(0xFFFFFFFFu, s.sfau1, (lane & ~2));
     uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
     transpose_4x4(s.wu0, tid_g, a0_0, a2_0, a0_1, a2_1);
     transpose_4x4(s.wu1, tid_g, a1_0, a3_0, a1_1, a3_1);
-    nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfau0, s.sfb0);
-    nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfau1, s.sfb1);
+    if constexpr (kUseCsfFw4) {
+        uint32_t const sfau0 = decode_fw4_mma_sfa_from_raw<0>(s.sfau0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfau0, s.sfb0);
+        uint32_t const sfau1 = decode_fw4_mma_sfa_from_raw<9>(s.sfau0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfau1, s.sfb1);
+    } else {
+        uint32_t const sfau0 = __shfl_sync(0xFFFFFFFFu, s.sfau0, (lane & ~2));
+        uint32_t const sfau1 = __shfl_sync(0xFFFFFFFFu, s.sfau1, (lane & ~2));
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfau0, s.sfb0);
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfau1, s.sfb1);
+    }
 
-    uint32_t const sfag0 = __shfl_sync(0xFFFFFFFFu, s.sfag0, (lane & ~2));
-    uint32_t const sfag1 = __shfl_sync(0xFFFFFFFFu, s.sfag1, (lane & ~2));
     transpose_4x4(s.wg0, tid_g, a0_0, a2_0, a0_1, a2_1);
     transpose_4x4(s.wg1, tid_g, a1_0, a3_0, a1_1, a3_1);
-    nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfag0, s.sfb0);
-    nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfag1, s.sfb1);
+    if constexpr (kUseCsfFw4) {
+        uint32_t const sfag0 = decode_fw4_mma_sfa_from_raw<0>(s.sfag0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfag0, s.sfb0);
+        uint32_t const sfag1 = decode_fw4_mma_sfa_from_raw<9>(s.sfag0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfag1, s.sfb1);
+    } else {
+        uint32_t const sfag0 = __shfl_sync(0xFFFFFFFFu, s.sfag0, (lane & ~2));
+        uint32_t const sfag1 = __shfl_sync(0xFFFFFFFFu, s.sfag1, (lane & ~2));
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfag0, s.sfb0);
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfag1, s.sfb1);
+    }
 }
 
 struct G1WSlot {
@@ -364,29 +431,43 @@ struct G1WSlot {
     uint32_t sfau0, sfau1, sfag0, sfag1;
 };
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void load_g1_w(
-        G1WSlot& s, int32_t step, bool load_sfa,
+        G1WSlot& s, int32_t step, bool load_sfa, int32_t lane,
         uint8_t const* Wu_row0, int64_t row8_bytes, int64_t rowI_bytes,
-        uint8_t const* SFW_u_ptr, uint8_t const* SFW_g_ptr) {
+        uint8_t const* SFW_u_ptr, uint8_t const* SFW_g_ptr,
+        uint32_t const* fw4_up_lane_ptr, uint32_t const* fw4_gt_lane_ptr) {
     int32_t const kb = step * 64;
-    int64_t const sf_off = static_cast<int64_t>(step * 2) * 512;
+    int32_t const blk = step * 2;
     uint8_t const* pu0 = Wu_row0 + kb;
     uint8_t const* pg0 = pu0 + rowI_bytes;
     s.wu0 = ld_w_l2(pu0);
     s.wu1 = ld_w_l2(pu0 + row8_bytes);
-    s.sfau0 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off) : 0u;
-    s.sfau1 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off + 512) : 0u;
+    if constexpr (kUseCsfFw4) {
+        s.sfau0 = (lane < 18) ? ld_fw4_l2(fw4_up_lane_ptr + step * 18) : 0u;
+    } else {
+        int64_t const sf_off = static_cast<int64_t>(blk) * 512;
+        s.sfau0 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off) : 0u;
+        s.sfau1 = load_sfa ? ld_sf_nc(SFW_u_ptr + sf_off + 512) : 0u;
+    }
     s.wg0 = ld_w_l2(pg0);
     s.wg1 = ld_w_l2(pg0 + row8_bytes);
-    s.sfag0 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off) : 0u;
-    s.sfag1 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off + 512) : 0u;
+    if constexpr (kUseCsfFw4) {
+        s.sfag0 = (lane < 18) ? ld_fw4_l2(fw4_gt_lane_ptr + step * 18) : 0u;
+    } else {
+        int64_t const sf_off = static_cast<int64_t>(blk) * 512;
+        s.sfag0 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off) : 0u;
+        s.sfag1 = load_sfa ? ld_sf_nc(SFW_g_ptr + sf_off + 512) : 0u;
+    }
 }
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void mma_g1_dual(
         G1WSlot const& s, int32_t step, bool b1_valid,
         uint8_t const* B0_ptr, uint32_t const* SFB0_u32,
         uint8_t const* B1_ptr, uint32_t const* SFB1_u32,
-        int32_t tid_g, int32_t lane,
+        int32_t grp, int32_t tid_g, int32_t lane,
+        uint8_t const* __restrict__ overflow_raw,
         float& du0, float& du1, float& du2, float& du3,
         float& dg0, float& dg1, float& dg2, float& dg3,
         float& du4, float& du5, float& du6, float& du7,
@@ -400,8 +481,6 @@ __device__ __forceinline__ void mma_g1_dual(
     uint32_t const sfb1_0 = b1_valid ? ld_sf_nc(SFB1_u32 + blk) : 0u;
     uint32_t const sfb1_1 = b1_valid ? ld_sf_nc(SFB1_u32 + blk + 1) : 0u;
 
-    uint32_t const sfau0 = __shfl_sync(0xFFFFFFFFu, s.sfau0, (lane & ~2));
-    uint32_t const sfau1 = __shfl_sync(0xFFFFFFFFu, s.sfau1, (lane & ~2));
     uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
     transpose_4x4(s.wu0, tid_g, a0_0, a2_0, a0_1, a2_1);
     transpose_4x4(s.wu1, tid_g, a1_0, a3_0, a1_1, a3_1);
@@ -411,19 +490,39 @@ __device__ __forceinline__ void mma_g1_dual(
     transpose_4x4(b0, tid_g, b0_0, b0_1, b0_2, b0_3);
     transpose_4x4(b1, tid_g, b1_0, b1_1, b1_2, b1_3);
 
-    nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfau0, sfb0_0);
-    nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfau1, sfb0_1);
-    nvfp4_mma_m16n8k64(du4, du5, du6, du7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfau0, sfb1_0);
-    nvfp4_mma_m16n8k64(du4, du5, du6, du7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfau1, sfb1_1);
+    if constexpr (kUseCsfFw4) {
+        uint32_t const sfau0 = decode_fw4_mma_sfa_from_raw<0>(s.sfau0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfau0, sfb0_0);
+        nvfp4_mma_m16n8k64(du4, du5, du6, du7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfau0, sfb1_0);
+        uint32_t const sfau1 = decode_fw4_mma_sfa_from_raw<9>(s.sfau0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfau1, sfb0_1);
+        nvfp4_mma_m16n8k64(du4, du5, du6, du7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfau1, sfb1_1);
+    } else {
+        uint32_t const sfau0 = __shfl_sync(0xFFFFFFFFu, s.sfau0, (lane & ~2));
+        uint32_t const sfau1 = __shfl_sync(0xFFFFFFFFu, s.sfau1, (lane & ~2));
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfau0, sfb0_0);
+        nvfp4_mma_m16n8k64(du0, du1, du2, du3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfau1, sfb0_1);
+        nvfp4_mma_m16n8k64(du4, du5, du6, du7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfau0, sfb1_0);
+        nvfp4_mma_m16n8k64(du4, du5, du6, du7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfau1, sfb1_1);
+    }
 
-    uint32_t const sfag0 = __shfl_sync(0xFFFFFFFFu, s.sfag0, (lane & ~2));
-    uint32_t const sfag1 = __shfl_sync(0xFFFFFFFFu, s.sfag1, (lane & ~2));
     transpose_4x4(s.wg0, tid_g, a0_0, a2_0, a0_1, a2_1);
     transpose_4x4(s.wg1, tid_g, a1_0, a3_0, a1_1, a3_1);
-    nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfag0, sfb0_0);
-    nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfag1, sfb0_1);
-    nvfp4_mma_m16n8k64(dg4, dg5, dg6, dg7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfag0, sfb1_0);
-    nvfp4_mma_m16n8k64(dg4, dg5, dg6, dg7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfag1, sfb1_1);
+    if constexpr (kUseCsfFw4) {
+        uint32_t const sfag0 = decode_fw4_mma_sfa_from_raw<0>(s.sfag0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfag0, sfb0_0);
+        nvfp4_mma_m16n8k64(dg4, dg5, dg6, dg7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfag0, sfb1_0);
+        uint32_t const sfag1 = decode_fw4_mma_sfa_from_raw<9>(s.sfag0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfag1, sfb0_1);
+        nvfp4_mma_m16n8k64(dg4, dg5, dg6, dg7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfag1, sfb1_1);
+    } else {
+        uint32_t const sfag0 = __shfl_sync(0xFFFFFFFFu, s.sfag0, (lane & ~2));
+        uint32_t const sfag1 = __shfl_sync(0xFFFFFFFFu, s.sfag1, (lane & ~2));
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfag0, sfb0_0);
+        nvfp4_mma_m16n8k64(dg0, dg1, dg2, dg3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfag1, sfb0_1);
+        nvfp4_mma_m16n8k64(dg4, dg5, dg6, dg7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfag0, sfb1_0);
+        nvfp4_mma_m16n8k64(dg4, dg5, dg6, dg7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfag1, sfb1_1);
+    }
 }
 
 __device__ __forceinline__ void epilogue_g1_8rows(
@@ -523,11 +622,13 @@ __device__ __forceinline__ void epilogue_g1_8rows(
 
 // Non-persistent 1-tile-per-CTA fused GEMM1 + SwiGLU + Quant2.
 // Grid: dim3(I / 64, max_ntiles); CTAs with blockIdx.y >= total_ntiles exit immediately.
+template <bool kUseCsfFw4 = false>
 __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
         uint8_t const* __restrict__ A_acts,
         uint8_t const* __restrict__ B_weights,
         uint8_t const* __restrict__ SFA_rowmajor,
         uint8_t const* __restrict__ SFB_swizzled,
+        uint8_t const* __restrict__ SFB_overflow,
         uint8_t* __restrict__ act2_q,
         uint8_t* __restrict__ act2_sf,
         uint32_t const* __restrict__ tile_desc,
@@ -575,15 +676,27 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
     int32_t const m_up = i_tile * kTileI + warp * 16;
 
     uint8_t const* W_e = B_weights + static_cast<int64_t>(e) * (static_cast<int64_t>(n_w13) * k_bytes);
-    uint8_t const* SFW_e = SFB_swizzled + static_cast<int64_t>(e) * (static_cast<int64_t>(sf_n) * sf_k);
     uint8_t const* Wu_row0 = W_e + static_cast<int64_t>(m_up + grp) * k_bytes + tid_g * 16;
 
-    int32_t const sf_ru = m_up + grp + (lane & 1) * 8;
-    int32_t const sf_rg = sf_ru + I;
-    uint8_t const* SFW_u_ptr = SFW_e +
-        (static_cast<int64_t>(sf_ru >> 7) * sf_k_div4) * 512 + (sf_ru & 31) * 16 + ((sf_ru >> 5) & 3) * 4;
-    uint8_t const* SFW_g_ptr = SFW_e +
-        (static_cast<int64_t>(sf_rg >> 7) * sf_k_div4) * 512 + (sf_rg & 31) * 16 + ((sf_rg >> 5) & 3) * 4;
+    uint8_t const* SFW_u_ptr = nullptr;
+    uint8_t const* SFW_g_ptr = nullptr;
+    uint32_t const* fw4_up_lane_ptr = nullptr;
+    uint32_t const* fw4_gt_lane_ptr = nullptr;
+    if constexpr (kUseCsfFw4) {
+        int64_t const g_up_base = (static_cast<int64_t>(e) * (n_w13 >> 4) + (m_up >> 4)) * sf_k_div4;
+        int64_t const g_gt_base = g_up_base + static_cast<int64_t>(I >> 4) * sf_k_div4;
+        uint32_t const* slots_base = reinterpret_cast<uint32_t const*>(SFB_swizzled);
+        fw4_up_lane_ptr = slots_base + g_up_base * quasar::csf::kCsfFw4SlotWords + lane;
+        fw4_gt_lane_ptr = slots_base + g_gt_base * quasar::csf::kCsfFw4SlotWords + lane;
+    } else {
+        uint8_t const* SFW_e = SFB_swizzled + static_cast<int64_t>(e) * (static_cast<int64_t>(sf_n) * sf_k);
+        int32_t const sf_ru = m_up + grp + (lane & 1) * 8;
+        int32_t const sf_rg = sf_ru + I;
+        SFW_u_ptr = SFW_e +
+            (static_cast<int64_t>(sf_ru >> 7) * sf_k_div4) * 512 + (sf_ru & 31) * 16 + ((sf_ru >> 5) & 3) * 4;
+        SFW_g_ptr = SFW_e +
+            (static_cast<int64_t>(sf_rg >> 7) * sf_k_div4) * 512 + (sf_rg & 31) * 16 + ((sf_rg >> 5) & 3) * 4;
+    }
 
     if (rows_this_tile <= 8) {
         bool const b0_valid = (grp < rows_this_tile);
@@ -596,26 +709,26 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
 
         G1PipeSlot s0, s1;
         if (num_k128 >= 2) {
-            load_g1_step(s0, 0, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-            load_g1_step(s1, 1, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
+            load_g1_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+            load_g1_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
             int32_t ks = 0;
             for (; ks + 3 < num_k128; ks += 2) {
-                mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
-                load_g1_step(s0, ks + 2, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-                mma_g1_step(s1, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
-                load_g1_step(s1, ks + 3, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
+                mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+                load_g1_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+                mma_g1_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+                load_g1_step<kUseCsfFw4>(s1, ks + 3, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
             }
-            mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
             if (ks + 2 < num_k128) {
-                load_g1_step(s0, ks + 2, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-                mma_g1_step(s1, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
-                mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+                load_g1_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+                mma_g1_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+                mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
             } else {
-                mma_g1_step(s1, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+                mma_g1_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
             }
         } else if (num_k128 == 1) {
-            load_g1_step(s0, 0, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-            mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            load_g1_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+            mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
         }
 
         pdl_trigger();
@@ -641,33 +754,33 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
 
         G1WSlot s0, s1;
         if (num_k128 >= 2) {
-            load_g1_w(s0, 0, load_sfa, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-            load_g1_w(s1, 1, load_sfa, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
+            load_g1_w<kUseCsfFw4>(s0, 0, load_sfa, lane, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+            load_g1_w<kUseCsfFw4>(s1, 1, load_sfa, lane, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
             int32_t ks = 0;
             for (; ks + 3 < num_k128; ks += 2) {
-                mma_g1_dual(s0, ks, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                            du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
-                load_g1_w(s0, ks + 2, load_sfa, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-                mma_g1_dual(s1, ks + 1, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                            du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
-                load_g1_w(s1, ks + 3, load_sfa, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
+                mma_g1_dual<kUseCsfFw4>(s0, ks, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+                load_g1_w<kUseCsfFw4>(s0, ks + 2, load_sfa, lane, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+                mma_g1_dual<kUseCsfFw4>(s1, ks + 1, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+                load_g1_w<kUseCsfFw4>(s1, ks + 3, load_sfa, lane, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
             }
-            mma_g1_dual(s0, ks, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+            mma_g1_dual<kUseCsfFw4>(s0, ks, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                    du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
             if (ks + 2 < num_k128) {
-                load_g1_w(s0, ks + 2, load_sfa, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-                mma_g1_dual(s1, ks + 1, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                            du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
-                mma_g1_dual(s0, ks + 2, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                            du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+                load_g1_w<kUseCsfFw4>(s0, ks + 2, load_sfa, lane, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+                mma_g1_dual<kUseCsfFw4>(s1, ks + 1, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+                mma_g1_dual<kUseCsfFw4>(s0, ks + 2, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
             } else {
-                mma_g1_dual(s1, ks + 1, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                            du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+                mma_g1_dual<kUseCsfFw4>(s1, ks + 1, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
             }
         } else if (num_k128 == 1) {
-            load_g1_w(s0, 0, load_sfa, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-            mma_g1_dual(s0, 0, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, tid_g, lane,
-                        du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
+            load_g1_w<kUseCsfFw4>(s0, 0, load_sfa, lane, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+            mma_g1_dual<kUseCsfFw4>(s0, 0, b1_valid, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32, grp, tid_g, lane, SFB_overflow,
+                                    du0, du1, du2, du3, dg0, dg1, dg2, dg3, du4, du5, du6, du7, dg4, dg5, dg6, dg7);
         }
 
         pdl_trigger();
@@ -687,11 +800,13 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm1_swiglu_quant_tc_4w_kernel(
 //   - Single-N only (rows_this_tile <= T <= 8 guaranteed -> eliminates all dual-N registers!)
 //   - 2x finer grid granularity (I/32 tiles/expert -> balances 188-SM waves at M=4, 6, 8)
 //   - Only 1,280 B static SMEM, <= 80 regs, 0 spills, 100% bit-exact to 4-warp path.
+template <bool kUseCsfFw4 = false>
 __global__ void __launch_bounds__(64, 8) nvfp4_gemm1_swiglu_quant_tc_2w_le8_kernel(
         uint8_t const* __restrict__ A_acts,
         uint8_t const* __restrict__ B_weights,
         uint8_t const* __restrict__ SFA_rowmajor,
         uint8_t const* __restrict__ SFB_swizzled,
+        uint8_t const* __restrict__ SFB_overflow,
         uint8_t* __restrict__ act2_q,
         uint8_t* __restrict__ act2_sf,
         uint32_t const* __restrict__ tile_desc,
@@ -739,15 +854,27 @@ __global__ void __launch_bounds__(64, 8) nvfp4_gemm1_swiglu_quant_tc_2w_le8_kern
     int32_t const m_up = i_tile * kTileI + warp * 16;
 
     uint8_t const* W_e = B_weights + static_cast<int64_t>(e) * (static_cast<int64_t>(n_w13) * k_bytes);
-    uint8_t const* SFW_e = SFB_swizzled + static_cast<int64_t>(e) * (static_cast<int64_t>(sf_n) * sf_k);
     uint8_t const* Wu_row0 = W_e + static_cast<int64_t>(m_up + grp) * k_bytes + tid_g * 16;
 
-    int32_t const sf_ru = m_up + grp + (lane & 1) * 8;
-    int32_t const sf_rg = sf_ru + I;
-    uint8_t const* SFW_u_ptr = SFW_e +
-        (static_cast<int64_t>(sf_ru >> 7) * sf_k_div4) * 512 + (sf_ru & 31) * 16 + ((sf_ru >> 5) & 3) * 4;
-    uint8_t const* SFW_g_ptr = SFW_e +
-        (static_cast<int64_t>(sf_rg >> 7) * sf_k_div4) * 512 + (sf_rg & 31) * 16 + ((sf_rg >> 5) & 3) * 4;
+    uint8_t const* SFW_u_ptr = nullptr;
+    uint8_t const* SFW_g_ptr = nullptr;
+    uint32_t const* fw4_up_lane_ptr = nullptr;
+    uint32_t const* fw4_gt_lane_ptr = nullptr;
+    if constexpr (kUseCsfFw4) {
+        int64_t const g_up_base = (static_cast<int64_t>(e) * (n_w13 >> 4) + (m_up >> 4)) * sf_k_div4;
+        int64_t const g_gt_base = g_up_base + static_cast<int64_t>(I >> 4) * sf_k_div4;
+        uint32_t const* slots_base = reinterpret_cast<uint32_t const*>(SFB_swizzled);
+        fw4_up_lane_ptr = slots_base + g_up_base * quasar::csf::kCsfFw4SlotWords + lane;
+        fw4_gt_lane_ptr = slots_base + g_gt_base * quasar::csf::kCsfFw4SlotWords + lane;
+    } else {
+        uint8_t const* SFW_e = SFB_swizzled + static_cast<int64_t>(e) * (static_cast<int64_t>(sf_n) * sf_k);
+        int32_t const sf_ru = m_up + grp + (lane & 1) * 8;
+        int32_t const sf_rg = sf_ru + I;
+        SFW_u_ptr = SFW_e +
+            (static_cast<int64_t>(sf_ru >> 7) * sf_k_div4) * 512 + (sf_ru & 31) * 16 + ((sf_ru >> 5) & 3) * 4;
+        SFW_g_ptr = SFW_e +
+            (static_cast<int64_t>(sf_rg >> 7) * sf_k_div4) * 512 + (sf_rg & 31) * 16 + ((sf_rg >> 5) & 3) * 4;
+    }
 
     bool const b0_valid = (grp < rows_this_tile);
     int32_t const b0_global = row_start_global + (b0_valid ? grp : 0);
@@ -759,26 +886,26 @@ __global__ void __launch_bounds__(64, 8) nvfp4_gemm1_swiglu_quant_tc_2w_le8_kern
 
     G1PipeSlot s0, s1;
     if (num_k128 >= 2) {
-        load_g1_step(s0, 0, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-        load_g1_step(s1, 1, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
+        load_g1_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+        load_g1_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
         int32_t ks = 0;
         for (; ks + 3 < num_k128; ks += 2) {
-            mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
-            load_g1_step(s0, ks + 2, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-            mma_g1_step(s1, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
-            load_g1_step(s1, ks + 3, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
+            mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            load_g1_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+            mma_g1_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            load_g1_step<kUseCsfFw4>(s1, ks + 3, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
         }
-        mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+        mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
         if (ks + 2 < num_k128) {
-            load_g1_step(s0, ks + 2, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-            mma_g1_step(s1, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
-            mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            load_g1_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+            mma_g1_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
         } else {
-            mma_g1_step(s1, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+            mma_g1_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
         }
     } else if (num_k128 == 1) {
-        load_g1_step(s0, 0, b0_valid, load_sfa, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr);
-        mma_g1_step(s0, tid_g, lane, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
+        load_g1_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, B0_ptr, SFB0_u32, Wu_row0, row8_bytes, rowI_bytes, SFW_u_ptr, SFW_g_ptr, fw4_up_lane_ptr, fw4_gt_lane_ptr);
+        mma_g1_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, du0, du1, du2, du3, dg0, dg1, dg2, dg3);
     }
 
     pdl_trigger();
@@ -874,33 +1001,49 @@ struct G2PipeSlot {
     uint32_t sfa0, sfa1, sfb0, sfb1;
 };
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void load_g2_step(
-        G2PipeSlot& s, int32_t step, bool b0_valid, bool load_sfa,
+        G2PipeSlot& s, int32_t step, bool b0_valid, bool load_sfa, int32_t lane,
         uint8_t const* W_row0, uint8_t const* W_row1, uint8_t const* SFW_ptr,
+        uint32_t const* fw4_lane_ptr,
         uint8_t const* B0_ptr, uint32_t const* SFB0_u32) {
     int32_t const kb = step * 64;
     int32_t const blk = step * 2;
-    int64_t const sf_off = static_cast<int64_t>(blk) * 512;
     s.w0 = ld_w_l2(W_row0 + kb);
     s.w1 = ld_w_l2(W_row1 + kb);
-    s.sfa0 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off) : 0u;
-    s.sfa1 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off + 512) : 0u;
+    if constexpr (kUseCsfFw4) {
+        // Non-blocking paired 18-lane load (slot[blk] in lanes 0..8, slot[blk+1] in lanes 9..17).
+        s.sfa0 = (lane < 18) ? ld_fw4_l2(fw4_lane_ptr + step * 18) : 0u;
+    } else {
+        int64_t const sf_off = static_cast<int64_t>(blk) * 512;
+        s.sfa0 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off) : 0u;
+        s.sfa1 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off + 512) : 0u;
+    }
     s.b0 = b0_valid ? __ldg(reinterpret_cast<uint4 const*>(B0_ptr + kb)) : make_uint4(0, 0, 0, 0);
     s.sfb0 = b0_valid ? ld_sf_nc(SFB0_u32 + blk) : 0u;
     s.sfb1 = b0_valid ? ld_sf_nc(SFB0_u32 + blk + 1) : 0u;
 }
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void mma_g2_step(
-        G2PipeSlot const& s, int32_t tid_g, int32_t lane,
+        G2PipeSlot const& s, int32_t grp, int32_t tid_g, int32_t lane,
+        uint8_t const* __restrict__ overflow_raw,
         float& d0, float& d1, float& d2, float& d3) {
-    uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, s.sfa0, (lane & ~2));
-    uint32_t const sfa1 = __shfl_sync(0xFFFFFFFFu, s.sfa1, (lane & ~2));
     uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1, b0_0, b1_0, b0_1, b1_1;
     transpose_4x4(s.w0, tid_g, a0_0, a2_0, a0_1, a2_1);
     transpose_4x4(s.w1, tid_g, a1_0, a3_0, a1_1, a3_1);
     transpose_4x4(s.b0, tid_g, b0_0, b1_0, b0_1, b1_1);
-    nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa0, s.sfb0);
-    nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfa1, s.sfb1);
+    if constexpr (kUseCsfFw4) {
+        uint32_t const sfa0 = decode_fw4_mma_sfa_from_raw<0>(s.sfa0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa0, s.sfb0);
+        uint32_t const sfa1 = decode_fw4_mma_sfa_from_raw<9>(s.sfa0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfa1, s.sfb1);
+    } else {
+        uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, s.sfa0, (lane & ~2));
+        uint32_t const sfa1 = __shfl_sync(0xFFFFFFFFu, s.sfa1, (lane & ~2));
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa0, s.sfb0);
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfa1, s.sfb1);
+    }
 }
 
 struct G2DualSlot {
@@ -908,18 +1051,24 @@ struct G2DualSlot {
     uint32_t sfa0, sfa1, sfb0_0, sfb0_1, sfb1_0, sfb1_1;
 };
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void load_g2_dual(
-        G2DualSlot& s, int32_t step, bool b1_valid, bool load_sfa,
+        G2DualSlot& s, int32_t step, bool b1_valid, bool load_sfa, int32_t lane,
         uint8_t const* W_row0, uint8_t const* W_row1, uint8_t const* SFW_ptr,
+        uint32_t const* fw4_lane_ptr,
         uint8_t const* B0_ptr, uint32_t const* SFB0_u32,
         uint8_t const* B1_ptr, uint32_t const* SFB1_u32) {
     int32_t const kb = step * 64;
     int32_t const blk = step * 2;
-    int64_t const sf_off = static_cast<int64_t>(blk) * 512;
     s.w0 = ld_w_l2(W_row0 + kb);
     s.w1 = ld_w_l2(W_row1 + kb);
-    s.sfa0 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off) : 0u;
-    s.sfa1 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off + 512) : 0u;
+    if constexpr (kUseCsfFw4) {
+        s.sfa0 = (lane < 18) ? ld_fw4_l2(fw4_lane_ptr + step * 18) : 0u;
+    } else {
+        int64_t const sf_off = static_cast<int64_t>(blk) * 512;
+        s.sfa0 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off) : 0u;
+        s.sfa1 = load_sfa ? ld_sf_nc(SFW_ptr + sf_off + 512) : 0u;
+    }
     s.b0 = __ldg(reinterpret_cast<uint4 const*>(B0_ptr + kb));
     s.sfb0_0 = ld_sf_nc(SFB0_u32 + blk);
     s.sfb0_1 = ld_sf_nc(SFB0_u32 + blk + 1);
@@ -928,22 +1077,33 @@ __device__ __forceinline__ void load_g2_dual(
     s.sfb1_1 = b1_valid ? ld_sf_nc(SFB1_u32 + blk + 1) : 0u;
 }
 
+template <bool kUseCsfFw4>
 __device__ __forceinline__ void mma_g2_dual_slot(
-        G2DualSlot const& s, int32_t tid_g, int32_t lane,
+        G2DualSlot const& s, int32_t grp, int32_t tid_g, int32_t lane,
+        uint8_t const* __restrict__ overflow_raw,
         float& d0, float& d1, float& d2, float& d3,
         float& d4, float& d5, float& d6, float& d7) {
-    uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, s.sfa0, (lane & ~2));
-    uint32_t const sfa1 = __shfl_sync(0xFFFFFFFFu, s.sfa1, (lane & ~2));
     uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
     uint32_t b0_0, b0_1, b0_2, b0_3, b1_0, b1_1, b1_2, b1_3;
     transpose_4x4(s.w0, tid_g, a0_0, a2_0, a0_1, a2_1);
     transpose_4x4(s.w1, tid_g, a1_0, a3_0, a1_1, a3_1);
     transpose_4x4(s.b0, tid_g, b0_0, b0_1, b0_2, b0_3);
     transpose_4x4(s.b1, tid_g, b1_0, b1_1, b1_2, b1_3);
-    nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfa0, s.sfb0_0);
-    nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfa1, s.sfb0_1);
-    nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfa0, s.sfb1_0);
-    nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfa1, s.sfb1_1);
+    if constexpr (kUseCsfFw4) {
+        uint32_t const sfa0 = decode_fw4_mma_sfa_from_raw<0>(s.sfa0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfa0, s.sfb0_0);
+        nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfa0, s.sfb1_0);
+        uint32_t const sfa1 = decode_fw4_mma_sfa_from_raw<9>(s.sfa0, overflow_raw, lane, grp, tid_g);
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfa1, s.sfb0_1);
+        nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfa1, s.sfb1_1);
+    } else {
+        uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, s.sfa0, (lane & ~2));
+        uint32_t const sfa1 = __shfl_sync(0xFFFFFFFFu, s.sfa1, (lane & ~2));
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfa0, s.sfb0_0);
+        nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_2, b0_3, sfa1, s.sfb0_1);
+        nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfa0, s.sfb1_0);
+        nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_1, a1_1, a2_1, a3_1, b1_2, b1_3, sfa1, s.sfb1_1);
+    }
 }
 
 __device__ __forceinline__ void epilogue_g2_8rows(
@@ -972,12 +1132,13 @@ __device__ __forceinline__ void epilogue_g2_8rows(
     }
 }
 
-template <int32_t kStages, int32_t kMinBlocks>
+template <int32_t kStages, int32_t kMinBlocks, bool kUseCsfFw4 = false>
 __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
         uint8_t const* __restrict__ A_acts,
         uint8_t const* __restrict__ B_weights,
         uint8_t const* __restrict__ SFA_rowmajor,
         uint8_t const* __restrict__ SFB_swizzled,
+        uint8_t const* __restrict__ SFB_overflow,
         __nv_bfloat16* __restrict__ D_out,
         uint32_t const* __restrict__ tile_desc,
         int32_t const* __restrict__ total_ntiles_p,
@@ -1020,6 +1181,11 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
     int64_t const w_expert_stride = static_cast<int64_t>(n) * k_bytes;
     int64_t const sf_expert_stride = static_cast<int64_t>(sf_n) * sf_k;
     int64_t const sf_m128_stride = static_cast<int64_t>(sf_k_div4) * 512;
+    int32_t const n16_total = n >> 4;
+    uint32_t const* fw4_slots_lane_base = nullptr;
+    if constexpr (kUseCsfFw4) {
+        fw4_slots_lane_base = reinterpret_cast<uint32_t const*>(SFB_swizzled) + lane;
+    }
 
     for (int32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         bool const has_next_tile = (tile_id + gridDim.x < total_tiles);
@@ -1031,8 +1197,15 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
         int32_t const m_base = m_tile * kTileM + warp * 16;
 
         uint8_t const* W_e = B_weights + static_cast<int64_t>(e) * w_expert_stride;
-        uint8_t const* SFW_ptr = SFB_swizzled + static_cast<int64_t>(e) * sf_expert_stride +
-                                 static_cast<int64_t>(m_tile) * sf_m128_stride + sf_intra_off;
+        uint8_t const* SFW_ptr = nullptr;
+        uint32_t const* fw4_lane_ptr = nullptr;
+        if constexpr (kUseCsfFw4) {
+            int64_t const g_base = (static_cast<int64_t>(e) * n16_total + (m_base >> 4)) * sf_k_div4;
+            fw4_lane_ptr = fw4_slots_lane_base + g_base * quasar::csf::kCsfFw4SlotWords;
+        } else {
+            SFW_ptr = SFB_swizzled + static_cast<int64_t>(e) * sf_expert_stride +
+                      static_cast<int64_t>(m_tile) * sf_m128_stride + sf_intra_off;
+        }
         uint8_t const* W_row0 = W_e + static_cast<int64_t>(m_base + grp) * k_bytes + tid_g * 16;
         uint8_t const* W_row1 = W_e + static_cast<int64_t>(m_base + grp + 8) * k_bytes + tid_g * 16;
 
@@ -1047,58 +1220,58 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
             if constexpr (kStages == 2) {
                 G2PipeSlot s0, s1;
                 if (num_k128 >= 2) {
-                    load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    load_g2_step(s1, 1, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+                    load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    load_g2_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
                     int32_t ks = 0;
                     for (; ks + 3 < num_k128; ks += 2) {
-                        mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                        load_g2_step(s0, ks + 2, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                        mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                        load_g2_step(s1, ks + 3, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+                        mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                        load_g2_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                        mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                        load_g2_step<kUseCsfFw4>(s1, ks + 3, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
                     }
-                    mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+                    mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                     if (ks + 2 < num_k128) {
-                        load_g2_step(s0, ks + 2, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                        mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                        mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+                        load_g2_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                        mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                        mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                     } else {
-                        mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
+                        mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                     }
                 } else if (num_k128 == 1) {
-                    load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+                    load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                 }
             } else {
                 G2PipeSlot s0, s1, s2;
                 if (num_k128 >= 3) {
-                    load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    load_g2_step(s1, 1, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    load_g2_step(s2, 2, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+                    load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    load_g2_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    load_g2_step<kUseCsfFw4>(s2, 2, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
                     int32_t ks = 0;
                     for (; ks + 5 < num_k128; ks += 3) {
-                        mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                        load_g2_step(s0, ks + 3, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                        mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                        load_g2_step(s1, ks + 4, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                        mma_g2_step(s2, tid_g, lane, d0, d1, d2, d3);
-                        load_g2_step(s2, ks + 5, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+                        mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                        load_g2_step<kUseCsfFw4>(s0, ks + 3, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                        mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                        load_g2_step<kUseCsfFw4>(s1, ks + 4, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                        mma_g2_step<kUseCsfFw4>(s2, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                        load_g2_step<kUseCsfFw4>(s2, ks + 5, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
                     }
                     int32_t const rem = num_k128 - ks;
-                    mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                    if (rem > 3) load_g2_step(s0, ks + 3, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                    if (rem > 4) load_g2_step(s1, ks + 4, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    mma_g2_step(s2, tid_g, lane, d0, d1, d2, d3);
-                    if (rem > 3) mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                    if (rem > 4) mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
+                    mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                    if (rem > 3) load_g2_step<kUseCsfFw4>(s0, ks + 3, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                    if (rem > 4) load_g2_step<kUseCsfFw4>(s1, ks + 4, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    mma_g2_step<kUseCsfFw4>(s2, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                    if (rem > 3) mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                    if (rem > 4) mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                 } else if (num_k128 == 2) {
-                    load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    load_g2_step(s1, 1, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                    mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
+                    load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    load_g2_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                    mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                 } else if (num_k128 == 1) {
-                    load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                    mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+                    load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                    mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
                 }
             }
             if (has_k64_tail) {
@@ -1106,14 +1279,24 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
                 int32_t const blk = num_k128 * 2;
                 uint4 const w0 = (tid_g < 2) ? ld_w_l2(W_row0 + kb) : make_uint4(0, 0, 0, 0);
                 uint4 const w1 = (tid_g < 2) ? ld_w_l2(W_row1 + kb) : make_uint4(0, 0, 0, 0);
-                uint32_t const sfa0_r = load_sfa ? ld_sf_nc(SFW_ptr + static_cast<int64_t>(blk) * 512) : 0u;
-                uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, sfa0_r, (lane & ~2));
+                uint32_t sfa0_r = 0u;
+                if constexpr (kUseCsfFw4) {
+                    sfa0_r = (lane < 9) ? ld_fw4_l2(fw4_lane_ptr + num_k128 * 18) : 0u;
+                } else {
+                    sfa0_r = load_sfa ? ld_sf_nc(SFW_ptr + static_cast<int64_t>(blk) * 512) : 0u;
+                }
                 uint4 const b0 = (b0_valid && tid_g < 2) ? __ldg(reinterpret_cast<uint4 const*>(B0_ptr + kb)) : make_uint4(0, 0, 0, 0);
                 uint32_t const sfb0_0 = b0_valid ? ld_sf_nc(SFB0_u32 + blk) : 0u;
                 uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1, b0_0, b1_0, b0_1, b1_1;
                 transpose_4x4(w0, tid_g, a0_0, a2_0, a0_1, a2_1);
                 transpose_4x4(w1, tid_g, a1_0, a3_0, a1_1, a3_1);
                 transpose_4x4(b0, tid_g, b0_0, b1_0, b0_1, b1_1);
+                uint32_t sfa0;
+                if constexpr (kUseCsfFw4) {
+                    sfa0 = decode_fw4_mma_sfa_from_raw<0>(sfa0_r, SFB_overflow, lane, grp, tid_g);
+                } else {
+                    sfa0 = __shfl_sync(0xFFFFFFFFu, sfa0_r, (lane & ~2));
+                }
                 nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa0, sfb0_0);
             }
 
@@ -1137,58 +1320,58 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
             if constexpr (kStages == 2) {
                 G2DualSlot s0, s1;
                 if (num_k128 >= 2) {
-                    load_g2_dual(s0, 0, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    load_g2_dual(s1, 1, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    load_g2_dual<kUseCsfFw4>(s0, 0, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    load_g2_dual<kUseCsfFw4>(s1, 1, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
                     int32_t ks = 0;
                     for (; ks + 3 < num_k128; ks += 2) {
-                        mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                        load_g2_dual(s0, ks + 2, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                        mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                        load_g2_dual(s1, ks + 3, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                        mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                        load_g2_dual<kUseCsfFw4>(s0, ks + 2, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                        mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                        load_g2_dual<kUseCsfFw4>(s1, ks + 3, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
                     }
-                    mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                    mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                     if (ks + 2 < num_k128) {
-                        load_g2_dual(s0, ks + 2, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                        mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                        mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                        load_g2_dual<kUseCsfFw4>(s0, ks + 2, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                        mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                        mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                     } else {
-                        mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                        mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                     }
                 } else if (num_k128 == 1) {
-                    load_g2_dual(s0, 0, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                    load_g2_dual<kUseCsfFw4>(s0, 0, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                 }
             } else {
                 G2DualSlot s0, s1, s2;
                 if (num_k128 >= 3) {
-                    load_g2_dual(s0, 0, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    load_g2_dual(s1, 1, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    load_g2_dual(s2, 2, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    load_g2_dual<kUseCsfFw4>(s0, 0, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    load_g2_dual<kUseCsfFw4>(s1, 1, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    load_g2_dual<kUseCsfFw4>(s2, 2, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
                     int32_t ks = 0;
                     for (; ks + 5 < num_k128; ks += 3) {
-                        mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                        load_g2_dual(s0, ks + 3, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                        mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                        load_g2_dual(s1, ks + 4, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                        mma_g2_dual_slot(s2, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                        load_g2_dual(s2, ks + 5, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                        mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                        load_g2_dual<kUseCsfFw4>(s0, ks + 3, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                        mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                        load_g2_dual<kUseCsfFw4>(s1, ks + 4, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                        mma_g2_dual_slot<kUseCsfFw4>(s2, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                        load_g2_dual<kUseCsfFw4>(s2, ks + 5, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
                     }
                     int32_t const rem = num_k128 - ks;
-                    mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                    if (rem > 3) load_g2_dual(s0, ks + 3, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                    if (rem > 4) load_g2_dual(s1, ks + 4, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    mma_g2_dual_slot(s2, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                    if (rem > 3) mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                    if (rem > 4) mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                    mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                    if (rem > 3) load_g2_dual<kUseCsfFw4>(s0, ks + 3, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                    if (rem > 4) load_g2_dual<kUseCsfFw4>(s1, ks + 4, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    mma_g2_dual_slot<kUseCsfFw4>(s2, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                    if (rem > 3) mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                    if (rem > 4) mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                 } else if (num_k128 == 2) {
-                    load_g2_dual(s0, 0, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    load_g2_dual(s1, 1, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
-                    mma_g2_dual_slot(s1, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                    load_g2_dual<kUseCsfFw4>(s0, 0, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    load_g2_dual<kUseCsfFw4>(s1, 1, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
+                    mma_g2_dual_slot<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                 } else if (num_k128 == 1) {
-                    load_g2_dual(s0, 0, b1_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
-                    mma_g2_dual_slot(s0, tid_g, lane, d0, d1, d2, d3, d4, d5, d6, d7);
+                    load_g2_dual<kUseCsfFw4>(s0, 0, b1_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32, B1_ptr, SFB1_u32);
+                    mma_g2_dual_slot<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3, d4, d5, d6, d7);
                 }
             }
             if (has_k64_tail) {
@@ -1196,8 +1379,12 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
                 int32_t const blk = num_k128 * 2;
                 uint4 const w0 = (tid_g < 2) ? ld_w_l2(W_row0 + kb) : make_uint4(0, 0, 0, 0);
                 uint4 const w1 = (tid_g < 2) ? ld_w_l2(W_row1 + kb) : make_uint4(0, 0, 0, 0);
-                uint32_t const sfa0_r = load_sfa ? ld_sf_nc(SFW_ptr + static_cast<int64_t>(blk) * 512) : 0u;
-                uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, sfa0_r, (lane & ~2));
+                uint32_t sfa0_r = 0u;
+                if constexpr (kUseCsfFw4) {
+                    sfa0_r = (lane < 9) ? ld_fw4_l2(fw4_lane_ptr + num_k128 * 18) : 0u;
+                } else {
+                    sfa0_r = load_sfa ? ld_sf_nc(SFW_ptr + static_cast<int64_t>(blk) * 512) : 0u;
+                }
                 uint4 const b0 = (tid_g < 2) ? __ldg(reinterpret_cast<uint4 const*>(B0_ptr + kb)) : make_uint4(0, 0, 0, 0);
                 uint32_t const sfb0_0 = ld_sf_nc(SFB0_u32 + blk);
                 uint4 const b1 = (b1_valid && tid_g < 2) ? __ldg(reinterpret_cast<uint4 const*>(B1_ptr + kb)) : make_uint4(0, 0, 0, 0);
@@ -1208,6 +1395,12 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
                 transpose_4x4(w1, tid_g, a1_0, a3_0, a1_1, a3_1);
                 transpose_4x4(b0, tid_g, b0_0, b0_1, b0_2, b0_3);
                 transpose_4x4(b1, tid_g, b1_0, b1_1, b1_2, b1_3);
+                uint32_t sfa0;
+                if constexpr (kUseCsfFw4) {
+                    sfa0 = decode_fw4_mma_sfa_from_raw<0>(sfa0_r, SFB_overflow, lane, grp, tid_g);
+                } else {
+                    sfa0 = __shfl_sync(0xFFFFFFFFu, sfa0_r, (lane & ~2));
+                }
                 nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b0_1, sfa0, sfb0_0);
                 nvfp4_mma_m16n8k64(d4, d5, d6, d7, a0_0, a1_0, a2_0, a3_0, b1_0, b1_1, sfa0, sfb1_0);
             }
@@ -1236,12 +1429,13 @@ __global__ void __launch_bounds__(256, kMinBlocks) nvfp4_gemm_tc_8w_kernel(
 // Low-T (T <= 8) non-persistent 4-warp (kTileM = 64) single-N GEMM2 kernel:
 //   - Grid: dim3(H / 64, max_ntiles) -> 2x finer wave balance on 188 SMs at M=4, 6, 8
 //   - Eliminates persistent loop + dual-N registers -> <= 64 regs (2-stage), 8 CTAs/SM!
-template <int32_t kStages, int32_t kMinBlocks>
+template <int32_t kStages, int32_t kMinBlocks, bool kUseCsfFw4 = false>
 __global__ void __launch_bounds__(128, kMinBlocks) nvfp4_gemm_tc_4w_le8_kernel(
         uint8_t const* __restrict__ A_acts,
         uint8_t const* __restrict__ B_weights,
         uint8_t const* __restrict__ SFA_rowmajor,
         uint8_t const* __restrict__ SFB_swizzled,
+        uint8_t const* __restrict__ SFB_overflow,
         __nv_bfloat16* __restrict__ D_out,
         uint32_t const* __restrict__ tile_desc,
         int32_t const* __restrict__ total_ntiles_p,
@@ -1280,11 +1474,19 @@ __global__ void __launch_bounds__(128, kMinBlocks) nvfp4_gemm_tc_4w_le8_kernel(
     int32_t const e = static_cast<int32_t>(desc >> 22);
     int32_t const m_base = m_tile * kTileM + warp * 16;
 
-    int32_t const sf_r = m_base + grp + (lane & 1) * 8;
     uint8_t const* W_e = B_weights + static_cast<int64_t>(e) * (static_cast<int64_t>(n) * k_bytes);
-    uint8_t const* SFW_ptr = SFB_swizzled + static_cast<int64_t>(e) * (static_cast<int64_t>(sf_n) * sf_k) +
-                             (static_cast<int64_t>(sf_r >> 7) * sf_k_div4) * 512 +
-                             (sf_r & 31) * 16 + ((sf_r >> 5) & 3) * 4;
+    uint8_t const* SFW_ptr = nullptr;
+    uint32_t const* fw4_lane_ptr = nullptr;
+    if constexpr (kUseCsfFw4) {
+        int64_t const g_base = (static_cast<int64_t>(e) * (n >> 4) + (m_base >> 4)) * sf_k_div4;
+        fw4_lane_ptr = reinterpret_cast<uint32_t const*>(SFB_swizzled) +
+                       g_base * quasar::csf::kCsfFw4SlotWords + lane;
+    } else {
+        int32_t const sf_r = m_base + grp + (lane & 1) * 8;
+        SFW_ptr = SFB_swizzled + static_cast<int64_t>(e) * (static_cast<int64_t>(sf_n) * sf_k) +
+                  (static_cast<int64_t>(sf_r >> 7) * sf_k_div4) * 512 +
+                  (sf_r & 31) * 16 + ((sf_r >> 5) & 3) * 4;
+    }
     uint8_t const* W_row0 = W_e + static_cast<int64_t>(m_base + grp) * k_bytes + tid_g * 16;
     uint8_t const* W_row1 = W_e + static_cast<int64_t>(m_base + grp + 8) * k_bytes + tid_g * 16;
 
@@ -1298,58 +1500,58 @@ __global__ void __launch_bounds__(128, kMinBlocks) nvfp4_gemm_tc_4w_le8_kernel(
     if constexpr (kStages == 2) {
         G2PipeSlot s0, s1;
         if (num_k128 >= 2) {
-            load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            load_g2_step(s1, 1, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+            load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            load_g2_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
             int32_t ks = 0;
             for (; ks + 3 < num_k128; ks += 2) {
-                mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                load_g2_step(s0, ks + 2, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                load_g2_step(s1, ks + 3, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+                mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                load_g2_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                load_g2_step<kUseCsfFw4>(s1, ks + 3, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
             }
-            mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+            mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
             if (ks + 2 < num_k128) {
-                load_g2_step(s0, ks + 2, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+                load_g2_step<kUseCsfFw4>(s0, ks + 2, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
             } else {
-                mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
+                mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
             }
         } else if (num_k128 == 1) {
-            load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+            load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
         }
     } else {
         G2PipeSlot s0, s1, s2;
         if (num_k128 >= 3) {
-            load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            load_g2_step(s1, 1, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            load_g2_step(s2, 2, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+            load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            load_g2_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            load_g2_step<kUseCsfFw4>(s2, 2, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
             int32_t ks = 0;
             for (; ks + 5 < num_k128; ks += 3) {
-                mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-                load_g2_step(s0, ks + 3, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-                load_g2_step(s1, ks + 4, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-                mma_g2_step(s2, tid_g, lane, d0, d1, d2, d3);
-                load_g2_step(s2, ks + 5, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
+                mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                load_g2_step<kUseCsfFw4>(s0, ks + 3, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                load_g2_step<kUseCsfFw4>(s1, ks + 4, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+                mma_g2_step<kUseCsfFw4>(s2, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+                load_g2_step<kUseCsfFw4>(s2, ks + 5, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
             }
             int32_t const rem = num_k128 - ks;
-            mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-            if (rem > 3) load_g2_step(s0, ks + 3, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
-            if (rem > 4) load_g2_step(s1, ks + 4, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            mma_g2_step(s2, tid_g, lane, d0, d1, d2, d3);
-            if (rem > 3) mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-            if (rem > 4) mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
+            mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+            if (rem > 3) load_g2_step<kUseCsfFw4>(s0, ks + 3, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+            if (rem > 4) load_g2_step<kUseCsfFw4>(s1, ks + 4, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            mma_g2_step<kUseCsfFw4>(s2, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+            if (rem > 3) mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+            if (rem > 4) mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
         } else if (num_k128 == 2) {
-            load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            load_g2_step(s1, 1, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
-            mma_g2_step(s1, tid_g, lane, d0, d1, d2, d3);
+            load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            load_g2_step<kUseCsfFw4>(s1, 1, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
+            mma_g2_step<kUseCsfFw4>(s1, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
         } else if (num_k128 == 1) {
-            load_g2_step(s0, 0, b0_valid, load_sfa, W_row0, W_row1, SFW_ptr, B0_ptr, SFB0_u32);
-            mma_g2_step(s0, tid_g, lane, d0, d1, d2, d3);
+            load_g2_step<kUseCsfFw4>(s0, 0, b0_valid, load_sfa, lane, W_row0, W_row1, SFW_ptr, fw4_lane_ptr, B0_ptr, SFB0_u32);
+            mma_g2_step<kUseCsfFw4>(s0, grp, tid_g, lane, SFB_overflow, d0, d1, d2, d3);
         }
     }
     if (has_k64_tail) {
@@ -1357,14 +1559,24 @@ __global__ void __launch_bounds__(128, kMinBlocks) nvfp4_gemm_tc_4w_le8_kernel(
         int32_t const blk = num_k128 * 2;
         uint4 const w0 = (tid_g < 2) ? ld_w_l2(W_row0 + kb) : make_uint4(0, 0, 0, 0);
         uint4 const w1 = (tid_g < 2) ? ld_w_l2(W_row1 + kb) : make_uint4(0, 0, 0, 0);
-        uint32_t const sfa0_r = load_sfa ? ld_sf_nc(SFW_ptr + static_cast<int64_t>(blk) * 512) : 0u;
-        uint32_t const sfa0 = __shfl_sync(0xFFFFFFFFu, sfa0_r, (lane & ~2));
+        uint32_t sfa0_r = 0u;
+        if constexpr (kUseCsfFw4) {
+            sfa0_r = (lane < 9) ? ld_fw4_l2(fw4_lane_ptr + num_k128 * 18) : 0u;
+        } else {
+            sfa0_r = load_sfa ? ld_sf_nc(SFW_ptr + static_cast<int64_t>(blk) * 512) : 0u;
+        }
         uint4 const b0 = (b0_valid && tid_g < 2) ? __ldg(reinterpret_cast<uint4 const*>(B0_ptr + kb)) : make_uint4(0, 0, 0, 0);
         uint32_t const sfb0_0 = b0_valid ? ld_sf_nc(SFB0_u32 + blk) : 0u;
         uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1, b0_0, b1_0, b0_1, b1_1;
         transpose_4x4(w0, tid_g, a0_0, a2_0, a0_1, a2_1);
         transpose_4x4(w1, tid_g, a1_0, a3_0, a1_1, a3_1);
         transpose_4x4(b0, tid_g, b0_0, b1_0, b0_1, b1_1);
+        uint32_t sfa0;
+        if constexpr (kUseCsfFw4) {
+            sfa0 = decode_fw4_mma_sfa_from_raw<0>(sfa0_r, SFB_overflow, lane, grp, tid_g);
+        } else {
+            sfa0 = __shfl_sync(0xFFFFFFFFu, sfa0_r, (lane & ~2));
+        }
         nvfp4_mma_m16n8k64(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa0, sfb0_0);
     }
 
@@ -1549,22 +1761,12 @@ bool ensure_tc_ws(const at::Tensor& like, int32_t req_h, int32_t req_i, int32_t 
     return true;
 }
 
-}  // namespace
-
-bool nvfp4_moe_tc_prealloc(
-        const at::Tensor& like, int64_t max_h, int64_t max_i, int64_t max_topk, int64_t max_e) {
-    TORCH_CHECK(max_h >= 128 && (max_h % 128 == 0), "max_h must be a positive multiple of 128");
-    TORCH_CHECK(max_i >= 64 && (max_i % 64 == 0), "max_i must be a positive multiple of 64");
-    TORCH_CHECK(max_topk >= 1 && max_topk <= MAX_TOPK, "max_topk must be in [1, 32]");
-    TORCH_CHECK(max_e >= 1 && max_e <= MAX_EXPERTS, "max_e must be in [1, 1024]");
-    return ensure_tc_ws(like, static_cast<int32_t>(max_h), static_cast<int32_t>(max_i),
-                        static_cast<int32_t>(max_topk), static_cast<int32_t>(max_e));
-}
-
-at::Tensor nvfp4_moe_tc_decode(
+template <bool kUseCsfFw4>
+at::Tensor nvfp4_moe_tc_decode_impl(
         const at::Tensor& x, const at::Tensor& topk_ids, const at::Tensor& topk_w,
-        const at::Tensor& w13, const at::Tensor& w13_sf, const at::Tensor& g1_alpha,
-        const at::Tensor& a1_gs, const at::Tensor& w2, const at::Tensor& w2_sf,
+        const at::Tensor& w13, const at::Tensor& w13_sf, const at::Tensor* w13_ov,
+        const at::Tensor& g1_alpha, const at::Tensor& a1_gs,
+        const at::Tensor& w2, const at::Tensor& w2_sf, const at::Tensor* w2_ov,
         const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl,
         const c10::optional<at::Tensor>& shared_out,
         const c10::optional<at::Tensor>& shared_gate_w,
@@ -1591,6 +1793,27 @@ at::Tensor nvfp4_moe_tc_decode(
                 g_tc_ws.cap_rows >= n_slots && g_tc_ws.cap_h >= H &&
                 g_tc_ws.cap_i >= I && g_tc_ws.cap_e >= E,
                 "nvfp4_moe_tc_prealloc() not called with sufficient capacity");
+
+    uint8_t const* w13_ov_ptr = nullptr;
+    uint8_t const* w2_ov_ptr = nullptr;
+    if constexpr (kUseCsfFw4) {
+        int64_t const w13_groups = (static_cast<int64_t>(E) * W13_ROWS * (H / 16)) / 64;
+        int64_t const w2_groups = (static_cast<int64_t>(E) * H * (I / 16)) / 64;
+        TORCH_CHECK(w13_sf.is_cuda() && w13_sf.device() == x.device() && w13_sf.is_contiguous() &&
+                    w13_sf.scalar_type() == at::kInt && w13_sf.numel() == w13_groups * 9,
+                    "qf_moe_tc_decode_csf_fw4: invalid w13_fw4_slots");
+        TORCH_CHECK(w13_ov != nullptr && w13_ov->is_cuda() && w13_ov->device() == x.device() &&
+                    w13_ov->is_contiguous() && w13_ov->scalar_type() == at::kByte,
+                    "qf_moe_tc_decode_csf_fw4: invalid w13_overflow_raw");
+        TORCH_CHECK(w2_sf.is_cuda() && w2_sf.device() == x.device() && w2_sf.is_contiguous() &&
+                    w2_sf.scalar_type() == at::kInt && w2_sf.numel() == w2_groups * 9,
+                    "qf_moe_tc_decode_csf_fw4: invalid w2_fw4_slots");
+        TORCH_CHECK(w2_ov != nullptr && w2_ov->is_cuda() && w2_ov->device() == x.device() &&
+                    w2_ov->is_contiguous() && w2_ov->scalar_type() == at::kByte,
+                    "qf_moe_tc_decode_csf_fw4: invalid w2_overflow_raw");
+        w13_ov_ptr = w13_ov->data_ptr<uint8_t>();
+        w2_ov_ptr = w2_ov->data_ptr<uint8_t>();
+    }
 
     const c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t s = at::cuda::getCurrentCUDAStream();
@@ -1635,15 +1858,15 @@ at::Tensor nvfp4_moe_tc_decode(
                g_tc_ws.act1_q.data_ptr<uint8_t>(), g_tc_ws.act1_sf.data_ptr<uint8_t>());
 
     if (T <= 8 && max_ntiles * (I / 64) <= g_tc_ws.sm_count * 4) {
-        launch_pdl(s, dim3(I / 32, max_ntiles), dim3(64), pdl, nvfp4_gemm1_swiglu_quant_tc_2w_le8_kernel,
+        launch_pdl(s, dim3(I / 32, max_ntiles), dim3(64), pdl, nvfp4_gemm1_swiglu_quant_tc_2w_le8_kernel<kUseCsfFw4>,
                    g_tc_ws.act1_q.data_ptr<uint8_t>(), w13.data_ptr<uint8_t>(),
-                   g_tc_ws.act1_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()),
+                   g_tc_ws.act1_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()), w13_ov_ptr,
                    g_tc_ws.act2_q.data_ptr<uint8_t>(), g_tc_ws.act2_sf.data_ptr<uint8_t>(),
                    td, tn, g1_alpha.data_ptr<float>(), a2_gs.data_ptr<float>(), a2_stride, I, H);
     } else {
-        launch_pdl(s, dim3(I / 64, max_ntiles), dim3(128), pdl, nvfp4_gemm1_swiglu_quant_tc_4w_kernel,
+        launch_pdl(s, dim3(I / 64, max_ntiles), dim3(128), pdl, nvfp4_gemm1_swiglu_quant_tc_4w_kernel<kUseCsfFw4>,
                    g_tc_ws.act1_q.data_ptr<uint8_t>(), w13.data_ptr<uint8_t>(),
-                   g_tc_ws.act1_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()),
+                   g_tc_ws.act1_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w13_sf.data_ptr()), w13_ov_ptr,
                    g_tc_ws.act2_q.data_ptr<uint8_t>(), g_tc_ws.act2_sf.data_ptr<uint8_t>(),
                    td, tn, g1_alpha.data_ptr<float>(), a2_gs.data_ptr<float>(), a2_stride, I, H);
     }
@@ -1653,30 +1876,30 @@ at::Tensor nvfp4_moe_tc_decode(
     if (T <= 8 && max_g2_tiles <= g_tc_ws.sm_count * 6) {
         dim3 const g2_4w_grid(H / 64, max_ntiles);
         if (I <= 512 && (I & 64) == 0) {
-            launch_pdl(s, g2_4w_grid, dim3(128), pdl, nvfp4_gemm_tc_4w_le8_kernel<2, 6>,
+            launch_pdl(s, g2_4w_grid, dim3(128), pdl, nvfp4_gemm_tc_4w_le8_kernel<2, 6, kUseCsfFw4>,
                        g_tc_ws.act2_q.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
-                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()),
+                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()), w2_ov_ptr,
                        reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
                        td, tn, g2_alpha.data_ptr<float>(), H, I);
         } else {
-            launch_pdl(s, g2_4w_grid, dim3(128), pdl, nvfp4_gemm_tc_4w_le8_kernel<3, 4>,
+            launch_pdl(s, g2_4w_grid, dim3(128), pdl, nvfp4_gemm_tc_4w_le8_kernel<3, 4, kUseCsfFw4>,
                        g_tc_ws.act2_q.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
-                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()),
+                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()), w2_ov_ptr,
                        reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
                        td, tn, g2_alpha.data_ptr<float>(), H, I);
         }
     } else {
         dim3 const g2_grid(std::min<int32_t>(max_g2_tiles, g_tc_ws.sm_count * 8));
         if (I <= 512 && (I & 64) == 0) {
-            launch_pdl(s, g2_grid, dim3(256), pdl, nvfp4_gemm_tc_8w_kernel<2, 3>,
+            launch_pdl(s, g2_grid, dim3(256), pdl, nvfp4_gemm_tc_8w_kernel<2, 3, kUseCsfFw4>,
                        g_tc_ws.act2_q.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
-                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()),
+                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()), w2_ov_ptr,
                        reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
                        td, tn, g2_alpha.data_ptr<float>(), H, I);
         } else {
-            launch_pdl(s, g2_grid, dim3(256), pdl, nvfp4_gemm_tc_8w_kernel<3, 2>,
+            launch_pdl(s, g2_grid, dim3(256), pdl, nvfp4_gemm_tc_8w_kernel<3, 2, kUseCsfFw4>,
                        g_tc_ws.act2_q.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
-                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()),
+                       g_tc_ws.act2_sf.data_ptr<uint8_t>(), reinterpret_cast<uint8_t const*>(w2_sf.data_ptr()), w2_ov_ptr,
                        reinterpret_cast<__nv_bfloat16*>(g_tc_ws.down_out.data_ptr()),
                        td, tn, g2_alpha.data_ptr<float>(), H, I);
         }
@@ -1711,4 +1934,47 @@ at::Tensor nvfp4_moe_tc_decode(
                T, H, TOPK, n_slots);
 
     return out;
+}
+
+}  // namespace
+
+bool nvfp4_moe_tc_prealloc(
+        const at::Tensor& like, int64_t max_h, int64_t max_i, int64_t max_topk, int64_t max_e) {
+    TORCH_CHECK(max_h >= 128 && (max_h % 128 == 0), "max_h must be a positive multiple of 128");
+    TORCH_CHECK(max_i >= 64 && (max_i % 64 == 0), "max_i must be a positive multiple of 64");
+    TORCH_CHECK(max_topk >= 1 && max_topk <= MAX_TOPK, "max_topk must be in [1, 32]");
+    TORCH_CHECK(max_e >= 1 && max_e <= MAX_EXPERTS, "max_e must be in [1, 1024]");
+    return ensure_tc_ws(like, static_cast<int32_t>(max_h), static_cast<int32_t>(max_i),
+                        static_cast<int32_t>(max_topk), static_cast<int32_t>(max_e));
+}
+
+at::Tensor nvfp4_moe_tc_decode(
+        const at::Tensor& x, const at::Tensor& topk_ids, const at::Tensor& topk_w,
+        const at::Tensor& w13, const at::Tensor& w13_sf, const at::Tensor& g1_alpha,
+        const at::Tensor& a1_gs, const at::Tensor& w2, const at::Tensor& w2_sf,
+        const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl,
+        const c10::optional<at::Tensor>& shared_out,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        int64_t shared_event_handle) {
+    return nvfp4_moe_tc_decode_impl<false>(
+        x, topk_ids, topk_w,
+        w13, w13_sf, nullptr, g1_alpha, a1_gs,
+        w2, w2_sf, nullptr, g2_alpha, a2_gs,
+        pdl, shared_out, shared_gate_w, shared_event_handle);
+}
+
+at::Tensor qf_moe_tc_decode_csf_fw4(
+        const at::Tensor& x, const at::Tensor& topk_ids, const at::Tensor& topk_w,
+        const at::Tensor& w13, const at::Tensor& w13_fw4_slots, const at::Tensor& w13_overflow_raw,
+        const at::Tensor& g1_alpha, const at::Tensor& a1_gs,
+        const at::Tensor& w2, const at::Tensor& w2_fw4_slots, const at::Tensor& w2_overflow_raw,
+        const at::Tensor& g2_alpha, const at::Tensor& a2_gs, bool pdl,
+        const c10::optional<at::Tensor>& shared_out,
+        const c10::optional<at::Tensor>& shared_gate_w,
+        int64_t shared_event_handle) {
+    return nvfp4_moe_tc_decode_impl<true>(
+        x, topk_ids, topk_w,
+        w13, w13_fw4_slots, &w13_overflow_raw, g1_alpha, a1_gs,
+        w2, w2_fw4_slots, &w2_overflow_raw, g2_alpha, a2_gs,
+        pdl, shared_out, shared_gate_w, shared_event_handle);
 }

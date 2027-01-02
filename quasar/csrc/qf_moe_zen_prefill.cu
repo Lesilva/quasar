@@ -30,6 +30,7 @@
 //   - variant=3  (Mode 1 W4A4-1L BM96,  Stages=3, 2 CTA/SM, 49.0 KiB SMEM, PDL, SwappedGrid, selective L2::evict_first)
 //   - variant=4  (Mode 1 W4A4-1L BM96,  Stages=2, 2 CTA/SM, 33.25 KiB SMEM, PDL, SwappedGrid, selective L2::evict_first)
 //   - variant=5  (Mode 1 W4A4-1L BM128, Stages=3, 1 CTA/SM, 56.0 KiB SMEM, PDL, SwappedGrid, selective L2::evict_first; flagship shapes)
+//   - variant=6  (Mode 1 Hybrid Dual-BM: BM128 S2 hot experts >64 tok + BM64 S3 cold experts <=64 tok, wave-interleaved, PDL)
 //   - variant=10 (Legacy v0.29.0 baseline: BM64,  Stages=3, no-PDL, OldGrid)
 //   - variant=11 (Legacy v0.29.0 baseline: BM128, Stages=2, no-PDL, OldGrid)
 
@@ -432,6 +433,8 @@ struct PrefillParams {
   float* slot_weight;
   int32_t* tile_desc;
   int32_t* num_m_tiles;
+  int32_t* tile_desc_cold;
+  int32_t* num_cold_tiles;
 
   __nv_bfloat16* out;
   const __nv_bfloat16* shared_out;
@@ -1172,6 +1175,214 @@ __global__ void __launch_bounds__(256) prologue_scan_and_scatter_kernel(PrefillP
   __syncthreads();
 
   // Trigger GEMM1 CTA ramp on idle SMs while our 32 CTAs finish scattering slot_tok/slot_weight.
+  pdl_trigger<UsePDL>();
+
+  const uint32_t topk_mul = p.topk_mul;
+  const uint32_t topk_shift = p.topk_shift;
+  if (topk_mul == 0u) {
+    for (int i = beg + tid; i < end; i += 256) {
+      const int e = p.topk_ids[i];
+      if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) {
+        const int slot = atomicAdd(&s_cur[e], 1);
+        p.slot_tok[slot] = static_cast<int>(static_cast<uint32_t>(i) >> topk_shift);
+        p.slot_weight[slot] = p.topk_weights[i];
+      }
+    }
+  } else {
+    for (int i = beg + tid; i < end; i += 256) {
+      const int e = p.topk_ids[i];
+      if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) {
+        const int slot = atomicAdd(&s_cur[e], 1);
+        p.slot_tok[slot] = static_cast<int>(__umulhi(static_cast<uint32_t>(i), topk_mul) >> topk_shift);
+        p.slot_weight[slot] = p.topk_weights[i];
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 2-Hybrid: Dual-BM (BM=128 Hot / BM=64 Cold) Partition + Wave-Interleaved
+// Tile Builder + Routing Scatter
+//   - Hot experts (cnt > 64): routed to BM=128 Stages=2 tiles (zero double weight
+//     streaming on 65..128-token experts!) with O(1) tile-proportional interleaving
+//     of multi-tile (>128) and single-tile (65..128) hot experts across SM waves.
+//   - Cold experts (1 <= cnt <= 64): routed to BM=64 Stages=3 tiles (4/4 active
+//     warps, 2-deep cp.async pipeline, 100% L2::evict_first).
+// ============================================================================
+
+template <int MaxE, bool UsePDL>
+__global__ void __launch_bounds__(256) prologue_scan_and_scatter_hybrid_kernel(PrefillParams p) {
+  static_assert(MaxE == 256 || MaxE == 512 || MaxE == 1024, "MaxE must be 256, 512, or 1024");
+
+  __shared__ int s_tot[MaxE];
+  __shared__ int s_off[MaxE];
+  __shared__ int s_cur[MaxE];
+  __shared__ int s_hmtoff[MaxE + 1];
+  __shared__ uint16_t s_rank[MaxE];
+  __shared__ int s_n_hm;
+  __shared__ int s_n_hs;
+  __shared__ int s_n_cold;
+
+  const int tid = threadIdx.x;
+  const int chunk = blockIdx.x;
+  const int E = p.E;
+  const int TopK = p.TopK;
+  const int total = p.T * TopK;
+  const int chunk_sz = (total + kRouteChunks - 1) / kRouteChunks;
+  const int beg = chunk * chunk_sz;
+  const int end = min(total, beg + chunk_sz);
+
+  pdl_wait<UsePDL>();
+
+  constexpr int kExpPerThr = MaxE / 256;
+  int my_prefix[kExpPerThr];
+  int tot[kExpPerThr];
+
+#pragma unroll
+  for (int j = 0; j < kExpPerThr; ++j) {
+    const int e = tid + j * 256;
+    if (e < E) {
+      int mp = 0;
+      int t = 0;
+#pragma unroll
+      for (int c = 0; c < kRouteChunks; ++c) {
+        const int v = p.part_cnt[c * E + e];
+        if (c < chunk) mp += v;
+        t += v;
+      }
+      my_prefix[j] = mp;
+      tot[j] = t;
+      s_tot[e] = t;
+    } else {
+      s_tot[e] = 0;
+    }
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    constexpr int kPerLane = MaxE / 32;
+    const int base = tid * kPerLane;
+    int s_tok_l = 0, hm_l = 0, hs_l = 0, hmt_l = 0, cold_l = 0;
+#pragma unroll 4
+    for (int k = 0; k < kPerLane; ++k) {
+      const int c = s_tot[base + k];
+      s_tok_l += c;
+      if (c > 128) {
+        ++hm_l;
+        hmt_l += (c + 127) >> 7;
+      } else if (c > 64) {
+        ++hs_l;
+      } else if (c > 0) {
+        ++cold_l;
+      }
+    }
+    int tok_sum = s_tok_l, hm_sum = hm_l, hs_sum = hs_l, hmt_sum = hmt_l, cold_sum = cold_l;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int a_tok = __shfl_up_sync(0xffffffff, tok_sum, d);
+      const int a_hm = __shfl_up_sync(0xffffffff, hm_sum, d);
+      const int a_hs = __shfl_up_sync(0xffffffff, hs_sum, d);
+      const int a_hmt = __shfl_up_sync(0xffffffff, hmt_sum, d);
+      const int a_cold = __shfl_up_sync(0xffffffff, cold_sum, d);
+      if (tid >= d) {
+        tok_sum += a_tok;
+        hm_sum += a_hm;
+        hs_sum += a_hs;
+        hmt_sum += a_hmt;
+        cold_sum += a_cold;
+      }
+    }
+    int cur_tok = tok_sum - s_tok_l;
+    int cur_hm = hm_sum - hm_l;
+    int cur_hs = hs_sum - hs_l;
+    int cur_hmt = hmt_sum - hmt_l;
+    int cur_cold = cold_sum - cold_l;
+#pragma unroll 4
+    for (int k = 0; k < kPerLane; ++k) {
+      const int idx = base + k;
+      const int c = s_tot[idx];
+      s_off[idx] = cur_tok;
+      cur_tok += c;
+      if (c > 128) {
+        s_rank[idx] = static_cast<uint16_t>(cur_hm);
+        s_hmtoff[cur_hm] = cur_hmt;
+        ++cur_hm;
+        cur_hmt += (c + 127) >> 7;
+      } else if (c > 64) {
+        s_rank[idx] = static_cast<uint16_t>(cur_hs);
+        ++cur_hs;
+      } else if (c > 0) {
+        s_rank[idx] = static_cast<uint16_t>(cur_cold);
+        ++cur_cold;
+      } else {
+        s_rank[idx] = 0u;
+      }
+    }
+    if (tid == 31) {
+      s_hmtoff[hm_sum] = hmt_sum;
+      s_n_hm = hm_sum;
+      s_n_hs = hs_sum;
+      s_n_cold = cold_sum;
+      if (chunk == 0) {
+        *p.num_m_tiles = hmt_sum + hs_sum;
+        *p.num_cold_tiles = cold_sum;
+      }
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int j = 0; j < kExpPerThr; ++j) {
+    const int e = tid + j * 256;
+    if (e < E) {
+      s_cur[e] = s_off[e] + my_prefix[j];
+      if (chunk == 0) {
+        const int c = tot[j];
+        p.counts[e] = c;
+        p.offsets[e] = s_off[e];
+        if (c > 64) {
+          const int n_hm = s_n_hm;
+          const int n_hs = s_n_hs;
+          if (n_hm == 0) {
+            p.tile_desc[static_cast<int>(s_rank[e])] = e;
+          } else if (n_hs == 0) {
+            const int rh = static_cast<int>(s_rank[e]);
+            const int nt = (c + 127) >> 7;
+            const int base_u = s_hmtoff[rh];
+            for (int tg = 0; tg < nt; ++tg) {
+              p.tile_desc[base_u + tg] = e | (tg << 16);
+            }
+          } else {
+            const uint32_t hm_tot = static_cast<uint32_t>(s_hmtoff[n_hm]);
+            const uint32_t nhs_u = static_cast<uint32_t>(n_hs);
+            if (c > 128) {
+              const int rh = static_cast<int>(s_rank[e]);
+              const int nt = (c + 127) >> 7;
+              const uint32_t h_off = static_cast<uint32_t>(s_hmtoff[rh]);
+              const int base_u = static_cast<int>(h_off + (h_off * nhs_u) / hm_tot);
+              for (int tg = 0; tg < nt; ++tg) {
+                p.tile_desc[base_u + tg] = e | (tg << 16);
+              }
+            } else {
+              const uint32_t rc = static_cast<uint32_t>(s_rank[e]);
+              const int thresh = static_cast<int>(((rc + 1u) * hm_tot - 1u) / nhs_u);
+              int lo = 0, hi = n_hm;
+              while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (s_hmtoff[mid] <= thresh) lo = mid + 1;
+                else hi = mid;
+              }
+              p.tile_desc[static_cast<int>(rc) + s_hmtoff[lo]] = e;
+            }
+          }
+        } else if (c > 0) {
+          p.tile_desc_cold[static_cast<int>(s_rank[e])] = e;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
   pdl_trigger<UsePDL>();
 
   const uint32_t topk_mul = p.topk_mul;
@@ -2508,6 +2719,208 @@ void launch_prefill_impl(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int H, int I>
+void launch_prefill_hybrid_impl(
+    const torch::Tensor& x,
+    const torch::Tensor& w13,
+    const torch::Tensor& w13_sf,
+    const torch::Tensor& g1_alpha,
+    const torch::Tensor& gs1,
+    const torch::Tensor& w2,
+    const torch::Tensor& w2_sf,
+    const torch::Tensor& g2_alpha,
+    const torch::Tensor& gs2,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    torch::Tensor& ws_u8,
+    torch::Tensor& ws_i32,
+    torch::Tensor& ws_f32,
+    torch::Tensor& out,
+    const __nv_bfloat16* shared_out_ptr,
+    const __nv_bfloat16* shared_gate_w_bf16_ptr,
+    const float* shared_gate_w_f32_ptr,
+    float* shared_g_out_ptr,
+    int shared_gate_mode,
+    int64_t shared_event_handle) {
+  const int T = static_cast<int>(x.size(0));
+  const int E = static_cast<int>(w13.size(0));
+  const int TopK = static_cast<int>(topk_ids.size(1));
+  const int64_t TR = static_cast<int64_t>(T) * TopK;
+  const int max_hot_tiles = std::max(1, std::min(E, static_cast<int>(TR / 65)) + static_cast<int>(TR / 128));
+  const int max_cold_tiles = std::max(1, std::min(E, static_cast<int>(TR)));
+  auto align256 = [](int64_t n) -> int64_t { return (n + 255) & ~int64_t(255); };
+  constexpr int kAsfStride = ((I / 16) + 7) & ~7;
+
+  const int64_t need_u8 =
+      align256(static_cast<int64_t>(T) * (H / 2)) +
+      align256(static_cast<int64_t>(T) * (H / 16)) +
+      align256(TR * (I / 2)) +
+      align256(TR * kAsfStride);
+  const int64_t need_i32 =
+      static_cast<int64_t>(kRouteChunks + 2) * E + TR + max_hot_tiles + max_cold_tiles + 2;
+  const int64_t need_f32 = TR + 2 * static_cast<int64_t>(T);
+
+  TORCH_CHECK(ws_u8.numel() >= need_u8, "ws_u8 too small: ", ws_u8.numel(), " < ", need_u8);
+  TORCH_CHECK(ws_i32.numel() >= need_i32, "ws_i32 too small: ", ws_i32.numel(), " < ", need_i32);
+  TORCH_CHECK(ws_f32.numel() >= need_f32, "ws_f32 too small: ", ws_f32.numel(), " < ", need_f32);
+  TORCH_CHECK(gs1.numel() == 1 || gs1.numel() == E, "gs1 must have numel 1 or E");
+  TORCH_CHECK(gs2.numel() == 1 || gs2.numel() == E, "gs2 must have numel 1 or E");
+
+  PrefillParams p{};
+  p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  p.topk_ids = topk_ids.data_ptr<int32_t>();
+  p.topk_weights = topk_weights.data_ptr<float>();
+  p.w13 = w13.data_ptr<uint8_t>();
+  p.w13_sf = w13_sf.data_ptr<uint8_t>();
+  p.g1_alpha = g1_alpha.data_ptr<float>();
+  p.gs1 = gs1.data_ptr<float>();
+  p.w2 = w2.data_ptr<uint8_t>();
+  p.w2_sf = w2_sf.data_ptr<uint8_t>();
+  p.g2_alpha = g2_alpha.data_ptr<float>();
+  p.gs2 = gs2.data_ptr<float>();
+  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  p.shared_out = shared_out_ptr;
+  p.shared_gate_w_bf16 = shared_gate_w_bf16_ptr;
+  p.shared_gate_w_f32 = shared_gate_w_f32_ptr;
+  p.T = T;
+  p.E = E;
+  p.TopK = TopK;
+  {
+    const uint32_t topk_u = static_cast<uint32_t>(TopK);
+    uint32_t log2_k = 0u;
+    for (uint32_t v = topk_u; v > 1u; v >>= 1u) ++log2_k;
+    if ((topk_u & (topk_u - 1u)) == 0u) {
+      p.topk_mul = 0u;
+      p.topk_shift = log2_k;
+    } else {
+      p.topk_mul = static_cast<uint32_t>(((uint64_t{1} << (32u + log2_k)) + topk_u - 1u) / topk_u);
+      p.topk_shift = log2_k;
+    }
+  }
+  p.max_m_tiles = max_hot_tiles;
+  p.gs1_stride = (gs1.numel() == 1) ? 0 : 1;
+  p.gs2_stride = (gs2.numel() == 1) ? 0 : 1;
+  p.a2_headroom = 0.125f;
+  {
+    const char* ev = std::getenv("QUASAR_ZEN_MOE_L2_EVICT");
+    p.evict_single_tile =
+        (ev == nullptr || ev[0] == '\0' || (ev[0] != '0' && ev[0] != 'f' && ev[0] != 'F' && ev[0] != 'n' && ev[0] != 'N'));
+  }
+
+  uint8_t* u8 = ws_u8.data_ptr<uint8_t>();
+  int64_t off_u8 = 0;
+  p.xq0 = u8 + off_u8;  off_u8 += align256(static_cast<int64_t>(T) * (H / 2));
+  p.xsf0 = u8 + off_u8; off_u8 += align256(static_cast<int64_t>(T) * (H / 16));
+  p.aq0 = u8 + off_u8;  off_u8 += align256(TR * (I / 2));
+  p.asf0 = u8 + off_u8; off_u8 += align256(TR * kAsfStride);
+
+  int32_t* i32 = ws_i32.data_ptr<int32_t>();
+  int64_t off_i32 = 0;
+  p.part_cnt = i32 + off_i32;       off_i32 += kRouteChunks * E;
+  p.counts = i32 + off_i32;         off_i32 += E;
+  p.offsets = i32 + off_i32;        off_i32 += E;
+  p.slot_tok = i32 + off_i32;       off_i32 += TR;
+  p.tile_desc = i32 + off_i32;      off_i32 += max_hot_tiles;
+  p.tile_desc_cold = i32 + off_i32; off_i32 += max_cold_tiles;
+  p.num_m_tiles = i32 + off_i32;    off_i32 += 1;
+  p.num_cold_tiles = i32 + off_i32; off_i32 += 1;
+
+  float* f32 = ws_f32.data_ptr<float>();
+  p.slot_weight = f32;
+  p.x_inv_gs = f32 + TR;
+  p.shared_g = (shared_g_out_ptr != nullptr) ? shared_g_out_ptr : (f32 + TR + T);
+
+  PrefillParams p_cold = p;
+  p_cold.tile_desc = p.tile_desc_cold;
+  p_cold.num_m_tiles = p.num_cold_tiles;
+  p_cold.max_m_tiles = max_cold_tiles;
+
+  constexpr bool DeferSharedOut = (H <= 2048);
+  const bool in_kernel_shared = (shared_gate_mode == 1 || shared_gate_mode == 2);
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
+  if constexpr (!DeferSharedOut) {
+    if (in_kernel_shared && shared_event_handle != 0) {
+      C10_CUDA_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0));
+    }
+  }
+
+  const uint32_t p1_blocks = static_cast<uint32_t>(kRouteChunks + (T + 7) / 8);
+  const size_t k1_smem = static_cast<size_t>(E) * sizeof(int);
+  constexpr uint32_t smem_128 = static_cast<uint32_t>(StageLayout<128, 2, false>::kSmemBytes);
+  constexpr uint32_t smem_64 = static_cast<uint32_t>(StageLayout<64, 3, false>::kSmemBytes);
+  constexpr int kG2GridN = (H / kBN) / kGemm2SubIters<H, true>();
+
+  if (shared_gate_mode == 1) {
+    launch_zen_kernel<true>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, false, true, true, 1>, p);
+  } else if (shared_gate_mode == 2) {
+    launch_zen_kernel<true>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, false, true, true, 2>, p);
+  } else if (shared_gate_mode == 3) {
+    launch_zen_kernel<true>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, false, true, true, 3>, p);
+  } else if (shared_gate_mode == 4) {
+    launch_zen_kernel<true>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, false, true, true, 4>, p);
+  } else {
+    launch_zen_kernel<true>(
+        stream, dim3(p1_blocks), dim3(256), k1_smem,
+        prologue_hist_and_quant_kernel<H, false, true, true, 0>, p);
+  }
+
+  if (E <= 256) {
+    launch_zen_kernel<true>(
+        stream, dim3(kRouteChunks), dim3(256), 0,
+        prologue_scan_and_scatter_hybrid_kernel<256, true>, p);
+  } else if (E <= 512) {
+    launch_zen_kernel<true>(
+        stream, dim3(kRouteChunks), dim3(256), 0,
+        prologue_scan_and_scatter_hybrid_kernel<512, true>, p);
+  } else {
+    launch_zen_kernel<true>(
+        stream, dim3(kRouteChunks), dim3(256), 0,
+        prologue_scan_and_scatter_hybrid_kernel<1024, true>, p);
+  }
+
+  const bool has_possible_hot = (TR >= 65);
+  if (has_possible_hot) {
+    launch_zen_kernel<true>(
+        stream, dim3(I / kSeg, max_hot_tiles), dim3(kThreads), smem_128,
+        gemm1_swiglu_quant_kernel<H, I, 128, 2, false, 2, true, true, true>, p);
+  }
+  launch_zen_kernel<true>(
+      stream, dim3(I / kSeg, max_cold_tiles), dim3(kThreads), smem_64,
+      gemm1_swiglu_quant_kernel<H, I, 64, 3, false, 2, true, true, true>, p_cold);
+
+  if constexpr (DeferSharedOut) {
+    if (in_kernel_shared) {
+      if (shared_event_handle != 0) {
+        C10_CUDA_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(shared_event_handle), 0));
+      }
+      if (T > 0) {
+        launch_zen_kernel<true>(
+            stream, dim3(static_cast<uint32_t>(T)), dim3(64), 0,
+            zen_init_shared_gated_out_kernel<H, true>, p);
+      }
+    }
+  }
+
+  if (has_possible_hot) {
+    launch_zen_kernel<true>(
+        stream, dim3(kG2GridN, max_hot_tiles), dim3(kThreads), smem_128,
+        gemm2_reduce_kernel<H, I, 128, 2, false, 2, true, true, true>, p);
+  }
+  launch_zen_kernel<true>(
+      stream, dim3(kG2GridN, max_cold_tiles), dim3(kThreads), smem_64,
+      gemm2_reduce_kernel<H, I, 64, 3, false, 2, true, true, true>, p_cold);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <int H, int I, bool EnableLegacy>
 void dispatch_variant(
     const torch::Tensor& x,
@@ -2552,6 +2965,10 @@ void dispatch_variant(
     launch_prefill_impl<H, I, 96, 2, false, 2, true, true, true>(
         x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
         shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
+  } else if (variant == 6) {
+    launch_prefill_hybrid_impl<H, I>(
+        x, w13, w13_sf, g1_alpha, gs1, w2, w2_sf, g2_alpha, gs2, topk_ids, topk_weights, ws_u8, ws_i32, ws_f32, out,
+        shared_out_ptr, shared_gate_w_bf16_ptr, shared_gate_w_f32_ptr, shared_g_out_ptr, shared_gate_mode, shared_event_handle);
   } else if constexpr (EnableLegacy) {
     if (variant == 5) {
       launch_prefill_impl<H, I, 128, 3, false, 1, true, true, true>(
@@ -2593,6 +3010,21 @@ ZenPrefillWorkspace& zen_ws() {
 
 inline int64_t zen_align256(int64_t n) { return (n + 255) & ~int64_t(255); }
 
+inline bool zen_hybrid_bm_enabled() {
+  const char* env = std::getenv("QUASAR_ZEN_HYBRID_BM");
+  if (env == nullptr || env[0] == '\0') return true;
+  return env[0] != '0' && env[0] != 'f' && env[0] != 'F' && env[0] != 'n' && env[0] != 'N';
+}
+
+inline int64_t zen_need_i32(int64_t T, int64_t E, int64_t TopK) {
+  const int64_t TR = T * TopK;
+  const int64_t single_tiles = E + (TR + 63) / 64;
+  const int64_t hot_tiles = std::max<int64_t>(1, std::min<int64_t>(E, TR / 65) + TR / 128);
+  const int64_t cold_tiles = std::max<int64_t>(1, std::min<int64_t>(E, TR));
+  const int64_t max_tiles = std::max<int64_t>(single_tiles, hot_tiles + cold_tiles);
+  return static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_tiles + 2;
+}
+
 void ensure_zen_workspace(
     const at::Tensor& like,
     int64_t max_t,
@@ -2622,14 +3054,13 @@ void ensure_zen_workspace(
   }
 
   const int64_t TR = max_t * TopK;
-  const int64_t max_m_tiles = E + (TR + 63) / 64;
   const int64_t asf_stride = ((I / 16) + 7) & ~int64_t(7);
   const int64_t need_u8 = (two_limb ? 2 : 1) * (
       zen_align256(max_t * (H / 2)) +
       zen_align256(max_t * (H / 16)) +
       zen_align256(TR * (I / 2)) +
       zen_align256(TR * asf_stride));
-  const int64_t need_i32 = static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_m_tiles + 1;
+  const int64_t need_i32 = zen_need_i32(max_t, E, TopK);
   const int64_t need_f32 = TR + 2 * max_t;
 
   const bool reset = (ws.device != dev);
@@ -2777,29 +3208,31 @@ at::Tensor nvfp4_moe_zen_prefill(
   }
   if (eff_variant < 0) {
     // Auto tile-size selection by mean tokens/expert (TR / E):
-    //   - E >= 512 && avg <= 40 (e.g. Venus T <= 2048): variant 0 (BM64, Stages=3, 42.0 KiB SMEM)
-    //   - otherwise (e.g. Venus 128K M=4096 avg=80, Qwen4 M=4096 avg=128): variant 1 (BM128, Stages=2, 38.0 KiB SMEM)
-    //     BM128 beats BM96 on skewed real routing (Venus avg=80 is 7x DRAM weight-bound: BM96 adds +13.6% tiles
-    //     and 2x multi-tile experts that thrash L2, whereas BM128 already skips dead-x1 & inactive warps).
-    //     Variants 3 (BM96 S3), 4 (BM96 S2, 33.25 KiB), 5 (BM128 S3 1-CTA, flagship) remain available for Cold-L2 A/B.
-    // Cold-L2 RTX PRO 6000 proved variant 0 (BM=64, Stages=3, 0.946 ms) beats variant 1
-    // (BM=128, Stages=2, 1.026 ms, +8.5%) on Venus 128K (E=512, avg=80 tok/expert), while
-    // Qwen4 128K (E=256, avg=128) peaks on variant 1 (0.416 ms).
-    eff_variant = (E >= 512 && T * TopK <= E * 96) ? 0 : 1;
+    //   - Hybrid Dual-BM (variant 6, QUASAR_ZEN_HYBRID_BM=1): on E >= 512 with
+    //     24 <= avg <= 160 (e.g. Venus 128K M=4096 avg=80), hot experts (>64 tok)
+    //     run on BM=128 Stages=2 (eliminating double GDDR7 weight reads on 65..128
+    //     tok experts) while cold experts (<=64 tok) run on BM=64 Stages=3 (full
+    //     4/4 warp utilization + 2-deep cp.async pipeline + 100% L2::evict_first).
+    //   - Fallback when QUASAR_ZEN_HYBRID_BM=0: E >= 512 && avg <= 96 -> variant 0
+    //     (BM=64 S3), otherwise variant 1 (BM=128 S2, Qwen4 128K peak 0.416 ms).
+    if (zen_hybrid_bm_enabled() && E >= 512 && T * TopK >= E * 24 && T * TopK <= E * 160) {
+      eff_variant = 6;
+    } else {
+      eff_variant = (E >= 512 && T * TopK <= E * 96) ? 0 : 1;
+    }
   }
   const bool two_limb = (eff_variant == 2);
 
   // Ensure workspace covers T (no-op when already preallocated before CUDA graph capture).
   auto& ws = zen_ws();
   const int64_t TR = T * TopK;
-  const int64_t max_m_tiles = E + (TR + 63) / 64;
   const int64_t asf_stride = ((I / 16) + 7) & ~int64_t(7);
   const int64_t need_u8 = (two_limb ? 2 : 1) * (
       zen_align256(T * (H / 2)) +
       zen_align256(T * (H / 16)) +
       zen_align256(TR * (I / 2)) +
       zen_align256(TR * asf_stride));
-  const int64_t need_i32 = static_cast<int64_t>(zen_prefill_sm120::kRouteChunks + 2) * E + TR + max_m_tiles + 1;
+  const int64_t need_i32 = zen_need_i32(T, E, TopK);
   const int64_t need_f32 = TR + 2 * T;
   if (!ws.smem_inited || ws.device != x.get_device() ||
       !ws.ws_u8.defined() || ws.ws_u8.numel() < need_u8 ||

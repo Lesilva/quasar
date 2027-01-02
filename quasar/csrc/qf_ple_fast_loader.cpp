@@ -12,18 +12,22 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
 
-constexpr size_t kHugePageBytes = 2ULL << 20;  // 2 MiB x86_64 PMD hugepage
-constexpr int64_t kIoChunkBytes = 64LL << 20;  // 64 MiB parallel I/O stripe
+constexpr size_t kHugePageBytes = 2ULL << 20;          // 2 MiB x86_64 PMD hugepage
+constexpr size_t kDefaultPinChunkBytes = 2ULL << 30;   // 2 GiB parallel cudaHostRegister chunk
+constexpr size_t kDefaultPinThreads = 8;               // 8 threads for parallel cudaHostRegister
+constexpr int64_t kIoChunkBytes = 64LL << 20;          // 64 MiB parallel I/O stripe
 
 struct ScopedGilReleaseIfHeld {
     PyThreadState* state_ = nullptr;
@@ -46,6 +50,103 @@ struct ScopedGilReleaseIfHeld {
 
 inline size_t round_up(size_t value, size_t align) {
     return ((value + align - 1) / align) * align;
+}
+
+size_t resolve_env_size(const char* name, size_t default_val, size_t min_val, size_t max_val) {
+    const char* env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return default_val;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0') {
+        return default_val;
+    }
+    const size_t val = static_cast<size_t>(parsed);
+    return std::max<size_t>(min_val, std::min<size_t>(max_val, val));
+}
+
+bool parallel_cuda_host_register(
+    void* aligned_ptr,
+    size_t alloc_bytes,
+    size_t align_bytes,
+    unsigned int flags,
+    size_t chunk_bytes,
+    size_t pin_threads,
+    int cuda_dev,
+    std::vector<void*>& registered_chunks_out) {
+    registered_chunks_out.clear();
+    if (aligned_ptr == nullptr || alloc_bytes == 0) {
+        return false;
+    }
+
+    const size_t step = round_up(std::max<size_t>(chunk_bytes, align_bytes), align_bytes);
+    std::vector<std::pair<void*, size_t>> chunks;
+    chunks.reserve((alloc_bytes + step - 1) / step);
+    auto* base = static_cast<uint8_t*>(aligned_ptr);
+    for (size_t off = 0; off < alloc_bytes; off += step) {
+        const size_t len = std::min<size_t>(step, alloc_bytes - off);
+        chunks.emplace_back(static_cast<void*>(base + off), len);
+    }
+
+    std::vector<uint8_t> ok_flags(chunks.size(), 0);
+    const size_t num_workers = std::min<size_t>(
+        std::max<size_t>(1, pin_threads), std::max<size_t>(1, chunks.size()));
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+
+    auto worker = [&]() {
+        if (cuda_dev >= 0) {
+            (void)cudaSetDevice(cuda_dev);
+        }
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= chunks.size()) {
+                break;
+            }
+            cudaError_t err = cudaHostRegister(chunks[idx].first, chunks[idx].second, flags);
+            if (err == cudaSuccess) {
+                ok_flags[idx] = 1;
+            } else {
+                (void)cudaGetLastError();
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+
+    if (num_workers <= 1) {
+        worker();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(num_workers);
+        for (size_t t = 0; t < num_workers; ++t) {
+            workers.emplace_back(worker);
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+    }
+
+    if (failed.load(std::memory_order_relaxed)) {
+        // Cleanly unregister every chunk that succeeded so no pinned memory leaks.
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            if (ok_flags[i] != 0) {
+                cudaError_t uerr = cudaHostUnregister(chunks[i].first);
+                if (uerr != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+        return false;
+    }
+
+    registered_chunks_out.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        registered_chunks_out.push_back(c.first);
+    }
+    return true;
 }
 
 bool thp_madvise_is_nonblocking() {
@@ -150,11 +251,24 @@ at::Tensor qf_ple_alloc_hugepage_pinned(
     size_t raw_bytes = 0;
     void* aligned_ptr = nullptr;
     bool registered_mmap = false;
+    std::vector<void*> registered_chunks;
     void* cuda_host_ptr = nullptr;
+
+    const size_t pin_threads = resolve_env_size("QUASAR_PLE_PIN_THREADS", kDefaultPinThreads, 1, 16);
+    const size_t pin_chunk_mb = resolve_env_size(
+        "QUASAR_PLE_PIN_CHUNK_MB", kDefaultPinChunkBytes >> 20, 64, 16384);
+    const size_t pin_chunk_bytes = pin_chunk_mb << 20;
 
     {
         ScopedGilReleaseIfHeld gil_release;
 
+        int cuda_dev = -1;
+        if (cudaGetDevice(&cuda_dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cuda_dev = -1;
+        }
+
+        bool used_hugetlb = false;
 #ifdef MAP_HUGETLB
         // Prefer explicit hugepages if pre-reserved on host.
         raw_ptr = ::mmap(
@@ -167,6 +281,7 @@ at::Tensor qf_ple_alloc_hugepage_pinned(
         if (raw_ptr != MAP_FAILED) {
             raw_bytes = alloc_bytes;
             aligned_ptr = raw_ptr;
+            used_hugetlb = true;
         }
 #endif
 
@@ -196,22 +311,51 @@ at::Tensor qf_ple_alloc_hugepage_pinned(
         }
 
         if (raw_ptr != MAP_FAILED && aligned_ptr != nullptr) {
-            if (use_thp_touch) {
-                // Pre-fault non-blocking 2 MiB THP pages in parallel before pinning.
+            // Pre-fault anonymous pages lock-free in parallel before cudaHostRegister so
+            // kernel page allocation + zeroing runs across CPU cores outside driver locks.
+            if (used_hugetlb || use_thp_touch) {
                 parallel_touch_pages(aligned_ptr, alloc_bytes, kHugePageBytes, 16);
+            } else if (alloc_bytes >= (64ULL << 20)) {
+                parallel_touch_pages(aligned_ptr, alloc_bytes, page_size, 16);
             }
 
-            // Use cudaHostRegisterDefault (flag 0): fast writable DMA-pinned registration
-            // (~0.10 s/GiB = ~5 s for 47.7 GiB vs ~11 s cudaHostAlloc / >480 s sync THP defrag).
-            cudaError_t err = cudaHostRegister(aligned_ptr, alloc_bytes, cudaHostRegisterDefault);
-            if (err != cudaSuccess) {
-                (void)cudaGetLastError();
-                err = cudaHostRegister(aligned_ptr, alloc_bytes, cudaHostRegisterMapped);
+            // Parallel chunked cudaHostRegister (default 8 threads x 2 GiB aligned chunks)
+            // with clean partial-failure unregistration and single-call fallback.
+            registered_mmap = parallel_cuda_host_register(
+                aligned_ptr,
+                alloc_bytes,
+                align_bytes,
+                cudaHostRegisterDefault,
+                pin_chunk_bytes,
+                pin_threads,
+                cuda_dev,
+                registered_chunks);
+            if (!registered_mmap) {
+                registered_mmap = parallel_cuda_host_register(
+                    aligned_ptr,
+                    alloc_bytes,
+                    align_bytes,
+                    cudaHostRegisterMapped,
+                    pin_chunk_bytes,
+                    pin_threads,
+                    cuda_dev,
+                    registered_chunks);
             }
-            if (err == cudaSuccess) {
-                registered_mmap = true;
-            } else {
-                (void)cudaGetLastError();
+            if (!registered_mmap && alloc_bytes > pin_chunk_bytes) {
+                cudaError_t err = cudaHostRegister(aligned_ptr, alloc_bytes, cudaHostRegisterDefault);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = cudaHostRegister(aligned_ptr, alloc_bytes, cudaHostRegisterMapped);
+                }
+                if (err == cudaSuccess) {
+                    registered_chunks.clear();
+                    registered_chunks.push_back(aligned_ptr);
+                    registered_mmap = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            if (!registered_mmap) {
                 (void)::munmap(raw_ptr, raw_bytes);
                 raw_ptr = MAP_FAILED;
                 aligned_ptr = nullptr;
@@ -233,11 +377,16 @@ at::Tensor qf_ple_alloc_hugepage_pinned(
     }
 
     if (registered_mmap && aligned_ptr != nullptr) {
-        auto deleter = [aligned_ptr, raw_ptr, raw_bytes](void*) {
-            if (aligned_ptr != nullptr) {
-                cudaError_t uerr = cudaHostUnregister(aligned_ptr);
-                if (uerr != cudaSuccess) {
-                    (void)cudaGetLastError();
+        auto chunks_ptr = std::make_shared<std::vector<void*>>(std::move(registered_chunks));
+        auto deleter = [chunks_ptr, raw_ptr, raw_bytes](void*) {
+            if (chunks_ptr != nullptr) {
+                for (void* chunk_p : *chunks_ptr) {
+                    if (chunk_p != nullptr) {
+                        cudaError_t uerr = cudaHostUnregister(chunk_p);
+                        if (uerr != cudaSuccess) {
+                            (void)cudaGetLastError();
+                        }
+                    }
                 }
             }
             if (raw_ptr != nullptr && raw_ptr != MAP_FAILED) {

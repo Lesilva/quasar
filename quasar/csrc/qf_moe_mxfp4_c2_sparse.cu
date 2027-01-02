@@ -302,6 +302,22 @@ __device__ __forceinline__ uint2 ldg_marlin_sf_l1(const uint8_t* p) {
     return r;
 }
 
+// L1-bypassing activation loads: keep sparse act scan & act_compact from evicting hot
+// w2_scale / union_quad_idx lines out of L1 while preserving L2 reuse across N-blocks.
+__device__ __forceinline__ uint4 ldg_act_na_u4(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+
+__device__ __forceinline__ uint2 ldg_act_na_u2(const void* p) {
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(r.x), "=r"(r.y) : "l"(p));
+    return r;
+}
+
 __device__ __forceinline__ uint4 load_u4_nc_now(const void* p) {
     uint4 r;
     asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -2564,16 +2580,37 @@ __global__ void __launch_bounds__(256, 4) c2_unionk_marlin_quad_compact_kernel(
     //   tm=1: {k2,k3,k10,k11} -> (r0.y, r1.y)
     //   tm=2: {k4,k5,k12,k13} -> (r0.z, r1.z)
     //   tm=3: {k6,k7,k14,k15} -> (r0.w, r1.w)
+    // Single-pass register buffering for cnt <= 4 (>90% of decode slots at M=16..128) cuts
+    // global `act` memory traffic in half and eliminates all uncoalesced gather loads!
+    uint4 reg_r0[4];
+    uint4 reg_r1[4];
     uint32_t or0 = 0u, or1 = 0u, or2 = 0u, or3 = 0u;
+    if (cnt <= 4) {
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m < cnt) {
+                const bf16* p = act + static_cast<int64_t>(s_route[m]) * kInter + tid * 16;
+                const uint4 r0 = ldg_act_na_u4(p);
+                const uint4 r1 = ldg_act_na_u4(p + 8);
+                reg_r0[m] = r0;
+                reg_r1[m] = r1;
+                or0 |= ((r0.x | r1.x) & 0x7FFF7FFFu);
+                or1 |= ((r0.y | r1.y) & 0x7FFF7FFFu);
+                or2 |= ((r0.z | r1.z) & 0x7FFF7FFFu);
+                or3 |= ((r0.w | r1.w) & 0x7FFF7FFFu);
+            }
+        }
+    } else {
 #pragma unroll 1
-    for (int m = 0; m < cnt; ++m) {
-        const bf16* p = act + static_cast<int64_t>(s_route[m]) * kInter + tid * 16;
-        const uint4 r0 = *reinterpret_cast<const uint4*>(p);
-        const uint4 r1 = *reinterpret_cast<const uint4*>(p + 8);
-        or0 |= ((r0.x | r1.x) & 0x7FFF7FFFu);
-        or1 |= ((r0.y | r1.y) & 0x7FFF7FFFu);
-        or2 |= ((r0.z | r1.z) & 0x7FFF7FFFu);
-        or3 |= ((r0.w | r1.w) & 0x7FFF7FFFu);
+        for (int m = 0; m < cnt; ++m) {
+            const bf16* p = act + static_cast<int64_t>(s_route[m]) * kInter + tid * 16;
+            const uint4 r0 = ldg_act_na_u4(p);
+            const uint4 r1 = ldg_act_na_u4(p + 8);
+            or0 |= ((r0.x | r1.x) & 0x7FFF7FFFu);
+            or1 |= ((r0.y | r1.y) & 0x7FFF7FFFu);
+            or2 |= ((r0.z | r1.z) & 0x7FFF7FFFu);
+            or3 |= ((r0.w | r1.w) & 0x7FFF7FFFu);
+        }
     }
 
     const uint32_t q4 = (or0 != 0u ? 1u : 0u) | (or1 != 0u ? 2u : 0u) |
@@ -2610,8 +2647,9 @@ __global__ void __launch_bounds__(256, 4) c2_unionk_marlin_quad_compact_kernel(
     }
 
     const int n_quads_pad = (n_quads + 3) & ~3;
+    const int my_pos_base = warp_base + excl_in_warp;
     if (q4 != 0u) {
-        int pos = warp_base + excl_in_warp;
+        int pos = my_pos_base;
         const int q_base = tid * 4;
         if (q4 & 1u) s_union_q[pos++] = static_cast<uint16_t>(q_base + 0);
         if (q4 & 2u) s_union_q[pos++] = static_cast<uint16_t>(q_base + 1);
@@ -2635,21 +2673,50 @@ __global__ void __launch_bounds__(256, 4) c2_unionk_marlin_quad_compact_kernel(
         idx_dst[i] = idx_src[i];
     }
 
-    // Gather cnt x n_quads_pad quads into act_compact[(offset+m), 4*q .. 4*q+3] as exact
-    // `{bf16(k0), bf16(k0+1), bf16(k0+8), bf16(k0+9)}` uint2 (256B coalesced warp stores).
-    for (int m = 0; m < cnt; ++m) {
-        const bf16* src_row = act + static_cast<int64_t>(s_route[m]) * kInter;
-        uint2* dst_row = reinterpret_cast<uint2*>(
-            act_compact + static_cast<int64_t>(offset + m) * kInter);
-        for (int q = tid; q < n_quads_pad; q += 256) {
-            uint2 v = make_uint2(0u, 0u);
-            if (q < n_quads) {
-                const int qid = static_cast<int>(s_union_q[q]);
-                const int k0 = ((qid >> 2) << 4) + ((qid & 3) << 1);
-                v.x = __ldg(reinterpret_cast<const uint32_t*>(src_row + k0));
-                v.y = __ldg(reinterpret_cast<const uint32_t*>(src_row + k0 + 8));
+    if (cnt <= 4) {
+        // Zero-reread register scatter directly into act_compact[(offset+m), 4*p .. 4*p+3].
+        if (q4 != 0u) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < cnt) {
+                    uint2* dst_row = reinterpret_cast<uint2*>(
+                        act_compact + static_cast<int64_t>(offset + m) * kInter);
+                    int p = my_pos_base;
+                    if (q4 & 1u) dst_row[p++] = make_uint2(reg_r0[m].x, reg_r1[m].x);
+                    if (q4 & 2u) dst_row[p++] = make_uint2(reg_r0[m].y, reg_r1[m].y);
+                    if (q4 & 4u) dst_row[p++] = make_uint2(reg_r0[m].z, reg_r1[m].z);
+                    if (q4 & 8u) dst_row[p++] = make_uint2(reg_r0[m].w, reg_r1[m].w);
+                }
             }
-            dst_row[q] = v;
+        }
+        if (tid < 4 && (n_quads + tid) < n_quads_pad) {
+            const int pad_q = n_quads + tid;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < cnt) {
+                    uint2* dst_row = reinterpret_cast<uint2*>(
+                        act_compact + static_cast<int64_t>(offset + m) * kInter);
+                    dst_row[pad_q] = make_uint2(0u, 0u);
+                }
+            }
+        }
+    } else {
+        // Gather cnt x n_quads_pad quads into act_compact[(offset+m), 4*q .. 4*q+3] as exact
+        // `{bf16(k0), bf16(k0+1), bf16(k0+8), bf16(k0+9)}` uint2 (256B coalesced warp stores).
+        for (int m = 0; m < cnt; ++m) {
+            const bf16* src_row = act + static_cast<int64_t>(s_route[m]) * kInter;
+            uint2* dst_row = reinterpret_cast<uint2*>(
+                act_compact + static_cast<int64_t>(offset + m) * kInter);
+            for (int q = tid; q < n_quads_pad; q += 256) {
+                uint2 v = make_uint2(0u, 0u);
+                if (q < n_quads) {
+                    const int qid = static_cast<int>(s_union_q[q]);
+                    const int k0 = ((qid >> 2) << 4) + ((qid & 3) << 1);
+                    v.x = __ldg(reinterpret_cast<const uint32_t*>(src_row + k0));
+                    v.y = __ldg(reinterpret_cast<const uint32_t*>(src_row + k0 + 8));
+                }
+                dst_row[q] = v;
+            }
         }
     }
 
@@ -2721,6 +2788,8 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) c2_unionk_down
         s2_marlin + static_cast<int64_t>(expert) * kDownKGroups * kHidden +
         n_tile * kTileN + g * 8;
 
+    int prev_kg = -1;
+    uint2 cached_sv = make_uint2(0u, 0u);
     auto load_quad = [&](int q, uint4& q_out, uint2& sv_out) {
         if (q < n_quads) {
             const int qid = static_cast<int>(__ldg(q_idx_row + q));
@@ -2728,7 +2797,11 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) c2_unionk_down
             const int tm = qid & 3;
             const int kg = qid >> 3;
             q_out = ldg_marlin_w_sparse(w_exp_nt + static_cast<int64_t>(kt) * kWStepKt + tm * 4);
-            sv_out = ldg_marlin_sf_l1(s_exp_nt + static_cast<int64_t>(kg) * kHidden);
+            if (kg != prev_kg) {
+                cached_sv = ldg_marlin_sf_l1(s_exp_nt + static_cast<int64_t>(kg) * kHidden);
+                prev_kg = kg;
+            }
+            sv_out = cached_sv;
         } else {
             q_out = make_uint4(0u, 0u, 0u, 0u);
             sv_out = make_uint2(0u, 0u);
@@ -2769,26 +2842,40 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) c2_unionk_down
         float acc1[4][4] = {};
 
         if (step_beg < step_end) {
-            uint4 qw_c;
-            uint2 sv_c;
-            load_quad(step_beg * 4 + t, qw_c, sv_c);
+            const bool g1_valid = (g + 8 < cnt);
+            uint4 qw0, qw1 = make_uint4(0u, 0u, 0u, 0u);
+            uint2 sv0, sv1 = make_uint2(0u, 0u);
+            uint2 ab0_0, ab1_0;
+            uint2 ab0_1 = make_uint2(0u, 0u), ab1_1 = make_uint2(0u, 0u);
+
+            const int q0 = step_beg * 4 + t;
+            load_quad(q0, qw0, sv0);
+            ab0_0 = (q0 < n_quads) ? ldg_act_na_u2(ac0 + q0) : make_uint2(0u, 0u);
+            ab1_0 = (g1_valid && q0 < n_quads) ? ldg_act_na_u2(ac1 + q0) : make_uint2(0u, 0u);
+
+            if (step_beg + 1 < step_end) {
+                const int q1 = (step_beg + 1) * 4 + t;
+                load_quad(q1, qw1, sv1);
+                ab0_1 = (q1 < n_quads) ? ldg_act_na_u2(ac0 + q1) : make_uint2(0u, 0u);
+                ab1_1 = (g1_valid && q1 < n_quads) ? ldg_act_na_u2(ac1 + q1) : make_uint2(0u, 0u);
+            }
 
 #pragma unroll 1
             for (int step = step_beg; step < step_end; ++step) {
-                const int q_now = step * 4 + t;
-                const bool v_now = (q_now < n_quads);
-                const uint2 ab0 = v_now ? __ldg(ac0 + q_now) : make_uint2(0u, 0u);
-                const uint2 ab1 = (g + 8 < cnt && v_now) ? __ldg(ac1 + q_now) : make_uint2(0u, 0u);
-
-                uint4 qw_n = make_uint4(0u, 0u, 0u, 0u);
-                uint2 sv_n = make_uint2(0u, 0u);
-                if (step + 1 < step_end) {
-                    load_quad((step + 1) * 4 + t, qw_n, sv_n);
+                uint4 qw2 = make_uint4(0u, 0u, 0u, 0u);
+                uint2 sv2 = make_uint2(0u, 0u);
+                uint2 ab0_2 = make_uint2(0u, 0u);
+                uint2 ab1_2 = make_uint2(0u, 0u);
+                if (step + 2 < step_end) {
+                    const int q2 = (step + 2) * 4 + t;
+                    load_quad(q2, qw2, sv2);
+                    ab0_2 = (q2 < n_quads) ? ldg_act_na_u2(ac0 + q2) : make_uint2(0u, 0u);
+                    ab1_2 = (g1_valid && q2 < n_quads) ? ldg_act_na_u2(ac1 + q2) : make_uint2(0u, 0u);
                 }
 
-                mma_mxfp4_tile_2x_sv_fast(acc0, acc1, qw_c, sv_c, ab0.x, ab0.y, ab1.x, ab1.y);
-                qw_c = qw_n;
-                sv_c = sv_n;
+                mma_mxfp4_tile_2x_sv_fast(acc0, acc1, qw0, sv0, ab0_0.x, ab0_0.y, ab1_0.x, ab1_0.y);
+                qw0 = qw1; sv0 = sv1; ab0_0 = ab0_1; ab1_0 = ab1_1;
+                qw1 = qw2; sv1 = sv2; ab0_1 = ab0_2; ab1_1 = ab1_2;
             }
         }
 
@@ -2835,24 +2922,36 @@ __global__ void __launch_bounds__(kNWarps * kSK * 32, kMinBlocks) c2_unionk_down
 
     float acc0[4][4] = {};
     if (step_beg < step_end) {
-        uint4 qw_c;
-        uint2 sv_c;
-        load_quad(step_beg * 4 + t, qw_c, sv_c);
+        const bool g0_valid = (g < cnt);
+        uint4 qw0, qw1 = make_uint4(0u, 0u, 0u, 0u);
+        uint2 sv0, sv1 = make_uint2(0u, 0u);
+        uint2 ab0_0;
+        uint2 ab0_1 = make_uint2(0u, 0u);
+
+        const int q0 = step_beg * 4 + t;
+        load_quad(q0, qw0, sv0);
+        ab0_0 = (g0_valid && q0 < n_quads) ? ldg_act_na_u2(ac0 + q0) : make_uint2(0u, 0u);
+
+        if (step_beg + 1 < step_end) {
+            const int q1 = (step_beg + 1) * 4 + t;
+            load_quad(q1, qw1, sv1);
+            ab0_1 = (g0_valid && q1 < n_quads) ? ldg_act_na_u2(ac0 + q1) : make_uint2(0u, 0u);
+        }
 
 #pragma unroll 1
         for (int step = step_beg; step < step_end; ++step) {
-            const int q_now = step * 4 + t;
-            const uint2 ab0 = (g < cnt && q_now < n_quads) ? __ldg(ac0 + q_now) : make_uint2(0u, 0u);
-
-            uint4 qw_n = make_uint4(0u, 0u, 0u, 0u);
-            uint2 sv_n = make_uint2(0u, 0u);
-            if (step + 1 < step_end) {
-                load_quad((step + 1) * 4 + t, qw_n, sv_n);
+            uint4 qw2 = make_uint4(0u, 0u, 0u, 0u);
+            uint2 sv2 = make_uint2(0u, 0u);
+            uint2 ab0_2 = make_uint2(0u, 0u);
+            if (step + 2 < step_end) {
+                const int q2 = (step + 2) * 4 + t;
+                load_quad(q2, qw2, sv2);
+                ab0_2 = (g0_valid && q2 < n_quads) ? ldg_act_na_u2(ac0 + q2) : make_uint2(0u, 0u);
             }
 
-            mma_mxfp4_tile_1x_sv_fast(acc0, qw_c, sv_c, ab0.x, ab0.y);
-            qw_c = qw_n;
-            sv_c = sv_n;
+            mma_mxfp4_tile_1x_sv_fast(acc0, qw0, sv0, ab0_0.x, ab0_0.y);
+            qw0 = qw1; sv0 = sv1; ab0_0 = ab0_1;
+            qw1 = qw2; sv1 = sv2; ab0_1 = ab0_2;
         }
     }
 

@@ -1058,8 +1058,194 @@ __global__ void __launch_bounds__(256) route_prefill_scan_scatter_kernel(
 }
 
 // ============================================================================
-// SMEM Sizing Helpers (BF16 & W4A8)
+// Stage 1B (Hybrid Dual-BM): 32-CTA Prefix Scan + Mixed BM=96 / BM=48 Tile Builder + Scatter
+//   - Hot experts (cnt > 48): split into BM=96 tiles (guaranteed 49..96 rows/tile so BOTH
+//     m_warps of up/down_w4a8_2mw_prefill_kernel stay busy -> streams W1+W2 ONCE instead of twice!).
+//   - Cold experts / small remainders (1 <= rem <= 48): emitted as a single BM=48 tile
+//     (at most 1 BM=48 tile per expert -> max_tiles_48 <= min(routes, num_experts)!).
 // ============================================================================
+template <bool kPdl>
+__global__ void __launch_bounds__(256) route_prefill_scan_scatter_hybrid_kernel(
+    const int* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const int* __restrict__ part_cnt,
+    int* __restrict__ d_num_tiles_96,
+    int* __restrict__ d_tile_expert_96,
+    int* __restrict__ d_tile_offset_96,
+    int* __restrict__ d_tile_count_96,
+    int* __restrict__ d_num_tiles_48,
+    int* __restrict__ d_tile_expert_48,
+    int* __restrict__ d_tile_offset_48,
+    int* __restrict__ d_tile_count_48,
+    int* __restrict__ d_slot_tok,
+    int* __restrict__ d_slot_route,
+    float* __restrict__ d_slot_weight,
+    int routes,
+    int num_experts) {
+    extern __shared__ int smem_i[];
+    int* s_tot = smem_i;
+    int* s_off = s_tot + num_experts;
+    int* s_cur = s_off + num_experts;
+    int* s_big_off = s_cur + num_experts;
+    int* s_small_off = s_big_off + num_experts;
+
+    __shared__ int s_w_tok[8];
+    __shared__ int s_w_big[8];
+    __shared__ int s_w_small[8];
+    __shared__ int s_base_tok;
+    __shared__ int s_base_big;
+    __shared__ int s_base_small;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int chunk = static_cast<int>(blockIdx.x);
+
+    pdl_wait<kPdl>();
+
+    for (int e = tid; e < num_experts; e += 256) {
+        int mp = 0;
+        int t = 0;
+#pragma unroll
+        for (int c = 0; c < kRouteChunks; ++c) {
+            const int v = part_cnt[c * num_experts + e];
+            if (c < chunk) mp += v;
+            t += v;
+        }
+        s_tot[e] = t;
+        s_cur[e] = mp;
+    }
+    if (tid == 0) {
+        s_base_tok = 0;
+        s_base_big = 0;
+        s_base_small = 0;
+    }
+    __syncthreads();
+
+    for (int base_e = 0; base_e < num_experts; base_e += 256) {
+        const int e = base_e + tid;
+        const int cnt = (e < num_experts) ? s_tot[e] : 0;
+        const int q96 = cnt / 96;
+        const int r96 = cnt - q96 * 96;
+        const int n_big = q96 + ((r96 > 48) ? 1 : 0);
+        const int n_small = (r96 > 0 && r96 <= 48) ? 1 : 0;
+
+        int t_scan = cnt;
+        int b_scan = n_big;
+        int s_scan = n_small;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            int tv = __shfl_up_sync(0xffffffffu, t_scan, d);
+            int bv = __shfl_up_sync(0xffffffffu, b_scan, d);
+            int sv = __shfl_up_sync(0xffffffffu, s_scan, d);
+            if (lane >= d) {
+                t_scan += tv;
+                b_scan += bv;
+                s_scan += sv;
+            }
+        }
+        if (lane == 31) {
+            s_w_tok[warp] = t_scan;
+            s_w_big[warp] = b_scan;
+            s_w_small[warp] = s_scan;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            int wt = (lane < 8) ? s_w_tok[lane] : 0;
+            int wb = (lane < 8) ? s_w_big[lane] : 0;
+            int ws = (lane < 8) ? s_w_small[lane] : 0;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                int tv = __shfl_up_sync(0xffffffffu, wt, d);
+                int bv = __shfl_up_sync(0xffffffffu, wb, d);
+                int sv = __shfl_up_sync(0xffffffffu, ws, d);
+                if (lane >= d) {
+                    wt += tv;
+                    wb += bv;
+                    ws += sv;
+                }
+            }
+            if (lane < 8) {
+                s_w_tok[lane] = wt;
+                s_w_big[lane] = wb;
+                s_w_small[lane] = ws;
+            }
+        }
+        __syncthreads();
+
+        const int w_t = (warp > 0) ? s_w_tok[warp - 1] : 0;
+        const int w_b = (warp > 0) ? s_w_big[warp - 1] : 0;
+        const int w_s = (warp > 0) ? s_w_small[warp - 1] : 0;
+
+        if (e < num_experts) {
+            const int r_off = s_base_tok + w_t + (t_scan - cnt);
+            s_off[e] = r_off;
+            s_cur[e] = r_off + s_cur[e];
+            s_big_off[e] = s_base_big + w_b + (b_scan - n_big);
+            s_small_off[e] = s_base_small + w_s + (s_scan - n_small);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            s_base_tok += s_w_tok[7];
+            s_base_big += s_w_big[7];
+            s_base_small += s_w_small[7];
+        }
+        __syncthreads();
+    }
+
+    if (chunk == 0) {
+        if (tid == 0) {
+            d_num_tiles_96[0] = s_base_big;
+            d_num_tiles_48[0] = s_base_small;
+        }
+        for (int e = tid; e < num_experts; e += 256) {
+            const int cnt = s_tot[e];
+            if (cnt > 0) {
+                const int q96 = cnt / 96;
+                const int r96 = cnt - q96 * 96;
+                const int n_big = q96 + ((r96 > 48) ? 1 : 0);
+                const int n_small = (r96 > 0 && r96 <= 48) ? 1 : 0;
+                const int r_off = s_off[e];
+                const int e_tagged = ((n_big + n_small) == 1) ? (e | (1 << 16)) : e;
+
+                const int b_start = s_big_off[e];
+                for (int k = 0; k < n_big; ++k) {
+                    const int rem = cnt - k * 96;
+                    d_tile_expert_96[b_start + k] = e_tagged;
+                    d_tile_offset_96[b_start + k] = r_off + k * 96;
+                    d_tile_count_96[b_start + k] = (rem > 96) ? 96 : rem;
+                }
+                if (n_small > 0) {
+                    const int s_pos = s_small_off[e];
+                    d_tile_expert_48[s_pos] = e_tagged;
+                    d_tile_offset_48[s_pos] = r_off + q96 * 96;
+                    d_tile_count_48[s_pos] = r96;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int chunk_sz = (routes + kRouteChunks - 1) / kRouteChunks;
+    const int beg = chunk * chunk_sz;
+    const int end = min(routes, beg + chunk_sz);
+    for (int i = beg + tid; i < end; i += 256) {
+        const int e = topk_ids[i];
+        if (is_routed(e, num_experts)) {
+            const int slot = atomicAdd(&s_cur[e], 1);
+            d_slot_tok[slot] = div10_u32(i);
+            d_slot_route[slot] = i;
+            d_slot_weight[slot] = topk_weights[i];
+        }
+    }
+
+    pdl_trigger<kPdl>();
+}
+
+// ============================================================================
+// SMEM Sizing Helpers (BF16 & W4A8)
 template <int kBM>
 __host__ __device__ constexpr int out_pass_rows() {
     if constexpr (kBM == 48) return 24;
@@ -3215,6 +3401,145 @@ inline void launch_w4a8_2mw_pipeline(
         routed_ptr, ids_ptr, out_ptr, num_experts);
 }
 
+// Hybrid Dual-BM (BM=96 for hot experts cnt > 48, BM=48 for cold experts & tails cnt <= 48).
+template <int kDn48NW, int kDn48MinB, bool kPdl, bool kUseCsf = false>
+inline void launch_w4a8_hybrid_bm_pipeline(
+    int tokens,
+    int routes,
+    int num_experts,
+    const bf16* x_ptr,
+    uint8_t* xq_ptr,
+    uint8_t* xsf_ptr,
+    const int* ids_ptr,
+    const float* w_ptr,
+    const uint32_t* w1_ptr,
+    const uint8_t* s1_ptr,
+    const int32_t* s1_off_ptr,
+    const uint32_t* w2_ptr,
+    const uint8_t* s2_ptr,
+    const int32_t* s2_off_ptr,
+    uint8_t* actq_ptr,
+    uint8_t* actsf_ptr,
+    bf16* routed_ptr,
+    bf16* out_ptr,
+    int* part_cnt,
+    int* d_num_tiles_96,
+    int* d_tile_expert_96,
+    int* d_tile_offset_96,
+    int* d_tile_count_96,
+    int* d_num_tiles_48,
+    int* d_tile_expert_48,
+    int* d_tile_offset_48,
+    int* d_tile_count_48,
+    int* d_slot_tok,
+    int* d_slot_route,
+    float* d_slot_weight,
+    int max_tiles_96,
+    int max_tiles_48,
+    float clim,
+    float inv_clim,
+    cudaStream_t stream) {
+    launch_with_pdl(
+        quant_x_mxfp8_kernel<kPdl>,
+        dim3(static_cast<unsigned>(tokens)),
+        dim3(96),
+        0,
+        stream,
+        kPdl,
+        x_ptr, xq_ptr, xsf_ptr);
+
+    launch_with_pdl(
+        route_prefill_hist_kernel<kPdl>,
+        dim3(kRouteChunks),
+        dim3(256),
+        static_cast<size_t>(num_experts) * sizeof(int),
+        stream,
+        kPdl,
+        ids_ptr, part_cnt, routes, num_experts);
+
+    launch_with_pdl(
+        route_prefill_scan_scatter_hybrid_kernel<kPdl>,
+        dim3(kRouteChunks),
+        dim3(256),
+        static_cast<size_t>(5 * num_experts) * sizeof(int),
+        stream,
+        kPdl,
+        ids_ptr, w_ptr, part_cnt,
+        d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96,
+        d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48,
+        d_slot_tok, d_slot_route, d_slot_weight,
+        routes, num_experts);
+
+    // Stage 2: Up-projection (BM=96 hot tiles + BM=48 cold/tail tiles into disjoint act rows)
+    constexpr size_t kUp96Smem = w4a8_2mw_up_smem_bytes<96, 4, 4>();
+    constexpr int kUp96NBlocks = kUpNTiles / 4;
+    launch_with_pdl(
+        up_relu2_w4a8_2mw_prefill_kernel<96, 4, 4, kPdl, 2, kUseCsf>,
+        dim3(static_cast<unsigned>(kUp96NBlocks), static_cast<unsigned>(max_tiles_96)),
+        dim3(256),
+        kUp96Smem,
+        stream,
+        kPdl,
+        xq_ptr, xsf_ptr, w1_ptr, s1_ptr, s1_off_ptr, actq_ptr, actsf_ptr,
+        d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96, d_slot_tok,
+        clim, inv_clim);
+
+    constexpr size_t kUp48Smem = w4a8_up_smem_bytes<48, 4, 4>();
+    constexpr int kUp48NBlocks = kUpNTiles / 4;
+    launch_with_pdl(
+        up_relu2_w4a8_prefill_kernel<48, 4, 4, false, 3, kPdl, 2, kUseCsf, false>,
+        dim3(static_cast<unsigned>(kUp48NBlocks), static_cast<unsigned>(max_tiles_48)),
+        dim3(128),
+        kUp48Smem,
+        stream,
+        kPdl,
+        xq_ptr, xsf_ptr, w1_ptr, s1_ptr, s1_off_ptr, actq_ptr, actsf_ptr,
+        d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48, d_slot_tok,
+        clim, inv_clim, static_cast<uint8_t*>(nullptr));
+
+    // Stage 3: Down-projection (BM=96 6N-warp BN=384 hot tiles + BM=48 cold/tail tiles)
+    constexpr size_t kDn96Smem = w4a8_2mw_dn_smem_bytes<96, 6, 3>();
+    constexpr int kDn96NBlocks = kDownNTiles / 6;
+    launch_with_pdl(
+        down_w4a8_2mw_prefill_kernel<96, 6, 3, kPdl, 2, kUseCsf>,
+        dim3(static_cast<unsigned>(kDn96NBlocks), static_cast<unsigned>(max_tiles_96)),
+        dim3(384),
+        kDn96Smem,
+        stream,
+        kPdl,
+        actq_ptr, actsf_ptr, w2_ptr, s2_ptr, s2_off_ptr, routed_ptr,
+        d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96,
+        d_slot_route, d_slot_weight);
+
+    constexpr size_t kDn48Smem = w4a8_dn_smem_bytes<48, kDn48NW, 4, false>();
+    constexpr int kDn48NBlocks = kDownNTiles / kDn48NW;
+    launch_with_pdl(
+        down_w4a8_prefill_kernel<48, kDn48NW, 4, false, kDn48MinB, kPdl, 2, kUseCsf, false>,
+        dim3(static_cast<unsigned>(kDn48NBlocks), static_cast<unsigned>(max_tiles_48)),
+        dim3(static_cast<unsigned>(kDn48NW * 32)),
+        kDn48Smem,
+        stream,
+        kPdl,
+        actq_ptr, actsf_ptr, w2_ptr, s2_ptr, s2_off_ptr, routed_ptr,
+        d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48,
+        d_slot_route, d_slot_weight, static_cast<const uint8_t*>(nullptr));
+
+    launch_with_pdl(
+        sum_prefill_kernel<kPdl>,
+        dim3(static_cast<unsigned>(tokens)),
+        dim3(96),
+        0,
+        stream,
+        kPdl,
+        routed_ptr, ids_ptr, out_ptr, num_experts);
+}
+
+inline bool prefill_hybrid_bm_env_enabled() {
+    const char* env = std::getenv("QUASAR_MXFP4_PREFILL_HYBRID_BM");
+    if (!env || env[0] == '\0') return false;
+    return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N');
+}
+
 inline int select_variant(int variant, int tokens) {
     if (variant == 0) {
         if (const char* env = std::getenv("QUASAR_MXFP4_PREFILL_VARIANT")) {
@@ -3233,10 +3558,18 @@ inline int select_variant(int variant, int tokens) {
         }
     }
     if (variant == 0) {
-        // Default SM120 W4A8 block-scaled mxf8f6f4 pipeline (RTX PRO 6000 Cold-L2 tuned:
-        // v18 BM48/Dn6W wins M=4096 [1479 vs 1564 us]; v13 BM48/Dn12W wins M>=6144 [3573 vs 3666 us]).
+        // Default SM120 W4A8 block-scaled mxf8f6f4 pipeline:
+        //   - M <= 384:        v11 (BM=16)
+        //   - 384 < M <= 896:  v12 (BM=32)
+        //   - 896 < M < 2048:  v18 (BM=48, Dn6W)
+        //   - M >= 2048:       Hybrid Dual-BM (v19/v20: BM=96 hot cnt>48 + BM=48 cold cnt<=48)
+        //                      when QUASAR_MXFP4_PREFILL_HYBRID_BM=1 (default), cleanly falling
+        //                      back to v18 (M<6144) / v13 (M>=6144) when set to 0.
         if (tokens <= 384) return 11;
         if (tokens <= 896) return 12;
+        if (tokens >= 2048 && prefill_hybrid_bm_env_enabled()) {
+            return (tokens < 6144) ? 19 : 20;
+        }
         if (tokens < 6144) return 18;
         return 13;
     }
@@ -3434,7 +3767,7 @@ inline std::atomic<bool>& prefill_sparsity_logged_flag() {
     return logged;
 }
 
-inline void log_prefill_sparsity_stats(
+inline bool log_prefill_sparsity_stats(
     int tokens,
     int num_experts,
     int variant,
@@ -3449,7 +3782,7 @@ inline void log_prefill_sparsity_stats(
     int num_tiles = 0;
     C10_CUDA_CHECK(cudaMemcpy(&num_tiles, d_num_tiles, sizeof(int), cudaMemcpyDeviceToHost));
     if (num_tiles <= 0 || num_tiles > max_tiles_alloc) {
-        return;
+        return false;
     }
 
     std::vector<int> h_counts(static_cast<size_t>(num_tiles));
@@ -3491,6 +3824,12 @@ inline void log_prefill_sparsity_stats(
         }
     }
 
+    // Skip all-zero warmup passes (e.g., dummy zero-filled server init / graph warmup)
+    // so the one-shot telemetry fires on the first REAL live prefill chunk!
+    if (active_kstages <= 0) {
+        return false;
+    }
+
     const double avg_rows = (num_tiles > 0) ? (static_cast<double>(total_rows) / num_tiles) : 0.0;
     const double ks_pct = (total_kstages > 0) ? (100.0 * active_kstages / total_kstages) : 0.0;
     const double kg_pct = (total_kgroups > 0) ? (100.0 * active_kgroups / total_kgroups) : 0.0;
@@ -3508,6 +3847,7 @@ inline void log_prefill_sparsity_stats(
         mg_pct, static_cast<long long>(active_mg_slots), static_cast<long long>(total_mg_slots),
         smg_pct, static_cast<long long>(active_stage_mg_slots), static_cast<long long>(total_stage_mg_slots));
     std::fflush(stderr);
+    return true;
 }
 
 inline bool prefill_scratch_cache_enabled() {
@@ -3668,17 +4008,146 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
         out = at::empty_like(x);
     }
 
-    const int v = select_variant(static_cast<int>(variant), tokens);
-    const bool is_w4a8 = (v >= 11 && v <= 18);
-    TORCH_CHECK(is_w4a8 || (v >= 1 && v <= 3),
+    int v = select_variant(static_cast<int>(variant), tokens);
+    const bool is_hybrid_bm_init = (v == 19 || v == 20);
+    const bool is_w4a8_init = (v >= 11 && v <= 20);
+    TORCH_CHECK(is_w4a8_init || (v >= 1 && v <= 3),
                 "mxfp4_moe_relu2_prefill: unsupported variant ", v);
+
+    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
+    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+    // If one-shot sparsity telemetry or explicit sparse_mask is requested while Hybrid Dual-BM
+    // is auto-selected, temporarily use BM=48 (v=18/13) on the unlogged profiling pass so we
+    // capture REAL non-zero sparsity stats; once active_kstages > 0 is logged, Hybrid BM resumes!
+    bool want_log_sparsity = false;
+    if (!kUseCsf && is_w4a8_init && tokens >= 2048 && prefill_log_sparsity_env_enabled() &&
+        !prefill_sparsity_logged_flag().load(std::memory_order_acquire)) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing =
+            (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+        if (!capturing) {
+            want_log_sparsity = true;
+            if (is_hybrid_bm_init) {
+                v = (tokens < 6144) ? 18 : 13;
+            }
+        }
+    }
+    if (!kUseCsf && use_sparse_mask && (v == 19 || v == 20)) {
+        v = (tokens < 6144) ? 18 : 13;
+    }
+
+    const bool is_hybrid_bm = (v == 19 || v == 20);
+    const bool is_w4a8 = (v >= 11 && v <= 20);
+    const int routes = tokens * kTopK;
+
+    if (is_hybrid_bm) {
+        const int max_tiles_96 = std::max(1, routes / 49);
+        const int max_tiles_48 = std::max(1, std::min(routes, num_experts));
+        const int64_t meta_i32_elems =
+            static_cast<int64_t>(kRouteChunks) * num_experts +
+            (1 + 3 * static_cast<int64_t>(max_tiles_96)) +
+            (1 + 3 * static_cast<int64_t>(max_tiles_48)) +
+            2 * static_cast<int64_t>(routes);
+        const int64_t off_meta = 0;
+        const int64_t off_slot_w = off_meta + align256(meta_i32_elems * static_cast<int64_t>(sizeof(int)));
+        const int64_t off_routed = off_slot_w + align256(static_cast<int64_t>(routes) * static_cast<int64_t>(sizeof(float)));
+        const int64_t after_routed = off_routed + align256(static_cast<int64_t>(routes) * kHidden * static_cast<int64_t>(sizeof(bf16)));
+        const int64_t off_xq = after_routed;
+        const int64_t off_xsf = off_xq + align256(static_cast<int64_t>(tokens) * kHidden);
+        const int64_t off_actq = off_xsf + align256(static_cast<int64_t>(tokens) * kUpKGroups);
+        const int64_t off_actsf = off_actq + align256(static_cast<int64_t>(routes) * kInter);
+        const int64_t total_scratch_bytes = off_actsf + align256(static_cast<int64_t>(routes) * kDownKGroups);
+
+        at::Tensor scratch = acquire_prefill_scratch(x.device(), total_scratch_bytes, stream);
+        uint8_t* scratch_base = scratch.data_ptr<uint8_t>();
+
+        int* p_meta = reinterpret_cast<int*>(scratch_base + off_meta);
+        int* part_cnt = p_meta;
+        int* d_num_tiles_96 = part_cnt + kRouteChunks * num_experts;
+        int* d_tile_expert_96 = d_num_tiles_96 + 1;
+        int* d_tile_offset_96 = d_tile_expert_96 + max_tiles_96;
+        int* d_tile_count_96 = d_tile_offset_96 + max_tiles_96;
+        int* d_num_tiles_48 = d_tile_count_96 + max_tiles_96;
+        int* d_tile_expert_48 = d_num_tiles_48 + 1;
+        int* d_tile_offset_48 = d_tile_expert_48 + max_tiles_48;
+        int* d_tile_count_48 = d_tile_offset_48 + max_tiles_48;
+        int* d_slot_tok = d_tile_count_48 + max_tiles_48;
+        int* d_slot_route = d_slot_tok + routes;
+
+        const auto* x_ptr = reinterpret_cast<const bf16*>(x.data_ptr());
+        const auto* ids_ptr = topk_ids.data_ptr<int>();
+        const auto* w_ptr = topk_weights.data_ptr<float>();
+        const auto* w1_ptr = reinterpret_cast<const uint32_t*>(w1.data_ptr());
+        const auto* s1_ptr = reinterpret_cast<const uint8_t*>(w1_scale.data_ptr());
+        const auto* w2_ptr = reinterpret_cast<const uint32_t*>(w2.data_ptr());
+        const auto* s2_ptr = reinterpret_cast<const uint8_t*>(w2_scale.data_ptr());
+        auto* routed_ptr = reinterpret_cast<bf16*>(scratch_base + off_routed);
+        auto* out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
+        auto* slot_w_ptr = reinterpret_cast<float*>(scratch_base + off_slot_w);
+        uint8_t* x_q_ptr = scratch_base + off_xq;
+        uint8_t* x_sf_ptr = scratch_base + off_xsf;
+        uint8_t* act_q_ptr = scratch_base + off_actq;
+        uint8_t* act_sf_ptr = scratch_base + off_actsf;
+
+        if (v == 19) {
+            if (pdl) {
+                launch_w4a8_hybrid_bm_pipeline<6, 2, true, kUseCsf>(
+                    tokens, routes, num_experts,
+                    x_ptr, x_q_ptr, x_sf_ptr, ids_ptr, w_ptr,
+                    w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
+                    act_q_ptr, act_sf_ptr, routed_ptr, out_ptr,
+                    part_cnt,
+                    d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96,
+                    d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48,
+                    d_slot_tok, d_slot_route, slot_w_ptr,
+                    max_tiles_96, max_tiles_48, clim, inv_clim, stream);
+            } else {
+                launch_w4a8_hybrid_bm_pipeline<6, 2, false, kUseCsf>(
+                    tokens, routes, num_experts,
+                    x_ptr, x_q_ptr, x_sf_ptr, ids_ptr, w_ptr,
+                    w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
+                    act_q_ptr, act_sf_ptr, routed_ptr, out_ptr,
+                    part_cnt,
+                    d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96,
+                    d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48,
+                    d_slot_tok, d_slot_route, slot_w_ptr,
+                    max_tiles_96, max_tiles_48, clim, inv_clim, stream);
+            }
+        } else {
+            if (pdl) {
+                launch_w4a8_hybrid_bm_pipeline<12, 1, true, kUseCsf>(
+                    tokens, routes, num_experts,
+                    x_ptr, x_q_ptr, x_sf_ptr, ids_ptr, w_ptr,
+                    w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
+                    act_q_ptr, act_sf_ptr, routed_ptr, out_ptr,
+                    part_cnt,
+                    d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96,
+                    d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48,
+                    d_slot_tok, d_slot_route, slot_w_ptr,
+                    max_tiles_96, max_tiles_48, clim, inv_clim, stream);
+            } else {
+                launch_w4a8_hybrid_bm_pipeline<12, 1, false, kUseCsf>(
+                    tokens, routes, num_experts,
+                    x_ptr, x_q_ptr, x_sf_ptr, ids_ptr, w_ptr,
+                    w1_ptr, s1_ptr, s1_off_ptr, w2_ptr, s2_ptr, s2_off_ptr,
+                    act_q_ptr, act_sf_ptr, routed_ptr, out_ptr,
+                    part_cnt,
+                    d_num_tiles_96, d_tile_expert_96, d_tile_offset_96, d_tile_count_96,
+                    d_num_tiles_48, d_tile_expert_48, d_tile_offset_48, d_tile_count_48,
+                    d_slot_tok, d_slot_route, slot_w_ptr,
+                    max_tiles_96, max_tiles_48, clim, inv_clim, stream);
+            }
+        }
+        return out;
+    }
 
     const int bm = (v == 1 || v == 11) ? 16
                  : ((v == 2 || v == 12) ? 32
                  : ((v == 3 || v == 13 || v == 18) ? 48
                  : ((v == 15 || v == 16) ? 96
                  : ((v == 17) ? 128 : 64))));
-    const int routes = tokens * kTopK;
     const int max_tiles_alloc = std::min(routes, num_experts + routes / bm);
 
     const int64_t meta_i32_elems =
@@ -3688,22 +4157,9 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
     const int64_t off_routed = off_slot_w + align256(static_cast<int64_t>(routes) * static_cast<int64_t>(sizeof(float)));
     const int64_t after_routed = off_routed + align256(static_cast<int64_t>(routes) * kHidden * static_cast<int64_t>(sizeof(bf16)));
 
-    const float clim = (clamp_limit > 0.0) ? static_cast<float>(clamp_limit) : 0.0f;
-    const float inv_clim = (clim > 0.0f) ? (1.0f / clim) : 0.0f;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
-
     const bool sparse_mask_supported =
         (!kUseCsf) && is_w4a8 && (v == 11 || v == 12 || v == 13 || v == 14 || v == 18);
-    bool do_log_sparsity = false;
-    if (sparse_mask_supported && tokens >= 2048 && prefill_log_sparsity_env_enabled() &&
-        !prefill_sparsity_logged_flag().load(std::memory_order_relaxed)) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        const bool capturing =
-            (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
-        if (!capturing && !prefill_sparsity_logged_flag().exchange(true, std::memory_order_acq_rel)) {
-            do_log_sparsity = true;
-        }
-    }
+    const bool do_log_sparsity = sparse_mask_supported && want_log_sparsity;
 
     const bool active_sparse = sparse_mask_supported && (use_sparse_mask || do_log_sparsity);
 
@@ -3780,9 +4236,15 @@ inline at::Tensor mxfp4_moe_relu2_prefill_impl(
                         clim, inv_clim, stream);
                 }
                 if (do_log_sparsity) {
-                    log_prefill_sparsity_stats(
-                        tokens, num_experts, v, bm, max_tiles_alloc, use_sparse_mask,
-                        d_num_tiles, d_tile_count, sparse_mask_ptr, stream);
+                    static std::mutex log_mu;
+                    std::lock_guard<std::mutex> lock(log_mu);
+                    if (!prefill_sparsity_logged_flag().load(std::memory_order_relaxed)) {
+                        if (log_prefill_sparsity_stats(
+                                tokens, num_experts, v, bm, max_tiles_alloc, use_sparse_mask,
+                                d_num_tiles, d_tile_count, sparse_mask_ptr, stream)) {
+                            prefill_sparsity_logged_flag().store(true, std::memory_order_release);
+                        }
+                    }
                 }
                 return out;
             }

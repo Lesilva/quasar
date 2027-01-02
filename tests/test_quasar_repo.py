@@ -63,13 +63,15 @@ def test_csrc_present():
         "qf_shortcut_sm120.cu",
         "qf_ple_fast_loader.cpp",
         "qf_safetensors_fast_loader.cpp",
+        "qf_engram_nvme.cpp",
+        "qf_moe_trellis2b_sm120.cu",
         "mc_topk.cuh",
         "bind.cpp",
         "build.py",
     ):
         path = os.path.join(csrc, fn)
         assert os.path.isfile(path) and os.path.getsize(path) > 400, f"Missing/empty {fn}"
-    print("[PASS] All 34 SM120 CUDA/C++ sources present in quasar/csrc/")
+    print("[PASS] All 36 SM120 CUDA/C++ sources present in quasar/csrc/")
 
 
 def test_cli_dry_run():
@@ -4788,7 +4790,8 @@ def test_v051_all_four_tracks():
     )
     assert r.returncode == 0, (r.returncode, r.stderr)
     assert "2300000" in r.stdout and "QUASAR_VIT_DYNAMIC_OFFLOAD=1" in r.stdout, r.stdout
-    assert "QUASAR_CSF_CODEC=fw4" in r.stdout and "QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M=64" in r.stdout, r.stdout
+    assert "QUASAR_CSF_CODEC=fw4" in r.stdout and "QUASAR_CSF_MOE_SCALES=1" in r.stdout, r.stdout
+    assert "QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M=64" not in r.stdout, r.stdout
     assert "--mem-fraction-static 0.96" in r.stdout and "--context-length 524288" in r.stdout, r.stdout
 
     r41 = subprocess.run(
@@ -4796,7 +4799,43 @@ def test_v051_all_four_tracks():
         env=env, text=True, capture_output=True,
     )
     assert r41.returncode == 0 and "DeepSeek-V4.1-Flash" in r41.stdout, (r41.returncode, r41.stdout, r41.stderr)
-    print("[PASS] Verified v0.51.0 integration (0066..0069, dynamic ViT + 512K high-KV Venus M<=64, fast safetensors loader, Marlin Union-K TC C2, SSM ckpt retention & 41f planner)")
+
+    # Stage 1 v0.52.0 checks: 0070, FlashInfer 0004, qf_moe_tc_decode_csf_fw4, boot revolution
+    for p in (
+        "patches/sglang/0070-quasar-upstream-20270101-boot-gdn-eagle-pack.patch",
+        "patches/flashinfer/0004-quasar-flashinfer-sm120-cache-mmfp4-and-gdn-plan.patch",
+    ):
+        assert os.path.isfile(os.path.join(REPO, p)), f"Missing {p}"
+    assert "qf_moe_tc_decode_csf_fw4" in bind_txt, "Missing qf_moe_tc_decode_csf_fw4 in bind.cpp"
+    csf_txt = open(os.path.join(REPO, "quasar/kernels/csf_scales_sm120.py"), encoding="utf-8").read()
+    assert "flush_csf_vram_cache" in csf_txt and not any(
+        ln.lstrip().startswith("gc.collect(") for ln in csf_txt.splitlines()
+    ), "CSF per-layer gc.collect() regression"
+    fs_txt = open(os.path.join(REPO, "quasar/runtime/fast_safetensors.py"), encoding="utf-8").read()
+    assert "release_fast_loader_ring" in fs_txt, "Missing pinned ring reuse in fast_safetensors.py"
+    ple_cpp = open(os.path.join(REPO, "quasar/csrc/qf_ple_fast_loader.cpp"), encoding="utf-8").read()
+    assert "parallel_cuda_host_register" in ple_cpp, "Missing parallel_cuda_host_register"
+    # Stage 2 v0.52.0 checks: fused KV+Idx, Hybrid Dual-BM Zen/MXFP4, Tile-Union QSA NVFP4, Rename Copy Spec
+    assert "qf_pack_sparse_mqa_kv_and_index_sm120" in bind_txt, "Missing qf_pack_sparse_mqa_kv_and_index_sm120"
+    zen_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_zen_prefill.cu"), encoding="utf-8").read()
+    assert "QUASAR_ZEN_HYBRID_BM" in zen_cu and "prologue_scan_and_scatter_hybrid_kernel" in zen_cu, "Missing Hybrid ZenMoE"
+    m5_pre_cu = open(os.path.join(REPO, "quasar/csrc/qf_moe_mxfp4_prefill.cu"), encoding="utf-8").read()
+    assert "QUASAR_MXFP4_PREFILL_HYBRID_BM" in m5_pre_cu, "Missing Hybrid BM MXFP4 prefill"
+    p35_txt = open(os.path.join(REPO, "patches/sglang/0035-quasar-sm120-qsa-fp4-prefill-opt.patch"), encoding="utf-8").read()
+    assert "QUASAR_QSA_FP4_TILE_UNION_PREFILL" in p35_txt, "Missing Tile-Union QSA NVFP4 prefill"
+    suf_txt = open(os.path.join(REPO, "quasar/runtime/suffix_proposer.py"), encoding="utf-8").read()
+    assert "QUASAR_SUFFIX_RENAME_COPY" in suf_txt and "QUASAR_SUFFIX_SKIP_REDUNDANT_DRAFT" in suf_txt, "Missing Rename Copy Spec"
+    # Stage 3 v0.52.0 checks: 0071 (#63253 NVFP4 PLE, #56604 41f SM120, #50956), 41f O_DIRECT/PCIe/2.25bpw
+    for p in (
+        "patches/sglang/0071-quasar-upstream-pr63253-nvfp4-ple-and-41f-sm120.patch",
+        "quasar/csrc/qf_engram_nvme.cpp",
+        "quasar/csrc/qf_moe_trellis2b_sm120.cu",
+        "quasar/runtime/pcie_expert_streamer.py",
+    ):
+        assert os.path.isfile(os.path.join(REPO, p)), f"Missing {p}"
+    for sym in ("qf_pread_engram_direct_into_pinned", "qf_moe_trellis2b_decode_sm120"):
+        assert sym in bind_txt, f"Missing {sym} in bind.cpp"
+    print("[PASS] Verified v0.52.0 full Stage 1+2+3 integration (36 csrc, 71 SGLang + 4 FI patches, boot rev, inline FW4 TC, Tile-Union QSA, Fused KV+Idx, Rename Copy & 41f silicon stack)")
 
 
 if __name__ == "__main__":

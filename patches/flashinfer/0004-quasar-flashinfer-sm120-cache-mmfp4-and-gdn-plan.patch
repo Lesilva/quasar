@@ -1,0 +1,3419 @@
+# Quasar 0004: Upstream FlashInfer 0.7.8+ SM120 Disk Cache, GDN CP Plan Cache & Correctness Pack
+#
+# Included changes (verified cleanly against flashinfer==0.7.8):
+# - FlashInfer #11598 (gemm/gemm_base.py, gemm/gemm_mm_fp4_cute_dsl.py):
+#   Persist SM120 b12x mm_fp4 CuTe-DSL kernels in the on-disk cache
+#   (cache_module_name="mm_fp4_sm120_b12x") with explicit SVDQuant None operands
+#   so warm restarts reuse cached CuTe kernels instead of recompiling.
+# - FlashInfer #11558 (gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py,
+#   gdn_kernels/blackwell/gdn_cp_prefill.py, gdn_kernels/delta_rule_dsl/varlen_helper.py,
+#   utils.py):
+#   Cache GDN chunk-parallel (CP) prefill launch plans (workspace views, compiled
+#   kernels, stage launchers, and raw current_cu_stream) for SM120 and SM100
+#   Blackwell drivers to cut per-layer host launch overhead (~60 -> ~30 us on SM120).
+# - FlashInfer #11390 (gdn_kernels/gdn_decode_mtp.py):
+#   Reject verify_parents on the SM120 ReplaySSM HMMA path.
+# - FlashInfer #11292 (gemm/gemm_base.py):
+#   Prefer cuDNN over b12x for SM12x mm_mxfp8(backend="auto") when M > 1024 and N % 8 == 0.
+diff --git a/gdn_kernels/blackwell/gdn_cp_prefill.py b/gdn_kernels/blackwell/gdn_cp_prefill.py
+index 07fce9d..09158d2 100644
+--- a/gdn_kernels/blackwell/gdn_cp_prefill.py
++++ b/gdn_kernels/blackwell/gdn_cp_prefill.py
+@@ -1,14 +1,13 @@
+ """Context-parallel GDN prefill kernels for Blackwell SM100."""
+ 
+ import functools
+-import math
+ 
+ import torch
+ import cutlass
+ import cutlass.cute as cute
+ 
+ from ...utils import (
+-    _get_cache_buf,
++    _get_cache_buf_view,
+     get_compute_capability,
+     get_device_name,
+     get_device_sm_count,
+@@ -22,10 +21,15 @@ from ..delta_rule_dsl.delta_rule_cp_sm120 import (
+ from ..delta_rule_dsl.delta_rule_sm120 import _FullyFusedDeltaRuleSm120
+ from ..delta_rule_dsl.varlen_helper import (
+     CP_CHUNK_LEN_GRANULARITY,
++    add_cp_plan,
+     choose_cp_chunk_len_host,
++    cp_plan_key,
++    current_cu_stream,
+     integer_dtype_to_cutlass,
+     is_integer_dtype,
+     max_num_chunks_host,
++    new_cp_plan_cache,
++    skip_cp_launch,
+     workspace_num_chunks_host,
+ )
+ from .gated_delta_net_cp import (
+@@ -52,11 +56,6 @@ def _blackwell_compile_options(device: torch.device):
+     return cute.EnableTVMFFI(True), cute.GPUArch(cute_dsl_compile_arch(major, minor))
+ 
+ 
+-def _get_cp_workspace(name, shape, dtype, device):
+-    nbytes = math.prod(shape) * dtype.itemsize
+-    return _get_cache_buf(name, nbytes, device)[:nbytes].view(dtype).view(shape)
+-
+-
+ class CPDeltaRuleTPrecomputeSm100(CPDeltaRuleTPrecomputeSm120):
+     """SM100 specialization of the architecture-portable T precompute body."""
+ 
+@@ -76,77 +75,77 @@ def cp_delta_rule_t_precompute_dsl_sm100(
+     cu_seqlens: torch.Tensor,
+     total_seqlen: int,
+     max_seqlen: int | None = None,
+-    *,
+-    _skip_check: bool = False,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Precompute signed, beta-folded CP T tiles on SM100."""
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = k.device if _device is None else _device
+-    if not _skip_check:
+-        if k.ndim != 3:
+-            raise RuntimeError(
+-                f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
+-            )
+-        if beta.ndim != 2 or beta.shape[0] != k.shape[0]:
+-            raise RuntimeError(
+-                f"beta must have shape (total_seqlen, num_sab_heads), got {tuple(beta.shape)}"
+-            )
+-        if total_seqlen != k.shape[0]:
+-            raise RuntimeError(
+-                f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
+-            )
+-        _cu_seqlens_dtype(cu_seqlens.dtype)
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
+-    num_seqs = cu_seqlens.shape[0] - 1
++    if k.ndim != 3:
++        raise RuntimeError(
++            f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
++        )
++    if beta.ndim != 2 or beta.shape[0] != k.shape[0]:
++        raise RuntimeError(
++            f"beta must have shape (total_seqlen, num_sab_heads), got {tuple(beta.shape)}"
++        )
++    if total_seqlen != k.shape[0]:
++        raise RuntimeError(
++            f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
++        )
++    _cu_seqlens_dtype(cu_seqlens.dtype)
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
+     if max_seqlen is None:
+         raise RuntimeError("max_seqlen must be provided")
+-    if not _skip_check and max_seqlen <= 0:
++    if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
+     _, num_k_heads, d = k.shape
+     num_sab_heads = beta.shape[1]
+-    if not _skip_check:
+-        if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
+-            raise RuntimeError(
+-                "beta heads must be a positive multiple of k heads, "
+-                f"got beta heads={num_sab_heads} and k heads={num_k_heads}"
+-            )
+-        if d != 128:
+-            raise RuntimeError(
+-                f"CPDeltaRuleTPrecomputeSm100 only supports D=128, got {d}"
+-            )
+-        if k.dtype not in (torch.float16, torch.bfloat16):
+-            raise RuntimeError(
+-                f"CPDeltaRuleTPrecomputeSm100 only supports fp16/bf16 inputs, got {k.dtype}"
+-            )
+-        if beta.dtype != torch.float32:
+-            raise RuntimeError(f"beta must have dtype torch.float32, got {beta.dtype}")
+-        for name, tensor in (("k", k), ("beta", beta)):
+-            if not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
++    if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
++        raise RuntimeError(
++            "beta heads must be a positive multiple of k heads, "
++            f"got beta heads={num_sab_heads} and k heads={num_k_heads}"
++        )
++    if d != 128:
++        raise RuntimeError(f"CPDeltaRuleTPrecomputeSm100 only supports D=128, got {d}")
++    if k.dtype not in (torch.float16, torch.bfloat16):
++        raise RuntimeError(
++            f"CPDeltaRuleTPrecomputeSm100 only supports fp16/bf16 inputs, got {k.dtype}"
++        )
++    if beta.dtype != torch.float32:
++        raise RuntimeError(f"beta must have dtype torch.float32, got {beta.dtype}")
++    for name, tensor in (("k", k), ("beta", beta)):
++        if not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++
++    stream = current_cu_stream(k.device)
++    t, launch = _prepare_t_precompute(
++        k, beta, cu_seqlens, total_seqlen, max_seqlen, k.device, stream
++    )
++    launch(k, beta, cu_seqlens, stream)
++    return t
+ 
++
++def _prepare_t_precompute(
++    k, beta, cu_seqlens, total_seqlen, max_seqlen, device, stream
++):
++    """Return the T workspace and a launcher taking the per-call tensors."""
++    num_seqs = cu_seqlens.shape[0] - 1
++    _, num_k_heads, d = k.shape
++    num_sab_heads = beta.shape[1]
+     total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+     max_t_blocks_per_seq = max_num_chunks_host(max_seqlen, 64)
+-    t = _get_cp_workspace(
++    t = _get_cache_buf_view(
+         "gdn_cp_sm100_t",
+         (total_t_blocks, num_sab_heads, 64, 64),
+         k.dtype,
+         device,
+     )
+     if total_t_blocks == 0:
+-        return t
+-    k_tma = k.as_strided((d, total_seqlen, num_k_heads), (1, num_k_heads * d, d))
++        return t, skip_cp_launch
++    k_tma_layout = (d, total_seqlen, num_k_heads), (1, num_k_heads * d, d)
++    t_flat = t.view(-1)
+     kernel_dtype = {torch.float16: cutlass.Float16, torch.bfloat16: cutlass.BFloat16}[
+         k.dtype
+     ]
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+ 
+     kernel = _get_t_precompute_kernel(kernel_dtype, _cu_seqlens_dtype(cu_seqlens.dtype))
+     compile_options = _blackwell_compile_options(device)
+@@ -156,9 +155,11 @@ def cp_delta_rule_t_precompute_dsl_sm100(
+             *args, **{**kwargs, "enable_tvm_ffi": True}
+         )
+         kernel_args = (
+-            from_dlpack(k_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                k.as_strided(*k_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
+             from_dlpack(beta.reshape(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(t.view(-1), assumed_align=128).mark_layout_dynamic(),
++            from_dlpack(t_flat, assumed_align=128).mark_layout_dynamic(),
+             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
+             cutlass.Int32(num_k_heads),
+             cutlass.Int32(num_sab_heads),
+@@ -168,19 +169,22 @@ def cp_delta_rule_t_precompute_dsl_sm100(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        k_tma,
+-        beta.reshape(-1),
+-        t.view(-1),
+-        cu_seqlens,
+-        num_k_heads,
+-        num_sab_heads,
+-        total_t_blocks,
+-        max_t_blocks_per_seq,
+-        num_seqs,
+-        stream,
+-    )
+-    return t
++
++    def launch(k, beta, cu_seqlens, stream):
++        compiled(
++            k.as_strided(*k_tma_layout),
++            beta.reshape(-1),
++            t_flat,
++            cu_seqlens,
++            num_k_heads,
++            num_sab_heads,
++            total_t_blocks,
++            max_t_blocks_per_seq,
++            num_seqs,
++            stream,
++        )
++
++    return t, launch
+ 
+ 
+ @functools.cache
+@@ -197,110 +201,117 @@ def cp_delta_rule_mn_precompute_dsl_sm100(
+     total_seqlen: int,
+     cp_chunk_len: int = 4096,
+     max_seqlen: int | None = None,
+-    *,
+-    _skip_check: bool = False,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Precompute local transfer and state workspaces on SM100."""
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = k.device if _device is None else _device
+-    if not _skip_check:
+-        if k.ndim != 3:
+-            raise RuntimeError(
+-                f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
+-            )
+-        if v.ndim != 3 or v.shape[0] != k.shape[0] or v.shape[2] != k.shape[2]:
+-            raise RuntimeError(
+-                f"v must have shape (total_seqlen, num_v_heads, D), got {tuple(v.shape)}"
+-            )
+-        if alpha.ndim != 2 or alpha.shape[0] != k.shape[0]:
+-            raise RuntimeError(
+-                f"alpha must have shape (total_seqlen, num_sab_heads), got {tuple(alpha.shape)}"
+-            )
+-        if total_seqlen != k.shape[0]:
+-            raise RuntimeError(
+-                f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
+-            )
+-        if cp_chunk_len % 64 != 0:
+-            raise RuntimeError(
+-                f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}"
+-            )
+-        _cu_seqlens_dtype(cu_seqlens.dtype)
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
+-    num_seqs = cu_seqlens.shape[0] - 1
++    if k.ndim != 3:
++        raise RuntimeError(
++            f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
++        )
++    if v.ndim != 3 or v.shape[0] != k.shape[0] or v.shape[2] != k.shape[2]:
++        raise RuntimeError(
++            f"v must have shape (total_seqlen, num_v_heads, D), got {tuple(v.shape)}"
++        )
++    if alpha.ndim != 2 or alpha.shape[0] != k.shape[0]:
++        raise RuntimeError(
++            f"alpha must have shape (total_seqlen, num_sab_heads), got {tuple(alpha.shape)}"
++        )
++    if total_seqlen != k.shape[0]:
++        raise RuntimeError(
++            f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
++        )
++    if cp_chunk_len % 64 != 0:
++        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
++    _cu_seqlens_dtype(cu_seqlens.dtype)
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
+     if max_seqlen is None:
+         raise RuntimeError("max_seqlen must be provided")
+-    if not _skip_check and max_seqlen <= 0:
++    if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
+     _, num_k_heads, d = k.shape
+     num_v_heads = v.shape[1]
+     num_sab_heads = alpha.shape[1]
+-    if not _skip_check:
+-        if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
+-            raise RuntimeError(
+-                "alpha heads must be a positive multiple of k heads, "
+-                f"got alpha heads={num_sab_heads} and k heads={num_k_heads}"
+-            )
+-        if num_sab_heads < num_v_heads or num_sab_heads % num_v_heads != 0:
+-            raise RuntimeError(
+-                "alpha heads must be a positive multiple of v heads, "
+-                f"got alpha heads={num_sab_heads} and v heads={num_v_heads}"
+-            )
++    if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
++        raise RuntimeError(
++            "alpha heads must be a positive multiple of k heads, "
++            f"got alpha heads={num_sab_heads} and k heads={num_k_heads}"
++        )
++    if num_sab_heads < num_v_heads or num_sab_heads % num_v_heads != 0:
++        raise RuntimeError(
++            "alpha heads must be a positive multiple of v heads, "
++            f"got alpha heads={num_sab_heads} and v heads={num_v_heads}"
++        )
+     total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+-    if not _skip_check and t.shape != (total_t_blocks, num_sab_heads, 64, 64):
++    if t.shape != (total_t_blocks, num_sab_heads, 64, 64):
+         raise RuntimeError(
+             f"t must have shape {(total_t_blocks, num_sab_heads, 64, 64)}, got {tuple(t.shape)}"
+         )
+-    total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
+-    if not _skip_check:
+-        if d != 128:
+-            raise RuntimeError(
+-                f"CPDeltaRuleMNPrecomputeSm100 only supports D=128, got {d}"
+-            )
+-        if k.dtype not in (torch.float16, torch.bfloat16):
+-            raise RuntimeError(
+-                f"CPDeltaRuleMNPrecomputeSm100 only supports fp16/bf16 inputs, got {k.dtype}"
+-            )
+-        if v.dtype != k.dtype or t.dtype != k.dtype:
+-            raise RuntimeError(
+-                f"v/t dtypes must match k dtype, got k={k.dtype}, v={v.dtype}, t={t.dtype}"
+-            )
+-        if alpha.dtype != torch.float32:
+-            raise RuntimeError(
+-                f"alpha must have dtype torch.float32, got {alpha.dtype}"
+-            )
+-        for name, tensor in (("k", k), ("v", v), ("t", t), ("alpha", alpha)):
+-            if not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
++    if d != 128:
++        raise RuntimeError(f"CPDeltaRuleMNPrecomputeSm100 only supports D=128, got {d}")
++    if k.dtype not in (torch.float16, torch.bfloat16):
++        raise RuntimeError(
++            f"CPDeltaRuleMNPrecomputeSm100 only supports fp16/bf16 inputs, got {k.dtype}"
++        )
++    if v.dtype != k.dtype or t.dtype != k.dtype:
++        raise RuntimeError(
++            f"v/t dtypes must match k dtype, got k={k.dtype}, v={v.dtype}, t={t.dtype}"
++        )
++    if alpha.dtype != torch.float32:
++        raise RuntimeError(f"alpha must have dtype torch.float32, got {alpha.dtype}")
++    for name, tensor in (("k", k), ("v", v), ("t", t), ("alpha", alpha)):
++        if not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
+ 
+-    max_cp_chunks_per_seq = max_num_chunks_host(max_seqlen, cp_chunk_len)
+-    k_tma = k.as_strided((d, total_seqlen, num_k_heads), (1, num_k_heads * d, d))
+-    v_tma = v.as_strided((d, total_seqlen, num_v_heads), (1, num_v_heads * d, d))
+-    t_tma = t.as_strided(
+-        (64, 64, num_sab_heads, total_t_blocks),
+-        (64, 1, 64 * 64, num_sab_heads * 64 * 64),
++    stream = current_cu_stream(k.device)
++    transfer_t, state_t, launch = _prepare_mn_precompute(
++        k,
++        v,
++        t,
++        alpha,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        k.device,
++        stream,
+     )
++    launch(k, v, alpha, cu_seqlens, stream)
++    return transfer_t, state_t
++
++
++def _prepare_mn_precompute(
++    k, v, t, alpha, cu_seqlens, total_seqlen, cp_chunk_len, max_seqlen, device, stream
++):
++    """Return the local workspaces and a launcher taking the per-call tensors."""
++    num_seqs = cu_seqlens.shape[0] - 1
++    _, num_k_heads, d = k.shape
++    num_v_heads = v.shape[1]
++    num_sab_heads = alpha.shape[1]
++    total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
++    total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
++    max_cp_chunks_per_seq = max_num_chunks_host(max_seqlen, cp_chunk_len)
+     workspace_shape = (total_cp_chunks, num_sab_heads, d, d)
+-    transfer_t = _get_cp_workspace(
++    transfer_t = _get_cache_buf_view(
+         "gdn_cp_sm100_local_transfer", workspace_shape, torch.float32, device
+     )
+-    state_t = _get_cp_workspace(
++    state_t = _get_cache_buf_view(
+         "gdn_cp_sm100_local_state", workspace_shape, torch.float32, device
+     )
+     if total_cp_chunks == 0:
+-        return transfer_t, state_t
++        return transfer_t, state_t, skip_cp_launch
++    k_tma_layout = (d, total_seqlen, num_k_heads), (1, num_k_heads * d, d)
++    v_tma_layout = (d, total_seqlen, num_v_heads), (1, num_v_heads * d, d)
++    t_tma = t.as_strided(
++        (64, 64, num_sab_heads, total_t_blocks),
++        (64, 1, 64 * 64, num_sab_heads * 64 * 64),
++    )
++    transfer_flat = transfer_t.view(-1)
++    state_flat = state_t.view(-1)
+ 
+     kernel_dtype = {torch.float16: cutlass.Float16, torch.bfloat16: cutlass.BFloat16}[
+         k.dtype
+     ]
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+     kernel = _get_mn_precompute_kernel(
+         kernel_dtype, _cu_seqlens_dtype(cu_seqlens.dtype)
+     )
+@@ -311,12 +322,16 @@ def cp_delta_rule_mn_precompute_dsl_sm100(
+             *args, **{**kwargs, "enable_tvm_ffi": True}
+         )
+         kernel_args = (
+-            from_dlpack(k_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
+-            from_dlpack(v_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                k.as_strided(*k_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                v.as_strided(*v_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
+             from_dlpack(t_tma, assumed_align=16).mark_layout_dynamic(leading_dim=1),
+             from_dlpack(alpha.view(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(transfer_t.view(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(state_t.view(-1), assumed_align=16).mark_layout_dynamic(),
++            from_dlpack(transfer_flat, assumed_align=16).mark_layout_dynamic(),
++            from_dlpack(state_flat, assumed_align=16).mark_layout_dynamic(),
+             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
+             cutlass.Int32(cp_chunk_len),
+             cutlass.Int32(num_k_heads),
+@@ -328,24 +343,27 @@ def cp_delta_rule_mn_precompute_dsl_sm100(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        k_tma,
+-        v_tma,
+-        t_tma,
+-        alpha.view(-1),
+-        transfer_t.view(-1),
+-        state_t.view(-1),
+-        cu_seqlens,
+-        cp_chunk_len,
+-        num_k_heads,
+-        num_v_heads,
+-        num_sab_heads,
+-        total_cp_chunks,
+-        max_cp_chunks_per_seq,
+-        num_seqs,
+-        stream,
+-    )
+-    return transfer_t, state_t
++
++    def launch(k, v, alpha, cu_seqlens, stream):
++        compiled(
++            k.as_strided(*k_tma_layout),
++            v.as_strided(*v_tma_layout),
++            t_tma,
++            alpha.view(-1),
++            transfer_flat,
++            state_flat,
++            cu_seqlens,
++            cp_chunk_len,
++            num_k_heads,
++            num_v_heads,
++            num_sab_heads,
++            total_cp_chunks,
++            max_cp_chunks_per_seq,
++            num_seqs,
++            stream,
++        )
++
++    return transfer_t, state_t, launch
+ 
+ 
+ class CPDeltaRuleFixupSm100(CPDeltaRuleFixupSimtSm120):
+@@ -463,105 +481,126 @@ def cp_delta_rule_fixup_dsl_sm100(
+     state_indices: torch.Tensor | None = None,
+     initial_state_workspace: torch.Tensor | None = None,
+     *,
+-    _skip_check: bool = False,
+     _kernel_kind: str | None = None,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Fix SM100 CP chunk states into global chunk-boundary states."""
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = local_transfer.device if _device is None else _device
+-    if not _skip_check:
+-        if local_transfer.ndim != 4:
+-            raise RuntimeError(
+-                "local_transfer must have shape (num_chunks, num_heads, DimV, DimK), "
+-                f"got {tuple(local_transfer.shape)}"
+-            )
+-        if local_state.shape != local_transfer.shape:
+-            raise RuntimeError(
+-                "local_state shape must match local_transfer shape, "
+-                f"got {tuple(local_state.shape)} and {tuple(local_transfer.shape)}"
+-            )
+-        if local_transfer.shape[-2:] != (128, 128):
+-            raise RuntimeError(
+-                f"CPDeltaRuleFixupSm100 only supports D=128, got {tuple(local_transfer.shape[-2:])}"
+-            )
+-        if local_transfer.dtype != torch.float32 or local_state.dtype != torch.float32:
+-            raise RuntimeError(
+-                "CPDeltaRuleFixupSm100 only supports float32 inputs, "
+-                f"got {local_transfer.dtype} and {local_state.dtype}"
+-            )
+-        use_state_indices = state_indices is not None
+-        for name, tensor in (
+-            ("initial_state", initial_state),
+-            ("output_state", output_state),
+-        ):
+-            if tensor is not None:
+-                expected_tail = (local_transfer.shape[1], 128, 128)
+-                if tuple(tensor.shape[1:]) != expected_tail or (
+-                    not use_state_indices and tensor.shape[0] != cu_seqlens.shape[0] - 1
+-                ):
+-                    raise RuntimeError(
+-                        f"{name} must have shape "
+-                        f"{('[N_pool]' if use_state_indices else f'[{cu_seqlens.shape[0] - 1}]')}"
+-                        f" + {expected_tail}, got {tuple(tensor.shape)}"
+-                    )
+-                _cutlass_state_dtype(tensor.dtype)
+-        if use_state_indices:
+-            if not is_integer_dtype(state_indices.dtype) or state_indices.shape != (
+-                cu_seqlens.shape[0] - 1,
++    if local_transfer.ndim != 4:
++        raise RuntimeError(
++            "local_transfer must have shape (num_chunks, num_heads, DimV, DimK), "
++            f"got {tuple(local_transfer.shape)}"
++        )
++    if local_state.shape != local_transfer.shape:
++        raise RuntimeError(
++            "local_state shape must match local_transfer shape, "
++            f"got {tuple(local_state.shape)} and {tuple(local_transfer.shape)}"
++        )
++    if local_transfer.shape[-2:] != (128, 128):
++        raise RuntimeError(
++            f"CPDeltaRuleFixupSm100 only supports D=128, got {tuple(local_transfer.shape[-2:])}"
++        )
++    if local_transfer.dtype != torch.float32 or local_state.dtype != torch.float32:
++        raise RuntimeError(
++            "CPDeltaRuleFixupSm100 only supports float32 inputs, "
++            f"got {local_transfer.dtype} and {local_state.dtype}"
++        )
++    use_state_indices = state_indices is not None
++    for name, tensor in (
++        ("initial_state", initial_state),
++        ("output_state", output_state),
++    ):
++        if tensor is not None:
++            expected_tail = (local_transfer.shape[1], 128, 128)
++            if tuple(tensor.shape[1:]) != expected_tail or (
++                not use_state_indices and tensor.shape[0] != cu_seqlens.shape[0] - 1
+             ):
+                 raise RuntimeError(
+-                    f"state_indices must have shape {(cu_seqlens.shape[0] - 1,)} and an integer dtype"
++                    f"{name} must have shape "
++                    f"{('[N_pool]' if use_state_indices else f'[{cu_seqlens.shape[0] - 1}]')}"
++                    f" + {expected_tail}, got {tuple(tensor.shape)}"
+                 )
+-        for name, tensor in (
+-            ("local_transfer", local_transfer),
+-            ("local_state", local_state),
+-            ("state_indices", state_indices),
+-        ):
+-            if tensor is not None and not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+-        for name, tensor in (
+-            ("initial_state", initial_state),
+-            ("output_state", output_state),
++            _cutlass_state_dtype(tensor.dtype)
++    if use_state_indices:
++        if not is_integer_dtype(state_indices.dtype) or state_indices.shape != (
++            cu_seqlens.shape[0] - 1,
+         ):
+-            if (
+-                tensor is not None
+-                and not use_state_indices
+-                and not tensor.is_contiguous()
+-            ):
+-                raise RuntimeError(f"{name} must be contiguous")
+-
+-    total_cp_chunks, num_heads, _, d = local_transfer.shape
+-    if not _skip_check:
+-        if cp_chunk_len <= 0:
+-            raise RuntimeError(f"cp_chunk_len must be positive, got {cp_chunk_len}")
+-        _cu_seqlens_dtype(cu_seqlens.dtype)
+-        expected_chunks = workspace_num_chunks_host(
+-            cu_seqlens, cp_chunk_len, total_seqlen
+-        )
+-        if expected_chunks != total_cp_chunks:
+             raise RuntimeError(
+-                "local_transfer/local_state first dim must equal "
+-                f"chunk_bound(num_seqs, total_seqlen, cp_chunk_len)={expected_chunks}, got {total_cp_chunks}"
++                f"state_indices must have shape {(cu_seqlens.shape[0] - 1,)} and an integer dtype"
+             )
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
++    for name, tensor in (
++        ("local_transfer", local_transfer),
++        ("local_state", local_state),
++        ("state_indices", state_indices),
++    ):
++        if tensor is not None and not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++    for name, tensor in (
++        ("initial_state", initial_state),
++        ("output_state", output_state),
++    ):
++        if tensor is not None and not use_state_indices and not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++    total_cp_chunks = local_transfer.shape[0]
++    if cp_chunk_len <= 0:
++        raise RuntimeError(f"cp_chunk_len must be positive, got {cp_chunk_len}")
++    _cu_seqlens_dtype(cu_seqlens.dtype)
++    expected_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
++    if expected_chunks != total_cp_chunks:
++        raise RuntimeError(
++            "local_transfer/local_state first dim must equal "
++            f"chunk_bound(num_seqs, total_seqlen, cp_chunk_len)={expected_chunks}, got {total_cp_chunks}"
++        )
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
++
++    device = local_transfer.device
++    stream = current_cu_stream(device)
++    fixed_state, launch = _prepare_fixup(
++        local_transfer,
++        local_state,
++        cu_seqlens,
++        cp_chunk_len,
++        initial_state,
++        output_state,
++        state_indices,
++        initial_state_workspace,
++        _kernel_kind,
++        device,
++        stream,
++    )
++    launch(initial_state, output_state, state_indices, cu_seqlens, stream)
++    return fixed_state
++
++
++def _prepare_fixup(
++    local_transfer,
++    local_state,
++    cu_seqlens,
++    cp_chunk_len,
++    initial_state,
++    output_state,
++    state_indices,
++    initial_state_workspace,
++    _kernel_kind,
++    device,
++    stream,
++):
++    """Return the fixed-state workspace and a launcher taking the per-call tensors."""
++    total_cp_chunks, num_heads, _, d = local_transfer.shape
+     num_seqs = cu_seqlens.shape[0] - 1
+ 
+-    fixed_state = _get_cp_workspace(
++    fixed_state = _get_cache_buf_view(
+         "gdn_cp_sm100_fixed_state", local_state.shape, local_state.dtype, device
+     )
+     if initial_state is not None and initial_state_workspace is None:
+-        initial_state_workspace = _get_cp_workspace(
++        initial_state_workspace = _get_cache_buf_view(
+             "gdn_cp_sm100_initial_state",
+             (num_seqs, num_heads, d, d),
+             torch.float32,
+             device,
+         )
+     if total_cp_chunks == 0:
+-        return fixed_state
++        return fixed_state, skip_cp_launch
+ 
+     local_transfer_tma = local_transfer.as_strided(
+         (d, d, num_heads, total_cp_chunks), (1, d, d * d, num_heads * d * d)
+@@ -569,11 +608,6 @@ def cp_delta_rule_fixup_dsl_sm100(
+     local_state_tma = local_state.as_strided(
+         (d, d, num_heads, total_cp_chunks), (d, 1, d * d, num_heads * d * d)
+     )
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+     needs_initial_state = initial_state is not None
+     store_final_state = output_state is not None
+     use_state_indices = state_indices is not None
+@@ -617,6 +651,10 @@ def cp_delta_rule_fixup_dsl_sm100(
+         _cu_seqlens_dtype(cu_seqlens.dtype),
+         _utcmma_fixup_output_state_is_aligned(output_state),
+     )
++    initial_state_workspace_flat = (
++        initial_state_workspace.reshape(-1) if needs_initial_state else None
++    )
++    fixed_state_flat = fixed_state.reshape(-1)
+     compile_options = _blackwell_compile_options(device)
+     compiled = get_cached_compile(kernel, compile_options)
+     if compiled is None:
+@@ -629,7 +667,7 @@ def cp_delta_rule_fixup_dsl_sm100(
+             _mark_state_layout(initial_state_cute, use_state_indices, d)
+         initial_state_workspace_cute = (
+             from_dlpack(
+-                initial_state_workspace.reshape(-1), assumed_align=16
++                initial_state_workspace_flat, assumed_align=16
+             ).mark_layout_dynamic()
+             if needs_initial_state
+             else None
+@@ -647,9 +685,7 @@ def cp_delta_rule_fixup_dsl_sm100(
+             ),
+             initial_state_cute,
+             initial_state_workspace_cute,
+-            from_dlpack(
+-                fixed_state.reshape(-1), assumed_align=128
+-            ).mark_layout_dynamic(),
++            from_dlpack(fixed_state_flat, assumed_align=128).mark_layout_dynamic(),
+             output_state_cute,
+             (
+                 from_dlpack(state_indices, assumed_align=4).mark_layout_dynamic()
+@@ -664,22 +700,25 @@ def cp_delta_rule_fixup_dsl_sm100(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        local_transfer_tma,
+-        local_state_tma,
+-        initial_state if needs_initial_state else None,
+-        initial_state_workspace.reshape(-1) if needs_initial_state else None,
+-        fixed_state.reshape(-1),
+-        output_state if store_final_state else None,
+-        state_indices if use_state_indices else None,
+-        cu_seqlens,
+-        cp_chunk_len,
+-        total_cp_chunks,
+-        num_seqs,
+-        num_heads,
+-        stream,
+-    )
+-    return fixed_state
++
++    def launch(initial_state, output_state, state_indices, cu_seqlens, stream):
++        compiled(
++            local_transfer_tma,
++            local_state_tma,
++            initial_state,
++            initial_state_workspace_flat,
++            fixed_state_flat,
++            output_state,
++            state_indices,
++            cu_seqlens,
++            cp_chunk_len,
++            total_cp_chunks,
++            num_seqs,
++            num_heads,
++            stream,
++        )
++
++    return fixed_state, launch
+ 
+ 
+ @functools.cache
+@@ -736,48 +775,31 @@ def cp_delta_rule_prefill_dsl_sm100(
+     state_checkpoints: torch.Tensor | None = None,
+     checkpoint_cu_starts: torch.Tensor | None = None,
+     checkpoint_every_n_tokens: int = 0,
+-    *,
+-    _skip_check: bool = False,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Run CP main prefill with precomputed T and fixed-up chunk states on SM100."""
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = q.device if _device is None else _device
+-    if not _skip_check:
+-        if q.ndim != 3:
+-            raise RuntimeError(
+-                f"q must have shape (total_seqlen, num_q_heads, D), got {tuple(q.shape)}"
+-            )
+-        if k.ndim != 3 or v.ndim != 3 or o.ndim != 3:
+-            raise RuntimeError(
+-                "k, v, and o must have shape (total_seqlen, num_heads, D), "
+-                f"got k={tuple(k.shape)}, v={tuple(v.shape)}, o={tuple(o.shape)}"
+-            )
+-        if (
+-            k.shape[0] != q.shape[0]
+-            or v.shape[0] != q.shape[0]
+-            or o.shape[0] != q.shape[0]
+-        ):
+-            raise RuntimeError("q, k, v, and o must have the same total_seqlen")
+-        if (
+-            k.shape[2] != q.shape[2]
+-            or v.shape[2] != q.shape[2]
+-            or o.shape[2] != q.shape[2]
+-        ):
+-            raise RuntimeError("q, k, v, and o must have the same D")
+-        if total_seqlen != q.shape[0]:
+-            raise RuntimeError(
+-                f"total_seqlen must match q.shape[0], got {total_seqlen} and {q.shape[0]}"
+-            )
+-        if cp_chunk_len % 64 != 0:
+-            raise RuntimeError(
+-                f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}"
+-            )
+-        _cu_seqlens_dtype(cu_seqlens.dtype)
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
++    if q.ndim != 3:
++        raise RuntimeError(
++            f"q must have shape (total_seqlen, num_q_heads, D), got {tuple(q.shape)}"
++        )
++    if k.ndim != 3 or v.ndim != 3 or o.ndim != 3:
++        raise RuntimeError(
++            "k, v, and o must have shape (total_seqlen, num_heads, D), "
++            f"got k={tuple(k.shape)}, v={tuple(v.shape)}, o={tuple(o.shape)}"
++        )
++    if k.shape[0] != q.shape[0] or v.shape[0] != q.shape[0] or o.shape[0] != q.shape[0]:
++        raise RuntimeError("q, k, v, and o must have the same total_seqlen")
++    if k.shape[2] != q.shape[2] or v.shape[2] != q.shape[2] or o.shape[2] != q.shape[2]:
++        raise RuntimeError("q, k, v, and o must have the same D")
++    if total_seqlen != q.shape[0]:
++        raise RuntimeError(
++            f"total_seqlen must match q.shape[0], got {total_seqlen} and {q.shape[0]}"
++        )
++    if cp_chunk_len % 64 != 0:
++        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
++    _cu_seqlens_dtype(cu_seqlens.dtype)
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
+     num_seqs = cu_seqlens.shape[0] - 1
+     if max_seqlen is None:
+         raise RuntimeError("max_seqlen must be provided")
+@@ -788,116 +810,180 @@ def cp_delta_rule_prefill_dsl_sm100(
+     enable_checkpoints = checkpoint_every_n_tokens > 0
+     total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+     total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
+-    if not _skip_check:
+-        if d != 128:
+-            raise RuntimeError(f"CPDeltaRulePrefillSm100 only supports D=128, got {d}")
+-        if q.dtype not in (torch.float16, torch.bfloat16):
+-            raise RuntimeError(
+-                f"CPDeltaRulePrefillSm100 only supports fp16/bf16 inputs, got {q.dtype}"
+-            )
+-        if (
+-            k.dtype != q.dtype
+-            or v.dtype != q.dtype
+-            or o.dtype != q.dtype
+-            or t.dtype != q.dtype
+-        ):
+-            raise RuntimeError("q/k/v/o/t dtypes must match")
+-        if alpha.dtype != torch.float32:
+-            raise RuntimeError(
+-                f"alpha must have dtype torch.float32, got {alpha.dtype}"
+-            )
+-        if o.shape != (total_seqlen, num_sab_heads, d):
+-            raise RuntimeError(
+-                f"o must have shape {(total_seqlen, num_sab_heads, d)}, got {tuple(o.shape)}"
+-            )
+-        if t.shape != (total_t_blocks, num_sab_heads, 64, 64):
+-            raise RuntimeError(
+-                f"t must have shape {(total_t_blocks, num_sab_heads, 64, 64)}, got {tuple(t.shape)}"
+-            )
+-        expected_workspace_shape = (total_cp_chunks, num_sab_heads, d, d)
+-        expected_state_shape = (num_seqs, num_sab_heads, d, d)
+-        if fixed_state.shape != expected_workspace_shape:
++    if d != 128:
++        raise RuntimeError(f"CPDeltaRulePrefillSm100 only supports D=128, got {d}")
++    if q.dtype not in (torch.float16, torch.bfloat16):
++        raise RuntimeError(
++            f"CPDeltaRulePrefillSm100 only supports fp16/bf16 inputs, got {q.dtype}"
++        )
++    if (
++        k.dtype != q.dtype
++        or v.dtype != q.dtype
++        or o.dtype != q.dtype
++        or t.dtype != q.dtype
++    ):
++        raise RuntimeError("q/k/v/o/t dtypes must match")
++    if alpha.dtype != torch.float32:
++        raise RuntimeError(f"alpha must have dtype torch.float32, got {alpha.dtype}")
++    if o.shape != (total_seqlen, num_sab_heads, d):
++        raise RuntimeError(
++            f"o must have shape {(total_seqlen, num_sab_heads, d)}, got {tuple(o.shape)}"
++        )
++    if t.shape != (total_t_blocks, num_sab_heads, 64, 64):
++        raise RuntimeError(
++            f"t must have shape {(total_t_blocks, num_sab_heads, 64, 64)}, got {tuple(t.shape)}"
++        )
++    expected_workspace_shape = (total_cp_chunks, num_sab_heads, d, d)
++    expected_state_shape = (num_seqs, num_sab_heads, d, d)
++    if fixed_state.shape != expected_workspace_shape:
++        raise RuntimeError(
++            f"fixed_state must have shape {expected_workspace_shape}, got {tuple(fixed_state.shape)}"
++        )
++    if state is not None:
++        if state.shape != expected_state_shape:
+             raise RuntimeError(
+-                f"fixed_state must have shape {expected_workspace_shape}, got {tuple(fixed_state.shape)}"
++                f"state must have shape {expected_state_shape}, got {tuple(state.shape)}"
+             )
+-        if state is not None:
+-            if state.shape != expected_state_shape:
+-                raise RuntimeError(
+-                    f"state must have shape {expected_state_shape}, got {tuple(state.shape)}"
+-                )
+-            _cutlass_state_dtype(state.dtype)
+-        if initial_state is not None:
+-            if initial_state.shape != expected_state_shape:
+-                raise RuntimeError(
+-                    f"initial_state must have shape {expected_state_shape}, got {tuple(initial_state.shape)}"
+-                )
+-        if checkpoint_every_n_tokens < 0 or checkpoint_every_n_tokens % 64 != 0:
++        _cutlass_state_dtype(state.dtype)
++    if initial_state is not None:
++        if initial_state.shape != expected_state_shape:
+             raise RuntimeError(
+-                "checkpoint_every_n_tokens must be a non-negative multiple of 64, "
+-                f"got {checkpoint_every_n_tokens}"
++                f"initial_state must have shape {expected_state_shape}, got {tuple(initial_state.shape)}"
+             )
+-        if enable_checkpoints:
+-            if state_checkpoints is None or checkpoint_cu_starts is None:
+-                raise RuntimeError(
+-                    "state_checkpoints and checkpoint_cu_starts are required when "
+-                    "checkpointing is enabled"
+-                )
+-            if tuple(state_checkpoints.shape[1:]) != (num_sab_heads, d, d):
+-                raise RuntimeError(
+-                    "state_checkpoints must have shape "
+-                    f"[*, {num_sab_heads}, {d}, {d}], got {tuple(state_checkpoints.shape)}"
+-                )
+-            if checkpoint_cu_starts.shape != (num_seqs + 1,):
+-                raise RuntimeError(
+-                    "checkpoint_cu_starts must have shape "
+-                    f"{(num_seqs + 1,)}, got {tuple(checkpoint_cu_starts.shape)}"
+-                )
+-            if not is_integer_dtype(checkpoint_cu_starts.dtype):
+-                raise RuntimeError(
+-                    "checkpoint_cu_starts must have an integer dtype, "
+-                    f"got {checkpoint_cu_starts.dtype}"
+-                )
+-        elif state_checkpoints is not None or checkpoint_cu_starts is not None:
++    if checkpoint_every_n_tokens < 0 or checkpoint_every_n_tokens % 64 != 0:
++        raise RuntimeError(
++            "checkpoint_every_n_tokens must be a non-negative multiple of 64, "
++            f"got {checkpoint_every_n_tokens}"
++        )
++    if enable_checkpoints:
++        if state_checkpoints is None or checkpoint_cu_starts is None:
+             raise RuntimeError(
+-                "state_checkpoints and checkpoint_cu_starts must be None when "
+-                "checkpointing is disabled"
++                "state_checkpoints and checkpoint_cu_starts are required when "
++                "checkpointing is enabled"
+             )
+-        if not _FullyFusedDeltaRuleSm120.can_implement(
+-            num_q_heads, num_k_heads, num_v_heads, d, q.element_size()
+-        ):
++        if tuple(state_checkpoints.shape[1:]) != (num_sab_heads, d, d):
+             raise RuntimeError(
+-                "q/v heads must be positive multiples of k heads, "
+-                f"got q={num_q_heads}, k={num_k_heads}, v={num_v_heads}"
++                "state_checkpoints must have shape "
++                f"[*, {num_sab_heads}, {d}, {d}], got {tuple(state_checkpoints.shape)}"
+             )
+-        for name, tensor in (
+-            ("q", q),
+-            ("k", k),
+-            ("v", v),
+-            ("t", t),
+-            ("fixed_state", fixed_state),
+-            ("alpha", alpha),
+-            ("o", o),
+-            ("state_checkpoints", state_checkpoints),
+-            ("checkpoint_cu_starts", checkpoint_cu_starts),
+-        ):
+-            if tensor is not None and not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+-        if state is not None and state.stride()[1:] != (d * d, d, 1):
+-            raise RuntimeError("state must be contiguous in its inner [H, V, K] modes")
+-        if initial_state is not None and initial_state.stride()[1:] != (d * d, d, 1):
++        if checkpoint_cu_starts.shape != (num_seqs + 1,):
+             raise RuntimeError(
+-                "initial_state must be contiguous in its inner [H, V, K] modes"
++                "checkpoint_cu_starts must have shape "
++                f"{(num_seqs + 1,)}, got {tuple(checkpoint_cu_starts.shape)}"
+             )
+-        if (
+-            state is not None
+-            and initial_state is not None
+-            and state.dtype != initial_state.dtype
+-        ):
++        if not is_integer_dtype(checkpoint_cu_starts.dtype):
+             raise RuntimeError(
+-                f"state and initial_state dtypes must match, got {state.dtype} and {initial_state.dtype}"
++                "checkpoint_cu_starts must have an integer dtype, "
++                f"got {checkpoint_cu_starts.dtype}"
+             )
++    elif state_checkpoints is not None or checkpoint_cu_starts is not None:
++        raise RuntimeError(
++            "state_checkpoints and checkpoint_cu_starts must be None when "
++            "checkpointing is disabled"
++        )
++    if not _FullyFusedDeltaRuleSm120.can_implement(
++        num_q_heads, num_k_heads, num_v_heads, d, q.element_size()
++    ):
++        raise RuntimeError(
++            "q/v heads must be positive multiples of k heads, "
++            f"got q={num_q_heads}, k={num_k_heads}, v={num_v_heads}"
++        )
++    for name, tensor in (
++        ("q", q),
++        ("k", k),
++        ("v", v),
++        ("t", t),
++        ("fixed_state", fixed_state),
++        ("alpha", alpha),
++        ("o", o),
++        ("state_checkpoints", state_checkpoints),
++        ("checkpoint_cu_starts", checkpoint_cu_starts),
++    ):
++        if tensor is not None and not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++    if state is not None and state.stride()[1:] != (d * d, d, 1):
++        raise RuntimeError("state must be contiguous in its inner [H, V, K] modes")
++    if initial_state is not None and initial_state.stride()[1:] != (d * d, d, 1):
++        raise RuntimeError(
++            "initial_state must be contiguous in its inner [H, V, K] modes"
++        )
++    if (
++        state is not None
++        and initial_state is not None
++        and state.dtype != initial_state.dtype
++    ):
++        raise RuntimeError(
++            f"state and initial_state dtypes must match, got {state.dtype} and {initial_state.dtype}"
++        )
++
++    device = q.device
++    stream = current_cu_stream(device)
++    launch = _prepare_prefill(
++        o,
++        state,
++        q,
++        k,
++        v,
++        t,
++        fixed_state,
++        alpha,
++        scale,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        initial_state,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        checkpoint_every_n_tokens,
++        device,
++        stream,
++    )
++    launch(
++        o,
++        q,
++        k,
++        v,
++        alpha,
++        scale,
++        cu_seqlens,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        stream,
++    )
++
++
++def _prepare_prefill(
++    o,
++    state,
++    q,
++    k,
++    v,
++    t,
++    fixed_state,
++    alpha,
++    scale,
++    cu_seqlens,
++    total_seqlen,
++    cp_chunk_len,
++    max_seqlen,
++    initial_state,
++    state_checkpoints,
++    checkpoint_cu_starts,
++    checkpoint_every_n_tokens,
++    device,
++    stream,
++):
++    """Return a launcher taking the per-call tensors."""
++    num_seqs = cu_seqlens.shape[0] - 1
++    _, num_q_heads, d = q.shape
++    num_v_heads = v.shape[1]
++    num_sab_heads = max(num_q_heads, num_v_heads)
++    enable_checkpoints = checkpoint_every_n_tokens > 0
++    total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
++    total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
+     if total_cp_chunks == 0:
+-        return
++        return skip_cp_launch
+ 
+     max_cp_chunks_per_seq = max_num_chunks_host(max_seqlen, cp_chunk_len)
+     t_tma = t.as_strided(
+@@ -907,11 +993,6 @@ def cp_delta_rule_prefill_dsl_sm100(
+     kernel_dtype = {torch.float16: cutlass.Float16, torch.bfloat16: cutlass.BFloat16}[
+         q.dtype
+     ]
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+     needs_initial_state = initial_state is not None
+     store_final_state = state is not None
+     num_sm = get_device_sm_count(device)
+@@ -946,9 +1027,9 @@ def cp_delta_rule_prefill_dsl_sm100(
+         * CPDeltaRulePrefillTcgen05Sm100.num_tensormaps
+         * CPDeltaRulePrefillTcgen05Sm100.bytes_per_tensormap
+     )
+-    tensormaps_t = _get_cache_buf(
+-        "gdn_cp_sm100_prefill_tensormaps", workspace_size, device
+-    )[:workspace_size]
++    tensormaps_t = _get_cache_buf_view(
++        "gdn_cp_sm100_prefill_tensormaps", (workspace_size,), torch.uint8, device
++    )
+     compiled = get_cached_compile(kernel, compile_options)
+     if compiled is None:
+         from_dlpack = lambda *args, **kwargs: cute.runtime.from_dlpack(
+@@ -993,28 +1074,145 @@ def cp_delta_rule_prefill_dsl_sm100(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
++
++    def launch(
++        o,
+         q,
+         k,
+         v,
+         alpha,
+-        t_tma,
+-        o,
++        scale,
++        cu_seqlens,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        stream,
++    ):
++        compiled(
++            q,
++            k,
++            v,
++            alpha,
++            t_tma,
++            o,
++            cu_seqlens,
++            fixed_state,
++            initial_state,
++            state,
++            state_checkpoints,
++            checkpoint_cu_starts,
++            checkpoint_every_n_tokens,
++            cp_chunk_len,
++            total_cp_chunks,
++            max_cp_chunks_per_seq,
++            num_seqs,
++            scale,
++            tensormaps_t,
++            stream,
++        )
++
++    return launch
++
++
++# Stage launchers of recent cp_delta_rule_dsl_sm100 calls, by cp_plan_key.
++_cp_plans = new_cp_plan_cache()
++
++
++def _prepare_cp_delta_rule(
++    o,
++    q,
++    k,
++    v,
++    alpha,
++    beta,
++    cu_seqlens,
++    scale,
++    initial_state,
++    state,
++    state_indices,
++    state_checkpoints,
++    checkpoint_cu_starts,
++    checkpoint_every_n_tokens,
++    max_seqlen,
++    cp_chunk_len,
++    cp_chunk_len_granularity,
++    device,
++    stream,
++):
++    """Return the launchers of the four pipeline stages."""
++    total_seqlen, num_q_heads, d = q.shape
++    num_seqs = cu_seqlens.shape[0] - 1
++    num_sab_heads = max(num_q_heads, v.shape[1])
++    if cp_chunk_len is None:
++        cp_chunk_len = choose_cp_chunk_len_host(
++            max_seqlen,
++            num_sab_heads,
++            get_device_sm_count(device),
++            chunk_len_granularity=cp_chunk_len_granularity,
++            device_capability=get_compute_capability(device),
++            total_seqlen=total_seqlen,
++            num_seqs=num_seqs,
++            device_name=get_device_name(device),
++        )
++    if cp_chunk_len % 64 != 0:
++        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
++    t, launch_t = _prepare_t_precompute(
++        k, beta, cu_seqlens, total_seqlen, max_seqlen, device, stream
++    )
++    local_transfer, local_state, launch_mn = _prepare_mn_precompute(
++        k,
++        v,
++        t,
++        alpha,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        device,
++        stream,
++    )
++    initial_state_workspace = None
++    if initial_state is not None:
++        initial_state_workspace = _get_cache_buf_view(
++            "gdn_cp_sm100_initial_state",
++            (num_seqs, num_sab_heads, d, d),
++            torch.float32,
++            device,
++        )
++    fixed_state, launch_fixup = _prepare_fixup(
++        local_transfer,
++        local_state,
+         cu_seqlens,
+-        fixed_state,
+-        initial_state if needs_initial_state else None,
+-        state if store_final_state else None,
+-        state_checkpoints if enable_checkpoints else None,
+-        checkpoint_cu_starts if enable_checkpoints else None,
+-        checkpoint_every_n_tokens,
+         cp_chunk_len,
+-        total_cp_chunks,
+-        max_cp_chunks_per_seq,
+-        num_seqs,
++        initial_state,
++        state,
++        state_indices,
++        initial_state_workspace,
++        None,
++        device,
++        stream,
++    )
++    launch_prefill = _prepare_prefill(
++        o,
++        None,
++        q,
++        k,
++        v,
++        t,
++        fixed_state,
++        alpha,
+         scale,
+-        tensormaps_t,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        initial_state_workspace,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        checkpoint_every_n_tokens,
++        device,
+         stream,
+     )
++    return launch_t, launch_mn, launch_fixup, launch_prefill
+ 
+ 
+ def cp_delta_rule_dsl_sm100(
+@@ -1038,15 +1236,12 @@ def cp_delta_rule_dsl_sm100(
+     cp_chunk_len_granularity: int = CP_CHUNK_LEN_GRANULARITY,
+ ):
+     """Run the context-parallel delta-rule prefill pipeline on SM100."""
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    # Fetch launch metadata once and reuse it across the four kernel wrappers.
+     device = q.device
+-    device_name = get_device_name(device)
+-    device_capability = get_compute_capability(device)
+-    num_sms = get_device_sm_count(device)
+-    stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
++    stream = current_cu_stream(device)
+ 
++    if cu_seqlens.ndim != 1:
++        raise RuntimeError(f"cu_seqlens must be 1D, got {tuple(cu_seqlens.shape)}")
+     total_seqlen = q.shape[0]
+     num_seqs = cu_seqlens.shape[0] - 1
+     if max_seqlen is None and num_seqs == 1:
+@@ -1055,18 +1250,6 @@ def cp_delta_rule_dsl_sm100(
+         raise RuntimeError("max_seqlen must be provided when num_seqs != 1")
+     if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
+-    if cp_chunk_len is None:
+-        num_heads = max(q.shape[1], v.shape[1])
+-        cp_chunk_len = choose_cp_chunk_len_host(
+-            max_seqlen,
+-            num_heads,
+-            num_sms,
+-            chunk_len_granularity=cp_chunk_len_granularity,
+-            device_capability=device_capability,
+-            total_seqlen=total_seqlen,
+-            num_seqs=num_seqs,
+-            device_name=device_name,
+-        )
+     if q.ndim != 3:
+         raise RuntimeError(
+             f"q must have shape (total_seqlen, num_q_heads, D), got {tuple(q.shape)}"
+@@ -1089,8 +1272,6 @@ def cp_delta_rule_dsl_sm100(
+             "alpha and beta must have shape (total_seqlen, num_sab_heads), "
+             f"got alpha={tuple(alpha.shape)} and beta={tuple(beta.shape)}"
+         )
+-    if cp_chunk_len % 64 != 0:
+-        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
+     _cu_seqlens_dtype(cu_seqlens.dtype)
+     if not cu_seqlens.is_contiguous():
+         raise RuntimeError("cu_seqlens must be contiguous")
+@@ -1201,71 +1382,67 @@ def cp_delta_rule_dsl_sm100(
+         if tensor is not None and not use_state_indices and not tensor.is_contiguous():
+             raise RuntimeError(f"{name} must be contiguous")
+ 
+-    with torch.cuda.nvtx.range("cp_delta_rule_sm100"):
+-        t = cp_delta_rule_t_precompute_dsl_sm100(
+-            k,
+-            beta,
+-            cu_seqlens,
+-            total_seqlen,
+-            max_seqlen=max_seqlen,
+-            _skip_check=True,
+-            _device=device,
+-            _stream=stream,
+-        )
+-        local_transfer, local_state = cp_delta_rule_mn_precompute_dsl_sm100(
+-            k,
+-            v,
+-            t,
+-            alpha,
+-            cu_seqlens,
+-            total_seqlen,
+-            cp_chunk_len=cp_chunk_len,
+-            max_seqlen=max_seqlen,
+-            _skip_check=True,
+-            _device=device,
+-            _stream=stream,
+-        )
+-        initial_state_workspace = None
+-        if initial_state is not None:
+-            initial_state_workspace = _get_cp_workspace(
+-                "gdn_cp_sm100_initial_state",
+-                (num_seqs, num_sab_heads, d, d),
+-                torch.float32,
+-                device,
++    plan_key = cp_plan_key(
++        device,
++        q,
++        k,
++        v,
++        cu_seqlens,
++        initial_state,
++        state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        checkpoint_every_n_tokens,
++        max_seqlen,
++        cp_chunk_len,
++        cp_chunk_len_granularity,
++    )
++    # Not torch.cuda.nvtx.range(): its generator context manager costs several us.
++    torch.cuda.nvtx.range_push("cp_delta_rule_sm100")
++    try:
++        plan = _cp_plans.get(plan_key)
++        if plan is None:
++            plan = add_cp_plan(
++                _cp_plans,
++                plan_key,
++                _prepare_cp_delta_rule(
++                    o,
++                    q,
++                    k,
++                    v,
++                    alpha,
++                    beta,
++                    cu_seqlens,
++                    scale,
++                    initial_state,
++                    state,
++                    state_indices,
++                    state_checkpoints,
++                    checkpoint_cu_starts,
++                    checkpoint_every_n_tokens,
++                    max_seqlen,
++                    cp_chunk_len,
++                    cp_chunk_len_granularity,
++                    device,
++                    stream,
++                ),
+             )
+-        fixed_state = cp_delta_rule_fixup_dsl_sm100(
+-            local_transfer,
+-            local_state,
+-            cu_seqlens,
+-            total_seqlen,
+-            cp_chunk_len=cp_chunk_len,
+-            initial_state=initial_state,
+-            output_state=state,
+-            state_indices=state_indices,
+-            initial_state_workspace=initial_state_workspace,
+-            _skip_check=True,
+-            _device=device,
+-            _stream=stream,
+-        )
+-        cp_delta_rule_prefill_dsl_sm100(
++        launch_t, launch_mn, launch_fixup, launch_prefill = plan
++        launch_t(k, beta, cu_seqlens, stream)
++        launch_mn(k, v, alpha, cu_seqlens, stream)
++        launch_fixup(initial_state, state, state_indices, cu_seqlens, stream)
++        launch_prefill(
+             o,
+-            None,
+             q,
+             k,
+             v,
+-            t,
+-            fixed_state,
+             alpha,
+             scale,
+             cu_seqlens,
+-            total_seqlen,
+-            cp_chunk_len=cp_chunk_len,
+-            max_seqlen=max_seqlen,
+-            initial_state=initial_state_workspace,
+-            state_checkpoints=state_checkpoints,
+-            checkpoint_cu_starts=checkpoint_cu_starts,
+-            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+-            _skip_check=True,
+-            _device=device,
+-            _stream=stream,
++            state_checkpoints,
++            checkpoint_cu_starts,
++            stream,
+         )
++    finally:
++        torch.cuda.nvtx.range_pop()
+diff --git a/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py b/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py
+index 39cfbd1..ea16e81 100644
+--- a/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py
++++ b/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py
+@@ -1,5 +1,4 @@
+ import functools
+-import math
+ from enum import IntEnum
+ 
+ import torch
+@@ -12,6 +11,7 @@ from cutlass.cute.nvgpu import warpgroup
+ 
+ from ...utils import (
+     _get_cache_buf,
++    _get_cache_buf_view,
+     get_compute_capability,
+     get_device_name,
+     get_device_sm_count,
+@@ -39,11 +39,16 @@ from .helpers import (
+ )
+ from .varlen_helper import (
+     CP_CHUNK_LEN_GRANULARITY,
++    add_cp_plan,
+     choose_cp_chunk_len_host,
+     chunks_for_len,
++    cp_plan_key,
++    current_cu_stream,
+     integer_dtype_to_cutlass,
+     is_integer_dtype,
+     max_num_chunks_host,
++    new_cp_plan_cache,
++    skip_cp_launch,
+     varlen_chunk_idx,
+     varlen_chunk_valid_len,
+     workspace_num_chunks_host,
+@@ -57,11 +62,6 @@ def _sm120_compile_options(device):
+     return (cute.EnableTVMFFI(True),) + sm12x_compile_options(device)
+ 
+ 
+-def _get_cp_workspace(name, shape, dtype, device):
+-    nbytes = math.prod(shape) * dtype.itemsize
+-    return _get_cache_buf(name, nbytes, device)[:nbytes].view(dtype).view(shape)
+-
+-
+ class NamedBarrier(IntEnum):
+     MATH_WG0 = 4
+     MATH_WG1 = 5
+@@ -494,10 +494,6 @@ def cp_delta_rule_t_precompute_dsl_sm120(
+     cu_seqlens: torch.Tensor,
+     total_seqlen: int,
+     max_seqlen: int | None = None,
+-    *,
+-    _skip_check: bool = False,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Precompute signed, beta-folded CP T tiles for the SM120 CP path.
+ 
+@@ -508,80 +504,83 @@ def cp_delta_rule_t_precompute_dsl_sm120(
+     Inputs must already be contiguous. This wrapper validates that contract but
+     does not materialize contiguous copies.
+     """
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = k.device if _device is None else _device
+-    if not _skip_check:
+-        if k.ndim != 3:
+-            raise RuntimeError(
+-                f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
+-            )
+-        if beta.ndim != 2 or beta.shape[0] != k.shape[0]:
+-            raise RuntimeError(
+-                f"beta must have shape (total_seqlen, num_sab_heads), got {tuple(beta.shape)}"
+-            )
+-        if total_seqlen != k.shape[0]:
+-            raise RuntimeError(
+-                f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
+-            )
+-        if not is_integer_dtype(cu_seqlens.dtype):
+-            raise RuntimeError(
+-                f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
+-            )
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
+-    num_seqs = cu_seqlens.shape[0] - 1
++    if k.ndim != 3:
++        raise RuntimeError(
++            f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
++        )
++    if beta.ndim != 2 or beta.shape[0] != k.shape[0]:
++        raise RuntimeError(
++            f"beta must have shape (total_seqlen, num_sab_heads), got {tuple(beta.shape)}"
++        )
++    if total_seqlen != k.shape[0]:
++        raise RuntimeError(
++            f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
++        )
++    if not is_integer_dtype(cu_seqlens.dtype):
++        raise RuntimeError(
++            f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
++        )
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
+     if max_seqlen is None:
+         raise RuntimeError("max_seqlen must be provided")
+-    if not _skip_check and max_seqlen <= 0:
++    if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
++    num_k_heads = k.shape[1]
++    num_sab_heads = beta.shape[1]
++    if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
++        raise RuntimeError(
++            "beta heads must be a positive multiple of k heads, "
++            f"got beta heads={num_sab_heads} and k heads={num_k_heads}"
++        )
++    if k.shape[-1] != 128:
++        raise RuntimeError(
++            f"CPDeltaRuleTPrecomputeSm120 only supports D=128, got {k.shape[-1]}"
++        )
++    if k.dtype not in (torch.float16, torch.bfloat16):
++        raise RuntimeError(
++            f"CPDeltaRuleTPrecomputeSm120 only supports fp16/bf16 inputs, got {k.dtype}"
++        )
++    if beta.dtype != torch.float32:
++        raise RuntimeError(f"beta must have dtype torch.float32, got {beta.dtype}")
++    for name, tensor in (("k", k), ("beta", beta)):
++        if not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++
++    stream = current_cu_stream(k.device)
++    t, launch = _prepare_t_precompute(
++        k, beta, cu_seqlens, total_seqlen, max_seqlen, k.device, stream
++    )
++    launch(k, beta, cu_seqlens, stream)
++    return t
++
++
++def _prepare_t_precompute(
++    k, beta, cu_seqlens, total_seqlen, max_seqlen, device, stream
++):
++    """Return the T workspace and a launcher taking the per-call tensors."""
++    num_seqs = cu_seqlens.shape[0] - 1
+     _, num_k_heads, d = k.shape
+     num_sab_heads = beta.shape[1]
+-    if not _skip_check:
+-        if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
+-            raise RuntimeError(
+-                "beta heads must be a positive multiple of k heads, "
+-                f"got beta heads={num_sab_heads} and k heads={num_k_heads}"
+-            )
+-        if k.shape[-1] != 128:
+-            raise RuntimeError(
+-                f"CPDeltaRuleTPrecomputeSm120 only supports D=128, got {k.shape[-1]}"
+-            )
+-        if k.dtype not in (torch.float16, torch.bfloat16):
+-            raise RuntimeError(
+-                f"CPDeltaRuleTPrecomputeSm120 only supports fp16/bf16 inputs, got {k.dtype}"
+-            )
+-        if beta.dtype != torch.float32:
+-            raise RuntimeError(f"beta must have dtype torch.float32, got {beta.dtype}")
+-        for name, tensor in (("k", k), ("beta", beta)):
+-            if not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+     total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+     max_t_blocks_per_seq = max_num_chunks_host(max_seqlen, 64)
+-    t = _get_cp_workspace(
++    t = _get_cache_buf_view(
+         "gdn_cp_sm120_t",
+         (total_t_blocks, num_sab_heads, 64, 64),
+         k.dtype,
+         device,
+     )
+     if total_t_blocks == 0:
+-        return t
+-    k_tma = k.as_strided(
+-        (d, total_seqlen, num_k_heads),
+-        (1, num_k_heads * d, d),
+-    )
++        return t, skip_cp_launch
++    k_tma_layout = (d, total_seqlen, num_k_heads), (1, num_k_heads * d, d)
++    t_flat = t.view(-1)
+ 
+     kernel_dtype = {
+         torch.float16: cutlass.Float16,
+         torch.bfloat16: cutlass.BFloat16,
+     }[k.dtype]
+ 
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+-
+     compile_options = _sm120_compile_options(device)
+     kernel = _get_t_precompute_kernel(kernel_dtype, cu_seqlens.dtype)
+     compiled = get_cached_compile(kernel, compile_options)
+@@ -590,9 +589,11 @@ def cp_delta_rule_t_precompute_dsl_sm120(
+             *args, **{**kwargs, "enable_tvm_ffi": True}
+         )
+         kernel_args = (
+-            from_dlpack(k_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                k.as_strided(*k_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
+             from_dlpack(beta.reshape(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(t.view(-1), assumed_align=128).mark_layout_dynamic(),
++            from_dlpack(t_flat, assumed_align=128).mark_layout_dynamic(),
+             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
+             cutlass.Int32(num_k_heads),
+             cutlass.Int32(num_sab_heads),
+@@ -602,19 +603,22 @@ def cp_delta_rule_t_precompute_dsl_sm120(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        k_tma,
+-        beta.reshape(-1),
+-        t.view(-1),
+-        cu_seqlens,
+-        num_k_heads,
+-        num_sab_heads,
+-        total_t_blocks,
+-        max_t_blocks_per_seq,
+-        num_seqs,
+-        stream,
+-    )
+-    return t
++
++    def launch(k, beta, cu_seqlens, stream):
++        compiled(
++            k.as_strided(*k_tma_layout),
++            beta.reshape(-1),
++            t_flat,
++            cu_seqlens,
++            num_k_heads,
++            num_sab_heads,
++            total_t_blocks,
++            max_t_blocks_per_seq,
++            num_seqs,
++            stream,
++        )
++
++    return t, launch
+ 
+ 
+ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
+@@ -1649,10 +1653,6 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
+     total_seqlen: int,
+     cp_chunk_len: int = 4096,
+     max_seqlen: int | None = None,
+-    *,
+-    _skip_check: bool = False,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Run the SM120 CP preprocess kernel and return its native output layout.
+ 
+@@ -1663,87 +1663,98 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
+     Inputs must already be contiguous. This wrapper validates that contract but
+     does not materialize contiguous copies.
+     """
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = k.device if _device is None else _device
+-    if not _skip_check:
+-        if k.ndim != 3:
+-            raise RuntimeError(
+-                f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
+-            )
+-        if v.ndim != 3 or v.shape[0] != k.shape[0] or v.shape[2] != k.shape[2]:
+-            raise RuntimeError(
+-                f"v must have shape (total_seqlen, num_v_heads, D), got {tuple(v.shape)}"
+-            )
+-        if alpha.ndim != 2 or alpha.shape[0] != k.shape[0]:
+-            raise RuntimeError(
+-                f"alpha must have shape (total_seqlen, num_sab_heads), got {tuple(alpha.shape)}"
+-            )
+-        if total_seqlen != k.shape[0]:
+-            raise RuntimeError(
+-                f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
+-            )
+-        if cp_chunk_len % 64 != 0:
+-            raise RuntimeError(
+-                f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}"
+-            )
+-        if not is_integer_dtype(cu_seqlens.dtype):
+-            raise RuntimeError(
+-                f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
+-            )
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
+-    num_seqs = cu_seqlens.shape[0] - 1
++    if k.ndim != 3:
++        raise RuntimeError(
++            f"k must have shape (total_seqlen, num_k_heads, D), got {tuple(k.shape)}"
++        )
++    if v.ndim != 3 or v.shape[0] != k.shape[0] or v.shape[2] != k.shape[2]:
++        raise RuntimeError(
++            f"v must have shape (total_seqlen, num_v_heads, D), got {tuple(v.shape)}"
++        )
++    if alpha.ndim != 2 or alpha.shape[0] != k.shape[0]:
++        raise RuntimeError(
++            f"alpha must have shape (total_seqlen, num_sab_heads), got {tuple(alpha.shape)}"
++        )
++    if total_seqlen != k.shape[0]:
++        raise RuntimeError(
++            f"total_seqlen must match k.shape[0], got {total_seqlen} and {k.shape[0]}"
++        )
++    if cp_chunk_len % 64 != 0:
++        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
++    if not is_integer_dtype(cu_seqlens.dtype):
++        raise RuntimeError(
++            f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
++        )
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
+     if max_seqlen is None:
+         raise RuntimeError("max_seqlen must be provided")
+-    if not _skip_check and max_seqlen <= 0:
++    if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
+-    _, num_k_heads, d = k.shape
++    num_k_heads = k.shape[1]
+     num_v_heads = v.shape[1]
+     num_sab_heads = alpha.shape[1]
+-    if not _skip_check:
+-        if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
+-            raise RuntimeError(
+-                "alpha heads must be a positive multiple of k heads, "
+-                f"got alpha heads={num_sab_heads} and k heads={num_k_heads}"
+-            )
+-        if num_sab_heads < num_v_heads or num_sab_heads % num_v_heads != 0:
+-            raise RuntimeError(
+-                "alpha heads must be a positive multiple of v heads, "
+-                f"got alpha heads={num_sab_heads} and v heads={num_v_heads}"
+-            )
++    if num_sab_heads < num_k_heads or num_sab_heads % num_k_heads != 0:
++        raise RuntimeError(
++            "alpha heads must be a positive multiple of k heads, "
++            f"got alpha heads={num_sab_heads} and k heads={num_k_heads}"
++        )
++    if num_sab_heads < num_v_heads or num_sab_heads % num_v_heads != 0:
++        raise RuntimeError(
++            "alpha heads must be a positive multiple of v heads, "
++            f"got alpha heads={num_sab_heads} and v heads={num_v_heads}"
++        )
+     total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+-    if not _skip_check and t.shape != (total_t_blocks, num_sab_heads, 64, 64):
++    if t.shape != (total_t_blocks, num_sab_heads, 64, 64):
+         raise RuntimeError(
+             "t must have shape "
+             f"{(total_t_blocks, num_sab_heads, 64, 64)}, got {tuple(t.shape)}"
+         )
++    if k.shape[-1] != 128:
++        raise RuntimeError(
++            f"CPDeltaRuleMNPrecomputeSm120 only supports D=128, got {k.shape[-1]}"
++        )
++    if k.dtype not in (torch.float16, torch.bfloat16):
++        raise RuntimeError(
++            f"CPDeltaRuleMNPrecomputeSm120 only supports fp16/bf16 inputs, got {k.dtype}"
++        )
++    if t.dtype != k.dtype:
++        raise RuntimeError(f"t dtype must match k dtype, got {t.dtype} and {k.dtype}")
++    for name, tensor in (("k", k), ("v", v), ("t", t), ("alpha", alpha)):
++        if not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++
++    stream = current_cu_stream(k.device)
++    transfer_t, state_t, launch = _prepare_mn_precompute(
++        k,
++        v,
++        t,
++        alpha,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        k.device,
++        stream,
++    )
++    launch(k, v, alpha, cu_seqlens, stream)
++    return transfer_t, state_t
++
++
++def _prepare_mn_precompute(
++    k, v, t, alpha, cu_seqlens, total_seqlen, cp_chunk_len, max_seqlen, device, stream
++):
++    """Return the local workspaces and a launcher taking the per-call tensors."""
++    num_seqs = cu_seqlens.shape[0] - 1
++    _, num_k_heads, d = k.shape
++    num_v_heads = v.shape[1]
++    num_sab_heads = alpha.shape[1]
++    total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+     total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
+-    if not _skip_check:
+-        if k.shape[-1] != 128:
+-            raise RuntimeError(
+-                f"CPDeltaRuleMNPrecomputeSm120 only supports D=128, got {k.shape[-1]}"
+-            )
+-        if k.dtype not in (torch.float16, torch.bfloat16):
+-            raise RuntimeError(
+-                f"CPDeltaRuleMNPrecomputeSm120 only supports fp16/bf16 inputs, got {k.dtype}"
+-            )
+-        if t.dtype != k.dtype:
+-            raise RuntimeError(
+-                f"t dtype must match k dtype, got {t.dtype} and {k.dtype}"
+-            )
+-        for name, tensor in (("k", k), ("v", v), ("t", t), ("alpha", alpha)):
+-            if not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+     max_cp_chunks_per_seq = max_num_chunks_host(max_seqlen, cp_chunk_len)
+-    k_tma = k.as_strided(
+-        (d, total_seqlen, num_k_heads),
+-        (1, num_k_heads * d, d),
+-    )
+-    v_tma = v.as_strided(
+-        (d, total_seqlen, num_v_heads),
+-        (1, num_v_heads * d, d),
+-    )
++    k_tma_layout = (d, total_seqlen, num_k_heads), (1, num_k_heads * d, d)
++    v_tma_layout = (d, total_seqlen, num_v_heads), (1, num_v_heads * d, d)
+     t_tma = t.as_strided(
+         (64, 64, num_sab_heads, total_t_blocks),
+         (
+@@ -1754,26 +1765,22 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
+         ),
+     )
+     workspace_shape = (total_cp_chunks, num_sab_heads, d, d)
+-    transfer_t = _get_cp_workspace(
++    transfer_t = _get_cache_buf_view(
+         "gdn_cp_sm120_local_transfer", workspace_shape, torch.float32, device
+     )
+-    state_t = _get_cp_workspace(
++    state_t = _get_cache_buf_view(
+         "gdn_cp_sm120_local_state", workspace_shape, torch.float32, device
+     )
+     if total_cp_chunks == 0:
+-        return transfer_t, state_t
++        return transfer_t, state_t, skip_cp_launch
++    transfer_flat = transfer_t.view(-1)
++    state_flat = state_t.view(-1)
+ 
+     kernel_dtype = {
+         torch.float16: cutlass.Float16,
+         torch.bfloat16: cutlass.BFloat16,
+     }[k.dtype]
+ 
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+-
+     compile_options = _sm120_compile_options(device)
+     kernel = _get_mn_precompute_kernel(kernel_dtype, cu_seqlens.dtype)
+     compiled = get_cached_compile(kernel, compile_options)
+@@ -1782,12 +1789,16 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
+             *args, **{**kwargs, "enable_tvm_ffi": True}
+         )
+         kernel_args = (
+-            from_dlpack(k_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
+-            from_dlpack(v_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                k.as_strided(*k_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                v.as_strided(*v_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
+             from_dlpack(t_tma, assumed_align=16).mark_layout_dynamic(leading_dim=1),
+             from_dlpack(alpha.view(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(transfer_t.view(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(state_t.view(-1), assumed_align=16).mark_layout_dynamic(),
++            from_dlpack(transfer_flat, assumed_align=16).mark_layout_dynamic(),
++            from_dlpack(state_flat, assumed_align=16).mark_layout_dynamic(),
+             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
+             cutlass.Int32(cp_chunk_len),
+             cutlass.Int32(num_k_heads),
+@@ -1799,24 +1810,27 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        k_tma,
+-        v_tma,
+-        t_tma,
+-        alpha.view(-1),
+-        transfer_t.view(-1),
+-        state_t.view(-1),
+-        cu_seqlens,
+-        cp_chunk_len,
+-        num_k_heads,
+-        num_v_heads,
+-        num_sab_heads,
+-        total_cp_chunks,
+-        max_cp_chunks_per_seq,
+-        num_seqs,
+-        stream,
+-    )
+-    return transfer_t, state_t
++
++    def launch(k, v, alpha, cu_seqlens, stream):
++        compiled(
++            k.as_strided(*k_tma_layout),
++            v.as_strided(*v_tma_layout),
++            t_tma,
++            alpha.view(-1),
++            transfer_flat,
++            state_flat,
++            cu_seqlens,
++            cp_chunk_len,
++            num_k_heads,
++            num_v_heads,
++            num_sab_heads,
++            total_cp_chunks,
++            max_cp_chunks_per_seq,
++            num_seqs,
++            stream,
++        )
++
++    return transfer_t, state_t, launch
+ 
+ 
+ class CPDeltaRuleFixupHmmaSm120(KeyedCompileMixin):
+@@ -2906,10 +2920,7 @@ def cp_delta_rule_fixup_dsl_sm120(
+     initial_state: torch.Tensor | None = None,
+     state_indices: torch.Tensor | None = None,
+     *,
+-    _skip_check: bool = False,
+     _kernel_kind: str | None = None,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Fix CP precompute chunk artifacts into global chunk-boundary states.
+ 
+@@ -2917,95 +2928,112 @@ def cp_delta_rule_fixup_dsl_sm120(
+     `(total_cp_chunks, num_heads, DimV, DimK)` layout produced by
+     `cp_delta_rule_mn_precompute_dsl_sm120`.
+     """
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = local_transfer.device if _device is None else _device
+-    if not _skip_check:
+-        if local_transfer.ndim != 4:
+-            raise RuntimeError(
+-                "local_transfer must have shape (num_chunks, num_heads, DimV, DimK), "
+-                f"got {tuple(local_transfer.shape)}"
+-            )
+-        if local_state.shape != local_transfer.shape:
+-            raise RuntimeError(
+-                "local_state shape must match local_transfer shape, "
+-                f"got {tuple(local_state.shape)} and {tuple(local_transfer.shape)}"
+-            )
+-        if local_transfer.shape[-2:] != (128, 128):
+-            raise RuntimeError(
+-                f"CPDeltaRuleFixupSm120 only supports D=128, got {tuple(local_transfer.shape[-2:])}"
+-            )
+-        if local_transfer.dtype != torch.float32 or local_state.dtype != torch.float32:
+-            raise RuntimeError(
+-                "CPDeltaRuleFixupSm120 only supports float32 inputs, "
+-                f"got {local_transfer.dtype} and {local_state.dtype}"
+-            )
+-        use_state_indices = state_indices is not None
+-        if initial_state is not None:
+-            expected_tail = (local_transfer.shape[1], 128, 128)
+-            if (
+-                not use_state_indices
+-                and initial_state.shape != (cu_seqlens.shape[0] - 1, *expected_tail)
+-            ) or (
+-                use_state_indices and tuple(initial_state.shape[1:]) != expected_tail
+-            ):
+-                raise RuntimeError(
+-                    "initial_state must have shape "
+-                    f"{('[N_pool]' if use_state_indices else f'[{cu_seqlens.shape[0] - 1}]')} "
+-                    f"+ {expected_tail}, got {tuple(initial_state.shape)}"
+-                )
+-            state_dtype_to_cutlass(initial_state.dtype)
+-        if use_state_indices and (
+-            not is_integer_dtype(state_indices.dtype)
+-            or state_indices.shape != (cu_seqlens.shape[0] - 1,)
+-        ):
+-            raise RuntimeError(
+-                f"state_indices must have shape {(cu_seqlens.shape[0] - 1,)} and an integer dtype"
+-            )
+-        for name, tensor in (
+-            ("local_transfer", local_transfer),
+-            ("local_state", local_state),
+-            ("state_indices", state_indices),
+-        ):
+-            if tensor is None:
+-                continue
+-            if not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+-        if initial_state is not None:
+-            if not use_state_indices and not initial_state.is_contiguous():
+-                raise RuntimeError("initial_state must be contiguous")
+-    total_cp_chunks, num_heads, _, _ = local_transfer.shape
+-    if not _skip_check:
+-        if cp_chunk_len <= 0:
+-            raise RuntimeError(f"cp_chunk_len must be positive, got {cp_chunk_len}")
+-        if not is_integer_dtype(cu_seqlens.dtype):
+-            raise RuntimeError(
+-                f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
+-            )
+-        expected_chunks = workspace_num_chunks_host(
+-            cu_seqlens, cp_chunk_len, total_seqlen
++    if local_transfer.ndim != 4:
++        raise RuntimeError(
++            "local_transfer must have shape (num_chunks, num_heads, DimV, DimK), "
++            f"got {tuple(local_transfer.shape)}"
+         )
+-        if expected_chunks != total_cp_chunks:
++    if local_state.shape != local_transfer.shape:
++        raise RuntimeError(
++            "local_state shape must match local_transfer shape, "
++            f"got {tuple(local_state.shape)} and {tuple(local_transfer.shape)}"
++        )
++    if local_transfer.shape[-2:] != (128, 128):
++        raise RuntimeError(
++            f"CPDeltaRuleFixupSm120 only supports D=128, got {tuple(local_transfer.shape[-2:])}"
++        )
++    if local_transfer.dtype != torch.float32 or local_state.dtype != torch.float32:
++        raise RuntimeError(
++            "CPDeltaRuleFixupSm120 only supports float32 inputs, "
++            f"got {local_transfer.dtype} and {local_state.dtype}"
++        )
++    use_state_indices = state_indices is not None
++    if initial_state is not None:
++        expected_tail = (local_transfer.shape[1], 128, 128)
++        if (
++            not use_state_indices
++            and initial_state.shape != (cu_seqlens.shape[0] - 1, *expected_tail)
++        ) or (use_state_indices and tuple(initial_state.shape[1:]) != expected_tail):
+             raise RuntimeError(
+-                "local_transfer/local_state first dim must equal "
+-                f"chunk_bound(num_seqs, total_seqlen, cp_chunk_len)={expected_chunks}, got {total_cp_chunks}"
++                "initial_state must have shape "
++                f"{('[N_pool]' if use_state_indices else f'[{cu_seqlens.shape[0] - 1}]')} "
++                f"+ {expected_tail}, got {tuple(initial_state.shape)}"
+             )
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
++        state_dtype_to_cutlass(initial_state.dtype)
++    if use_state_indices and (
++        not is_integer_dtype(state_indices.dtype)
++        or state_indices.shape != (cu_seqlens.shape[0] - 1,)
++    ):
++        raise RuntimeError(
++            f"state_indices must have shape {(cu_seqlens.shape[0] - 1,)} and an integer dtype"
++        )
++    for name, tensor in (
++        ("local_transfer", local_transfer),
++        ("local_state", local_state),
++        ("state_indices", state_indices),
++    ):
++        if tensor is None:
++            continue
++        if not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++    if initial_state is not None:
++        if not use_state_indices and not initial_state.is_contiguous():
++            raise RuntimeError("initial_state must be contiguous")
++    total_cp_chunks = local_transfer.shape[0]
++    if cp_chunk_len <= 0:
++        raise RuntimeError(f"cp_chunk_len must be positive, got {cp_chunk_len}")
++    if not is_integer_dtype(cu_seqlens.dtype):
++        raise RuntimeError(
++            f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
++        )
++    expected_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
++    if expected_chunks != total_cp_chunks:
++        raise RuntimeError(
++            "local_transfer/local_state first dim must equal "
++            f"chunk_bound(num_seqs, total_seqlen, cp_chunk_len)={expected_chunks}, got {total_cp_chunks}"
++        )
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
++
++    device = local_transfer.device
++    stream = current_cu_stream(device)
++    fixed_state, launch = _prepare_fixup(
++        local_transfer,
++        local_state,
++        cu_seqlens,
++        cp_chunk_len,
++        initial_state,
++        state_indices,
++        _kernel_kind,
++        device,
++        stream,
++    )
++    launch(initial_state, state_indices, cu_seqlens, stream)
++    return fixed_state
++
++
++def _prepare_fixup(
++    local_transfer,
++    local_state,
++    cu_seqlens,
++    cp_chunk_len,
++    initial_state,
++    state_indices,
++    kernel_kind,
++    device,
++    stream,
++):
++    """Return the fixed-state workspace and a launcher taking the per-call tensors."""
++    total_cp_chunks, num_heads, _, d = local_transfer.shape
+     num_seqs = cu_seqlens.shape[0] - 1
+ 
+-    fixed_state = _get_cp_workspace(
++    fixed_state = _get_cache_buf_view(
+         "gdn_cp_sm120_fixed_state", local_state.shape, local_state.dtype, device
+     )
+     if total_cp_chunks == 0:
+-        return fixed_state
++        return fixed_state, skip_cp_launch
+ 
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+-    d = local_transfer.shape[-1]
+     local_transfer_tma = local_transfer.as_strided(
+         (d, d, num_heads, total_cp_chunks),
+         (d, 1, d * d, num_heads * d * d),
+@@ -3014,23 +3042,24 @@ def cp_delta_rule_fixup_dsl_sm120(
+         (d, d, num_heads, total_cp_chunks),
+         (d, 1, d * d, num_heads * d * d),
+     )
++    fixed_state_flat = fixed_state.reshape(-1)
+ 
+     needs_initial_state = initial_state is not None
+     use_state_indices = state_indices is not None
+-    if _kernel_kind is None:
++    if kernel_kind is None:
+         # NCU on SM120 shows row4 is best for H <= 8 and row8 wins for H = 16.
+         # HMMA remains the fallback above that.
+         if num_heads <= 8:
+-            _kernel_kind = "simt_row4"
++            kernel_kind = "simt_row4"
+         elif num_heads <= 16:
+-            _kernel_kind = "simt_row8"
++            kernel_kind = "simt_row8"
+         else:
+-            _kernel_kind = "hmma"
++            kernel_kind = "hmma"
+     compile_options = _sm120_compile_options(device)
+     kernel = _get_fixup_kernel(
+         needs_initial_state,
+         initial_state.dtype if needs_initial_state else torch.float32,
+-        _kernel_kind,
++        kernel_kind,
+         use_state_indices,
+         cu_seqlens.dtype,
+         state_indices.dtype if use_state_indices else None,
+@@ -3064,9 +3093,7 @@ def cp_delta_rule_fixup_dsl_sm120(
+             ),
+             initial_state_cute,
+             None,
+-            from_dlpack(
+-                fixed_state.reshape(-1), assumed_align=128
+-            ).mark_layout_dynamic(),
++            from_dlpack(fixed_state_flat, assumed_align=128).mark_layout_dynamic(),
+             None,
+             state_indices_cute,
+             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
+@@ -3077,22 +3104,25 @@ def cp_delta_rule_fixup_dsl_sm120(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        local_transfer_tma,
+-        local_state_tma,
+-        initial_state if needs_initial_state else None,
+-        None,
+-        fixed_state.reshape(-1),
+-        None,
+-        state_indices if use_state_indices else None,
+-        cu_seqlens,
+-        cp_chunk_len,
+-        total_cp_chunks,
+-        num_seqs,
+-        num_heads,
+-        stream,
+-    )
+-    return fixed_state
++
++    def launch(initial_state, state_indices, cu_seqlens, stream):
++        compiled(
++            local_transfer_tma,
++            local_state_tma,
++            initial_state,
++            None,
++            fixed_state_flat,
++            None,
++            state_indices,
++            cu_seqlens,
++            cp_chunk_len,
++            total_cp_chunks,
++            num_seqs,
++            num_heads,
++            stream,
++        )
++
++    return fixed_state, launch
+ 
+ 
+ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
+@@ -5210,10 +5240,6 @@ def cp_delta_rule_prefill_dsl_sm120(
+     state_checkpoints: torch.Tensor | None = None,
+     checkpoint_cu_starts: torch.Tensor | None = None,
+     checkpoint_every_n_tokens: int = 0,
+-    *,
+-    _skip_check: bool = False,
+-    _device=None,
+-    _stream=None,
+ ):
+     """Run CP main prefill with precomputed T and fixed-up chunk states.
+ 
+@@ -5221,65 +5247,52 @@ def cp_delta_rule_prefill_dsl_sm120(
+     workspaces. `state` is the public per-sequence final state in native
+     `(DimV, DimK)` layout.
+     """
+-    import cuda.bindings.driver as cuda_driver
+ 
+-    device = q.device if _device is None else _device
+     needs_checkpointing = checkpoint_every_n_tokens > 0
+-    if not _skip_check:
+-        if q.ndim != 3:
+-            raise RuntimeError(
+-                f"q must have shape (total_seqlen, num_q_heads, D), got {tuple(q.shape)}"
+-            )
+-        if k.ndim != 3 or v.ndim != 3 or o.ndim != 3:
+-            raise RuntimeError(
+-                "k, v, and o must have shape (total_seqlen, num_heads, D), "
+-                f"got k={tuple(k.shape)}, v={tuple(v.shape)}, o={tuple(o.shape)}"
+-            )
+-        if (
+-            k.shape[0] != q.shape[0]
+-            or v.shape[0] != q.shape[0]
+-            or o.shape[0] != q.shape[0]
+-        ):
+-            raise RuntimeError("q, k, v, and o must have the same total_seqlen")
+-        if (
+-            k.shape[2] != q.shape[2]
+-            or v.shape[2] != q.shape[2]
+-            or o.shape[2] != q.shape[2]
+-        ):
+-            raise RuntimeError("q, k, v, and o must have the same D")
+-        if alpha.ndim != 2 or alpha.shape[0] != q.shape[0]:
+-            raise RuntimeError(
+-                f"alpha must have shape (total_seqlen, num_sab_heads), got {tuple(alpha.shape)}"
+-            )
+-        if total_seqlen != q.shape[0]:
+-            raise RuntimeError(
+-                f"total_seqlen must match q.shape[0], got {total_seqlen} and {q.shape[0]}"
+-            )
+-        if cp_chunk_len % 64 != 0:
+-            raise RuntimeError(
+-                f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}"
+-            )
+-        if checkpoint_every_n_tokens < 0 or checkpoint_every_n_tokens % 64 != 0:
+-            raise RuntimeError(
+-                "checkpoint_every_n_tokens must be a non-negative multiple of 64, "
+-                f"got {checkpoint_every_n_tokens}"
+-            )
+-        if needs_checkpointing and (
+-            state_checkpoints is None or checkpoint_cu_starts is None
+-        ):
+-            raise RuntimeError(
+-                "state_checkpoints and checkpoint_cu_starts are required when checkpointing is enabled"
+-            )
+-        if not is_integer_dtype(cu_seqlens.dtype):
+-            raise RuntimeError(
+-                f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
+-            )
+-        if not cu_seqlens.is_contiguous():
+-            raise RuntimeError("cu_seqlens must be contiguous")
++    if q.ndim != 3:
++        raise RuntimeError(
++            f"q must have shape (total_seqlen, num_q_heads, D), got {tuple(q.shape)}"
++        )
++    if k.ndim != 3 or v.ndim != 3 or o.ndim != 3:
++        raise RuntimeError(
++            "k, v, and o must have shape (total_seqlen, num_heads, D), "
++            f"got k={tuple(k.shape)}, v={tuple(v.shape)}, o={tuple(o.shape)}"
++        )
++    if k.shape[0] != q.shape[0] or v.shape[0] != q.shape[0] or o.shape[0] != q.shape[0]:
++        raise RuntimeError("q, k, v, and o must have the same total_seqlen")
++    if k.shape[2] != q.shape[2] or v.shape[2] != q.shape[2] or o.shape[2] != q.shape[2]:
++        raise RuntimeError("q, k, v, and o must have the same D")
++    if alpha.ndim != 2 or alpha.shape[0] != q.shape[0]:
++        raise RuntimeError(
++            f"alpha must have shape (total_seqlen, num_sab_heads), got {tuple(alpha.shape)}"
++        )
++    if total_seqlen != q.shape[0]:
++        raise RuntimeError(
++            f"total_seqlen must match q.shape[0], got {total_seqlen} and {q.shape[0]}"
++        )
++    if cp_chunk_len % 64 != 0:
++        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
++    if checkpoint_every_n_tokens < 0 or checkpoint_every_n_tokens % 64 != 0:
++        raise RuntimeError(
++            "checkpoint_every_n_tokens must be a non-negative multiple of 64, "
++            f"got {checkpoint_every_n_tokens}"
++        )
++    if needs_checkpointing and (
++        state_checkpoints is None or checkpoint_cu_starts is None
++    ):
++        raise RuntimeError(
++            "state_checkpoints and checkpoint_cu_starts are required when checkpointing is enabled"
++        )
++    if not is_integer_dtype(cu_seqlens.dtype):
++        raise RuntimeError(
++            f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}"
++        )
++    if not cu_seqlens.is_contiguous():
++        raise RuntimeError("cu_seqlens must be contiguous")
+     num_seqs = cu_seqlens.shape[0] - 1
+     if max_seqlen is None:
+         raise RuntimeError("max_seqlen must be provided")
+-    if not _skip_check and max_seqlen <= 0:
++    if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
+     _, num_q_heads, d = q.shape
+     num_k_heads = k.shape[1]
+@@ -5287,144 +5300,200 @@ def cp_delta_rule_prefill_dsl_sm120(
+     num_sab_heads = max(num_q_heads, num_v_heads)
+     total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
+     total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
+-    if not _skip_check:
+-        if o.shape[1] != num_sab_heads:
+-            raise RuntimeError(
+-                f"o heads must equal max(q heads, v heads)={num_sab_heads}, got {o.shape[1]}"
+-            )
+-        if alpha.shape[1] != num_sab_heads:
+-            raise RuntimeError(
+-                f"alpha heads must equal max(q heads, v heads)={num_sab_heads}, got {alpha.shape[1]}"
+-            )
+-        if not _FullyFusedDeltaRuleSm120.can_implement(
+-            num_q_heads, num_k_heads, num_v_heads, d, q.element_size()
+-        ):
+-            raise RuntimeError(
+-                "CPDeltaRulePrefillSm120 only supports head counts where q/v heads are positive multiples "
+-                f"of k heads, got q={num_q_heads}, k={num_k_heads}, v={num_v_heads}"
+-            )
+-        if t.shape != (total_t_blocks, num_sab_heads, 64, 64):
+-            raise RuntimeError(
+-                "t must have shape "
+-                f"{(total_t_blocks, num_sab_heads, 64, 64)}, got {tuple(t.shape)}"
+-            )
+-        expected_fixed_state_shape = (total_cp_chunks, num_sab_heads, d, d)
+-        expected_state_shape = (num_seqs, num_sab_heads, d, d)
+-        use_state_indices = state_indices is not None
+-        if fixed_state.shape != expected_fixed_state_shape or (
+-            state is not None
+-            and (
+-                (not use_state_indices and state.shape != expected_state_shape)
+-                or (
+-                    use_state_indices
+-                    and tuple(state.shape[1:]) != expected_state_shape[1:]
+-                )
+-            )
+-        ):
+-            raise RuntimeError(
+-                "fixed_state/state must have shapes "
+-                f"{expected_fixed_state_shape} and {expected_state_shape}, "
+-                f"got {tuple(fixed_state.shape)} and "
+-                f"{None if state is None else tuple(state.shape)}"
+-            )
+-        if initial_state is not None and (
+-            (not use_state_indices and initial_state.shape != expected_state_shape)
++    if o.shape[1] != num_sab_heads:
++        raise RuntimeError(
++            f"o heads must equal max(q heads, v heads)={num_sab_heads}, got {o.shape[1]}"
++        )
++    if alpha.shape[1] != num_sab_heads:
++        raise RuntimeError(
++            f"alpha heads must equal max(q heads, v heads)={num_sab_heads}, got {alpha.shape[1]}"
++        )
++    if not _FullyFusedDeltaRuleSm120.can_implement(
++        num_q_heads, num_k_heads, num_v_heads, d, q.element_size()
++    ):
++        raise RuntimeError(
++            "CPDeltaRulePrefillSm120 only supports head counts where q/v heads are positive multiples "
++            f"of k heads, got q={num_q_heads}, k={num_k_heads}, v={num_v_heads}"
++        )
++    if t.shape != (total_t_blocks, num_sab_heads, 64, 64):
++        raise RuntimeError(
++            "t must have shape "
++            f"{(total_t_blocks, num_sab_heads, 64, 64)}, got {tuple(t.shape)}"
++        )
++    expected_fixed_state_shape = (total_cp_chunks, num_sab_heads, d, d)
++    expected_state_shape = (num_seqs, num_sab_heads, d, d)
++    use_state_indices = state_indices is not None
++    if fixed_state.shape != expected_fixed_state_shape or (
++        state is not None
++        and (
++            (not use_state_indices and state.shape != expected_state_shape)
+             or (
+-                use_state_indices
+-                and tuple(initial_state.shape[1:]) != expected_state_shape[1:]
+-            )
+-        ):
+-            raise RuntimeError(
+-                f"initial_state must have shape "
+-                f"{('[N_pool]' if use_state_indices else f'[{num_seqs}]')} + {expected_state_shape[1:]}, "
+-                f"got {tuple(initial_state.shape)}"
+-            )
+-        if use_state_indices and (
+-            not is_integer_dtype(state_indices.dtype)
+-            or state_indices.shape != (num_seqs,)
+-        ):
+-            raise RuntimeError(
+-                f"state_indices must have shape {(num_seqs,)} and an integer dtype"
++                use_state_indices and tuple(state.shape[1:]) != expected_state_shape[1:]
+             )
+-        if q.shape[-1] != 128:
+-            raise RuntimeError(
+-                f"CPDeltaRulePrefillSm120 only supports D=128, got {q.shape[-1]}"
+-            )
+-        if q.dtype not in (torch.float16, torch.bfloat16):
+-            raise RuntimeError(
+-                f"CPDeltaRulePrefillSm120 only supports fp16/bf16 inputs, got {q.dtype}"
+-            )
+-        if (
+-            k.dtype != q.dtype
+-            or v.dtype != q.dtype
+-            or o.dtype != q.dtype
+-            or t.dtype != q.dtype
+-        ):
++        )
++    ):
++        raise RuntimeError(
++            "fixed_state/state must have shapes "
++            f"{expected_fixed_state_shape} and {expected_state_shape}, "
++            f"got {tuple(fixed_state.shape)} and "
++            f"{None if state is None else tuple(state.shape)}"
++        )
++    if initial_state is not None and (
++        (not use_state_indices and initial_state.shape != expected_state_shape)
++        or (
++            use_state_indices
++            and tuple(initial_state.shape[1:]) != expected_state_shape[1:]
++        )
++    ):
++        raise RuntimeError(
++            f"initial_state must have shape "
++            f"{('[N_pool]' if use_state_indices else f'[{num_seqs}]')} + {expected_state_shape[1:]}, "
++            f"got {tuple(initial_state.shape)}"
++        )
++    if use_state_indices and (
++        not is_integer_dtype(state_indices.dtype) or state_indices.shape != (num_seqs,)
++    ):
++        raise RuntimeError(
++            f"state_indices must have shape {(num_seqs,)} and an integer dtype"
++        )
++    if q.shape[-1] != 128:
++        raise RuntimeError(
++            f"CPDeltaRulePrefillSm120 only supports D=128, got {q.shape[-1]}"
++        )
++    if q.dtype not in (torch.float16, torch.bfloat16):
++        raise RuntimeError(
++            f"CPDeltaRulePrefillSm120 only supports fp16/bf16 inputs, got {q.dtype}"
++        )
++    if (
++        k.dtype != q.dtype
++        or v.dtype != q.dtype
++        or o.dtype != q.dtype
++        or t.dtype != q.dtype
++    ):
++        raise RuntimeError(
++            "q/k/v/o/t dtypes must match, "
++            f"got q={q.dtype}, k={k.dtype}, v={v.dtype}, o={o.dtype}, t={t.dtype}"
++        )
++    if alpha.dtype != torch.float32:
++        raise RuntimeError(f"alpha must have dtype torch.float32, got {alpha.dtype}")
++    if initial_state is not None:
++        state_dtype_to_cutlass(initial_state.dtype)
++    if state is not None:
++        state_dtype_to_cutlass(state.dtype)
++    if needs_checkpointing:
++        state_dtype_to_cutlass(state_checkpoints.dtype)
++        if tuple(state_checkpoints.shape[1:]) != (num_sab_heads, d, d):
+             raise RuntimeError(
+-                "q/k/v/o/t dtypes must match, "
+-                f"got q={q.dtype}, k={k.dtype}, v={v.dtype}, o={o.dtype}, t={t.dtype}"
++                "state_checkpoints must have shape "
++                f"[*, {num_sab_heads}, {d}, {d}], got {tuple(state_checkpoints.shape)}"
+             )
+-        if alpha.dtype != torch.float32:
++        if not is_integer_dtype(
++            checkpoint_cu_starts.dtype
++        ) or checkpoint_cu_starts.shape != (num_seqs + 1,):
+             raise RuntimeError(
+-                f"alpha must have dtype torch.float32, got {alpha.dtype}"
++                f"checkpoint_cu_starts must have shape {(num_seqs + 1,)} and an integer dtype"
+             )
+-        if initial_state is not None:
+-            state_dtype_to_cutlass(initial_state.dtype)
+-        if state is not None:
+-            state_dtype_to_cutlass(state.dtype)
+-        if needs_checkpointing:
+-            state_dtype_to_cutlass(state_checkpoints.dtype)
+-            if tuple(state_checkpoints.shape[1:]) != (num_sab_heads, d, d):
+-                raise RuntimeError(
+-                    "state_checkpoints must have shape "
+-                    f"[*, {num_sab_heads}, {d}, {d}], got {tuple(state_checkpoints.shape)}"
+-                )
+-            if not is_integer_dtype(
+-                checkpoint_cu_starts.dtype
+-            ) or checkpoint_cu_starts.shape != (num_seqs + 1,):
+-                raise RuntimeError(
+-                    f"checkpoint_cu_starts must have shape {(num_seqs + 1,)} and an integer dtype"
+-                )
+-        for name, tensor in (
+-            ("q", q),
+-            ("k", k),
+-            ("v", v),
+-            ("t", t),
+-            ("fixed_state", fixed_state),
+-            ("alpha", alpha),
+-            ("o", o),
+-            ("state_indices", state_indices),
+-            ("state_checkpoints", state_checkpoints),
+-            ("checkpoint_cu_starts", checkpoint_cu_starts),
+-        ):
+-            if tensor is None:
+-                continue
+-            if not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+-        for name, tensor in (("state", state), ("initial_state", initial_state)):
+-            if tensor is None:
+-                continue
+-            if not use_state_indices and not tensor.is_contiguous():
+-                raise RuntimeError(f"{name} must be contiguous")
+-    max_cp_chunks_per_seq = max_num_chunks_host(max_seqlen, cp_chunk_len)
+-    if total_cp_chunks == 0:
+-        return
+-    q_tma = q.as_strided(
+-        (total_seqlen, d, num_q_heads),
+-        (num_q_heads * d, 1, d),
+-    )
+-    k_tma = k.as_strided(
+-        (d, total_seqlen, num_k_heads),
+-        (1, num_k_heads * d, d),
+-    )
+-    v_tma = v.as_strided(
+-        (d, total_seqlen, num_v_heads),
+-        (1, num_v_heads * d, d),
++    for name, tensor in (
++        ("q", q),
++        ("k", k),
++        ("v", v),
++        ("t", t),
++        ("fixed_state", fixed_state),
++        ("alpha", alpha),
++        ("o", o),
++        ("state_indices", state_indices),
++        ("state_checkpoints", state_checkpoints),
++        ("checkpoint_cu_starts", checkpoint_cu_starts),
++    ):
++        if tensor is None:
++            continue
++        if not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++    for name, tensor in (("state", state), ("initial_state", initial_state)):
++        if tensor is None:
++            continue
++        if not use_state_indices and not tensor.is_contiguous():
++            raise RuntimeError(f"{name} must be contiguous")
++
++    device = q.device
++    stream = current_cu_stream(device)
++    launch = _prepare_prefill(
++        o,
++        state,
++        q,
++        k,
++        v,
++        t,
++        fixed_state,
++        alpha,
++        scale,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        initial_state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        checkpoint_every_n_tokens,
++        device,
++        stream,
+     )
+-    o_tma = o.as_strided(
+-        (d, total_seqlen, num_sab_heads),
+-        (1, num_sab_heads * d, d),
++    launch(
++        o,
++        state,
++        q,
++        k,
++        v,
++        alpha,
++        scale,
++        cu_seqlens,
++        initial_state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        stream,
+     )
++
++
++def _prepare_prefill(
++    o,
++    state,
++    q,
++    k,
++    v,
++    t,
++    fixed_state,
++    alpha,
++    scale,
++    cu_seqlens,
++    total_seqlen,
++    cp_chunk_len,
++    max_seqlen,
++    initial_state,
++    state_indices,
++    state_checkpoints,
++    checkpoint_cu_starts,
++    checkpoint_every_n_tokens,
++    device,
++    stream,
++):
++    """Return a launcher taking the per-call tensors."""
++    needs_checkpointing = checkpoint_every_n_tokens > 0
++    num_seqs = cu_seqlens.shape[0] - 1
++    _, num_q_heads, d = q.shape
++    num_k_heads = k.shape[1]
++    num_v_heads = v.shape[1]
++    num_sab_heads = max(num_q_heads, num_v_heads)
++    total_t_blocks = workspace_num_chunks_host(cu_seqlens, 64, total_seqlen)
++    total_cp_chunks = workspace_num_chunks_host(cu_seqlens, cp_chunk_len, total_seqlen)
++    max_cp_chunks_per_seq = max_num_chunks_host(max_seqlen, cp_chunk_len)
++    if total_cp_chunks == 0:
++        return skip_cp_launch
++    q_tma_layout = (total_seqlen, d, num_q_heads), (num_q_heads * d, 1, d)
++    k_tma_layout = (d, total_seqlen, num_k_heads), (1, num_k_heads * d, d)
++    v_tma_layout = (d, total_seqlen, num_v_heads), (1, num_v_heads * d, d)
++    o_tma_layout = (d, total_seqlen, num_sab_heads), (1, num_sab_heads * d, d)
+     t_tma = t.as_strided(
+         (64, 64, num_sab_heads, total_t_blocks),
+         (
+@@ -5434,6 +5503,7 @@ def cp_delta_rule_prefill_dsl_sm120(
+             num_sab_heads * 64 * 64,
+         ),
+     )
++    fixed_state_flat = fixed_state.reshape(-1)
+ 
+     kernel_dtype = {
+         torch.float16: cutlass.Float16,
+@@ -5444,11 +5514,6 @@ def cp_delta_rule_prefill_dsl_sm120(
+     tensormaps_t = _get_cache_buf(
+         "gdn_cp_sm120_prefill_tensormaps", workspace_size, device
+     )
+-    stream = (
+-        _stream
+-        if _stream is not None
+-        else cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+-    )
+ 
+     needs_initial_state = initial_state is not None
+     store_final_state = state is not None
+@@ -5482,7 +5547,6 @@ def cp_delta_rule_prefill_dsl_sm120(
+             else None
+         ),
+     )
+-    state_arg = state if store_final_state else fixed_state
+     compile_options = _sm120_compile_options(device)
+     compiled = get_cached_compile(kernel, compile_options)
+     if compiled is None:
+@@ -5513,16 +5577,24 @@ def cp_delta_rule_prefill_dsl_sm120(
+             else None
+         )
+         kernel_args = (
+-            from_dlpack(q_tma, assumed_align=16).mark_layout_dynamic(leading_dim=1),
+-            from_dlpack(k_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
+-            from_dlpack(v_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                q.as_strided(*q_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=1),
++            from_dlpack(
++                k.as_strided(*k_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                v.as_strided(*v_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
+             from_dlpack(t_tma, assumed_align=16).mark_layout_dynamic(leading_dim=1),
+-            from_dlpack(o_tma, assumed_align=16).mark_layout_dynamic(leading_dim=0),
++            from_dlpack(
++                o.as_strided(*o_tma_layout), assumed_align=16
++            ).mark_layout_dynamic(leading_dim=0),
+             from_dlpack(alpha.reshape(-1), assumed_align=16).mark_layout_dynamic(),
+-            from_dlpack(state_arg, assumed_align=16).mark_layout_dynamic(),
+             from_dlpack(
+-                fixed_state.reshape(-1), assumed_align=16
++                state if store_final_state else fixed_state, assumed_align=16
+             ).mark_layout_dynamic(),
++            from_dlpack(fixed_state_flat, assumed_align=16).mark_layout_dynamic(),
+             initial_state_cute,
+             state_indices_cute,
+             state_checkpoints_cute,
+@@ -5543,34 +5615,143 @@ def cp_delta_rule_prefill_dsl_sm120(
+             stream,
+         )
+         compiled = cached_compile(kernel, *kernel_args, compile_options=compile_options)
+-    compiled(
+-        q_tma,
+-        k_tma,
+-        v_tma,
+-        t_tma,
+-        o_tma,
+-        alpha.reshape(-1),
+-        state_arg,
+-        fixed_state.reshape(-1),
+-        initial_state if needs_initial_state else None,
+-        state_indices if use_state_indices else None,
+-        state_checkpoints.reshape(-1) if needs_checkpointing else None,
+-        checkpoint_cu_starts if needs_checkpointing else None,
+-        tensormaps_t,
++
++    def launch(
++        o,
++        state,
++        q,
++        k,
++        v,
++        alpha,
++        scale,
+         cu_seqlens,
++        initial_state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        stream,
++    ):
++        compiled(
++            q.as_strided(*q_tma_layout),
++            k.as_strided(*k_tma_layout),
++            v.as_strided(*v_tma_layout),
++            t_tma,
++            o.as_strided(*o_tma_layout),
++            alpha.reshape(-1),
++            state if store_final_state else fixed_state,
++            fixed_state_flat,
++            initial_state,
++            state_indices,
++            state_checkpoints.reshape(-1) if needs_checkpointing else None,
++            checkpoint_cu_starts if needs_checkpointing else None,
++            tensormaps_t,
++            cu_seqlens,
++            scale,
++            num_q_heads,
++            num_k_heads,
++            num_v_heads,
++            num_sab_heads,
++            cp_chunk_len,
++            total_cp_chunks,
++            max_cp_chunks_per_seq,
++            num_seqs,
++            state_checkpoints.shape[0] if needs_checkpointing else 1,
++            checkpoint_every_n_tokens,
++            stream,
++        )
++
++    return launch
++
++
++# Stage launchers of recent cp_delta_rule_dsl_sm120 calls, by cp_plan_key.
++_cp_plans = new_cp_plan_cache()
++
++
++def _prepare_cp_delta_rule(
++    o,
++    q,
++    k,
++    v,
++    alpha,
++    beta,
++    cu_seqlens,
++    scale,
++    initial_state,
++    state,
++    state_indices,
++    state_checkpoints,
++    checkpoint_cu_starts,
++    checkpoint_every_n_tokens,
++    max_seqlen,
++    cp_chunk_len,
++    cp_chunk_len_granularity,
++    device,
++    stream,
++):
++    """Return the launchers of the four pipeline stages."""
++    total_seqlen = q.shape[0]
++    if cp_chunk_len is None:
++        cp_chunk_len = choose_cp_chunk_len_host(
++            max_seqlen,
++            max(q.shape[1], v.shape[1]),
++            get_device_sm_count(device),
++            chunk_len_granularity=cp_chunk_len_granularity,
++            device_capability=get_compute_capability(device),
++            total_seqlen=total_seqlen,
++            num_seqs=cu_seqlens.shape[0] - 1,
++            device_name=get_device_name(device),
++        )
++    if cp_chunk_len % 64 != 0:
++        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
++    t, launch_t = _prepare_t_precompute(
++        k, beta, cu_seqlens, total_seqlen, max_seqlen, device, stream
++    )
++    local_transfer, local_state, launch_mn = _prepare_mn_precompute(
++        k,
++        v,
++        t,
++        alpha,
++        cu_seqlens,
++        total_seqlen,
++        cp_chunk_len,
++        max_seqlen,
++        device,
++        stream,
++    )
++    fixed_state, launch_fixup = _prepare_fixup(
++        local_transfer,
++        local_state,
++        cu_seqlens,
++        cp_chunk_len,
++        initial_state,
++        state_indices,
++        None,
++        device,
++        stream,
++    )
++    launch_prefill = _prepare_prefill(
++        o,
++        state,
++        q,
++        k,
++        v,
++        t,
++        fixed_state,
++        alpha,
+         scale,
+-        num_q_heads,
+-        num_k_heads,
+-        num_v_heads,
+-        num_sab_heads,
++        cu_seqlens,
++        total_seqlen,
+         cp_chunk_len,
+-        total_cp_chunks,
+-        max_cp_chunks_per_seq,
+-        num_seqs,
+-        state_checkpoints.shape[0] if needs_checkpointing else 1,
++        max_seqlen,
++        initial_state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
+         checkpoint_every_n_tokens,
++        device,
+         stream,
+     )
++    return launch_t, launch_mn, launch_fixup, launch_prefill
+ 
+ 
+ def cp_delta_rule_dsl_sm120(
+@@ -5599,14 +5780,12 @@ def cp_delta_rule_dsl_sm120(
+     prefill path. Internal T, M, N, and fixed-state tensors use the varlen
+     workspace layout.
+     """
+-    import cuda.bindings.driver as cuda_driver
+ 
+     device = q.device
+-    device_name = get_device_name(device)
+-    device_capability = get_compute_capability(device)
+-    num_sms = get_device_sm_count(device)
+-    stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
++    stream = current_cu_stream(device)
+ 
++    if cu_seqlens.ndim != 1:
++        raise RuntimeError(f"cu_seqlens must be 1D, got {tuple(cu_seqlens.shape)}")
+     total_seqlen = q.shape[0]
+     num_seqs = cu_seqlens.shape[0] - 1
+     if max_seqlen is None and num_seqs == 1:
+@@ -5615,18 +5794,6 @@ def cp_delta_rule_dsl_sm120(
+         raise RuntimeError("max_seqlen must be provided when num_seqs != 1")
+     if max_seqlen <= 0:
+         raise RuntimeError(f"max_seqlen must be positive, got {max_seqlen}")
+-    if cp_chunk_len is None:
+-        num_heads = max(q.shape[1], v.shape[1])
+-        cp_chunk_len = choose_cp_chunk_len_host(
+-            max_seqlen,
+-            num_heads,
+-            num_sms,
+-            chunk_len_granularity=cp_chunk_len_granularity,
+-            device_capability=device_capability,
+-            total_seqlen=total_seqlen,
+-            num_seqs=num_seqs,
+-            device_name=device_name,
+-        )
+     if q.ndim != 3:
+         raise RuntimeError(
+             f"q must have shape (total_seqlen, num_q_heads, D), got {tuple(q.shape)}"
+@@ -5648,8 +5815,6 @@ def cp_delta_rule_dsl_sm120(
+         raise RuntimeError(
+             f"beta must have shape (total_seqlen, num_sab_heads), got {tuple(beta.shape)}"
+         )
+-    if cp_chunk_len % 64 != 0:
+-        raise RuntimeError(f"cp_chunk_len must be a multiple of 64, got {cp_chunk_len}")
+     needs_checkpointing = checkpoint_every_n_tokens > 0
+     if checkpoint_every_n_tokens < 0 or checkpoint_every_n_tokens % 64 != 0:
+         raise RuntimeError(
+@@ -5773,62 +5938,65 @@ def cp_delta_rule_dsl_sm120(
+         if not use_state_indices and not tensor.is_contiguous():
+             raise RuntimeError(f"{name} must be contiguous")
+ 
+-    t = cp_delta_rule_t_precompute_dsl_sm120(
+-        k,
+-        beta,
+-        cu_seqlens,
+-        total_seqlen,
+-        max_seqlen=max_seqlen,
+-        _skip_check=True,
+-        _device=device,
+-        _stream=stream,
+-    )
+-    local_transfer, local_state = cp_delta_rule_mn_precompute_dsl_sm120(
++    plan_key = cp_plan_key(
++        device,
++        q,
+         k,
+         v,
+-        t,
+-        alpha,
+-        cu_seqlens,
+-        total_seqlen,
+-        cp_chunk_len=cp_chunk_len,
+-        max_seqlen=max_seqlen,
+-        _skip_check=True,
+-        _device=device,
+-        _stream=stream,
+-    )
+-    fixed_state = cp_delta_rule_fixup_dsl_sm120(
+-        local_transfer,
+-        local_state,
+         cu_seqlens,
+-        total_seqlen,
+-        cp_chunk_len=cp_chunk_len,
+-        initial_state=initial_state,
+-        state_indices=state_indices,
+-        _skip_check=True,
+-        _device=device,
+-        _stream=stream,
++        initial_state,
++        state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        checkpoint_every_n_tokens,
++        max_seqlen,
++        cp_chunk_len,
++        cp_chunk_len_granularity,
+     )
+-
+-    cp_delta_rule_prefill_dsl_sm120(
++    plan = _cp_plans.get(plan_key)
++    if plan is None:
++        plan = add_cp_plan(
++            _cp_plans,
++            plan_key,
++            _prepare_cp_delta_rule(
++                o,
++                q,
++                k,
++                v,
++                alpha,
++                beta,
++                cu_seqlens,
++                scale,
++                initial_state,
++                state,
++                state_indices,
++                state_checkpoints,
++                checkpoint_cu_starts,
++                checkpoint_every_n_tokens,
++                max_seqlen,
++                cp_chunk_len,
++                cp_chunk_len_granularity,
++                device,
++                stream,
++            ),
++        )
++    launch_t, launch_mn, launch_fixup, launch_prefill = plan
++    launch_t(k, beta, cu_seqlens, stream)
++    launch_mn(k, v, alpha, cu_seqlens, stream)
++    launch_fixup(initial_state, state_indices, cu_seqlens, stream)
++    launch_prefill(
+         o,
+         state,
+         q,
+         k,
+         v,
+-        t,
+-        fixed_state,
+         alpha,
+         scale,
+         cu_seqlens,
+-        total_seqlen,
+-        cp_chunk_len=cp_chunk_len,
+-        max_seqlen=max_seqlen,
+-        initial_state=initial_state,
+-        state_indices=state_indices,
+-        state_checkpoints=state_checkpoints,
+-        checkpoint_cu_starts=checkpoint_cu_starts,
+-        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+-        _skip_check=True,
+-        _device=device,
+-        _stream=stream,
++        initial_state,
++        state_indices,
++        state_checkpoints,
++        checkpoint_cu_starts,
++        stream,
+     )
+diff --git a/gdn_kernels/delta_rule_dsl/varlen_helper.py b/gdn_kernels/delta_rule_dsl/varlen_helper.py
+index a6c9341..eda4b4c 100644
+--- a/gdn_kernels/delta_rule_dsl/varlen_helper.py
++++ b/gdn_kernels/delta_rule_dsl/varlen_helper.py
+@@ -1,5 +1,6 @@
+ import math
+ 
++import cuda.bindings.driver as cuda_driver
+ import torch
+ import cutlass
+ import cutlass.cute as cute
+@@ -344,6 +345,90 @@ def choose_cp_chunk_len_host(
+     return lo * chunk_len_granularity
+ 
+ 
++#: Plans each CP driver keeps, enough for the batch shapes a serving loop cycles.
++CP_PLAN_CACHE_SIZE = 8
++_cp_plan_caches: list[dict] = []
++
++
++def new_cp_plan_cache() -> dict:
++    """A CP driver's plans by `cp_plan_key`, which `clear_cp_plans` also drops."""
++    plans: dict = {}
++    _cp_plan_caches.append(plans)
++    return plans
++
++
++def clear_cp_plans() -> None:
++    """Drop every driver's plans, which hold the choices made for their device."""
++    for plans in _cp_plan_caches:
++        plans.clear()
++
++
++def current_cu_stream(device) -> cuda_driver.CUstream:
++    """The current stream of `device`, without building a `torch.cuda.Stream`."""
++    return cuda_driver.CUstream(torch._C._cuda_getCurrentRawStream(device.index))
++
++
++def skip_cp_launch(*args) -> None:
++    """Launcher of a CP stage that has no work for the prepared shapes."""
++
++
++def _state_layout_key(state: torch.Tensor | None):
++    if state is None:
++        return None
++    return state.dtype, state.stride(), state.data_ptr() % 16
++
++
++def cp_plan_key(
++    device,
++    q,
++    k,
++    v,
++    cu_seqlens,
++    initial_state,
++    state,
++    state_indices,
++    state_checkpoints,
++    checkpoint_cu_starts,
++    checkpoint_every_n_tokens,
++    max_seqlen,
++    cp_chunk_len,
++    cp_chunk_len_granularity,
++) -> tuple:
++    """Key of the plan of a validated CP driver call.
++
++    A plan holds compiled kernels, workspace views and scalars, never caller
++    tensors. Its kernels depend on the dtypes and the state strides and
++    alignment, its workspaces on the shapes, so one plan serves every call with
++    the same key.
++    """
++    return (
++        device,
++        q.shape,
++        q.dtype,
++        k.shape[1],
++        v.shape[1],
++        cu_seqlens.shape[0],
++        cu_seqlens.dtype,
++        max_seqlen,
++        cp_chunk_len,
++        cp_chunk_len_granularity,
++        _state_layout_key(initial_state),
++        _state_layout_key(state),
++        None if state_indices is None else state_indices.dtype,
++        checkpoint_every_n_tokens,
++        None if state_checkpoints is None else state_checkpoints.dtype,
++        None if checkpoint_cu_starts is None else checkpoint_cu_starts.dtype,
++    )
++
++
++def add_cp_plan(plans: dict, key: tuple, plan: tuple) -> tuple:
++    """Cache `plan` under `key`, evicting the oldest plan once the cache is full."""
++    if len(plans) >= CP_PLAN_CACHE_SIZE:
++        del plans[next(iter(plans))]
++    plans[key] = plan
++    return plan
++
++
+ @cute.jit
+ def chunk_bound(seq_idx: cutlass.Int32, total, chunk_size) -> cutlass.Int32:
+     m = seq_idx
+diff --git a/gdn_kernels/gdn_decode_mtp.py b/gdn_kernels/gdn_decode_mtp.py
+index 5234694..3c36d8b 100644
+--- a/gdn_kernels/gdn_decode_mtp.py
++++ b/gdn_kernels/gdn_decode_mtp.py
+@@ -3089,6 +3089,7 @@ def run_mtp_decode(
+     use_replayssm_hmma = (
+         (target.major, target.minor) == (12, 0)
+         and cache_replayssm
++        and verify_parents is None
+         and disable_state_update
+         and not cache_intermediate_states
+         and not per_token_pool_scatter
+diff --git a/gemm/gemm_base.py b/gemm/gemm_base.py
+index a14e135..648fba0 100644
+--- a/gemm/gemm_base.py
++++ b/gemm/gemm_base.py
+@@ -77,12 +77,15 @@ from ..fused_moe.utils import (
+     map_to_hybrid_bucket_uncapped,
+ )
+ from .gemm_mm_fp4_cute_dsl import (
++    _blockscaled_fp4_sm120_cache_key_files,
+     _blockscaled_mxfp8_gemm_cache_key_files,
+     _compile_block_scaled_gemm,
+     _blockscaled_mxfp8_sm107_cache_key_files,
+     _mm_mxfp8_sm107_cache_key,
++    _mm_mxfp8_sm120_cache_key,
+     _mxfp8_blockscaled_kernel_disk_name,
+     _mxfp8_sm107_kernel_disk_name,
++    _mxfp8_sm120_kernel_disk_name,
+     _mm_fp4_cache_key,
+     mm_fp4_l2_policy,
+     _mm_mxfp8_cache_key,
+@@ -9250,6 +9253,10 @@ def _cake_mm_mxfp8_requirement(
+     return backend == "cake"
+ 
+ 
++_MM_MXFP8_SM12X_B12X_MAX_M = 1024
++_MM_MXFP8_SM12X_CUDNN_N_ALIGNMENT = 8
++
++
+ def _heuristic_func_mm_mxfp8(
+     suitable_backends: List[str],
+     a: torch.Tensor,
+@@ -9279,9 +9286,16 @@ def _heuristic_func_mm_mxfp8(
+         is None
+     ):
+         specialized_first = ["specialized"]
+-    # Prefer b12x where eligible.
+     if "b12x" in suitable_backends:
+-        order = ["b12x", "cutlass"] + (["cudnn"] if CUDNN_AVAILABLE else [])
++        if (
++            CUDNN_AVAILABLE
++            and "cudnn" in suitable_backends
++            and a.shape[0] > _MM_MXFP8_SM12X_B12X_MAX_M
++            and b.shape[1] % _MM_MXFP8_SM12X_CUDNN_N_ALIGNMENT == 0
++        ):
++            order = ["cudnn", "b12x", "cutlass"]
++        else:
++            order = ["b12x", "cutlass"] + (["cudnn"] if CUDNN_AVAILABLE else [])
+         return specialized_first + [c for c in order if c in suitable_backends]
+     # don't select trtllm since it requires weight shuffling
+     if "cutlass" in suitable_backends:
+@@ -9427,9 +9441,12 @@ def mm_mxfp8(
+         ``"auto"`` selects the CUTLASS backend when available and otherwise
+         falls back to the cuDNN backend. On SM107, with CUTLASS available, the
+         autotuner also ranks the CuTe-DSL and cuDNN backends where they are
+-        suitable; untuned calls run CUTLASS. On SM120/SM121 it prefers the b12x
+-        backend when its requirements are met. Eligible ``"cutedsl_low_latency"``
+-        problems include it as the last heuristic candidate.
++        suitable; untuned calls run CUTLASS. On SM120/SM121, when the b12x
++        backend's requirements are met, ``"auto"`` prefers b12x for ``M <= 1024``
++        or when ``N % 8 != 0``, and prefers cuDNN over b12x when ``M > 1024``,
++        ``N % 8 == 0``, and cuDNN is available and suitable. Eligible
++        ``"cutedsl_low_latency"`` problems include it as the last heuristic
++        candidate.
+         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
+           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
+           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
+@@ -11447,7 +11464,7 @@ def _b12x_gemm_fp4_runner(
+ 
+             raster_along_m = _default_raster_along_m(m, n)
+ 
+-            cache_key = (
++            cache_key = _mm_mxfp8_sm120_cache_key(
+                 sf_vec_size,
+                 mma_tiler_mn,
+                 cluster_shape_mn,
+@@ -11490,6 +11507,10 @@ def _b12x_gemm_fp4_runner(
+                 sf_n=sf_n,
+                 sf_k=sf_k,
+                 batch_size=batch_size,
++                cache_module_name="mm_fp4_sm120_b12x",
++                device_index=get_device_index(a.device),
++                disk_kernel_name_fn=_mxfp8_sm120_kernel_disk_name,
++                cache_key_files_fn=_blockscaled_fp4_sm120_cache_key_files,
+             )
+ 
+             alpha_for_launch = _prepare_alpha_for_launch(alpha_tensor, a.device)
+@@ -11505,6 +11526,11 @@ def _b12x_gemm_fp4_runner(
+                 kernel_a_sf.data_ptr(),
+                 kernel_b_sf.data_ptr(),
+                 alpha_for_launch,
++                # Optional SVDQuant operands: a kernel reloaded from the disk
++                # cache has no Python defaults, so pass them explicitly.
++                None,
++                None,
++                None,
+             )
+             return out
+ 
+diff --git a/gemm/gemm_mm_fp4_cute_dsl.py b/gemm/gemm_mm_fp4_cute_dsl.py
+index 23e95cd..1c66024 100644
+--- a/gemm/gemm_mm_fp4_cute_dsl.py
++++ b/gemm/gemm_mm_fp4_cute_dsl.py
+@@ -344,6 +344,19 @@ def _blockscaled_mxfp8_sm120_cache_key_files() -> tuple:
+     )
+ 
+ 
++def _blockscaled_fp4_sm120_cache_key_files() -> tuple:
++    """Source files whose content invalidates the on-disk SM120 b12x mm_fp4 kernels."""
++    from ..cute_dsl import utils as cute_dsl_utils
++    from .kernels import dense_blockscaled_gemm_sm120_b12x
++
++    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
++    return (
++        __file__,
++        dense_blockscaled_gemm_sm120_b12x.__file__,
++        cute_dsl_utils.__file__,
++    )
++
++
+ def _make_blockscaled_gemm_compile_fn(
+     gemm,
+     ab_cutlass_dtype,
+diff --git a/utils.py b/utils.py
+index d691f67..5a47591 100644
+--- a/utils.py
++++ b/utils.py
+@@ -292,6 +292,7 @@ SINGLE_KERNEL_TMP_SIZE = 32 * 1024 * 1024
+ 
+ _cache_buf: Dict[Tuple[str, torch.device], torch.Tensor] = {}
+ _cache_buf_retired: List[torch.Tensor] = []
++_cache_buf_views: Dict[Tuple[str, torch.device], tuple] = {}
+ 
+ 
+ def _get_cache_buf(
+@@ -311,6 +312,24 @@ def _get_cache_buf(
+     return buf
+ 
+ 
++def _get_cache_buf_view(
++    name: str, shape: Sequence[int], dtype: torch.dtype, device: torch.device
++) -> torch.Tensor:
++    """Return the ``name`` scratch buffer viewed as a ``dtype`` tensor of ``shape``.
++
++    The view is reused while the buffer and the request are unchanged: building
++    it takes several microseconds of host time, which adds up on per-layer paths.
++    """
++    key = (name, device)
++    buf, request, view = _cache_buf_views.get(key, (None, None, None))
++    if buf is None or buf is not _cache_buf.get(key) or request != (shape, dtype):
++        num_bytes = math.prod(shape) * dtype.itemsize
++        buf = _get_cache_buf(name, num_bytes, device)
++        view = buf[:num_bytes].view(dtype).view(shape)
++        _cache_buf_views[key] = (buf, (shape, dtype), view)
++    return view
++
++
+ def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:
+     """Return a callable that evicts L2 by reading a ``num_bytes`` scratch buffer.
+ 

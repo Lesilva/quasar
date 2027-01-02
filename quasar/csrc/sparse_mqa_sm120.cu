@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <type_traits>
 
 namespace sparse_mqa_sm120 {
 
@@ -1311,6 +1313,70 @@ __device__ __forceinline__ void st_global_cs_u4(void* p, uint4 v) {
 #endif
 }
 
+__device__ __forceinline__ void st_global_cs_u32(void* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.u32 [%0], %1;"
+                 :: "l"(p), "r"(v) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void nvfp4_cvt_scale_e4m3(float raw_sc, uint8_t& sc_u8, float& sc_f32) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t fp8x2;
+    uint32_t h2;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(fp8x2) : "f"(0.0f), "f"(raw_sc));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(fp8x2));
+    sc_u8 = static_cast<uint8_t>(fp8x2 & 0xFFu);
+    __half2 hh;
+    memcpy(&hh, &h2, sizeof(hh));
+    sc_f32 = __half22float2(hh).x;
+#else
+    (void)raw_sc;
+    sc_u8 = 0u;
+    sc_f32 = 0.0f;
+#endif
+}
+
+__device__ __forceinline__ uint32_t nvfp4_pack_f32x8_e2m1(const float v[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t val;
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n\t"
+        "mov.b32 %0, {b0, b1, b2, b3};\n\t"
+        "}"
+        : "=r"(val)
+        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
+          "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+    // Canonicalize -0.0 nibble (0x8) -> +0.0 (0x0) with zero cross-nibble carry for bit-exact parity.
+    const uint32_t keep_mask =
+        (((val & 0x77777777u) + 0x77777777u) & 0x88888888u) | 0x77777777u;
+    return val & keep_mask;
+#else
+    uint32_t out = 0u;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float xe = v[2 * p];
+        const float xo = v[2 * p + 1];
+        const float ae = fabsf(xe);
+        const float ao = fabsf(xo);
+        uint32_t ce = (ae > 0.25f) + (ae >= 0.75f) + (ae > 1.25f) + (ae >= 1.75f) +
+                      (ae > 2.5f) + (ae >= 3.5f) + (ae > 5.0f);
+        if (xe < 0.0f && ce != 0u) ce |= 8u;
+        uint32_t co = (ao > 0.25f) + (ao >= 0.75f) + (ao > 1.25f) + (ao >= 1.75f) +
+                      (ao > 2.5f) + (ao >= 3.5f) + (ao > 5.0f);
+        if (xo < 0.0f && co != 0u) co |= 8u;
+        out |= (ce | (co << 4)) << (8 * p);
+    }
+    return out;
+#endif
+}
+
 template <int N_SLICE>
 struct Fp8SmemLayout {
     static constexpr int RAW_K_BYTES  = kVT_FP8 * kFp8SmemStride;                 // 4,352 B (1-buf: loads during Softmax+PV)
@@ -2014,6 +2080,334 @@ pack_sparse_mqa_fp8_kv_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Single-Launch SM120 AOT PTX Fused Sparse-MQA KV + Indexer K Cache Writer
+// (`qf_pack_sparse_mqa_kv_and_index_sm120`)
+//
+// 1 CTA = 1 token = 2 independent warps (64 threads, ZERO SMEM, ZERO __syncthreads()):
+//   - Warp 0 packs K/V [256] BF16 into Sparse-MQA KV row:
+//       * kKvMode == 0: 288B NVFP4 (block-16 E2M1 + pure E4M3 scales)
+//       * kKvMode == 1: 528B FP8   (block-128 E4M3FN + 4x FP32 power-of-2 scales)
+//   - Warp 1 concurrently executes LayerNorm(128) + BF16 round + power-of-2 FP8 E4M3FN
+//     quantization on index_k [128] and writes into the 64-slot DeepGEMM indexer page
+//     [page * 8448 + offset * 128] (128B E4M3) + [page * 8448 + 8192 + offset * 4] (FP32 scale).
+//
+// Covers M = 1..128 (W1..W8 verify & decode) AND prefill M >= 129 in a SINGLE launch
+// (-16 to -32 kernel launches/step across NemoChonk's 16 sparse layers, 0-KLD bit-exact!).
+// ---------------------------------------------------------------------------
+constexpr int kIndexHeadDim = 128;
+constexpr int kIndexPage    = 64;
+constexpr int kIndexPageStride = kIndexPage * (kIndexHeadDim + 4);  // 8,448 B
+
+template <typename T>
+struct TypeTag {
+    using type = T;
+};
+
+template <int kKvMode, typename LocT, typename NormT, bool kHasBias, bool kPdl>
+__global__ void __launch_bounds__(64)
+pack_sparse_mqa_kv_and_index_kernel(
+    const __nv_bfloat16* __restrict__ k_ptr,
+    const __nv_bfloat16* __restrict__ v_ptr,
+    const LocT* __restrict__ loc_ptr,
+    uint8_t* __restrict__ rows_ptr,
+    const __nv_bfloat16* __restrict__ ik_ptr,
+    uint8_t* __restrict__ index_buf_ptr,
+    const NormT* __restrict__ norm_w_ptr,
+    const NormT* __restrict__ norm_b_ptr,
+    float norm_eps,
+    int64_t k_stride,
+    int64_t v_stride,
+    int64_t row_stride,
+    int64_t ik_stride,
+    int64_t n_tok,
+    bool early_pdl_trigger) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0 = KV packer, 1 = Indexer K LayerNorm+Quant+Store
+    const int lane = tid & 31;
+    const int64_t tok = static_cast<int64_t>(blockIdx.x);
+
+    if constexpr (kPdl) {
+        pdl_wait();
+        if (early_pdl_trigger) pdl_trigger();
+    }
+
+    if (tok >= n_tok) {
+        if constexpr (kPdl) {
+            if (!early_pdl_trigger) pdl_trigger();
+        }
+        return;
+    }
+
+    const int64_t slot = static_cast<int64_t>(loc_ptr[tok]);
+    if (slot < 0) {
+        if constexpr (kPdl) {
+            if (!early_pdl_trigger) pdl_trigger();
+        }
+        return;
+    }
+
+    const uint64_t l2_ef_pol = l2_evict_first_policy();
+
+    if (warp == 0) {
+        if constexpr (kKvMode == 0) {
+            // 288B NVFP4 KV row: lanes 0..15 own K[0..255], lanes 16..31 own V[0..255]
+            const int is_v = lane >> 4;
+            const int blk  = lane & 15;
+            const __nv_bfloat16* src =
+                (is_v ? (v_ptr + tok * v_stride) : (k_ptr + tok * k_stride)) + blk * 16;
+
+            const uint4 r0 = ld_global_na_efl2_u4(src, l2_ef_pol);
+            const uint4 r1 = ld_global_na_efl2_u4(src + 8, l2_ef_pol);
+
+            const uint32_t a0 = r0.x & 0x7fff7fffu;
+            const uint32_t a1 = r0.y & 0x7fff7fffu;
+            const uint32_t a2 = r0.z & 0x7fff7fffu;
+            const uint32_t a3 = r0.w & 0x7fff7fffu;
+            const uint32_t a4 = r1.x & 0x7fff7fffu;
+            const uint32_t a5 = r1.y & 0x7fff7fffu;
+            const uint32_t a6 = r1.z & 0x7fff7fffu;
+            const uint32_t a7 = r1.w & 0x7fff7fffu;
+            float amax;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint32_t m01, m23, m45, m67, m03, m47, mall;
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m01) : "r"(a0), "r"(a1));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m23) : "r"(a2), "r"(a3));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m45) : "r"(a4), "r"(a5));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m67) : "r"(a6), "r"(a7));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m03) : "r"(m01), "r"(m23));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m47) : "r"(m45), "r"(m67));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(mall) : "r"(m03), "r"(m47));
+            const float2 mf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&mall));
+            amax = fmaxf(mf.x, mf.y);
+#else
+            auto bf2f = [](uint32_t u) -> float2 {
+                return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+            };
+            const float2 f0 = bf2f(a0), f1 = bf2f(a1), f2 = bf2f(a2), f3 = bf2f(a3);
+            const float2 f4 = bf2f(a4), f5 = bf2f(a5), f6 = bf2f(a6), f7 = bf2f(a7);
+            amax = fmaxf(
+                fmaxf(fmaxf(fmaxf(f0.x, f0.y), fmaxf(f1.x, f1.y)),
+                      fmaxf(fmaxf(f2.x, f2.y), fmaxf(f3.x, f3.y))),
+                fmaxf(fmaxf(fmaxf(f4.x, f4.y), fmaxf(f5.x, f5.y)),
+                      fmaxf(fmaxf(f6.x, f6.y), fmaxf(f7.x, f7.y))));
+#endif
+            const float raw_sc = fminf(__fdiv_rn(amax, 6.0f), 448.0f);
+            uint8_t sc_u8;
+            float sc_f32;
+            nvfp4_cvt_scale_e4m3(raw_sc, sc_u8, sc_f32);
+            const float sc_inv = (sc_f32 > 0.0f) ? __fdiv_rn(1.0f, sc_f32) : 0.0f;
+
+            float lo_v[8], hi_v[8];
+            const float2 d0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0.x));
+            const float2 d1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0.y));
+            const float2 d2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0.z));
+            const float2 d3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0.w));
+            lo_v[0] = d0.x * sc_inv; lo_v[1] = d0.y * sc_inv;
+            lo_v[2] = d1.x * sc_inv; lo_v[3] = d1.y * sc_inv;
+            lo_v[4] = d2.x * sc_inv; lo_v[5] = d2.y * sc_inv;
+            lo_v[6] = d3.x * sc_inv; lo_v[7] = d3.y * sc_inv;
+            const uint32_t q_lo = nvfp4_pack_f32x8_e2m1(lo_v);
+
+            const float2 d4 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1.x));
+            const float2 d5 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1.y));
+            const float2 d6 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1.z));
+            const float2 d7 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1.w));
+            hi_v[0] = d4.x * sc_inv; hi_v[1] = d4.y * sc_inv;
+            hi_v[2] = d5.x * sc_inv; hi_v[3] = d5.y * sc_inv;
+            hi_v[4] = d6.x * sc_inv; hi_v[5] = d6.y * sc_inv;
+            hi_v[6] = d7.x * sc_inv; hi_v[7] = d7.y * sc_inv;
+            const uint32_t q_hi = nvfp4_pack_f32x8_e2m1(hi_v);
+
+            const uint32_t peer_lo = __shfl_xor_sync(0xffffffffu, q_lo, 1);
+            const uint32_t peer_hi = __shfl_xor_sync(0xffffffffu, q_hi, 1);
+
+            uint8_t* dst_half = rows_ptr + slot * row_stride + (is_v ? kHalfRow : 0);
+            if ((blk & 1) == 0) {
+                st_global_cs_u4(dst_half + blk * 8, make_uint4(q_lo, q_hi, peer_lo, peer_hi));
+            }
+
+            const uint32_t s0 = static_cast<uint32_t>(sc_u8);
+            const uint32_t s1 = __shfl_down_sync(0xffffffffu, s0, 1);
+            const uint32_t s2 = __shfl_down_sync(0xffffffffu, s0, 2);
+            const uint32_t s3 = __shfl_down_sync(0xffffffffu, s0, 3);
+            const uint32_t pack4 = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+            const uint32_t sw1 = __shfl_down_sync(0xffffffffu, pack4, 4);
+            const uint32_t sw2 = __shfl_down_sync(0xffffffffu, pack4, 8);
+            const uint32_t sw3 = __shfl_down_sync(0xffffffffu, pack4, 12);
+            if (blk == 0) {
+                st_global_cs_u4(dst_half + 128, make_uint4(pack4, sw1, sw2, sw3));
+            }
+        } else {
+            // 528B FP8 KV row: 4 groups x 8 lanes x 16 BF16 elems
+            const int grp = lane >> 3;
+            const int sub = lane & 7;
+            const __nv_bfloat16* src =
+                ((grp < 2) ? (k_ptr + tok * k_stride + grp * 128)
+                           : (v_ptr + tok * v_stride + (grp - 2) * 128)) +
+                sub * 16;
+
+            const uint4 r0 = ld_global_na_efl2_u4(src, l2_ef_pol);
+            const uint4 r1 = ld_global_na_efl2_u4(src + 8, l2_ef_pol);
+
+            const uint32_t a0 = r0.x & 0x7fff7fffu;
+            const uint32_t a1 = r0.y & 0x7fff7fffu;
+            const uint32_t a2 = r0.z & 0x7fff7fffu;
+            const uint32_t a3 = r0.w & 0x7fff7fffu;
+            const uint32_t a4 = r1.x & 0x7fff7fffu;
+            const uint32_t a5 = r1.y & 0x7fff7fffu;
+            const uint32_t a6 = r1.z & 0x7fff7fffu;
+            const uint32_t a7 = r1.w & 0x7fff7fffu;
+            float amax;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint32_t m01, m23, m45, m67, m03, m47, mall;
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m01) : "r"(a0), "r"(a1));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m23) : "r"(a2), "r"(a3));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m45) : "r"(a4), "r"(a5));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m67) : "r"(a6), "r"(a7));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m03) : "r"(m01), "r"(m23));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(m47) : "r"(m45), "r"(m67));
+            asm("max.bf16x2 %0, %1, %2;" : "=r"(mall) : "r"(m03), "r"(m47));
+            const float2 mf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&mall));
+            amax = fmaxf(mf.x, mf.y);
+#else
+            auto bf2f = [](uint32_t u) -> float2 {
+                return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+            };
+            const float2 f0 = bf2f(a0), f1 = bf2f(a1), f2 = bf2f(a2), f3 = bf2f(a3);
+            const float2 f4 = bf2f(a4), f5 = bf2f(a5), f6 = bf2f(a6), f7 = bf2f(a7);
+            amax = fmaxf(
+                fmaxf(fmaxf(fmaxf(f0.x, f0.y), fmaxf(f1.x, f1.y)),
+                      fmaxf(fmaxf(f2.x, f2.y), fmaxf(f3.x, f3.y))),
+                fmaxf(fmaxf(fmaxf(f4.x, f4.y), fmaxf(f5.x, f5.y)),
+                      fmaxf(fmaxf(f6.x, f6.y), fmaxf(f7.x, f7.y))));
+#endif
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+            const float raw       = __fdiv_rn(fmaxf(amax, 1e-4f), 448.0f);
+            const uint32_t bits   = (__float_as_uint(raw) + 0x007FFFFFu) & 0x7F800000u;
+            const float scale     = __uint_as_float(bits);
+            const float inv_scale = __fdiv_rn(1.0f, scale);
+
+            auto quant_bf16x2_pair = [&](uint32_t raw_lo, uint32_t raw_hi) -> uint32_t {
+                const float2 d0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo));
+                const float2 d1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi));
+                const uint16_t p0 = f32x2_to_e4m3x2(d0.x * inv_scale, d0.y * inv_scale);
+                const uint16_t p1 = f32x2_to_e4m3x2(d1.x * inv_scale, d1.y * inv_scale);
+                return static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+            };
+
+            const uint4 q_out = make_uint4(
+                quant_bf16x2_pair(r0.x, r0.y),
+                quant_bf16x2_pair(r0.z, r0.w),
+                quant_bf16x2_pair(r1.x, r1.y),
+                quant_bf16x2_pair(r1.z, r1.w));
+
+            uint8_t* dst = rows_ptr + slot * row_stride;
+            st_global_cs_u4(dst + grp * 128 + sub * 16, q_out);
+
+            const uint32_t s0 = __float_as_uint(scale);
+            const uint32_t s1 = __shfl_sync(0xffffffffu, s0, 8);
+            const uint32_t s2 = __shfl_sync(0xffffffffu, s0, 16);
+            const uint32_t s3 = __shfl_sync(0xffffffffu, s0, 24);
+            if (lane == 0) {
+                st_global_cs_u4(dst + 512, make_uint4(s0, s1, s2, s3));
+            }
+        }
+    } else {
+        // Warp 1: Indexer K [128] BF16 -> LayerNorm(128) -> BF16 round -> FP8 E4M3FN + FP32 scale
+        const uint2 raw = ld_global_na_efl2_u2(ik_ptr + tok * ik_stride + lane * 4, l2_ef_pol);
+        const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        float x0 = f01.x;
+        float x1 = f01.y;
+        float x2 = f23.x;
+        float x3 = f23.y;
+
+        float sum = (x0 + x1) + (x2 + x3);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        const float mean = sum * (1.0f / 128.0f);
+
+        x0 -= mean;
+        x1 -= mean;
+        x2 -= mean;
+        x3 -= mean;
+
+        float sq = (x0 * x0 + x1 * x1) + (x2 * x2 + x3 * x3);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 16);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 8);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 4);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+        const float rstd = rsqrtf(sq * (1.0f / 128.0f) + norm_eps);
+
+        float w0, w1, w2, w3;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        if constexpr (std::is_same_v<NormT, float>) {
+            const float4 wv = __ldg(reinterpret_cast<const float4*>(norm_w_ptr + lane * 4));
+            w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
+            if constexpr (kHasBias) {
+                const float4 bv = __ldg(reinterpret_cast<const float4*>(norm_b_ptr + lane * 4));
+                b0 = bv.x; b1 = bv.y; b2 = bv.z; b3 = bv.w;
+            }
+        } else {
+            const uint2 wv = __ldg(reinterpret_cast<const uint2*>(norm_w_ptr + lane * 4));
+            const float2 wf01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 wf23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            w0 = wf01.x; w1 = wf01.y; w2 = wf23.x; w3 = wf23.y;
+            if constexpr (kHasBias) {
+                const uint2 bv = __ldg(reinterpret_cast<const uint2*>(norm_b_ptr + lane * 4));
+                const float2 bf01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.x));
+                const float2 bf23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.y));
+                b0 = bf01.x; b1 = bf01.y; b2 = bf23.x; b3 = bf23.y;
+            }
+        }
+
+        // Exact BF16 round-trip matching Triton `_fused_indexer_k_norm_quant_store`:
+        //   x.to(K.dtype.element_ty).to(tl.float32)
+        const uint32_t y01_bf = pack_bf16((x0 * rstd) * w0 + b0, (x1 * rstd) * w1 + b1);
+        const uint32_t y23_bf = pack_bf16((x2 * rstd) * w2 + b2, (x3 * rstd) * w3 + b3);
+        const float2 y01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y01_bf));
+        const float2 y23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y23_bf));
+
+        float amax = fmaxf(fmaxf(fabsf(y01.x), fabsf(y01.y)), fmaxf(fabsf(y23.x), fabsf(y23.y)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+        const float raw_sc    = __fdiv_rn(fmaxf(amax, 1e-4f), 448.0f);
+        const uint32_t bits   = (__float_as_uint(raw_sc) + 0x007FFFFFu) & 0x7F800000u;
+        const float scale     = __uint_as_float(bits);
+        const float inv_scale = __fdiv_rn(1.0f, scale);
+
+        const uint16_t p0 = f32x2_to_e4m3x2(y01.x * inv_scale, y01.y * inv_scale);
+        const uint16_t p1 = f32x2_to_e4m3x2(y23.x * inv_scale, y23.y * inv_scale);
+        const uint32_t q4 = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+
+        const int64_t page = slot >> 6;
+        const int64_t off  = slot & 63;
+        uint8_t* page_ptr = index_buf_ptr + page * static_cast<int64_t>(kIndexPageStride);
+        st_global_cs_u32(page_ptr + off * kIndexHeadDim + lane * 4, q4);
+        if (lane == 0) {
+            st_global_cs_u32(
+                page_ptr + static_cast<int64_t>(kIndexPage) * kIndexHeadDim + off * 4,
+                __float_as_uint(scale));
+        }
+    }
+
+    if constexpr (kPdl) {
+        if (!early_pdl_trigger) pdl_trigger();
+    }
+}
+
 }  // namespace sparse_mqa_sm120
 
 at::Tensor sparse_mqa_sm120_fp8_fwd(
@@ -2220,4 +2614,128 @@ void qf_pack_sparse_mqa_fp8_kv_sm120(
                 k.stride(0), v.stride(0), rows.stride(0), n_tok, early_pdl);
         }
     }
+}
+
+void qf_pack_sparse_mqa_kv_and_index_sm120(
+    const at::Tensor& rows,
+    const at::Tensor& loc,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& index_buf,
+    const at::Tensor& index_k,
+    const at::Tensor& norm_weight,
+    const c10::optional<at::Tensor>& norm_bias,
+    double norm_eps,
+    bool pdl) {
+    TORCH_CHECK(rows.is_cuda() && loc.is_cuda() && k.is_cuda() && v.is_cuda() &&
+                    index_buf.is_cuda() && index_k.is_cuda() && norm_weight.is_cuda(),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: all tensors must be CUDA");
+    TORCH_CHECK(rows.device() == loc.device() && rows.device() == k.device() &&
+                    rows.device() == v.device() && rows.device() == index_buf.device() &&
+                    rows.device() == index_k.device() && rows.device() == norm_weight.device(),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: device mismatch");
+    TORCH_CHECK((rows.dtype() == torch::kUInt8 || rows.dtype() == torch::kFloat8_e4m3fn) &&
+                    rows.dim() == 2 &&
+                    (rows.size(1) == sparse_mqa_sm120::kFullRow ||
+                     rows.size(1) == sparse_mqa_sm120::kFp8Row) &&
+                    rows.stride(1) == 1 && (rows.stride(0) % 16) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(rows.data_ptr()) & 15) == 0),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: rows must be 16B-aligned [S, 288|528] uint8/fp8");
+    TORCH_CHECK(loc.is_contiguous() && (loc.dtype() == torch::kInt32 || loc.dtype() == torch::kInt64),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: loc must be contiguous int32 or int64");
+    const int64_t n_tok = loc.numel();
+    if (n_tok == 0) return;
+
+    TORCH_CHECK(k.dtype() == torch::kBFloat16 && v.dtype() == torch::kBFloat16 &&
+                    k.dim() == 2 && v.dim() == 2 &&
+                    k.size(0) == n_tok && k.size(1) == sparse_mqa_sm120::kHD &&
+                    v.size(0) == n_tok && v.size(1) == sparse_mqa_sm120::kHD &&
+                    k.stride(1) == 1 && v.stride(1) == 1 &&
+                    (k.stride(0) % 8) == 0 && (v.stride(0) % 8) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(k.data_ptr()) & 15) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(v.data_ptr()) & 15) == 0),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: k and v must be 16B-aligned [T, 256] bf16");
+    TORCH_CHECK(index_buf.is_contiguous() && index_buf.dtype() == torch::kUInt8 &&
+                    index_buf.dim() == 2 && index_buf.size(1) == sparse_mqa_sm120::kIndexPageStride &&
+                    ((reinterpret_cast<uintptr_t>(index_buf.data_ptr()) & 3) == 0),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: index_buf must be contiguous [P, 8448] uint8");
+    TORCH_CHECK(index_k.dtype() == torch::kBFloat16 && index_k.dim() == 2 &&
+                    index_k.size(0) == n_tok && index_k.size(1) == sparse_mqa_sm120::kIndexHeadDim &&
+                    index_k.stride(1) == 1 && (index_k.stride(0) % 4) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(index_k.data_ptr()) & 7) == 0),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: index_k must be 8B-aligned [T, 128] bf16");
+    TORCH_CHECK(norm_weight.is_contiguous() &&
+                    (norm_weight.dtype() == torch::kBFloat16 || norm_weight.dtype() == torch::kFloat32) &&
+                    norm_weight.numel() == sparse_mqa_sm120::kIndexHeadDim &&
+                    ((reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) &
+                      (norm_weight.dtype() == torch::kFloat32 ? 15 : 7)) == 0),
+                "qf_pack_sparse_mqa_kv_and_index_sm120: norm_weight must be aligned contiguous [128] bf16/fp32");
+    const bool has_bias = norm_bias.has_value() && norm_bias->defined();
+    if (has_bias) {
+        const auto& b = norm_bias.value();
+        TORCH_CHECK(b.is_cuda() && b.device() == rows.device() && b.is_contiguous() &&
+                        b.dtype() == norm_weight.dtype() &&
+                        b.numel() == sparse_mqa_sm120::kIndexHeadDim &&
+                        ((reinterpret_cast<uintptr_t>(b.data_ptr()) &
+                          (b.dtype() == torch::kFloat32 ? 15 : 7)) == 0),
+                    "qf_pack_sparse_mqa_kv_and_index_sm120: norm_bias must match aligned norm_weight [128]");
+    }
+
+    c10::cuda::CUDAGuard guard(rows.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(rows.device().index()).stream();
+
+    const bool is_fp8_kv = (rows.size(1) == sparse_mqa_sm120::kFp8Row);
+    const bool norm_is_fp32 = (norm_weight.dtype() == torch::kFloat32);
+    const bool early_pdl = (n_tok <= 128);
+    const dim3 grid(static_cast<unsigned>(n_tok));
+    const dim3 block(64);
+
+    const auto* k_ptr  = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr());
+    const auto* v_ptr  = reinterpret_cast<const __nv_bfloat16*>(v.data_ptr());
+    auto* rows_ptr     = reinterpret_cast<uint8_t*>(rows.data_ptr());
+    const auto* ik_ptr = reinterpret_cast<const __nv_bfloat16*>(index_k.data_ptr());
+    auto* ibuf_ptr     = index_buf.data_ptr<uint8_t>();
+    const float eps_f  = static_cast<float>(norm_eps);
+
+    auto launch_typed = [&](auto kv_mode_tag, auto loc_ptr_typed, auto norm_tag, auto bias_tag, auto pdl_tag) {
+        constexpr int kKvMode   = decltype(kv_mode_tag)::value;
+        using LocT              = std::remove_const_t<std::remove_pointer_t<decltype(loc_ptr_typed)>>;
+        using NormT             = typename decltype(norm_tag)::type;
+        constexpr bool kHasBias = decltype(bias_tag)::value;
+        constexpr bool kPdl     = decltype(pdl_tag)::value;
+        const auto* nw_ptr = reinterpret_cast<const NormT*>(norm_weight.data_ptr());
+        const NormT* nb_ptr = nullptr;
+        if constexpr (kHasBias) {
+            nb_ptr = reinterpret_cast<const NormT*>(norm_bias->data_ptr());
+        }
+        sparse_mqa_sm120::launch_pdl(
+            stream, grid, block, 0, kPdl,
+            sparse_mqa_sm120::pack_sparse_mqa_kv_and_index_kernel<kKvMode, LocT, NormT, kHasBias, kPdl>,
+            k_ptr, v_ptr, loc_ptr_typed, rows_ptr,
+            ik_ptr, ibuf_ptr, nw_ptr, nb_ptr, eps_f,
+            k.stride(0), v.stride(0), rows.stride(0), index_k.stride(0), n_tok, early_pdl);
+    };
+
+    auto dispatch_pdl = [&](auto kv_tag, auto loc_p, auto norm_tag, auto bias_tag) {
+        if (pdl) launch_typed(kv_tag, loc_p, norm_tag, bias_tag, std::true_type{});
+        else     launch_typed(kv_tag, loc_p, norm_tag, bias_tag, std::false_type{});
+    };
+    auto dispatch_bias = [&](auto kv_tag, auto loc_p, auto norm_tag) {
+        if (has_bias) dispatch_pdl(kv_tag, loc_p, norm_tag, std::true_type{});
+        else          dispatch_pdl(kv_tag, loc_p, norm_tag, std::false_type{});
+    };
+    auto dispatch_norm = [&](auto kv_tag, auto loc_p) {
+        if (norm_is_fp32) dispatch_bias(kv_tag, loc_p, sparse_mqa_sm120::TypeTag<float>{});
+        else              dispatch_bias(kv_tag, loc_p, sparse_mqa_sm120::TypeTag<__nv_bfloat16>{});
+    };
+    auto dispatch_loc = [&](auto kv_tag) {
+        if (loc.dtype() == torch::kInt32) {
+            dispatch_norm(kv_tag, static_cast<const int32_t*>(loc.data_ptr<int32_t>()));
+        } else {
+            dispatch_norm(kv_tag, static_cast<const int64_t*>(loc.data_ptr<int64_t>()));
+        }
+    };
+
+    if (is_fp8_kv) dispatch_loc(std::integral_constant<int, 1>{});
+    else           dispatch_loc(std::integral_constant<int, 0>{});
 }

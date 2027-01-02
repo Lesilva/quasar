@@ -4392,6 +4392,35 @@ qf_persistent_shortcut_moe_v3_kernel(
                             }
                         }
                     }
+                    if (!kFc2Mxfp8 || !use_tc_dense) {
+                        // Materialize ws->y_normed [M, 768] BF16 ONCE in L2 (<= 24 KiB) so all
+                        // 192/384 Phase-3B fc2_latent CTAs read ws->y_normed directly with ZERO
+                        // redundant RMSNorm math and 0-ULP bit-exact parity.
+                        int32_t const total_v8 = M * (kLatentH / 8);
+                        for (int32_t v = tid; v < total_v8; v += kPersistentThreads) {
+                            int32_t const m_tok = v / (kLatentH / 8);
+                            int32_t const col0 = (v % (kLatentH / 8)) * 8;
+                            float const ir = smem.stage.epilogue_v3.inv_rms[m_tok];
+                            float4 const y0 = ld_cg_v4_f32(
+                                ws->y_pre + static_cast<int64_t>(m_tok) * kLatentH + col0);
+                            float4 const y1 = ld_cg_v4_f32(
+                                ws->y_pre + static_cast<int64_t>(m_tok) * kLatentH + col0 + 4);
+                            uint4 const nw_raw = *reinterpret_cast<uint4 const*>(fc2_norm_w + col0);
+                            __nv_bfloat162 const* nw_p = reinterpret_cast<__nv_bfloat162 const*>(&nw_raw);
+                            float2 const n0 = __bfloat1622float2(nw_p[0]);
+                            float2 const n1 = __bfloat1622float2(nw_p[1]);
+                            float2 const n2 = __bfloat1622float2(nw_p[2]);
+                            float2 const n3 = __bfloat1622float2(nw_p[3]);
+                            uint4 packed;
+                            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&packed);
+                            op[0] = __floats2bfloat162_rn((y0.x * ir) * n0.x, (y0.y * ir) * n0.y);
+                            op[1] = __floats2bfloat162_rn((y0.z * ir) * n1.x, (y0.w * ir) * n1.y);
+                            op[2] = __floats2bfloat162_rn((y1.x * ir) * n2.x, (y1.y * ir) * n2.y);
+                            op[3] = __floats2bfloat162_rn((y1.z * ir) * n3.x, (y1.w * ir) * n3.y);
+                            *reinterpret_cast<uint4*>(
+                                ws->y_normed + static_cast<int64_t>(m_tok) * kLatentH + col0) = packed;
+                        }
+                    }
 
                     fence_acq_rel_gpu();
                     __syncthreads();
@@ -4435,14 +4464,12 @@ qf_persistent_shortcut_moe_v3_kernel(
         arrive_and_wait_epoch(&hdr->phase_cnt[3].val, &hdr->phase_sense[3].val, num_ctas, s_tag);
     }
 
-    bool const fuse_norm = (fc2_norm_w != nullptr);
-
     // ========================================================================
     // PHASE 3B: PARALLEL 576-CTA PHASE-3B (`fc2_latent` || `shared_down` + `residual`)
     //   - When kFuseShared == true (576 <= 752 resident CTAs in 1 SINGLE WAVE!):
     //       * CTAs 0..191 (192 CTAs): wait ONLY on phase_sense[2] (MoE FC2), compute
     //         `fc2_latent` (16 cols/CTA; TC MMA for M>=2, 4 rows/warp for M==1) ->
-    //         L2-pinned `ws->phase3b_fc2_f32`.
+    //         L2-pinned `ws->phase3b_fc2_f32` (reading materialized `ws->y_normed` directly).
     //       * CTAs 192..575 (384 CTAs): wait ONLY on phase_sense[4] (`shared_up`, ready
     //         before MoE FC2 finishes!), compute `shared_down` concurrently:
     //           - M >= 2: 192 N16 blocks x 2 K-halves -> `ws->phase3b_sh_f32[0..1]`
@@ -4459,12 +4486,6 @@ qf_persistent_shortcut_moe_v3_kernel(
     if constexpr (!kFuseShared) {
         if (num_groups > 0) {
             consumer_barrier_wait(&hdr->phase_sense[2].val, s_tag);
-        }
-        if (fuse_norm && (!kFc2Mxfp8 || !use_tc_dense)) {
-            if (tid < M) {
-                smem.stage.epilogue_v3.inv_rms[tid] = ld_cg_f32(&ws->inv_rms[tid]);
-            }
-            __syncthreads();
         }
 
         if (use_tc_dense) {
@@ -4493,28 +4514,7 @@ qf_persistent_shortcut_moe_v3_kernel(
                             w2l_bytes + static_cast<int64_t>(row_a) * kLatRowBytes + off);
                         u32x8 const wb = ld_global_evict_v8(
                             w2l_bytes + static_cast<int64_t>(row_b) * kLatRowBytes + off);
-                        if (fuse_norm) {
-#pragma unroll
-                            for (int32_t mt = 0; mt < kMT; ++mt) {
-                                if (mt * 8 < M) {
-                                    int32_t const tok = min(mt * 8 + group, M - 1);
-                                    u32x8 const xs = load_normed_y_pre_v8(
-                                        ws->y_pre + static_cast<int64_t>(tok) * kLatentH,
-                                        fc2_norm_w, smem.stage.epilogue_v3.inv_rms[tok], k_col);
-                                    float a0 = acc[mt][0], a1 = acc[mt][1], a2 = acc[mt][2], a3 = acc[mt][3];
-#pragma unroll
-                                    for (int32_t s = 0; s < 4; ++s) {
-                                        bf16_mma_m16n8k16(a0, a1, a2, a3,
-                                                          wa.v[2 * s], wb.v[2 * s],
-                                                          wa.v[2 * s + 1], wb.v[2 * s + 1],
-                                                          xs.v[2 * s], xs.v[2 * s + 1]);
-                                    }
-                                    acc[mt][0] = a0; acc[mt][1] = a1; acc[mt][2] = a2; acc[mt][3] = a3;
-                                }
-                            }
-                        } else {
-                            bf16_mma_chunk64_mt<kSmallM>(acc, wa, wb, yn_bytes, kLatRowBytes, off, group, M);
-                        }
+                        bf16_mma_chunk64_mt<kSmallM>(acc, wa, wb, yn_bytes, kLatRowBytes, off, group, M);
                     }
                 }
 
@@ -4571,7 +4571,6 @@ qf_persistent_shortcut_moe_v3_kernel(
                 __syncthreads();
             }
         } else {
-            float const ir0 = fuse_norm ? smem.stage.epilogue_v3.inv_rms[0] : 1.0f;
             for (int32_t nb = cta; nb < kFc2N8Blocks; nb += num_ctas) {
                 int32_t const row_base = nb * 8;
                 int32_t const r0 = row_base + warp * 2;
@@ -4584,9 +4583,7 @@ qf_persistent_shortcut_moe_v3_kernel(
                                               static_cast<int64_t>(r0) * kLatentH;
                     bf16 const* const w1_bf = w0_bf + kLatentH;
                     for (int32_t col = lane * 16; col < kLatentH; col += 512) {
-                        u32x8 const xv = fuse_norm
-                            ? load_normed_y_pre_v8(ws->y_pre, fc2_norm_w, ir0, col)
-                            : ld_global_coherent_v8(ws->y_normed + col);
+                        u32x8 const xv = ld_global_coherent_v8(ws->y_normed + col);
                         u32x8 const wv0 = ld_global_evict_v8(w0_bf + col);
                         u32x8 const wv1 = ld_global_evict_v8(w1_bf + col);
 #pragma unroll
@@ -4603,33 +4600,12 @@ qf_persistent_shortcut_moe_v3_kernel(
                     if (lane < kUpKGroups) {
                         int32_t const col = lane * 32;
                         float xf_lo[16], xf_hi[16];
-                        if (fuse_norm) {
-                            u32x8 const nw0 = ld_global_nc_v8(fc2_norm_w + col);
-                            u32x8 const nw1 = ld_global_nc_v8(fc2_norm_w + col + 16);
+                        u32x8 const xlo = ld_global_coherent_v8(ws->y_normed + col);
+                        u32x8 const xhi = ld_global_coherent_v8(ws->y_normed + col + 16);
 #pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                float4 const yv = ld_cg_v4_f32(ws->y_pre + col + i * 4);
-                                xf_lo[2 * i]     = bf16_round((yv.x * ir0) * low_bf16(nw0.v[2 * i]));
-                                xf_hi[2 * i]     = bf16_round((yv.y * ir0) * high_bf16(nw0.v[2 * i]));
-                                xf_lo[2 * i + 1] = bf16_round((yv.z * ir0) * low_bf16(nw0.v[2 * i + 1]));
-                                xf_hi[2 * i + 1] = bf16_round((yv.w * ir0) * high_bf16(nw0.v[2 * i + 1]));
-                            }
-#pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                float4 const yv = ld_cg_v4_f32(ws->y_pre + col + 16 + i * 4);
-                                xf_lo[8 + 2 * i]     = bf16_round((yv.x * ir0) * low_bf16(nw1.v[2 * i]));
-                                xf_hi[8 + 2 * i]     = bf16_round((yv.y * ir0) * high_bf16(nw1.v[2 * i]));
-                                xf_lo[8 + 2 * i + 1] = bf16_round((yv.z * ir0) * low_bf16(nw1.v[2 * i + 1]));
-                                xf_hi[8 + 2 * i + 1] = bf16_round((yv.w * ir0) * high_bf16(nw1.v[2 * i + 1]));
-                            }
-                        } else {
-                            u32x8 const xlo = ld_global_coherent_v8(ws->y_normed + col);
-                            u32x8 const xhi = ld_global_coherent_v8(ws->y_normed + col + 16);
-#pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                xf_lo[j] = low_bf16(xlo.v[j]);     xf_hi[j] = high_bf16(xlo.v[j]);
-                                xf_lo[8 + j] = low_bf16(xhi.v[j]); xf_hi[8 + j] = high_bf16(xhi.v[j]);
-                            }
+                        for (int j = 0; j < 8; ++j) {
+                            xf_lo[j] = low_bf16(xlo.v[j]);     xf_hi[j] = high_bf16(xlo.v[j]);
+                            xf_lo[8 + j] = low_bf16(xhi.v[j]); xf_hi[8 + j] = high_bf16(xhi.v[j]);
                         }
                         uint8_t const* const w2l_u8 = reinterpret_cast<uint8_t const*>(fc2_lat_w);
                         u32x8 const wb0 = ld_global_evict_v8(w2l_u8 + static_cast<int64_t>(r0) * kLatentH + col);
@@ -4680,7 +4656,6 @@ qf_persistent_shortcut_moe_v3_kernel(
         // kFuseShared == true: 192 fc2_latent CTAs + 384 shared_down CTAs = 576 CTAs in 1 wave!
         constexpr int32_t kTotalPhase3bTasks = kFc2N16Blocks + kPhase3bV3ShTasks;  // 192 + 384 = 576
         bool waited_fc2 = (num_groups == 0);
-        bool loaded_inv_rms = false;
         bool waited_sh = false;
 
         for (int32_t task = cta; task < kTotalPhase3bTasks; task += num_ctas) {
@@ -4690,13 +4665,6 @@ qf_persistent_shortcut_moe_v3_kernel(
                 if (!waited_fc2) {
                     consumer_barrier_wait(&hdr->phase_sense[2].val, s_tag);
                     waited_fc2 = true;
-                }
-                if (!loaded_inv_rms && fuse_norm && (!kFc2Mxfp8 || !use_tc_dense)) {
-                    if (tid < M) {
-                        smem.stage.epilogue_v3.inv_rms[tid] = ld_cg_f32(&ws->inv_rms[tid]);
-                    }
-                    __syncthreads();
-                    loaded_inv_rms = true;
                 }
 
                 if (use_tc_dense) {
@@ -4723,28 +4691,7 @@ qf_persistent_shortcut_moe_v3_kernel(
                                 w2l_bytes + static_cast<int64_t>(row_a) * kLatRowBytes + off);
                             u32x8 const wb = ld_global_evict_v8(
                                 w2l_bytes + static_cast<int64_t>(row_b) * kLatRowBytes + off);
-                            if (fuse_norm) {
-#pragma unroll
-                                for (int32_t mt = 0; mt < kMT; ++mt) {
-                                    if (mt * 8 < M) {
-                                        int32_t const tok = min(mt * 8 + group, M - 1);
-                                        u32x8 const xs = load_normed_y_pre_v8(
-                                            ws->y_pre + static_cast<int64_t>(tok) * kLatentH,
-                                            fc2_norm_w, smem.stage.epilogue_v3.inv_rms[tok], k_col);
-                                        float a0 = acc[mt][0], a1 = acc[mt][1], a2 = acc[mt][2], a3 = acc[mt][3];
-#pragma unroll
-                                        for (int32_t s = 0; s < 4; ++s) {
-                                            bf16_mma_m16n8k16(a0, a1, a2, a3,
-                                                              wa.v[2 * s], wb.v[2 * s],
-                                                              wa.v[2 * s + 1], wb.v[2 * s + 1],
-                                                              xs.v[2 * s], xs.v[2 * s + 1]);
-                                        }
-                                        acc[mt][0] = a0; acc[mt][1] = a1; acc[mt][2] = a2; acc[mt][3] = a3;
-                                    }
-                                }
-                            } else {
-                                bf16_mma_chunk64_mt<kSmallM>(acc, wa, wb, yn_bytes, kLatRowBytes, off, group, M);
-                            }
+                            bf16_mma_chunk64_mt<kSmallM>(acc, wa, wb, yn_bytes, kLatRowBytes, off, group, M);
                         }
                     }
 
@@ -4783,7 +4730,6 @@ qf_persistent_shortcut_moe_v3_kernel(
                     }
                 } else {
                     // M == 1 fc2_latent: 192 CTAs (16 rows/CTA = 4 rows/warp, 4x y activation reuse!)
-                    float const ir0 = fuse_norm ? smem.stage.epilogue_v3.inv_rms[0] : 1.0f;
                     int32_t const r0 = row_base + warp * 4;
                     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -4794,9 +4740,7 @@ qf_persistent_shortcut_moe_v3_kernel(
                         bf16 const* const w2_bf = w1_bf + kLatentH;
                         bf16 const* const w3_bf = w2_bf + kLatentH;
                         for (int32_t col = lane * 16; col < kLatentH; col += 512) {
-                            u32x8 const xv = fuse_norm
-                                ? load_normed_y_pre_v8(ws->y_pre, fc2_norm_w, ir0, col)
-                                : ld_global_coherent_v8(ws->y_normed + col);
+                            u32x8 const xv = ld_global_coherent_v8(ws->y_normed + col);
                             u32x8 const wv0 = ld_global_evict_v8(w0_bf + col);
                             u32x8 const wv1 = ld_global_evict_v8(w1_bf + col);
                             u32x8 const wv2 = ld_global_evict_v8(w2_bf + col);
@@ -4819,33 +4763,12 @@ qf_persistent_shortcut_moe_v3_kernel(
                         if (lane < kUpKGroups) {
                             int32_t const col = lane * 32;
                             float xf_lo[16], xf_hi[16];
-                            if (fuse_norm) {
-                                u32x8 const nw0 = ld_global_nc_v8(fc2_norm_w + col);
-                                u32x8 const nw1 = ld_global_nc_v8(fc2_norm_w + col + 16);
+                            u32x8 const xlo = ld_global_coherent_v8(ws->y_normed + col);
+                            u32x8 const xhi = ld_global_coherent_v8(ws->y_normed + col + 16);
 #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    float4 const yv = ld_cg_v4_f32(ws->y_pre + col + i * 4);
-                                    xf_lo[2 * i]     = bf16_round((yv.x * ir0) * low_bf16(nw0.v[2 * i]));
-                                    xf_hi[2 * i]     = bf16_round((yv.y * ir0) * high_bf16(nw0.v[2 * i]));
-                                    xf_lo[2 * i + 1] = bf16_round((yv.z * ir0) * low_bf16(nw0.v[2 * i + 1]));
-                                    xf_hi[2 * i + 1] = bf16_round((yv.w * ir0) * high_bf16(nw0.v[2 * i + 1]));
-                                }
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    float4 const yv = ld_cg_v4_f32(ws->y_pre + col + 16 + i * 4);
-                                    xf_lo[8 + 2 * i]     = bf16_round((yv.x * ir0) * low_bf16(nw1.v[2 * i]));
-                                    xf_hi[8 + 2 * i]     = bf16_round((yv.y * ir0) * high_bf16(nw1.v[2 * i]));
-                                    xf_lo[8 + 2 * i + 1] = bf16_round((yv.z * ir0) * low_bf16(nw1.v[2 * i + 1]));
-                                    xf_hi[8 + 2 * i + 1] = bf16_round((yv.w * ir0) * high_bf16(nw1.v[2 * i + 1]));
-                                }
-                            } else {
-                                u32x8 const xlo = ld_global_coherent_v8(ws->y_normed + col);
-                                u32x8 const xhi = ld_global_coherent_v8(ws->y_normed + col + 16);
-#pragma unroll
-                                for (int j = 0; j < 8; ++j) {
-                                    xf_lo[j] = low_bf16(xlo.v[j]);     xf_hi[j] = high_bf16(xlo.v[j]);
-                                    xf_lo[8 + j] = low_bf16(xhi.v[j]); xf_hi[8 + j] = high_bf16(xhi.v[j]);
-                                }
+                            for (int j = 0; j < 8; ++j) {
+                                xf_lo[j] = low_bf16(xlo.v[j]);     xf_hi[j] = high_bf16(xlo.v[j]);
+                                xf_lo[8 + j] = low_bf16(xhi.v[j]); xf_hi[8 + j] = high_bf16(xhi.v[j]);
                             }
                             uint8_t const* const w2l_u8 = reinterpret_cast<uint8_t const*>(fc2_lat_w);
                             u32x8 const wb0 = ld_global_evict_v8(w2l_u8 + static_cast<int64_t>(r0) * kLatentH + col);

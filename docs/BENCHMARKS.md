@@ -6,6 +6,25 @@ Every entry requires **0 runtime errors** and a passing `quasar bench` run (`5/5
 
 ---
 
+## Verified Multi-Model Head-to-Head (`Quasar v0.52.0` vs `v0.51.0` vs Peers, `2027-01-02`)
+
+**Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):
+- **Quasar `v0.52.0`** (`71/71` sequential SGLang patches + `4` FlashInfer SM120 patches on `bc47ea1a` + `PyTorch 2.15.0` + `CUDA 13.2` + `FlashInfer 0.7.8`, 36 AOT SM12x CUDA/C++ sources):
+  - `NemoChonk-Nano-95B` (`mistral5-nano`): single-launch 2-warp fused KV+index pack (`qf_pack_sparse_mqa_kv_and_index_sm120`), double-buffered Marlin Sparse C2 (`qf_moe_mxfp4_c2_sparse.cu`), O(1) rename-aware lossless copy speculation + KV-safe redundant-draft skip, 24-thread parallel safetensors loader (`46 s` warm boot, `4,057 MiB` free VRAM).
+  - `Qwen4-35B-A3B-NVFP4` (`qwen4-35b-8m` + DFlash2): KV-safe redundant-draft skip + `W<=16` wide suffix verify on GDN ReplaySSM, `QUASAR_PERSISTENT_HC_BOUNDARY_FUSE=1`, calibrated `M=1..32` persistent HC MoE, L2-swizzled `L2::256B` Tile-Union QSA prefill (`SmemFP8<8> 35.7 KiB`), FlashInfer `#11598` on-disk `mm_fp4_sm120_b12x` cache & `#11558` GDN CP plan cache (`19.1 GiB` free VRAM).
+  - `Agent-Venus-125B` (`agent-venus-125b-512k` & `agent-venus-125b-high-kv`): pipelined zero-scratch inline `CSF-FW4` decode (`qf_moe_tc_decode_csf_fw4`, `0 B` stack / `0` spills), Hybrid Dual-BM `ZenMoE` prefill (`variant=6`), `<1 s` 48-layer CSF compression (`14 s → <1 s`), async overlapped `.ple.bin` warm-load, preloaded Triton `.cubin`s, and unconditional `0.1 s` warm FlashInfer GDN prewarm (eliminating `~5.1 s` post-upgrade cold-compile stalls).
+
+| Model & Profile (`Quasar v0.52.0`, `1× PRO 6000 350 W`) | Warm Boot | KV Pool (Free VRAM) | C1 Decode / Agg (`TPOT`) | C4 / C8 `T=0.0` | C16 `T=0.0` / `T=0.7` | Long-Context Needle (`HIT`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`NemoChonk-Nano-95B` (`mistral5-nano`)** | **`46 s`** | `6.47M` (`4,057 MiB`) | **`368.3` / `344.0` (`2.72 ms`)**🏆 | `811.4` / **`1,160–1,211`** | **`1,779.7`**🏆 / **`1,591.4`**🏆 | **`103.3K`: `22,465.1` (`4.60 s`) · `313.8K`: `20,103.6 tok/s`**🏆 |
+| **`Qwen4-35B-8M` DFlash2 (`NVFP4`)** | **`40 s`** | `8.00M` (`19.1 GiB`) | **`755.0` / `647.9` (`1.32 ms`)**🏆 | `1,045` / `1,568` (`C2: 756.7`) | **`2,547.3` (`128 ms` TTFT)**🏆 / **`2,335.5`** | **`128K`: `37,988.4 tok/s` (`3.37 s`)**🏆 |
+| **`Agent-Venus-125B` (`agent-venus-125b-512k`)** | **`62 s`** (`0.1 s` GDN) | `1.48M` (`1,277 MiB`) | **`257.8`** / `242.5` | `518.5` / `782.4` | **`1,197.7`**🏆 / `1,132.4` | **`128K`: `18,037.7 tok/s` (`7.095 s`, new record!)**🏆 |
+| **`Agent-Venus-125B High-KV` (`1.72M` KV, `0 B` idle ViT)** | **`68 s`** (`<1 s` CSF) | **`1.72M` (`1,049 MiB`)** | `245.2` / `231.6` | `512.8` / **`750.2`** | **`1,129.7` (`+11.4%`!)** / **`1,107.2`** | **`128K`: `16,316.3 tok/s` (`7.85 s`, `0` Triton warns)** |
+
+- **`DeepSeek-V4.1-Flash` (`41f`) Single-96 GB Silicon Microbenchmarks** (live RTX PRO 6000): C++ zero-copy `O_DIRECT` Engram gather on `47.7 GiB` `.ple.bin` **`4.89 ms` (`1.20 GiB/s`, `1.96×` vs Python, bit-exact)**; `AsyncShadowSlotStreamer` **`57.2 GB/s` PCIe Gen5 H2D** (`132.9 µs/expert`, **`49.64%`** real layer-ahead compute+H2D overlap); `qf_moe_trellis2b_sm120.cu` (`2.25 bpw`, `cos >= 0.999998`) **`1,088.0 GB/s`** Cold-L2 at `4096×4096 M=1` (`32.8 µs`), `726.3 GB/s` at `4096×2048 M=1` (`24.5 µs`), and `621.7 GB/s` at `2048×2048 K=8 M=1` (`14.3 µs`).
+
+---
+
 ## Verified Multi-Model Head-to-Head (`Quasar v0.51.0` vs `v0.50.0` vs Peers, `2026-12-31`)
 
 **Methodology**: Identical `1× NVIDIA RTX PRO 6000 Blackwell 96 GB · 350 W` (`127.0.0.1`, True SSE, `5/5` Functional/VL/Anthropic gates PASS & `0` errors on all passing arms):

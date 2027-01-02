@@ -25,8 +25,8 @@ Environment controls:
     Block-Sparse W4A8 TC Prefill mask skipping when set to ``"1"``.
   - ``QUASAR_MXFP4_C2_UNIONK_DECODE`` (default ``"1"``): live NemoChonk decode
     dispatch to zero-extra-VRAM Resident-Marlin Union-K BF16-TC (`M in [32, 128]`).
-  - ``QUASAR_MXFP4_C2_UNIONK_DECODE_MIN_M`` (default ``"32"``) &
-    ``QUASAR_MXFP4_C2_UNIONK_DECODE_MAX_M`` (default ``"128"``): decode token window.
+  - ``QUASAR_MXFP4_C2_UNIONK_DECODE_MIN_M`` (or alias ``QUASAR_MXFP4_C2_UNIONK_MIN_M``,
+    default ``"32"``) & ``QUASAR_MXFP4_C2_UNIONK_DECODE_MAX_M`` (default ``"128"``): decode token window.
   - ``QUASAR_MXFP4_LOG_SPARSITY`` (default ``"0"``): one-shot real prefill block-sparsity
     profiler on the first prefill chunk ``T >= 2048``.
 """
@@ -164,7 +164,11 @@ def unionk_fused_marlin_enabled() -> bool:
 
 def unionk_decode_m_range() -> tuple[int, int]:
     """Return configured ``(min_m, max_m)`` token window for live NemoChonk Union-K decode."""
-    lo = max(1, min(DECODE_MAX_M, _env_int("QUASAR_MXFP4_C2_UNIONK_DECODE_MIN_M", UNIONK_DECODE_DEFAULT_MIN_M)))
+    if os.environ.get("QUASAR_MXFP4_C2_UNIONK_DECODE_MIN_M", "").strip():
+        raw_lo = _env_int("QUASAR_MXFP4_C2_UNIONK_DECODE_MIN_M", UNIONK_DECODE_DEFAULT_MIN_M)
+    else:
+        raw_lo = _env_int("QUASAR_MXFP4_C2_UNIONK_MIN_M", UNIONK_DECODE_DEFAULT_MIN_M)
+    lo = max(1, min(DECODE_MAX_M, raw_lo))
     hi = max(0, min(DECODE_MAX_M, _env_int("QUASAR_MXFP4_C2_UNIONK_DECODE_MAX_M", UNIONK_DECODE_DEFAULT_MAX_M)))
     return lo, hi
 
@@ -1536,7 +1540,7 @@ def benchmark_prefill_w4a8_sparse(
 def benchmark_c2_unionk_marlin(
     *,
     num_experts: int = 512,
-    m_values: Sequence[int] = (16, 32, 64, 96, 128),
+    m_values: Sequence[int] = (8, 16, 24, 32, 64, 96, 128),
     structured_zero_fracs: Sequence[float] = (0.0, 0.75, 0.875),
     warmup: int = 5,
     iters: int = 20,

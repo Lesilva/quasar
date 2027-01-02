@@ -25,9 +25,10 @@ Environment controls:
   - ``QUASAR_PERSISTENT_SHORTCUT_MOE`` (default ``"0"``): opt-in Shortcut persistent kernel (S=4096 verified cos>=0.99999; multi-kernel PDL TC baseline currently faster at 82–144 us).
   - ``QUASAR_PERSISTENT_SHORTCUT_MOE_MIN_M`` (default ``"1"``) & ``QUASAR_PERSISTENT_SHORTCUT_MOE_MAX_M`` (default ``"16"``): token-count dispatch window ``[min_m, max_m]`` (e.g. ``MIN_M=4, MAX_M=16`` for NemoChonk ``C1/C2/C4`` verify steps without regressing ``M=1`` draft steps).
   - ``QUASAR_PERSISTENT_SHORTCUT_V2`` (default ``"1"``): 4-CTA/SM (752-CTA) Shortcut v2 megakernel (set ``"0"`` for v1 3-CTA/SM).
+  - ``QUASAR_PERSISTENT_SHORTCUT_V3`` (default ``"1"``): 576-CTA single-wave Phase-3B Shortcut v3 megakernel with single-pass L2-materialized ``y_normed`` (eliminates 192x redundant ``fc2_norm`` recomputation).
   - ``QUASAR_PERSISTENT_HC_MOE`` (default ``"1"``): toggle Qwen4/Venus persistent kernel.
   - ``QUASAR_PERSISTENT_HC_MOE_WITH_SHARED`` (default ``"1"``): toggle fused Shared Expert variant.
-  - ``QUASAR_PERSISTENT_HC_BOUNDARY_FUSE`` (default ``"0"``): opt-in Phase -1 HC_boundary_2 fusion.
+  - ``QUASAR_PERSISTENT_HC_BOUNDARY_FUSE`` (default ``"1"``): Phase -1 HC_boundary_2 fusion (gated to ``M <= 16`` via ``QUASAR_PERSISTENT_HC_BOUNDARY_FUSE_MAX_M`` and per-shape persistent window).
   - ``QUASAR_PERSISTENT_DECODE_PDL`` (default ``"1"``): toggle SM120 PDL chaining.
 """
 
@@ -115,6 +116,10 @@ def _get_ext():
 # ============================================================================
 def persistent_shortcut_v2_enabled() -> bool:
     return _env_flag("QUASAR_PERSISTENT_SHORTCUT_V2", "1")
+
+
+def persistent_shortcut_v3_enabled() -> bool:
+    return _env_flag("QUASAR_PERSISTENT_SHORTCUT_V3", "1")
 
 
 def resolve_persistent_shortcut_moe_m_range() -> tuple[int, int]:
@@ -483,8 +488,9 @@ def persistent_shortcut_moe_sm120(
     if not _LOGGED_SHORTCUT:
         _LOGGED_SHORTCUT = True
         logger.info(
-            "Quasar: GB202 Persistent Shortcut MoE active (v2=%s, M=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, pdl=%s)",
+            "Quasar: GB202 Persistent Shortcut MoE active (v2=%s, v3=%s, M=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, pdl=%s)",
             persistent_shortcut_v2_enabled(),
+            persistent_shortcut_v3_enabled(),
             int(x_c.shape[0]),
             fc1_latent_scale is not None,
             fc2_latent_scale is not None,
@@ -563,9 +569,10 @@ def persistent_shortcut_moe_with_shared_sm120(
         _LOGGED_SHORTCUT_SHARED = True
         logger.info(
             "Quasar: GB202 Persistent Shortcut MoE + Fused Shared active "
-            "(v2=%s, M=%d, shared_inter=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, "
+            "(v2=%s, v3=%s, M=%d, shared_inter=%d, fc1_mxfp8=%s, fc2_mxfp8=%s, "
             "shared_up_mxfp8=%s, shared_down_mxfp8=%s, pdl=%s)",
             persistent_shortcut_v2_enabled(),
+            persistent_shortcut_v3_enabled(),
             int(x_c.shape[0]),
             int(shared_up_w.shape[0]),
             fc1_latent_scale is not None,
@@ -802,10 +809,27 @@ def persistent_hc_moe_with_shared_enabled() -> bool:
 def persistent_hc_boundary_fuse_enabled() -> bool:
     if not persistent_hc_moe_with_shared_enabled():
         return False
-    if not _env_flag("QUASAR_PERSISTENT_HC_BOUNDARY_FUSE", "0"):
+    if not _env_flag("QUASAR_PERSISTENT_HC_BOUNDARY_FUSE", "1"):
         return False
     ext = _get_ext()
     return ext is not None and hasattr(ext, "qf_persistent_hc_moe_with_shared_boundary")
+
+
+def persistent_hc_boundary_fuse_max_m() -> int:
+    """Return configured max M for Phase -1 HC_boundary_2 fusion (default 16, cap 128).
+
+    Phase -1 uses 1-wave scalar FP8 down/up projection (eliminates 2-3 boundary launches
+    across M=1..16 on Qwen4 and Agent-Venus, including CSF-FW4); for M > 16, standalone
+    TC hc_boundary_fp8_sm120 plus persistent/TC MoE is faster.
+    """
+    raw = os.environ.get("QUASAR_PERSISTENT_HC_BOUNDARY_FUSE_MAX_M", "").strip().lower()
+    if not raw or raw == "auto":
+        return MAX_PERSISTENT_M
+    try:
+        val = int(raw)
+    except ValueError:
+        val = MAX_PERSISTENT_M
+    return max(0, min(MAX_PERSISTENT_HC_M_CAP, val))
 
 
 def persistent_hc_moe_max_m() -> int:
@@ -1164,6 +1188,7 @@ def can_use_persistent_hc_moe_with_shared_boundary(
     hc_gate_in: Optional[torch.Tensor] = None,
     hc_inject_bf16: Optional[torch.Tensor] = None,
     score_func: str = "softmax",
+    max_m: Optional[int] = None,
 ) -> bool:
     if not persistent_hc_boundary_fuse_enabled() or torch.compiler.is_compiling():
         return False
@@ -1177,17 +1202,23 @@ def can_use_persistent_hc_moe_with_shared_boundary(
     ):
         return False
     m, width = int(hc_x.shape[0]), int(hc_x.shape[1])
-    if m < 1 or m > persistent_hc_moe_max_m() or (width % 4) != 0:
+    eff_max_m = (
+        min(MAX_PERSISTENT_HC_M_CAP, int(max_m))
+        if max_m is not None
+        else min(persistent_hc_moe_max_m(), persistent_hc_boundary_fuse_max_m())
+    )
+    if m < 1 or m > eff_max_m or (width % 4) != 0:
         return False
     hidden = width // 4
     rank = hidden // 8
+    dev = hc_x.device
     if (
         w13.ndim != 3
         or w2.ndim != 3
         or not w13.is_cuda
         or not w2.is_cuda
-        or w13.device != hc_x.device
-        or w2.device != hc_x.device
+        or w13.device != dev
+        or w2.device != dev
         or w13.dtype != torch.uint8
         or w2.dtype != torch.uint8
         or not w13.is_contiguous()
@@ -1200,22 +1231,27 @@ def can_use_persistent_hc_moe_with_shared_boundary(
         return False
     if (
         not hc_norm_w.is_cuda
+        or hc_norm_w.device != dev
         or not hc_norm_w.is_contiguous()
         or hc_norm_w.dtype != torch.bfloat16
         or hc_norm_w.numel() != width
         or not hc_down_fp8.is_cuda
+        or hc_down_fp8.device != dev
         or not hc_down_fp8.is_contiguous()
         or hc_down_fp8.element_size() != 1
         or tuple(hc_down_fp8.shape) != (rank, width)
         or not hc_s_down.is_cuda
+        or hc_s_down.device != dev
         or not hc_s_down.is_contiguous()
         or hc_s_down.dtype != torch.float32
         or hc_s_down.numel() != rank
         or not hc_up_fp8.is_cuda
+        or hc_up_fp8.device != dev
         or not hc_up_fp8.is_contiguous()
         or hc_up_fp8.element_size() != 1
         or tuple(hc_up_fp8.shape) != (width, rank)
         or not hc_s_up.is_cuda
+        or hc_s_up.device != dev
         or not hc_s_up.is_contiguous()
         or hc_s_up.dtype != torch.float32
         or hc_s_up.numel() != width
@@ -1225,10 +1261,12 @@ def can_use_persistent_hc_moe_with_shared_boundary(
         if (
             hc_gate_in is None
             or not hc_y.is_cuda
+            or hc_y.device != dev
             or not hc_y.is_contiguous()
             or hc_y.dtype != torch.bfloat16
             or tuple(hc_y.shape) != (m, hidden)
             or not hc_gate_in.is_cuda
+            or hc_gate_in.device != dev
             or not hc_gate_in.is_contiguous()
             or hc_gate_in.dtype != torch.float32
             or hc_gate_in.numel() not in (m * 4, m * 16)
@@ -1236,6 +1274,7 @@ def can_use_persistent_hc_moe_with_shared_boundary(
             return False
     if hc_inject_bf16 is not None and (
         not hc_inject_bf16.is_cuda
+        or hc_inject_bf16.device != dev
         or not hc_inject_bf16.is_contiguous()
         or hc_inject_bf16.dtype != torch.bfloat16
         or tuple(hc_inject_bf16.shape) != (4, width)
@@ -1259,6 +1298,10 @@ def can_use_persistent_hc_moe_with_shared_boundary(
             or not w2_sf_payload.is_cuda
             or not w13_sf_offsets.is_cuda
             or not w2_sf_offsets.is_cuda
+            or w13_sf_payload.device != dev
+            or w2_sf_payload.device != dev
+            or w13_sf_offsets.device != dev
+            or w2_sf_offsets.device != dev
         ):
             return False
     else:
@@ -1267,6 +1310,8 @@ def can_use_persistent_hc_moe_with_shared_boundary(
             or w2_sf is None
             or not w13_sf.is_cuda
             or not w2_sf.is_cuda
+            or w13_sf.device != dev
+            or w2_sf.device != dev
             or not w13_sf.is_contiguous()
             or not w2_sf.is_contiguous()
             or w13_sf.element_size() != 1
@@ -1275,11 +1320,14 @@ def can_use_persistent_hc_moe_with_shared_boundary(
             return False
     if (
         not gate_w.is_cuda
+        or gate_w.device != dev
         or not gate_w.is_contiguous()
         or gate_w.dtype != torch.bfloat16
         or tuple(gate_w.shape) != (e, hidden)
         or not shared_gate_up_w.is_cuda
         or not shared_down_w.is_cuda
+        or shared_gate_up_w.device != dev
+        or shared_down_w.device != dev
         or not shared_gate_up_w.is_contiguous()
         or not shared_down_w.is_contiguous()
     ):
@@ -1291,6 +1339,10 @@ def can_use_persistent_hc_moe_with_shared_boundary(
         if (
             shared_gate_up_w.dtype not in _FP8_DTYPES
             or shared_down_w.dtype not in _FP8_DTYPES
+            or not shared_gate_up_scale.is_cuda
+            or not shared_down_scale.is_cuda
+            or shared_gate_up_scale.device != dev
+            or shared_down_scale.device != dev
             or tuple(shared_gate_up_w.shape) != (2 * inter, hidden)
             or tuple(shared_down_w.shape) != (hidden, inter)
             or shared_gate_up_scale.dtype != torch.float32
@@ -1307,6 +1359,7 @@ def can_use_persistent_hc_moe_with_shared_boundary(
             return False
     if shared_gate_w is not None and (
         not shared_gate_w.is_cuda
+        or shared_gate_w.device != dev
         or not shared_gate_w.is_contiguous()
         or shared_gate_w.dtype != torch.bfloat16
         or shared_gate_w.numel() != hidden
@@ -1514,7 +1567,8 @@ def try_persistent_hc_moe_with_shared_boundary(
         return None
 
     m = int(hidden_states.shape[0])
-    if m < 1 or m > persistent_hc_moe_max_m():
+    boundary_cap = persistent_hc_boundary_fuse_max_m()
+    if m < 1 or m > min(persistent_hc_moe_max_m(), boundary_cap):
         return None
 
     if not getattr(getattr(mlp_hc, "config", None), "hc_per_branch_norm", False):
@@ -1584,10 +1638,76 @@ def try_persistent_hc_moe_with_shared_boundary(
     experts = getattr(mlp_block, "experts", None)
     shared_expert = getattr(mlp_block, "shared_expert", None)
     shared_gate = getattr(mlp_block, "shared_expert_gate", None)
-    gate_w = getattr(getattr(mlp_block, "gate", None), "weight", None)
-    topk_cfg = getattr(getattr(mlp_block, "topk", None), "topk_config", None)
-    if experts is None or gate_w is None or topk_cfg is None or type(gate_w.data) is not torch.Tensor:
+    gate_mod = getattr(mlp_block, "gate", None)
+    gate_w = getattr(gate_mod, "weight", None)
+    topk_mod = getattr(mlp_block, "topk", None)
+    topk_cfg = getattr(topk_mod, "topk_config", None)
+    if (
+        experts is None
+        or gate_mod is None
+        or gate_w is None
+        or topk_cfg is None
+        or type(gate_w.data) is not torch.Tensor
+        or getattr(gate_mod, "bias", None) is not None
+        or hasattr(gate_mod, "apply_lora")
+        or hasattr(experts, "apply_lora")
+    ):
         return None
+    gate_qm = getattr(gate_mod, "quant_method", None)
+    if gate_qm is not None and type(gate_qm).__name__ != "UnquantizedLinearMethod":
+        return None
+    score_func = getattr(topk_cfg, "scoring_func", None)
+    if not (
+        (score_func == "softmax" and getattr(topk_cfg, "correction_bias", None) is None)
+        or score_func == "sigmoid"
+    ):
+        return None
+    out_fmt = getattr(topk_cfg, "output_format", None)
+    if out_fmt is not None and getattr(out_fmt, "name", None) != "STANDARD":
+        return None
+    if (
+        getattr(topk_cfg, "use_grouped_topk", False)
+        or getattr(topk_cfg, "custom_routing_function", None) is not None
+        or getattr(topk_cfg, "num_shared_topk_slots", 0) != 0
+        or getattr(topk_mod, "enable_waterfill", False)
+    ):
+        return None
+    if hasattr(topk_mod, "routing_inputs"):
+        num_token_non_padded, dispatch_info = topk_mod.routing_inputs()
+        if num_token_non_padded is not None or dispatch_info is not None:
+            return None
+    try:
+        from sglang.srt.layers.moe.topk import (
+            can_postprocess_precomputed_topk,
+            is_expert_remapping_enabled,
+        )
+        from sglang.srt.layers.moe.ep_moe.token_dispatcher import (
+            get_global_expert_distribution_recorder,
+        )
+        from sglang.srt.model_executor.forward_context import (
+            get_forward_context,
+            has_forward_context,
+        )
+        from sglang.srt.state_capturer.routed_experts import (
+            get_global_experts_capturer,
+        )
+
+        if (
+            not can_postprocess_precomputed_topk(topk_cfg)
+            or is_expert_remapping_enabled()
+            or (
+                getattr(topk_cfg, "allow_routed_experts_capture", False)
+                and get_global_experts_capturer() is not None
+            )
+            or getattr(get_global_expert_distribution_recorder(), "recording", False)
+        ):
+            return None
+        if has_forward_context():
+            get_dp_rows = get_forward_context().moe_dp_real_rows
+            if get_dp_rows is not None and get_dp_rows() is not None:
+                return None
+    except ImportError:
+        pass
     if getattr(shared_expert, "_enable_silu_fp4_quant_fusion", False):
         return None
     act_fn = getattr(shared_expert, "act_fn", None)
@@ -1608,6 +1728,8 @@ def try_persistent_hc_moe_with_shared_boundary(
         if csf_tensors is None:
             return None
         w13, csf_w13, g1_alpha, a1_gscale, w2, csf_w2, g2_alpha, a2_gscale, csf_mode = csf_tensors
+        if csf_mode != "fw4" and not _env_flag("QUASAR_PERSISTENT_HC_MOE_INLINE_CSF_V1", "0"):
+            return None
         w13_sf = w2_sf = None
 
     e = int(w13.shape[0])
@@ -1615,6 +1737,19 @@ def try_persistent_hc_moe_with_shared_boundary(
     top_k = int(topk_cfg.top_k)
     if (hidden, inter, e, top_k) not in _HC_SUPPORTED_SHAPES:
         return None
+
+    min_m, shape_max_m = rt_moe.resolve_persistent_hc_moe_with_shared_m_range(
+        hidden, inter, e, top_k
+    )
+    eff_max_m = min(shape_max_m, boundary_cap)
+    if eff_max_m < min_m or m < min_m or m > eff_max_m:
+        return None
+
+    if not rt_moe.persistent_hc_moe_is_preallocated(hc_x.device):
+        if not rt_moe.maybe_prealloc_persistent_hc_moe(
+            hc_x, H=hidden, I=inter, E=e, topk=top_k
+        ):
+            return None
 
     gu_res = rt_moe._extract_shared_linear_weight(gu_proj, 2 * inter, hidden, hc_x.device)
     dn_res = rt_moe._extract_shared_linear_weight(dn_proj, hidden, inter, hc_x.device)
@@ -1627,11 +1762,14 @@ def try_persistent_hc_moe_with_shared_boundary(
 
     sgw = None
     if shared_gate is not None:
+        sg_qm = getattr(shared_gate, "quant_method", None)
         sgw_raw = getattr(shared_gate, "weight", None)
         if (
             getattr(shared_gate, "bias", None) is not None
             or hasattr(shared_gate, "apply_lora")
+            or (sg_qm is not None and type(sg_qm).__name__ != "UnquantizedLinearMethod")
             or not isinstance(sgw_raw, torch.Tensor)
+            or type(sgw_raw.data) is not torch.Tensor
             or sgw_raw.dtype != torch.bfloat16
             or sgw_raw.numel() != hidden
             or not sgw_raw.is_contiguous()
@@ -1687,6 +1825,7 @@ def try_persistent_hc_moe_with_shared_boundary(
         hc_gate_in=hc_gate_in,
         hc_inject_bf16=hc_inject_bf16,
         score_func=topk_cfg.scoring_func,
+        max_m=eff_max_m,
     ):
         return None
 

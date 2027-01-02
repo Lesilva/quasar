@@ -19,10 +19,10 @@ index bcc4765c..313bafa9 100644
  
          logger.info(
 diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py
-index e36832c9..5a23443d 100644
+index e36832c9..cbcfcea8 100644
 --- a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py
 +++ b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py
-@@ -290,6 +290,19 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
+@@ -290,6 +290,24 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                  int(layer.num_local_experts),
                  layer.w13_weight.device,
              )
@@ -31,29 +31,106 @@ index e36832c9..5a23443d 100644
 +                    maybe_compress_moe_layer_scales,
 +                )
 +
-+                maybe_compress_moe_layer_scales(
++                if maybe_compress_moe_layer_scales(
 +                    layer,
 +                    w13_attr="w13_weight_scale",
 +                    w2_attr="w2_weight_scale",
 +                    kind="nvfp4",
-+                )
++                ):
++                    from quasar.runtime.moe import (
++                        maybe_prealloc_qf_moe_tc_for_layer,
++                    )
++
++                    maybe_prealloc_qf_moe_tc_for_layer(layer)
 +            except ImportError:
 +                pass
  
      def create_moe_runner(
          self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
-@@ -359,6 +372,24 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
+@@ -359,6 +377,96 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
              )
  
              swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
++            _csf_w13 = getattr(layer, "_quasar_csf_w13_sf", None)
++            _csf_w2 = getattr(layer, "_quasar_csf_w2_sf", None)
++            _topk_out = getattr(dispatch_output, "topk_output", None)
++            if (
++                _csf_w13 is not None
++                and _csf_w2 is not None
++                and getattr(_csf_w13, "layout", None) == "nvfp4_16x4"
++                and getattr(_csf_w2, "layout", None) == "nvfp4_16x4"
++                and hasattr(_csf_w13, "slots")
++                and hasattr(_csf_w13, "overflow_raw")
++                and hasattr(_csf_w2, "slots")
++                and hasattr(_csf_w2, "overflow_raw")
++                and 1 <= int(x.shape[0]) <= 128
++                and getattr(layer, "moe_ep_size", 1) == 1
++                and swiglu_alpha is None
++                and swiglu_beta is None
++                and swiglu_limit is None
++                and _topk_out is not None
++                and getattr(_topk_out, "topk_ids", None) is not None
++                and getattr(_topk_out, "topk_weights", None) is not None
++                and getattr(dispatch_output, "hidden_states_scale", None) is None
++                and not getattr(self.runner, "lora_enabled", False)
++            ):
++                from sglang.srt.layers.moe.token_dispatcher.standard import (
++                    StandardCombineInput,
++                )
++
++                _rcfg = self.moe_runner_config
++                if (
++                    isinstance(dispatch_output, StandardDispatchOutput)
++                    and _rcfg.is_gated
++                    and _rcfg.activation == "silu"
++                    and _rcfg.moe_ep_size == 1
++                    and not _rcfg.apply_router_weight_on_input
++                    and not _rcfg.no_combine
++                ):
++                    try:
++                        from quasar.runtime.moe import try_quasar_gated_fp4_moe
++
++                        _apply_rsf = not layer.should_fuse_routed_scaling_factor_in_topk
++                        _csf_quant_info = FlashInferCutlassMoeQuantInfo(
++                            quant_type="fp4",
++                            w13_weight=layer.w13_weight,
++                            w2_weight=layer.w2_weight,
++                            output_dtype=x.dtype,
++                            quant_scales=[
++                                layer.w13_input_scale_quant,
++                                _csf_w13,
++                                layer.g1_alphas,
++                                layer.w2_input_scale_quant,
++                                _csf_w2,
++                                layer.g2_alphas,
++                            ],
++                            swiglu_alpha=None,
++                            swiglu_beta=None,
++                            swiglu_limit=None,
++                            apply_routed_scaling_factor=_apply_rsf,
++                        )
++                        _q_out = try_quasar_gated_fp4_moe(
++                            x=x,
++                            quant_info=_csf_quant_info,
++                            topk_ids=_topk_out.topk_ids,
++                            topk_weights=_topk_out.topk_weights if _topk_out.topk_weights.dtype == torch.float32 else _topk_out.topk_weights.to(torch.float32),
++                            output_dtype=x.dtype,
++                            moe_tp_size=_rcfg.moe_tp_size,
++                            layer=layer,
++                        )
++                        if _q_out is not None:
++                            if _apply_rsf and _rcfg.routed_scaling_factor is not None:
++                                _q_out.mul_(_rcfg.routed_scaling_factor)
++                            return StandardCombineInput(hidden_states=_q_out)
++                    except ImportError:
++                        pass
 +            w13_sf = layer.w13_weight_scale
 +            w2_sf = layer.w2_weight_scale
-+            if getattr(layer, "_quasar_csf_w13_sf", None) is not None:
++            if _csf_w13 is not None:
 +                from quasar.kernels.csf_scales_sm120 import (
 +                    materialize_csf_moe_scales,
 +                )
 +
-+                _topk_out = getattr(dispatch_output, "topk_output", None)
 +                _local_topk = (
 +                    getattr(_topk_out, "topk_ids", None)
 +                    if getattr(layer, "moe_ep_size", 1) == 1
@@ -67,7 +144,7 @@ index e36832c9..5a23443d 100644
              quant_info = FlashInferCutlassMoeQuantInfo(
                  quant_type="fp4",
                  w13_weight=layer.w13_weight,
-@@ -366,10 +397,10 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
+@@ -366,10 +474,10 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                  output_dtype=x.dtype,
                  quant_scales=[
                      layer.w13_input_scale_quant,
@@ -81,10 +158,10 @@ index e36832c9..5a23443d 100644
                  ],
                  swiglu_alpha=swiglu_alpha,
 diff --git a/python/sglang/srt/layers/quantization/modelopt_quant.py b/python/sglang/srt/layers/quantization/modelopt_quant.py
-index 6eb1ab34..e7206915 100755
+index 6eb1ab34..635453ee 100755
 --- a/python/sglang/srt/layers/quantization/modelopt_quant.py
 +++ b/python/sglang/srt/layers/quantization/modelopt_quant.py
-@@ -3557,6 +3557,25 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
+@@ -3557,6 +3557,30 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                  )
                  if layer._cutedsl_wrapper is not None:
                      refresh_cutedsl_standard_scales_for_weight_update(layer)
@@ -98,30 +175,108 @@ index 6eb1ab34..e7206915 100755
 +                        maybe_compress_moe_layer_scales,
 +                    )
 +
-+                    maybe_compress_moe_layer_scales(
++                    if maybe_compress_moe_layer_scales(
 +                        layer,
 +                        w13_attr="w13_blockscale_swizzled",
 +                        w2_attr="w2_blockscale_swizzled",
 +                        alias_attrs=(("w13_weight_scale", "w2_weight_scale"),),
 +                        kind="nvfp4",
-+                    )
++                    ):
++                        from quasar.runtime.moe import (
++                            maybe_prealloc_qf_moe_tc_for_layer,
++                        )
++
++                        maybe_prealloc_qf_moe_tc_for_layer(layer)
 +                except ImportError:
 +                    pass
  
      @property
      def load_up_proj_weight_first(self) -> bool:
-@@ -3789,6 +3808,24 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
+@@ -3789,6 +3813,97 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
              swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
              slot = getattr(layer, "_nvfp4_layout_slot", None)
              pair_weight = slot[0].pair[slot[1]] if slot and slot[0].is_pair else None
++            _csf_w13 = getattr(layer, "_quasar_csf_w13_sf", None)
++            _csf_w2 = getattr(layer, "_quasar_csf_w2_sf", None)
++            _x = dispatch_output.hidden_states
++            _topk_out = getattr(dispatch_output, "topk_output", None)
++            if (
++                _csf_w13 is not None
++                and _csf_w2 is not None
++                and getattr(_csf_w13, "layout", None) == "nvfp4_16x4"
++                and getattr(_csf_w2, "layout", None) == "nvfp4_16x4"
++                and hasattr(_csf_w13, "slots")
++                and hasattr(_csf_w13, "overflow_raw")
++                and hasattr(_csf_w2, "slots")
++                and hasattr(_csf_w2, "overflow_raw")
++                and 1 <= int(_x.shape[0]) <= 128
++                and getattr(layer, "moe_ep_size", 1) == 1
++                and pair_weight is None
++                and swiglu_alpha is None
++                and swiglu_beta is None
++                and swiglu_limit is None
++                and _topk_out is not None
++                and getattr(_topk_out, "topk_ids", None) is not None
++                and getattr(_topk_out, "topk_weights", None) is not None
++                and getattr(dispatch_output, "hidden_states_scale", None) is None
++                and not getattr(self.runner, "lora_enabled", False)
++            ):
++                from sglang.srt.layers.moe.token_dispatcher.standard import (
++                    StandardCombineInput,
++                    StandardDispatchOutput,
++                )
++
++                _rcfg = self.moe_runner_config
++                if (
++                    isinstance(dispatch_output, StandardDispatchOutput)
++                    and _rcfg.is_gated
++                    and _rcfg.activation == "silu"
++                    and _rcfg.moe_ep_size == 1
++                    and not _rcfg.apply_router_weight_on_input
++                    and not _rcfg.no_combine
++                ):
++                    try:
++                        from quasar.runtime.moe import try_quasar_gated_fp4_moe
++
++                        _csf_quant_info = FlashInferCutlassMoeQuantInfo(
++                            pair_w2_weight=None,
++                            quant_type="fp4",
++                            w13_weight=layer.w13_weight,
++                            w2_weight=layer.w2_weight,
++                            output_dtype=torch.bfloat16,
++                            quant_scales=[
++                                layer.w13_input_scale_quant,
++                                _csf_w13,
++                                layer.g1_alphas,
++                                layer.w2_input_scale_quant,
++                                _csf_w2,
++                                layer.g2_alphas,
++                            ],
++                            swiglu_alpha=None,
++                            swiglu_beta=None,
++                            swiglu_limit=None,
++                            apply_routed_scaling_factor=False,
++                        )
++                        _q_out = try_quasar_gated_fp4_moe(
++                            x=_x,
++                            quant_info=_csf_quant_info,
++                            topk_ids=_topk_out.topk_ids,
++                            topk_weights=_topk_out.topk_weights if _topk_out.topk_weights.dtype == torch.float32 else _topk_out.topk_weights.to(torch.float32),
++                            output_dtype=torch.bfloat16,
++                            moe_tp_size=_rcfg.moe_tp_size,
++                            layer=layer,
++                        )
++                        if _q_out is not None:
++                            return StandardCombineInput(hidden_states=_q_out)
++                    except ImportError:
++                        pass
 +            w13_sf = layer.w13_blockscale_swizzled
 +            w2_sf = layer.w2_blockscale_swizzled
-+            if getattr(layer, "_quasar_csf_w13_sf", None) is not None:
++            if _csf_w13 is not None:
 +                from quasar.kernels.csf_scales_sm120 import (
 +                    materialize_csf_moe_scales,
 +                )
 +
-+                _topk_out = getattr(dispatch_output, "topk_output", None)
 +                _local_topk = (
 +                    getattr(_topk_out, "topk_ids", None)
 +                    if getattr(layer, "moe_ep_size", 1) == 1
@@ -130,12 +285,12 @@ index 6eb1ab34..e7206915 100755
 +                w13_sf, w2_sf = materialize_csf_moe_scales(
 +                    layer,
 +                    topk_ids=_local_topk,
-+                    num_tokens=int(dispatch_output.hidden_states.shape[0]),
++                    num_tokens=int(_x.shape[0]),
 +                )
              quant_info = FlashInferCutlassMoeQuantInfo(
                  pair_w2_weight=pair_weight,
                  quant_type="fp4",
-@@ -3797,10 +3834,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
+@@ -3797,10 +3912,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                  output_dtype=torch.bfloat16,
                  quant_scales=[
                      layer.w13_input_scale_quant,
@@ -517,7 +672,7 @@ index 3e9cbdcb..d15ccb4e 100644
      out._quasar_fc2_normed = True
      return out
 diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
-index 7de6722e..c11de263 100644
+index 7de6722e..1e5587d8 100644
 --- a/python/sglang/srt/models/qwen2_moe.py
 +++ b/python/sglang/srt/models/qwen2_moe.py
 @@ -569,6 +569,234 @@ def _quasar_fused_router_topk_output(
@@ -796,7 +951,7 @@ diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qw
 index a115a71b..10f56fc9 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -4225,6 +4225,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -4225,6 +4225,40 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
              logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
          self.model.prewarm_fused_hc()
          prewarm_quasar_sm120_prefill_and_wide_kernels(self)
@@ -808,6 +963,32 @@ index a115a71b..10f56fc9 100644
 +            if isinstance(_m, Qwen2MoeSparseMoeBlock):
 +                if _maybe_prealloc_quasar_persistent_hc_moe(_m):
 +                    break
++        # Ensure cached Triton .cubin modules are GPU-loaded before KV pool sizing
++        # even when QUASAR_FAST_PREWARM=1 skips cold-boot compilation (0 s C2 TTFT spike).
++        if torch.cuda.is_available():
++            _q_dev = torch.device("cuda", torch.cuda.current_device())
++            try:
++                from quasar.kernels import prefill_fp8_fusion as _q_pf
++
++                _q_pf.preload_for_model(self, _q_dev)
++            except Exception:
++                pass
++            try:
++                from quasar.kernels import hc_mix_prefill as _q_hcp
++
++                _q_tcfg = getattr(self.config, "text_config", self.config)
++                _q_hs = int(getattr(_q_tcfg, "hidden_size", 0) or 0)
++                _q_hc = int(getattr(_q_tcfg, "hyper_connection_count", 4) or 4)
++                _q_r = int(getattr(_q_tcfg, "hyper_connection_lowrank", 0) or 0)
++                _q_hcp.prewarm(
++                    _q_dev,
++                    hidden_size=_q_hs,
++                    hc_count=_q_hc,
++                    hc_lowrank=_q_r,
++                    with_aux=True,
++                )
++            except Exception:
++                pass
  
      @classmethod
      def get_model_config_for_expert_location(cls, config):

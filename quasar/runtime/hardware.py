@@ -1690,8 +1690,6 @@ def _recommend_base_profile_plan(
             ("QUASAR_CSF_MOE_SCALES", "1"),
             ("QUASAR_CSF_CODEC", "fw4"),
             ("QUASAR_VIT_DYNAMIC_OFFLOAD", "1"),
-            ("QUASAR_PERSISTENT_HC_MOE_WITH_SHARED_MAX_M", "64"),
-            ("QUASAR_PERSISTENT_HC_MOE_MAX_M", "64"),
         )
         if is_agent_venus_125b_high_kv
         else ()
@@ -1733,9 +1731,9 @@ def _recommend_base_profile_plan(
             kv_tokens_96g = 2300000
             mem_frac_96g = 0.88 if hw.is_uma else 0.960
             kv_note_96g = (
-                "~1.77M NVFP4 KV on 1x 96 GB (512K YaRN + csf_fw4 inline M=1..64 + zero-idle-VRAM dynamic ViT offload; >=1.1 GiB post-bench headroom)"
+                "~1.77M NVFP4 KV on 1x 96 GB (512K YaRN + csf_fw4 inline M=1..128 + zero-idle-VRAM dynamic ViT offload; >=1.1 GiB post-bench headroom)"
                 if not hw.is_uma
-                else "2.30M NVFP4 KV (128 GB UMA, 512K YaRN + csf_fw4 inline M=1..64 + dynamic ViT offload)"
+                else "2.30M NVFP4 KV (128 GB UMA, 512K YaRN + csf_fw4 inline M=1..128 + dynamic ViT offload)"
             )
         else:
             kv_tokens_96g = 1480000 if is_agent_venus_125b else 2000000

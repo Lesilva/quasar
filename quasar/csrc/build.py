@@ -55,6 +55,8 @@ load(
         d + "/qf_shortcut_sm120.cu",
         d + "/qf_ple_fast_loader.cpp",
         d + "/qf_safetensors_fast_loader.cpp",
+        d + "/qf_engram_nvme.cpp",
+        d + "/qf_moe_trellis2b_sm120.cu",
     ],
     build_directory=bd,
     verbose=True,

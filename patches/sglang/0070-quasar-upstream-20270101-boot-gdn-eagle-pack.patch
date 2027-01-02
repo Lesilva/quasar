@@ -1,0 +1,457 @@
+# Quasar 0070: Upstream SGLang Jan 1 Boot/EAGLE Pack + Short-Prefill CUDA Graph Pruning
+#
+# Included changes:
+# - SGLang #63068 (base_graph_backend.py, breakable_cuda_graph_backend.py,
+#   full_cuda_graph_backend.py):
+#   Run 1 warmup instead of 2 on subsequent CUDA graph capture shapes by default
+#   (keeping 2 warmups for the initial shape, compiled forwards, and active
+#   per-shape profiling; resetting on cleanup). Halves graph capture warmup cost.
+# - SGLang #62900 (eagle.cuh, eagle_utils.py):
+#   Fuse EAGLE retrieval buffer initialization (retrive_index, retrive_next_token,
+#   retrive_next_sibling) into build_tree_efficient / build_tree_efficient_partial_packed
+#   so CUDA/HIP uses torch.empty instead of launching a separate torch.full(..., -1)
+#   kernel every EAGLE verify step.
+# - Quasar short-prefill CUDA graph _CHUNKED_PREFIX_VARIANTS pruning
+#   (prefill_cuda_graph_runner.py):
+#   Prune chunked-prefix capture variants for short-prefill buckets (<= 256 tokens)
+#   from (1, 2, 4, 8, 16) to (1,) by default (env-overridable via
+#   QUASAR_SHORT_PREFILL_PREFIX_VARIANTS), cutting captured prefill graphs and
+#   prefix capture buffer footprint while falling back cleanly to eager on deep-prefix
+#   short deltas.
+#
+# Note: SGLang #62914 (thread_local capture_error_mode), #62262 (DSA indexer
+# record_stream), #57810 (GDN ReplaySSM pending fold), #60192 (Qwen4 closed </think>
+# grammar), and screened lm_head bs <= 4 graph pruning (0060) are already present
+# in the post-0069 SGLang tree and are intentionally not duplicated here.
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/speculative/eagle.cuh b/python/sglang/kernels/jit/include/sgl_kernel/speculative/eagle.cuh
+index 83c41a4..b3e7e98 100644
+--- a/python/sglang/kernels/jit/include/sgl_kernel/speculative/eagle.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/speculative/eagle.cuh
+@@ -67,14 +67,18 @@ __global__ void build_tree_efficient(
+     tree_mask[token_tree_idx + i] = false;
+   }
+ 
++  const int64_t idx = static_cast<int64_t>(bid) * draft_token_num + tid;
++  retrive_index[idx] = idx;
++  retrive_next_token[idx] = -1;
++  retrive_next_sibling[idx] = -1;
++  // Thread 0 reads and updates link slots initialized by other threads.
++  __syncthreads();
++
+   int position = 0;
+   if (tid == 0) {
+     positions[bid * draft_token_num] = seq_len;
+ 
+-    int retrive_index_offset = bid * draft_token_num;
+     for (int i = draft_token_num - 1; i > 0; --i) {
+-      int current_token_idx = retrive_index_offset + i;
+-      retrive_index[bid * draft_token_num + i] = current_token_idx;
+       int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + i - 1] / topk;
+       int parent_position = 0;
+       if (parent_tb_idx > 0) {
+@@ -93,15 +97,9 @@ __global__ void build_tree_efficient(
+         continue;
+       }
+ 
+-      if (retrive_next_token[bid * draft_token_num + parent_position] == -1) {
+-        retrive_next_token[bid * draft_token_num + parent_position] = i;
+-      } else {
+-        int origin_next_token = retrive_next_token[bid * draft_token_num + parent_position];
+-        retrive_next_token[bid * draft_token_num + parent_position] = i;
+-        retrive_next_sibling[bid * draft_token_num + i] = origin_next_token;
+-      }
++      retrive_next_sibling[bid * draft_token_num + i] = retrive_next_token[bid * draft_token_num + parent_position];
++      retrive_next_token[bid * draft_token_num + parent_position] = i;
+     }
+-    retrive_index[bid * draft_token_num] = bid * draft_token_num;
+   } else {
+     int cur_position = tid - 1;
+     while (true) {
+@@ -154,14 +152,18 @@ __global__ void build_tree_efficient_partial_packed(
+   int token_tree_idx = (bid * draft_token_num + tid) * num_bytes_per_item;
+   tree_mask[token_tree_idx] = 1;  // little endian
+ 
++  const int64_t idx = static_cast<int64_t>(bid) * draft_token_num + tid;
++  retrive_index[idx] = idx;
++  retrive_next_token[idx] = -1;
++  retrive_next_sibling[idx] = -1;
++  // Thread 0 reads and updates link slots initialized by other threads.
++  __syncthreads();
++
+   int position = 0;
+   if (tid == 0) {
+     positions[bid * draft_token_num] = seq_len;
+ 
+-    int retrive_index_offset = bid * draft_token_num;
+     for (int i = draft_token_num - 1; i > 0; --i) {
+-      int current_token_idx = retrive_index_offset + i;
+-      retrive_index[bid * draft_token_num + i] = current_token_idx;
+       int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + i - 1] / topk;
+       int parent_position = 0;
+       if (parent_tb_idx > 0) {
+@@ -180,15 +182,9 @@ __global__ void build_tree_efficient_partial_packed(
+         continue;
+       }
+ 
+-      if (retrive_next_token[bid * draft_token_num + parent_position] == -1) {
+-        retrive_next_token[bid * draft_token_num + parent_position] = i;
+-      } else {
+-        int origin_next_token = retrive_next_token[bid * draft_token_num + parent_position];
+-        retrive_next_token[bid * draft_token_num + parent_position] = i;
+-        retrive_next_sibling[bid * draft_token_num + i] = origin_next_token;
+-      }
++      retrive_next_sibling[bid * draft_token_num + i] = retrive_next_token[bid * draft_token_num + parent_position];
++      retrive_next_token[bid * draft_token_num + parent_position] = i;
+     }
+-    retrive_index[bid * draft_token_num] = bid * draft_token_num;
+   } else {
+     int cur_position = tid - 1;
+     while (true) {
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index 92e6450..e8d3a98 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -233,6 +233,40 @@ def _prefill_graph_pad_guard_enabled() -> bool:
+ # Prefix attention adds one loop body per chunk to the captured topology, so
+ # capture a small geometric set and round each replay up to the nearest one.
+ _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
++# Short prefill buckets (<= 256 tokens) rarely need multi-chunk prefix variants;
++# pruning them to (1,) by default cuts captured prefill graph count and startup
++# overhead while falling back cleanly to eager on deep-prefix short deltas.
++_SHORT_PREFILL_PREFIX_MAX_TOKENS = 256
++
++
++def _resolve_short_prefill_prefix_variants(
++    full_variants: tuple[int, ...],
++) -> tuple[int, ...]:
++    raw = os.environ.get("QUASAR_SHORT_PREFILL_PREFIX_VARIANTS", "1").strip().lower()
++    if raw in ("all", "full", "default"):
++        return full_variants
++    if raw in ("", "0", "none", "off", "false"):
++        return ()
++    requested: list[int] = []
++    for part in raw.split(","):
++        token = part.strip()
++        if not token:
++            continue
++        try:
++            val = int(token)
++        except ValueError:
++            logger.warning(
++                "Quasar: ignoring invalid QUASAR_SHORT_PREFILL_PREFIX_VARIANTS=%r; "
++                "using (1,).",
++                raw,
++            )
++            return tuple(n for n in full_variants if n == 1)
++        if val > 0:
++            requested.append(val)
++    if not requested:
++        return ()
++    allowed = set(requested)
++    return tuple(n for n in full_variants if n in allowed)
+ 
+ 
+ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
+@@ -775,6 +809,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         self._prefix_chunk_capacity = 0
+         self._prefix_max_len = 0
+         self._prefix_capture_variants: tuple[int, ...] = ()
++        self._short_prefix_capture_variants: tuple[int, ...] = ()
+         self._prefix_capture_batches: Dict[ShapeKey, ForwardBatch] = {}
+         self._prefix_capture_buffers: Optional[_ChunkedPrefixCaptureBuffers] = None
+         if self._capture_chunked_prefix:
+@@ -795,15 +830,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+             self._prefix_capture_variants = tuple(
+                 n for n in _CHUNKED_PREFIX_VARIANTS if n // 2 < max_real_chunks
+             )
++            self._short_prefix_capture_variants = _resolve_short_prefill_prefix_variants(
++                self._prefix_capture_variants
++            )
+             self._prefix_capture_buffers = self._create_chunked_prefix_buffers()
++            short_suffix = (
++                f", short_variants(<={_SHORT_PREFILL_PREFIX_MAX_TOKENS})="
++                f"{self._short_prefix_capture_variants}"
++                if self._short_prefix_capture_variants != self._prefix_capture_variants
++                else ""
++            )
+             logger.info(
+                 "Full prefill CUDA graph cached-prefix chunks: "
+                 "%d aggregate tokens/chunk (%d/request x %d slots), "
+-                "variants=%s (%s)",
++                "variants=%s%s (%s)",
+                 self._prefix_chunk_capacity,
+                 self._prefix_chunk_len,
+                 self._capture_req_slots,
+                 self._prefix_capture_variants,
++                short_suffix,
+                 (
+                     "configured"
+                     if prefix_config.full_prefill_prefix_chunk_tokens is not None
+@@ -1371,20 +1416,38 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         prefix_chunk_len = max(requested_capacity // capture_req_slots, 1)
+         return prefix_chunk_len, prefix_chunk_len * capture_req_slots
+ 
+-    def _select_prefix_capture_chunks(self, max_prefix_len: int) -> Optional[int]:
++    def _prefix_variants_for_tokens(
++        self, num_tokens: Optional[int] = None
++    ) -> tuple[int, ...]:
++        if (
++            num_tokens is not None
++            and num_tokens <= _SHORT_PREFILL_PREFIX_MAX_TOKENS
++        ):
++            return self._short_prefix_capture_variants
++        return self._prefix_capture_variants
++
++    def _select_prefix_capture_chunks(
++        self, max_prefix_len: int, num_tokens: Optional[int] = None
++    ) -> Optional[int]:
+         """Smallest captured variant covering max_prefix_len, or None."""
+         real_n = _ceil_div(max_prefix_len, self._prefix_chunk_len)
+-        return next((n for n in self._prefix_capture_variants if n >= real_n), None)
++        variants = self._prefix_variants_for_tokens(num_tokens)
++        return next((n for n in variants if n >= real_n), None)
+ 
+     def _has_uncapturable_chunked_prefix(
+-        self, prefix_lens: Sequence[int] | None
++        self,
++        prefix_lens: Sequence[int] | None,
++        num_tokens: Optional[int] = None,
+     ) -> bool:
+         if not self._capture_chunked_prefix or prefix_lens is None:
+             return False
+         max_prefix_len = max(prefix_lens, default=0)
+         return (
+             max_prefix_len > 0
+-            and self._select_prefix_capture_chunks(max_prefix_len) is None
++            and self._select_prefix_capture_chunks(
++                max_prefix_len, num_tokens=num_tokens
++            )
++            is None
+         )
+ 
+     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
+@@ -1399,16 +1462,28 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                 forward_batch.dp_prefill_cuda_graph_max_prefix_len,
+             )
+             if max_prefix_len > 0:
+-                captured_n = self._select_prefix_capture_chunks(max_prefix_len)
++                captured_n = self._select_prefix_capture_chunks(
++                    max_prefix_len, num_tokens=num_tokens
++                )
+                 assert captured_n is not None, (
+                     "prefix batch has no captured FullCG variant"
+                 )
+                 variant = _chunked_prefix_variant(captured_n)
+         return ShapeKey(size=num_tokens, variant_label=variant)
+ 
+-    def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
++    def _create_chunked_prefix_buffers(
++        self,
++    ) -> Optional[_ChunkedPrefixCaptureBuffers]:
+         """Allocate the stable chunk-metadata tensors shared by all variants."""
+-        max_chunks = max(self._prefix_capture_variants)
++        max_chunks = max(
++            (
++                max(self._prefix_variants_for_tokens(n), default=0)
++                for n in self.capture_num_tokens
++            ),
++            default=0,
++        )
++        if max_chunks == 0:
++            return None
+         bs = self._capture_req_slots
+         starts_cpu = (
+             (torch.arange(max_chunks, dtype=torch.int32) * self._prefix_chunk_len)
+@@ -1750,6 +1825,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         # captures (e.g. [4096] or [2048]) do not bypass the 2x padding guard
+         # on small multi-turn prefill deltas.
+         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
++        if self._has_uncapturable_chunked_prefix(
++            prefix_lens, num_tokens=padded_num_tokens
++        ):
++            return False
+         route_matches = self._backend_prefill_graph_replay_matches_eager
+         if route_matches is not None and not route_matches(
+             batch_size, num_tokens, padded_num_tokens
+@@ -2213,7 +2292,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         dp_flags.prefill_graph_shape_has_rank_barrier = False
+         self.capture_one_shape(num_tokens)
+         if self._capture_chunked_prefix:
+-            for captured_n in self._prefix_capture_variants:
++            for captured_n in self._prefix_variants_for_tokens(num_tokens):
+                 self.capture_one_shape(
+                     num_tokens,
+                     prefix_num_chunks=captured_n,
+diff --git a/python/sglang/srt/model_executor/runner_backend/base_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/base_graph_backend.py
+index 28e1870..5a2f3bb 100644
+--- a/python/sglang/srt/model_executor/runner_backend/base_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/base_graph_backend.py
+@@ -16,6 +16,7 @@
+ from __future__ import annotations
+ 
+ from abc import ABC, abstractmethod
++from contextlib import contextmanager
+ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+ 
+ import torch
+@@ -54,6 +55,9 @@ class BaseGraphBackend(ABC):
+         backend must retain when its graph records their tensor addresses.
+     """
+ 
++    _has_warmed_up: bool = False
++    _capturing_compiled_forward: bool = False
++
+     @property
+     def supports_shared_read_events(self) -> bool:
+         """Whether the runner publishes shared-buffer read completion events."""
+@@ -67,11 +71,39 @@ class BaseGraphBackend(ABC):
+         """Whether device-specific replay input preparation is complete."""
+         return False
+ 
++    @contextmanager
+     def prepare_capture_forward(self, model, enable_compile, **kwargs):
+         """Yield the capture forward callable; restore temporary state on exit."""
+         from sglang.srt.compilation import torch_compile_decoration
+ 
+-        return torch_compile_decoration.patch_model(model, enable_compile, **kwargs)
++        prev = self._capturing_compiled_forward
++        self._capturing_compiled_forward = bool(enable_compile)
++        try:
++            with torch_compile_decoration.patch_model(
++                model, enable_compile, **kwargs
++            ) as forward:
++                yield forward
++        finally:
++            self._capturing_compiled_forward = prev
++
++    def _active_per_shape_profiler(self):
++        runner = getattr(self, "_cuda_graph_runner", None)
++        if runner is None or not getattr(runner, "enable_profile_cuda_graph", False):
++            return None
++        return getattr(runner, "_profiler", None)
++
++    def _num_warmups_before_capture(self) -> int:
++        # The first captured shape warms one-time device state and measures
++        # steady-state pool size on its second pass; compiled forwards compile
++        # on pass 1 and run the compiled wrapper once before stream capture;
++        # per-shape profiling uses a wait=2 schedule before its active window.
++        if (
++            not self._has_warmed_up
++            or self._capturing_compiled_forward
++            or self._active_per_shape_profiler() is not None
++        ):
++            return 2
++        return 1
+ 
+     def capture_profile_context(self, options):
+         from sglang.srt.model_executor.runner_backend.capture_profile import (
+diff --git a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+index 3bef64e..9c6356b 100644
+--- a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+@@ -103,6 +103,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+             )
+         self._shared_output_buffer: Optional[Any] = None
+         self._precarve = GraphPoolPrecarve()
++        self._has_warmed_up = False
+         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
+             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+         )
+@@ -177,13 +178,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+                 self._shared_output_buffer = None
+ 
+         warmup_out = None
+-        for _ in range(2):
++        for _ in range(self._num_warmups_before_capture()):
+             self._device_module.synchronize()
+             self._tp_group.barrier()
+             with self._precarve.measure():
+                 warmup_out = forward_fn()
+             if post_warmup_hook is not None:
+                 post_warmup_hook()
++        self._has_warmed_up = True
+ 
+         graph, stored = self._capture_body(
+             shape_key=shape_key, forward_fn=forward_fn, warmup_out=warmup_out
+@@ -373,6 +375,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
+     def cleanup(self) -> None:
+         sync_graph_pool_reader_events()
+         self.close()
++        self._has_warmed_up = False
+         if self._graphs and is_cuda_alike():
+             # Unverified on other devices, whose graphs are left to the GC.
+             for graph in self._graphs.values():
+diff --git a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+index cf080d5..52237fa 100644
+--- a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+@@ -165,6 +165,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
+         self._tp_group = get_parallel().tp_group
+         self._capture_stream: Optional[torch.cuda.Stream] = None
+         self._precarve = GraphPoolPrecarve()
++        self._has_warmed_up = False
+         self._reuse_output_buffer = reuse_output_buffer
+         self._output_buffer: Optional[Any] = None
+         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
+@@ -217,28 +218,25 @@ class FullCudaGraphBackend(BaseGraphBackend):
+         # With --enable-profile-cuda-graph alone the runner leaves _profiler None
+         # (its unscheduled profiler records the whole capture in one pass), so no
+         # stepping happens here.
+-        runner = self._cuda_graph_runner
+-        profiler = (
+-            getattr(runner, "_profiler", None)
+-            if getattr(runner, "enable_profile_cuda_graph", False)
+-            else None
+-        )
++        profiler = self._active_per_shape_profiler()
+ 
+-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
++        # Warm up so kernels are loaded and one-time setup is paid before capture.
+         # post_warmup_hook lets the attention backend reset state that warmup mutated.
++        num_warmups = self._num_warmups_before_capture()
+         warmup_output = None
+-        for warmup_step in range(2):
++        for warmup_step in range(num_warmups):
+             self._device_module.synchronize()
+             self._tp_group.barrier()
+             with self._precarve.measure():
+                 output = forward_fn()
+-            if self._reuse_output_buffer and warmup_step == 1:
++            if self._reuse_output_buffer and warmup_step == num_warmups - 1:
+                 warmup_output = output
+             del output
+             if profiler is not None:
+                 profiler.step()
+             if post_warmup_hook is not None:
+                 post_warmup_hook()
++        self._has_warmed_up = True
+ 
+         if self._reuse_output_buffer and self._output_buffer is None:
+             # Prefill captures the largest shape first and replays one shape at
+@@ -333,6 +331,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
+         for graph in self._graphs.values():
+             SKIPPABLE.forget(graph)
+             graph.reset()
++        self._has_warmed_up = False
+         self._graphs.clear()
+         self._outputs.clear()
+         self._capture_inputs.clear()
+diff --git a/python/sglang/srt/speculative/eagle_utils.py b/python/sglang/srt/speculative/eagle_utils.py
+index 92de38f..a2eee73 100644
+--- a/python/sglang/srt/speculative/eagle_utils.py
++++ b/python/sglang/srt/speculative/eagle_utils.py
+@@ -406,10 +406,11 @@ def build_tree_kernel_efficient(
+     else:
+         raise NotImplementedError(f"Invalid tree mask: {tree_mask_mode=}")
+ 
+-    # TODO: make them torch.empty and fuse them into `sgl_build_tree_kernel`
+-    retrieve_buf = torch.full(
+-        (3, bs, num_verify_tokens), -1, device=device, dtype=torch.long
++    retrieve_buf = torch.empty(
++        (3, bs, num_verify_tokens), device=device, dtype=torch.long
+     )
++    if not (_is_cuda or _is_hip):
++        retrieve_buf.fill_(-1)
+     retrieve_index, retrieve_next_token, retrieve_next_sibling = retrieve_buf
+     # position: where each token belongs to
+     # e.g. if depth of each draft token is [0, 1, 1, 2] and the prompt length is 7

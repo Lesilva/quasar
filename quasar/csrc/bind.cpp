@@ -30,6 +30,15 @@ at::Tensor nvfp4_moe_tc_decode(const at::Tensor & x, const at::Tensor & topk_ids
                                const c10::optional<at::Tensor> & shared_out,
                                const c10::optional<at::Tensor> & shared_gate_w,
                                int64_t shared_event_handle);
+at::Tensor qf_moe_tc_decode_csf_fw4(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
+                                    const at::Tensor & w13, const at::Tensor & w13_fw4_slots,
+                                    const at::Tensor & w13_overflow_raw, const at::Tensor & g1_alpha,
+                                    const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_fw4_slots,
+                                    const at::Tensor & w2_overflow_raw, const at::Tensor & g2_alpha,
+                                    const at::Tensor & a2_gs, bool pdl,
+                                    const c10::optional<at::Tensor> & shared_out,
+                                    const c10::optional<at::Tensor> & shared_gate_w,
+                                    int64_t shared_event_handle);
 bool nvfp4_moe_tc_prealloc(const at::Tensor & like, int64_t max_h, int64_t max_i, int64_t max_topk, int64_t max_e);
 
 at::Tensor nvfp4_moe_zen_prefill(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
@@ -897,6 +906,18 @@ void qf_pack_sparse_mqa_fp8_kv_sm120(
     const at::Tensor& v,
     bool pdl);
 
+void qf_pack_sparse_mqa_kv_and_index_sm120(
+    const at::Tensor& rows,
+    const at::Tensor& loc,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& index_buf,
+    const at::Tensor& index_k,
+    const at::Tensor& norm_weight,
+    const c10::optional<at::Tensor>& norm_bias,
+    double norm_eps,
+    bool pdl);
+
 // v0.48.0 Track 3 & Track 4: Persistent HC Boundary Fusion, CSF-FW4, & Lossless Screened Verify lm_head
 at::Tensor qf_persistent_hc_moe_csf_fw4(
     const at::Tensor& x,
@@ -1256,6 +1277,27 @@ at::Tensor qf_moe_mxfp4_prefill_w4a8_sparse(
     int64_t variant,
     bool use_sparse_mask);
 
+int64_t qf_pread_engram_direct_into_pinned(
+    int fd,
+    const at::Tensor& row_indices,
+    int64_t row_bytes,
+    int64_t base_offset,
+    const at::Tensor& out_u8,
+    bool use_direct,
+    int64_t num_threads,
+    int64_t merge_gap_bytes);
+
+at::Tensor qf_moe_trellis2b_decode_sm120(
+    const at::Tensor& x_bf16,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w_packed_u8,
+    const at::Tensor& codebook_fp16x2,
+    const at::Tensor& group_scales_bf16,
+    int64_t H,
+    int64_t N,
+    bool pdl);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_decode", &nvfp4_moe_decode, "decode-size NVFP4 W4A4 MoE (1..16 tokens, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
@@ -1266,6 +1308,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nvfp4_moe_tc_decode", &nvfp4_moe_tc_decode, "SM120 TC NVFP4 W4A4 MoE (1..128 tokens, generic H%128==0, I%64==0, topk<=32, E<=1024, optional fused shared-expert gate-add)",
           py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"), py::arg("w13"), py::arg("w13_sf"), py::arg("g1_alpha"),
           py::arg("a1_gs"), py::arg("w2"), py::arg("w2_sf"), py::arg("g2_alpha"), py::arg("a2_gs"), py::arg("pdl") = true,
+          py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt, py::arg("shared_event") = 0);
+    m.def("qf_moe_tc_decode_csf_fw4", &qf_moe_tc_decode_csf_fw4,
+          "SM120 TC NVFP4 W4A4 MoE (1..128 tokens) with zero-SMEM inline 16x4 CSF-FW4 scale decompression (0-ULP exact, 0 B decode scratch)",
+          py::arg("x"), py::arg("topk_ids"), py::arg("topk_w"),
+          py::arg("w13"), py::arg("w13_fw4_slots"), py::arg("w13_overflow_raw"),
+          py::arg("g1_alpha"), py::arg("a1_gs"),
+          py::arg("w2"), py::arg("w2_fw4_slots"), py::arg("w2_overflow_raw"),
+          py::arg("g2_alpha"), py::arg("a2_gs"),
+          py::arg("pdl") = true,
           py::arg("shared_out") = c10::nullopt, py::arg("shared_gate_w") = c10::nullopt, py::arg("shared_event") = 0);
     m.def("nvfp4_moe_tc_prealloc", &nvfp4_moe_tc_prealloc, "allocate persistent qf_moe_tc workspace on like.device",
           py::arg("like"), py::arg("max_h") = 2560, py::arg("max_i") = 640, py::arg("max_topk") = 10, py::arg("max_e") = 512);
@@ -1782,6 +1833,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qf_pack_sparse_mqa_fp8_kv_sm120", &qf_pack_sparse_mqa_fp8_kv_sm120,
           "SM120 AOT PTX cvt.rn.satfinite.e4m3x2.f32 FP8 Sparse-MQA KV writer (528B/tok, 0-ULP vs Triton)",
           py::arg("rows"), py::arg("loc"), py::arg("k"), py::arg("v"), py::arg("pdl") = true);
+    m.def("qf_pack_sparse_mqa_kv_and_index_sm120", &qf_pack_sparse_mqa_kv_and_index_sm120,
+          "SM120 single-launch fused Sparse-MQA KV (288B NVFP4 or 528B FP8) + Indexer K (LayerNorm+FP8+scale) writer",
+          py::arg("rows"), py::arg("loc"), py::arg("k"), py::arg("v"),
+          py::arg("index_buf"), py::arg("index_k"),
+          py::arg("norm_weight"), py::arg("norm_bias") = c10::nullopt,
+          py::arg("norm_eps") = 1e-6, py::arg("pdl") = true);
     m.def("qf_persistent_hc_moe_csf_fw4", &qf_persistent_hc_moe_csf_fw4,
           "GB202 3-CTA/SM persistent NVFP4 MoE with zero-SMEM inline fixed-36B CSF-FW4 scale decompression",
           py::arg("x"), py::arg("gate_w"),
@@ -1978,4 +2035,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("w1"), py::arg("w1_scale"), py::arg("w2"), py::arg("w2_scale"),
           py::arg("clamp_limit") = 16.0, py::arg("out_opt") = c10::nullopt,
           py::arg("pdl") = true, py::arg("variant") = 0, py::arg("use_sparse_mask") = true);
+    m.def("qf_pread_engram_direct_into_pinned", &qf_pread_engram_direct_into_pinned,
+          "GIL-free multi-threaded O_DIRECT coalesced Engram/PLE row gather directly into pinned uint8 tensor",
+          py::arg("fd"), py::arg("row_indices"), py::arg("row_bytes"),
+          py::arg("base_offset"), py::arg("out_u8"),
+          py::arg("use_direct") = true, py::arg("num_threads") = 8,
+          py::arg("merge_gap_bytes") = 4096);
+    m.def("qf_moe_trellis2b_decode_sm120", &qf_moe_trellis2b_decode_sm120,
+          "SM120/SM121 prototype 2.25 bpw block-128 codebook/trellis fused MoE decode kernel (M=1..16, L2::evict_first + SMEM LUT + FP16 TC MMA)",
+          py::arg("x_bf16"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("w_packed_u8"), py::arg("codebook_fp16x2"), py::arg("group_scales_bf16"),
+          py::arg("H"), py::arg("N"), py::arg("pdl") = true);
 }

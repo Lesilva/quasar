@@ -45,7 +45,6 @@ Environment controls:
 from __future__ import annotations
 
 import functools
-import gc
 import logging
 import os
 from types import SimpleNamespace
@@ -904,6 +903,12 @@ def maybe_quantize_mistral5_latent_mxfp8(root: torch.nn.Module) -> tuple[int, in
             touched_devices.add(q_w.device)
             reclaimed_bytes += max(0, before_bytes - after_bytes)
             num_quantized += 1
+            del w_contig
+            try:
+                if old_weight.is_cuda and old_weight.untyped_storage().nbytes() > 0:
+                    old_weight.untyped_storage().resize_(0)
+            except Exception:
+                pass
             del old_weight
 
     if num_quantized > 0:
@@ -915,7 +920,6 @@ def maybe_quantize_mistral5_latent_mxfp8(root: torch.nn.Module) -> tuple[int, in
                     _gemv_prealloc(torch.empty((1,), device=dev, dtype=torch.bfloat16))
                 except ImportError:
                     pass
-            gc.collect()
             torch.cuda.empty_cache()
         _, _, fi_backend = _probe_flashinfer_mxfp8()
         if prefill_only:

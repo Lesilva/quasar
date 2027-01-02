@@ -4,6 +4,43 @@ All notable releases of **Quasar** are documented in this file.
 
 ---
 
+## [v0.52.0] - 2027-01-02
+
+### Highlights
+- **All-Time 350 W Records Across `NemoChonk-Nano-95B` (`C1 368.3 dec`, `C16 1,779.7`, `103K 22,465`, `314K 20,104`), `Qwen4-35B` (`C1 755.0 dec`, `1.32 ms` TPOT), and `Agent-Venus-125B` (`128K 18,038` & High-KV `C16 +11.4%`)**:
+  - **`NemoChonk-Nano-95B` (`mistral5-nano`)**: Added a single-launch 2-warp fused KV-pack + index-pack kernel (`qf_pack_sparse_mqa_kv_and_index_sm120`, 0-ULP on both NVFP4-288B and FP8-528B), double-buffered Marlin quad loads + `kg`-cached scale reuse in `qf_moe_mxfp4_c2_sparse.cu`, and O(1) rename-aware lossless copy speculation with KV-safe redundant-draft skipping (`suffix_proposer.py`). Live 350 W results (`46 s` warm boot, `4,057 MiB` free VRAM): **`C1 368.3 dec / 344.0 agg (2.72 ms TPOT, +37.7% vs v0.51.0)`**, **`C16 T=0.0 1,779.7 tok/s`** (all-time record, `+49.9%` vs Hyperflare `v0.8.0`, `+27.7%` vs Basalt `v0.12.0`, `+41.1%` vs Penny Royal `v3.5.4`), **`C16 T=0.7 1,591.4 tok/s`**, **`103.3K 22,465.1 tok/s` (`4.60 s`, `1.86 ms` TPOT)**, and **`313.8K 20,103.6 tok/s` (`15.61 s`, first `>20K/s`)**.
+  - **`Qwen4-35B-A3B-NVFP4` + DFlash2 (`qwen4-35b-8m`)**: Combined KV-safe redundant-draft skipping, DFlash2 `W<=16` wide suffix verify on GDN ReplaySSM, `QUASAR_PERSISTENT_HC_BOUNDARY_FUSE=1`, and calibrated `M=1..32` persistent HC MoE with `L2::256B` Tile-Union QSA prefill (`SmemFP8<8> 45.9 → 35.7 KiB`). Live 350 W results (`19.1 GiB` free VRAM): **`C1 755.0 dec / 647.9 agg (1.32 ms TPOT, +54% vs v0.50.0)`**, **`C2 756.7 tok/s` (`+7.5%`)**, **`C16 T=0.0 2,547.3 tok/s` (`128 ms` TTFT, `12.90 ms` ITL95)**, and **`128K 37,988.4 tok/s` (`3.37 s`)**.
+  - **`Agent-Venus-125B` (`agent-venus-125b-512k` & `agent-venus-125b-high-kv`)**: Added pipelined zero-scratch inline `CSF-FW4` decode (`qf_moe_tc_decode_csf_fw4`, 0-ULP `M=1..128`, `0 B` stack / `0` spills), Hybrid Dual-BM `ZenMoE` prefill (`variant=6`, `BM=128` hot / `BM=64` cold with wave-interleaved scheduling on `E>=512`), and L2-swizzled Tile-Union QSA prefill. Live 350 W results: Standard `512K` reached **`128K 18,037.7 tok/s` (`7.095 s` new record)** and **`C1 257.8 dec / C16 1,197.7`** (`1,277 MiB` free VRAM); High-KV (`1.72M` KV, `0 B` idle ViT) jumped **`+11.4%` at `C16 T=0.0` (`1,013.9 → 1,129.7 tok/s`)** and **`16,316.3 tok/s` at `128K`** with `1,049 MiB` post-bench free VRAM and `0` Triton warnings.
+- **Startup, Preload & Zero-Stall Upgrade Hardening**:
+  - Removed 48× per-layer `gc.collect()` stalls during CSF scale compression (cutting 48-layer High-KV CSF compression from **`14 s → <1 s`**), parallelized chunked `cudaHostRegister` (`4.52 → 2.79 s`), overlapped async `.ple.bin` warm-load behind target safetensors streaming, and reused the `512 MiB` pinned ring buffer across target + MTP with automatic 10 s idle release.
+  - Preloaded cached Triton `.cubin`s (`prefill_fp8_fusion`, `hc_mix_prefill` incl. `sk1_odd`) before KV allocation and ensured `GDNAttnBackend.prewarm_flashinfer_extend()` always runs at startup (`0.1 s` warm reload, eliminating `~5.1 s` first-batch CuTe-DSL compile stalls after FlashInfer upgrades).
+- **Upstream SGLang & FlashInfer SM120 Sync (`71` SGLang + `4` FlashInfer Patches)**:
+  - Backported SGLang `#63068` (single-warmup subsequent CUDA graph shapes), `#62900` (fused EAGLE retrieval buffer init), `#63253` (packed NVFP4 PLE), `#56604` (`deepseek_v4` SM120 `flashinfer_cutlass` routing), `#50956` (`--hicache-mamba-size`), and short-prefill `_CHUNKED_PREFIX_VARIANTS` pruning (`<= 256` tokens).
+  - Backported FlashInfer `#11598` (on-disk cache for `mm_fp4_sm120_b12x`), `#11558` (GDN chunk-parallel prefill launch plan cache), `#11390` (ReplaySSM `verify_parents` guard), and `#11292` (SM12x `mm_mxfp8` cuDNN preference for `M > 1024`).
+- **Single-Card 96 GB `DeepSeek-V4.1-Flash` (`41f`) Silicon Foundations**:
+  - Added C++ zero-copy `O_DIRECT` Engram gather (`qf_engram_nvme.cpp`, live-verified on `47.7 GiB` `.ple.bin`: **`4.89 ms` / `1.20 GiB/s`, `1.96×` faster than Python, bit-exact**), `AsyncShadowSlotStreamer` (`pcie_expert_streamer.py`, live-verified at **`57.2 GB/s` PCIe Gen5 H2D**, `132.9 µs/expert`, **`49.64%` compute+H2D overlap hiding**), and a `2.25 bpw` SM120 codebook/trellis decode kernel (`qf_moe_trellis2b_sm120.cu`, Cold-L2 verified up to **`1,088.0 GB/s`** at `4096×4096 M=1`, `cos >= 0.999998`).
+
+### Performance Summary (`v0.51.0 → v0.52.0`, `1× RTX PRO 6000 Blackwell 96 GB · 350 W`, `0` Errors)
+
+| Model & Metric (True SSE, `5/5` Functional/VL/Anthropic PASS) | `v0.51.0` (or `v0.50.0`*) | **`v0.52.0`** | Delta |
+|---|---:|---:|---:|
+| **`NemoChonk-Nano-95B`** `C1` Decode / `C16 T=0.0` / `C16 T=0.7` | `267.4` / `1,766.6` / `1,506.7` | **`368.3` / `1,779.7` / `1,591.4 tok/s`** | **`+37.7%` `C1` (`2.72 ms` TPOT) · all-time `C16` records (`+5.6%` `T=0.7`)!** |
+| **`NemoChonk-Nano-95B`** `103.3K` / `313.8K` Cold Prefill (`HIT`) | `22,064.3` / `19,961.6`* | **`22,465.1` (`4.60 s`) / `20,103.6 tok/s`** | **All-time `103K` (`+401`) & first `>20K/s` `314K`!** |
+| **`Qwen4-35B-A3B` 8M DFlash2** `C1` Decode / `C2` / `C16` / `128K` | `448.5–488.7`* / `703.9`* / `2,556.0`* / `38,528`* | **`755.0` (`1.32 ms`) / `756.7` / `2,547.3` / `37,988.4 tok/s`** | **`+54%` `C1` (`1.32 ms` TPOT!) · `+7.5%` `C2` (`128 ms` `C16` TTFT)!** |
+| **`Agent-Venus-125B` 512K** Weight Load / `C1` / `128K` Prefill | `30.8 s` / `250.2` / `17,928.4` | **`26.8 s` / `257.8` / `18,037.7 tok/s` (`7.095 s`)** | **`-4.0 s` load · new `128K` record · `62 s` warm boot (`0.1 s` GDN)!** |
+| **`Agent-Venus-125B` High-KV** (`1.72M` KV, `0 B` idle ViT) Load / `C16` / `128K` | `42.5 s` / `1,013.9` / `15,614` | **`27.5 s` (CSF `<1 s`) / `1,129.7` / `16,316.3 tok/s`** | **`-15.0 s` load · `+11.4%` `C16` (`T=0.7: 1,107.2`) · `0` Triton warnings!** |
+
+### Upgrade & Prebuilt Artifacts
+```bash
+# Prebuilt GHCR Docker image (CUDA 13.2 · PyTorch 2.15.0 · FlashInfer 0.7.8 · SM120a + SM121a fatbin)
+docker pull ghcr.io/lesilva/quasar:v0.52.0
+
+# Zero-Docker native installer (downloads SHA256-verified prebuilt SM12x kernels)
+curl -fsSL https://raw.githubusercontent.com/Lesilva/quasar/main/scripts/install-native.sh | bash
+```
+
+---
+
 ## [v0.51.0] - 2026-12-31
 
 ### Highlights

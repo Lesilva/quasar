@@ -38,34 +38,35 @@
 
 **Quasar** (*Qwen Sparse Attention Runtime*) is an Apache-2.0 inference distribution built on upstream SGLang + FlashInfer for running massive hybrid sparse-attention + linear-attention MoE models (**NemoChonk-Nano-95B-A7B / Mistral 5 Nano** `mistral5-nano`, **Agent-Venus-125BA6B & 35BA3B** `agent-venus-125b`, **Qwen3.8 Flash-Next 524K** `qwen38-flash-next`, **Qwen4-35B-A3B Native 1M** `qwen4-35b-a3b`, and future Qwen4 variants) — plus any standard HuggingFace model (**Llama / DeepSeek / Gemma / Qwen3 / BF16 / FP8** via `--profile generic` auto-detection) — across NVIDIA Blackwell SM12x GPUs with automatic hardware detection (`quasar doctor`) and capability-gated fallback on **SM121 (DGX Spark)**, **SM100 (B200)**, and **SM90 (H100)**.
 
-### Proven Production Performance (`Quasar v0.51.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
+### Proven Production Performance (`Quasar v0.52.0`, 1× RTX PRO 6000 Blackwell 96 GB, 350 W)
 
 <p align="center">
   <img src="assets/bench-card-qwen4-pro6000.svg" alt="Quasar Qwen4-35B-A3B RTX PRO 6000 Benchmark Card" width="49%" />
   <img src="assets/bench-card-qwen38-pro6000.svg" alt="Quasar Qwen3.8-Flash-Next RTX PRO 6000 Benchmark Card" width="49%" />
 </p>
 
-#### Same-GPU Multi-Model Head-to-Head (`2026-12-31`, RTX PRO 6000 96 GB · 350 W)
+#### Same-GPU Multi-Model Head-to-Head (`2027-01-02`, RTX PRO 6000 96 GB · 350 W)
 
 Measured on the exact same RTX PRO 6000 (350 W) across each engine's latest build (`5/5` functional/VL/Anthropic gates PASS & `0` errors; full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). All Quasar CLIs (`serve`, `run`, `switch`, `serve-pro6000.sh`) support `--kv-cache-dtype nvfp4|fp8|bf16` with native SM120 AOT PTX Tensor-Core FP8-KV prefill & decode kernels matching NVFP4 within `2.7%` and automatic anti-OOM KV scaling:
 
-| Metric (`Qwen4-35B-A3B-NVFP4`, True SSE) | Upstream SGLang `main` (`0bcaed99`, `fp8`+`NEXTN`) | Basalt `v0.12.0` `d5f512f9` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.50.0`** (`8.0M` NVFP4 / `4.5M` FP8 + DFlash2) | Quasar vs Upstream SGLang | Quasar vs Basalt `v0.12.0` |
+| Metric (`Qwen4-35B-A3B-NVFP4`, True SSE) | Upstream SGLang `main` (`0bcaed99`, `fp8`+`NEXTN`) | Basalt `v0.12.0` `d5f512f9` (`nvfp4` / `int8`, `1M`) | **Quasar `v0.52.0`** (`8.0M` NVFP4 / `4.5M` FP8 + DFlash2) | Quasar vs Upstream SGLang | Quasar vs Basalt `v0.12.0` |
 |---|---:|---:|---:|---:|---|
-| **GPU KV Pool / Warm Boot / Free VRAM** | `3.75M` / `~255 s` / `2.74 GB` | `13.26M` / `7.92M` elastic (**`2–3 s` API**) | **`8.00M` (`4.5M` `fp8`) / `39–40 s` / `19.6–20.3 GB` free** | **`2.13×` KV · `6.4×` faster boot** | Native HF + GPU PLE · Basalt faster boot |
-| **128K Diverse Needle Prefill** (`TTFT`) | `22,847 tok/s` (`5.61 s`) | `33,726` (`3.80 s`) / `30,763` (`4.16 s`) | **`38,528 tok/s` (`3.32 s`) / FP8 `37,489` (`3.41 s`)** 🏆 | **`1.69×` Prefill (`-2.29 s`!)** | **`+14.2%` vs `nvfp4` · `+25.2%` vs `int8`!** |
-| **C4 · T1 / T2 / T3 Agent TTFT** | `1,549 / 126 / 58 ms` | `740 / 261 / 134 ms` (best) | **`610–639 / 121–128 / 116–140 ms`** (`4.76×–5.14×` cache!) | **`2.54×` T1** (`+40%–+116%` Agg) | **`-17% / 2.04× / 1.15×` lower TTFT** |
-| **C8 · T1 / T2 / T3 Agent Agg** | `320 / 962 / 1,075 tok/s` | `700 / 1,007 / 1,224 tok/s` (best) | **`748–887 / 1,552–1,587 / 1,401–1,645 tok/s`** 🏆 | **`2.3×–2.8× / +61% / +53%`** | **`+27% / +58% / +35%` across all 3 turns!** |
-| **C16 `T=0.0` Agg / TTFT / ITL95** | `1,571.5` (`265 ms` / `18.3 ms`) | `1,941–1,947` (`467–470 ms` / `14.9 ms`) | **`2,556.0 tok/s` (`135 ms` / `13.0 ms`)** 🏆 | **`+62.6%` (`-29%` ITL95)** | **`+31.3%` (`3.5×` TTFT · `-13%` ITL95)** |
-| **C16 `T=0.7` Agg / TTFT / ITL95** | `1,742.0` (`98 ms` / `18.8 ms`) | `1,907–1,938` (`453–456 ms` / `14.8 ms`) | **`2,455.7 tok/s` (`127 ms` / `12.9 ms`, FP8 `2,398`)** 🏆 | **`+41.0%` (`-31%` ITL95)** | **`+26.7%` (`3.6×` TTFT · lowest ITL95!)** |
+| **GPU KV Pool / Warm Boot / Free VRAM** | `3.75M` / `~255 s` / `2.74 GB` | `13.26M` / `7.92M` elastic (**`2–3 s` API**) | **`8.00M` (`4.5M` `fp8`) / `39–40 s` / `19.1–20.3 GB` free** | **`2.13×` KV · `6.4×` faster boot** | Native HF + GPU PLE · Basalt faster boot |
+| **C1 Decode / C2 Agg (`TPOT`)** | — | — *(600 W self-reported)* | **`755.0 dec / 647.9 agg (1.32 ms!)` · `C2 756.7`** 🏆 | **Sub-`1.4 ms` TPOT!** | Native DFlash2 + wide suffix verify |
+| **128K Diverse Needle Prefill** (`TTFT`) | `22,847 tok/s` (`5.61 s`) | `33,726` (`3.80 s`) / `30,763` (`4.16 s`) | **`37,988–38,528 tok/s` (`3.32–3.37 s`) / FP8 `37,489`** 🏆 | **`1.66×–1.69×` Prefill (`-2.24 s`!)** | **`+12.6%–+14.2%` vs `nvfp4` · beats Basalt 600 W 64K!** |
+| **C4 · T1 / T2 / T3 Agent TTFT** | `1,549 / 126 / 58 ms` | `740 / 261 / 134 ms` (best) | **`610–639 / 121–128 / 116–140 ms`** (`4.89×–5.14×` cache!) | **`2.54×` T1** (`+40%–+116%` Agg) | **`-17% / 2.04× / 1.15×` lower TTFT** |
+| **C8 · T1 / T2 / T3 Agent Agg** | `320 / 962 / 1,075 tok/s` | `700 / 1,007 / 1,224 tok/s` (best) | **`748–887 / 1,370–1,587 / 1,245–1,645 tok/s`** 🏆 | **`2.3×–2.8× / +42%–+61%`** | **Sweeps all 3 turns (`+27%–+58%`)!** |
+| **C16 `T=0.0` Agg / TTFT / ITL95** | `1,571.5` (`265 ms` / `18.3 ms`) | `1,941–1,947` (`467–470 ms` / `14.9 ms`) | **`2,547.3 tok/s` (`128 ms` / `12.90 ms`)** 🏆 | **`+62.1%` (`-30%` ITL95)** | **`+30.8%` (`3.6×` TTFT · `-13%` ITL95)** |
+| **C16 `T=0.7` Agg / TTFT / ITL95** | `1,742.0` (`98 ms` / `18.8 ms`) | `1,907–1,938` (`453–456 ms` / `14.8 ms`) | **`2,335.5–2,455.7 tok/s` (`126 ms` / `13.0 ms`)** 🏆 | **`+34%–+41%` (`-31%` ITL95)** | **`+21%–+27%` (`3.6×` TTFT · lowest ITL95!)** |
 
-| Metric (`NemoChonk-Nano-95B` & `Agent-Venus-125B`, True SSE) | Upstream SGLang `main` (`0bcaed99`/`e605`) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.51.0`** | Quasar Advantage |
+| Metric (`NemoChonk-Nano-95B` & `Agent-Venus-125B`, True SSE) | Upstream SGLang `main` (`0bcaed99`/`e605`) | Basalt `v0.12.0` `d5f512f9` (`--kv fp8`, `131K`) | **Quasar `v0.52.0`** | Quasar Advantage |
 |---|---:|---:|---:|---|
-| **`NemoChonk-Nano-95B` · Warm Boot / 103.4K / 66.9K Prefill** | Cannot boot on SM12x | `2 s` API / `18,566` / `— tok/s` | **`45 s` / `22,064–22,332` (`4.63–4.68 s`) / `22,486 tok/s`** 🏆 | **24T parallel loader + MTP skip (`0.53 s`) · sweeps 350 W Hyperflare `v0.8.0` & `+20%` vs Basalt!** |
-| **`NemoChonk-Nano-95B` · `det_c1` Edit / C8 / C16 (`T=0.0`)** | Cannot boot on SM12x | `474.5` / `1,095.6` / `1,394.0` | **`378.5` (`+36%`) / `1,163–1,188` / `1,766.6 tok/s`** 🏆 | **Zero-extra-VRAM Union-K TC Sparse C2 · `+49%` `C16` vs Hyperflare `v0.8.0` · `+26.7%` vs Basalt!** |
-| **`NemoChonk-Nano-95B` · 16K Agent `C4 T3` / `C8 T3`** | Cannot boot on SM12x | `687.1` / `885.0` | **`807.4` (`11.84×`) / `1,191.6 tok/s`** 🏆 | **Sweeps all 6/6 turns (`+17.5%` C4 / `+34.6%` C8 · `1.94×` Hyperflare!)** |
-| **`Agent-Venus-125B` (512K) · Warm Boot / `C16 T=0.0` / `128K`** | `—` / `275.5` / `5,839` | — | **`62 s` (`1.72×` faster!) / `1,208.4` (`T=0.7: 1,145–1,148`) / `17,928 tok/s`** 🏆 | **24T parallel loader (`4.71 GiB/s`) + High-KV `1.74M` profile (`0 B` idle ViT) · `4.39×` `C16` vs Upstream!** |
+| **`NemoChonk-Nano-95B` · Warm Boot / `103.3K` / `313.8K` Prefill** | Cannot boot on SM12x | `2 s` API / `18,566` / `— tok/s` | **`46 s` / `22,465.1` (`4.60 s`, `1.86 ms` TPOT) / `20,103.6 tok/s`** 🏆 | **Fused KV+Idx pack + 24T loader · sweeps 350 W Hyperflare (`+2.7%`) & Basalt (`+21.0%`) · first `>20K/s` `314K`!** |
+| **`NemoChonk-Nano-95B` · `C1` Decode / `C16 T=0.0` / `C16 T=0.7`** | Cannot boot on SM12x | `474.5` (`det_c1`) / `1,394.0` / `1,293.1` | **`368.3` (`2.72 ms`) / `1,779.7` / `1,591.4 tok/s`** 🏆 | **Double-buffered Marlin Sparse C2 + rename-aware copy spec · `+49.9%` `C16` vs Hyperflare · `+27.7%` vs Basalt!** |
+| **`NemoChonk-Nano-95B` · 16K Agent `C4 T3` / `C8 T3`** | Cannot boot on SM12x | `687.1` / `885.0` | **`807.4` (`11.84×`) / `1,051–1,192 tok/s`** 🏆 | **Sweeps all 6/6 turns (`+17.5%` C4 / up to `+34.6%` C8 · up to `1.94×` Hyperflare!)** |
+| **`Agent-Venus-125B` (512K) · Warm Boot / `C16 T=0.0` / `128K`** | `—` / `275.5` / `5,839` | — | **`62 s` / `1,197.7` (High-KV `1.72M`: `1,129.7`, `+11.4%`) / `18,037.7 tok/s`** 🏆 | **Pipelined inline `CSF-FW4` TC + Hybrid Dual-BM `ZenMoE` + Tile-Union QSA · `4.35×` `C16` & `3.09×` `128K` vs Upstream!** |
 
-> **Honest summary**: At identical **350 W PL Linux + True SSE** against **Hyperflare `v0.8.0`**, **Basalt `v0.12.0` (`d5f512f9`)**, **Penny Royal `v3.5.4`**, and **unpatched Upstream SGLang `main`**, **`Quasar v0.51.0`** holds the **overall 350 W crowns for cold prefill, concurrency, KV capacity, and multi-turn coding agents across all three flagship models** — hitting **`45 s` warm boot / `1,766.6 tok/s` `C16` (default zero-extra-VRAM Union-K TC Sparse C2) / `22,064–22,332` `103K` / `378.5` code-edit / `1,192` Agent `C8 T3`** on `NemoChonk-Nano-95B`, **`38,528` `128K` NVFP4 / `37,489` `128K` Native FP8-KV / `39–40 s` warm boot / `2,556` `C16`** on `Qwen4-35B`, and **`62 s` warm boot / `1,208.4` `C16` / `17,928` `128K`** (plus **`1.74M` KV** via `agent-venus-125b-high-kv` with `0 B` idle ViT VRAM) on `Agent-Venus-125B` 512K. **Basalt `v0.12.0`** retains advantages in cold API boot (`2–3 s`) and single-stream `C1`, while **Hyperflare `v0.8.1`** achieves higher raw throughput at **600 W PL**. Full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md).
+> **Honest summary**: At identical **350 W PL Linux + True SSE** against **Hyperflare `v0.8.0`/`v0.8.1`**, **Basalt `v0.12.0` (`d5f512f9`)**, **Penny Royal `v3.5.4`**, and **unpatched Upstream SGLang `main`**, **`Quasar v0.52.0`** holds the **overall 350 W crowns for cold prefill, concurrency, KV capacity, and multi-turn coding agents across all three flagship models** — hitting **`C1 368.3 dec` (`+37.7%`) / `C16 T=0.0 1,779.7` / `C16 T=0.7 1,591.4` / `103.3K 22,465.1` (`4.60 s`) / `313.8K 20,103.6` / `46 s` warm boot** on `NemoChonk-Nano-95B`, **`C1 755.0 dec` (`1.32 ms` TPOT, `+54%`) / `C16 2,547.3` (`128 ms` TTFT) / `128K 37,988–38,528`** on `Qwen4-35B`, and **`62 s` warm boot / `128K 18,037.7` (`7.095 s`) / `C16 1,197.7`** (plus **`agent-venus-125b-high-kv` `1.72M` KV at `1,129.7` `C16` (`+11.4%`), `<1 s` CSF, `0 B` idle ViT**) on `Agent-Venus-125B` 512K. **Basalt `v0.12.0`** retains advantages in cold API boot (`2–3 s`) and single-stream `C1` on NemoChonk (`300 W 386–406`), while **Hyperflare `v0.8.1`** focuses on 600 W and multi-GPU `DeepSeek-V4.1-Flash`. Full breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md).
 
 #### A. `Qwen4-35B-A3B-NVFP4` (`--profile qwen4-35b-1m | qwen4-35b-8m`, Native 1M Context, 96K FR-Spec + NVFP4 Draft Head + FP8 Draft Ring)
 
@@ -113,10 +114,10 @@ See [CHANGELOG.md](CHANGELOG.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 
 
 ```text
 quasar/
-├── quasar/csrc/          # 34 AOT SM12x CUDA/C++ sources (NVFP4 & FP8 Sparse-MQA/QSA Tile-Union, Persistent MoE M=1..128, Shortcut V3 TC, Marlin Union-K Sparse C2, Parallel Safetensors & PLE Loaders, Screened lm_head, 80 MiB L2 Indexer, WY-GDP, CSF)
+├── quasar/csrc/          # 36 AOT SM12x CUDA/C++ sources (Fused KV+Idx Sparse-MQA, Tile-Union QSA, Pipelined Inline CSF-FW4 TC MoE, Hybrid Dual-BM ZenMoE, Marlin Union-K Sparse C2, Parallel Safetensors/PLE/O_DIRECT Engram Loaders, 2.25 bpw Trellis SM120, Screened lm_head, 80 MiB L2 Indexer, WY-GDP)
 ├── quasar/kernels/       # Triton/Python wrappers for SM120 AOT kernels, online rowwise-FP8, wide_gemm, prefill_fp8_fusion, suffix proposer, compact-sparse C2
-├── quasar/runtime/       # SGLang hooks, hardware.py, fast_safetensors.py, vit_offload.py, deepseek41_offload.py, suffix_proposer.py, frspec_ring.py, memlock.py, bench.py, eval_kl.py, `quasar` CLI
-├── patches/sglang/       # 69 sequential CI-verified patches on upstream sgl-project/sglang@bc47ea1a (+ 3 FlashInfer SM120 patches)
+├── quasar/runtime/       # SGLang hooks, hardware.py, fast_safetensors.py, vit_offload.py, deepseek41_offload.py, pcie_expert_streamer.py, suffix_proposer.py, frspec_ring.py, memlock.py, bench.py, eval_kl.py, `quasar` CLI
+├── patches/sglang/       # 71 sequential CI-verified patches on upstream sgl-project/sglang@bc47ea1a (+ 4 FlashInfer SM120 patches)
 ├── docker/Dockerfile     # Standalone CUDA 13.2.1 + PyTorch 2.15.0 + FlashInfer 0.7.8 + SGLang + Quasar (sm_120a+sm_121a fatbin)
 ├── docker-compose.yml    # 1-command Quasar (ghcr.io/lesilva/quasar:latest) + Open WebUI production stack
 ├── .github/workflows/    # ci.yml (static + sequential patch verification) & release.yml (GHCR + prebuilt SM12x .so + CHANGELOG release notes)

@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_RING_SLOTS = 2
 _DEFAULT_SLOT_BYTES = 512 * 1024 * 1024
 _DEFAULT_NUM_THREADS = 24
+_DEFAULT_PLE_OVERLAP_THREADS = 14
+_DEFAULT_RING_IDLE_SEC = 10.0
 _PY_PREAD_CHUNK_BYTES = 4 * 1024 * 1024
 _MAX_HEADER_BYTES = 100 * 1024 * 1024
 _MAX_FALLBACK_WARNINGS = 5
@@ -50,6 +52,15 @@ _MAX_FALLBACK_WARNINGS = 5
 _EXT_TRIED = False
 _QF_PREAD_RANGES_FN = None
 _QF_ALLOC_PINNED_U8_FN = None
+
+# Module-level reusable pinned staging ring shared across consecutive loads
+# (e.g. target model + MTP/DFlash draft model) and auto-freed after an idle timeout
+# so 1 GiB pinned host RAM is never leaked post-boot.
+_RING_CACHE_LOCK = threading.Lock()
+_RING_CACHE_KEY: Optional[tuple[bool, Optional[int], int]] = None
+_RING_CACHE_BUFS: list[tuple[torch.Tensor, Any]] = []
+_RING_CACHE_IDLE_TIMER: Optional[threading.Timer] = None
+_RING_CACHE_ACTIVE_LOADERS: int = 0
 
 
 def _is_rank0() -> bool:
@@ -79,6 +90,171 @@ def _resolve_env_int(name: str, default: int, *, min_val: int, max_val: int) -> 
     except ValueError:
         return default
     return max(min_val, min(max_val, val))
+
+
+def _resolve_env_float(name: str, default: float, *, min_val: float, max_val: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    return max(min_val, min(max_val, val))
+
+
+def _is_ple_async_warm_load_active() -> bool:
+    try:
+        from sglang.srt.layers.ple_host_table import has_active_ple_warm_load
+
+        return bool(has_active_ple_warm_load())
+    except Exception:
+        return False
+
+
+def release_fast_loader_ring() -> int:
+    """Release any idle cached pinned staging ring buffers back to the OS.
+
+    Returns the number of bytes released. Safe to call repeatedly or while
+    another loader is active (only idle cached buffers are released).
+    """
+    global _RING_CACHE_KEY, _RING_CACHE_IDLE_TIMER
+    with _RING_CACHE_LOCK:
+        if _RING_CACHE_IDLE_TIMER is not None:
+            _RING_CACHE_IDLE_TIMER.cancel()
+            _RING_CACHE_IDLE_TIMER = None
+        if not _RING_CACHE_BUFS:
+            if _RING_CACHE_ACTIVE_LOADERS == 0:
+                _RING_CACHE_KEY = None
+            return 0
+        to_drop = list(_RING_CACHE_BUFS)
+        _RING_CACHE_BUFS.clear()
+        if _RING_CACHE_ACTIVE_LOADERS == 0:
+            _RING_CACHE_KEY = None
+
+    freed_bytes = 0
+    for buf, ev in to_drop:
+        if ev is not None:
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
+        freed_bytes += int(buf.numel()) * int(buf.element_size())
+    del to_drop
+
+    if freed_bytes > 0 and _is_rank0():
+        logger.info(
+            "Quasar: released %.0f MiB idle fast-safetensors pinned ring buffer",
+            freed_bytes / (1024 * 1024),
+        )
+    return freed_bytes
+
+
+def _acquire_ring_slots(
+    ring_slots: int,
+    slot_bytes: int,
+    use_pinned: bool,
+    cuda_device: Optional[int],
+) -> tuple[list[_RingSlot], int]:
+    global _RING_CACHE_KEY, _RING_CACHE_IDLE_TIMER, _RING_CACHE_ACTIVE_LOADERS
+    key = (use_pinned, cuda_device, slot_bytes)
+    slots = [_RingSlot(i) for i in range(ring_slots)]
+    reused = 0
+    stale: list[tuple[torch.Tensor, Any]] = []
+
+    with _RING_CACHE_LOCK:
+        _RING_CACHE_ACTIVE_LOADERS += 1
+        if _RING_CACHE_IDLE_TIMER is not None:
+            _RING_CACHE_IDLE_TIMER.cancel()
+            _RING_CACHE_IDLE_TIMER = None
+        if use_pinned and _RING_CACHE_KEY == key and _RING_CACHE_BUFS:
+            for s in slots:
+                if not _RING_CACHE_BUFS:
+                    break
+                buf, ev = _RING_CACHE_BUFS.pop()
+                s.buf = buf
+                s.cuda_event = ev
+                reused += 1
+        elif _RING_CACHE_BUFS and _RING_CACHE_KEY != key:
+            stale = list(_RING_CACHE_BUFS)
+            _RING_CACHE_BUFS.clear()
+            _RING_CACHE_KEY = None
+
+    for _, ev in stale:
+        if ev is not None:
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
+    del stale
+    return slots, reused
+
+
+def _return_ring_slots(
+    all_slots: list[_RingSlot],
+    slot_bytes: int,
+    use_pinned: bool,
+    cuda_device: Optional[int],
+    *,
+    allow_cache: bool,
+) -> None:
+    global _RING_CACHE_KEY, _RING_CACHE_IDLE_TIMER, _RING_CACHE_ACTIVE_LOADERS
+    idle_sec = _resolve_env_float(
+        "QUASAR_FAST_WEIGHT_LOADER_RING_IDLE_SEC",
+        _DEFAULT_RING_IDLE_SEC,
+        min_val=0.0,
+        max_val=300.0,
+    )
+    can_cache = bool(allow_cache and use_pinned and idle_sec > 0.0)
+    reusable: list[tuple[torch.Tensor, Any]] = []
+    discarded: list[tuple[torch.Tensor, Any]] = []
+    for s in all_slots:
+        buf, ev = s.buf, s.cuda_event
+        s.buf = None
+        s.cuda_event = None
+        if buf is None:
+            continue
+        if can_cache and int(buf.numel()) == slot_bytes:
+            reusable.append((buf, ev))
+        else:
+            discarded.append((buf, ev))
+
+    max_cached = max(len(all_slots), _DEFAULT_RING_SLOTS)
+    key = (use_pinned, cuda_device, slot_bytes)
+    with _RING_CACHE_LOCK:
+        _RING_CACHE_ACTIVE_LOADERS = max(0, _RING_CACHE_ACTIVE_LOADERS - 1)
+        if can_cache and reusable:
+            if _RING_CACHE_KEY != key:
+                discarded.extend(_RING_CACHE_BUFS)
+                _RING_CACHE_BUFS.clear()
+                _RING_CACHE_KEY = key
+            for item in reusable:
+                if len(_RING_CACHE_BUFS) < max_cached:
+                    _RING_CACHE_BUFS.append(item)
+                else:
+                    discarded.append(item)
+            if _RING_CACHE_ACTIVE_LOADERS == 0:
+                if _RING_CACHE_IDLE_TIMER is not None:
+                    _RING_CACHE_IDLE_TIMER.cancel()
+                timer = threading.Timer(idle_sec, release_fast_loader_ring)
+                timer.daemon = True
+                timer.name = "quasar-fast-loader-ring-reaper"
+                _RING_CACHE_IDLE_TIMER = timer
+                timer.start()
+        elif not can_cache:
+            discarded.extend(reusable)
+            if _RING_CACHE_ACTIVE_LOADERS == 0 and idle_sec <= 0.0 and _RING_CACHE_BUFS:
+                discarded.extend(_RING_CACHE_BUFS)
+                _RING_CACHE_BUFS.clear()
+                _RING_CACHE_KEY = None
+
+    for _, ev in discarded:
+        if ev is not None:
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
+    del discarded
 
 
 def _load_fast_loader_ops():
@@ -548,12 +724,17 @@ def fast_safetensors_weights_iterator(
 
     # Allow runtime environment overrides when callers pass the default values.
     if num_threads == _DEFAULT_NUM_THREADS:
-        num_threads = _resolve_env_int(
-            "QUASAR_FAST_WEIGHT_LOADER_THREADS",
-            num_threads,
-            min_val=1,
-            max_val=32,
-        )
+        raw_threads = os.environ.get("QUASAR_FAST_WEIGHT_LOADER_THREADS", "").strip()
+        if raw_threads:
+            num_threads = _resolve_env_int(
+                "QUASAR_FAST_WEIGHT_LOADER_THREADS",
+                num_threads,
+                min_val=1,
+                max_val=32,
+            )
+        elif _is_ple_async_warm_load_active():
+            # Balance I/O threads with concurrent async PLE warm-load (10 + 14 = 24).
+            num_threads = _DEFAULT_PLE_OVERLAP_THREADS
     if slot_bytes == _DEFAULT_SLOT_BYTES:
         slot_mb = _resolve_env_int(
             "QUASAR_FAST_WEIGHT_LOADER_SLOT_MB",
@@ -580,14 +761,19 @@ def fast_safetensors_weights_iterator(
         except Exception:
             cuda_device = None
 
+    all_slots, reused_slots = _acquire_ring_slots(
+        ring_slots, slot_bytes, use_pinned, cuda_device
+    )
     is_rank0 = _is_rank0()
     if is_rank0:
+        reuse_suffix = f", reused {reused_slots}/{ring_slots} pinned slots" if reused_slots > 0 else ""
         logger.info(
-            "Quasar: fast parallel safetensors loader active (%d shards, %d threads, ring=%dx%d MiB)",
+            "Quasar: fast parallel safetensors loader active (%d shards, %d threads, ring=%dx%d MiB%s)",
             len(files),
             num_threads,
             ring_slots,
             slot_bytes // (1024 * 1024),
+            reuse_suffix,
         )
 
     pbar = None
@@ -602,7 +788,6 @@ def fast_safetensors_weights_iterator(
         except Exception:
             pbar = None
 
-    all_slots = [_RingSlot(i) for i in range(ring_slots)]
     free_slots: queue.Queue[_RingSlot] = queue.Queue()
     for s in all_slots:
         free_slots.put(s)
@@ -752,7 +937,7 @@ def fast_safetensors_weights_iterator(
         name="quasar-fast-safetensors-prefetch",
         daemon=True,
     )
-    producer.start()
+    producer_started = False
 
     # Delay releasing a finished slot by one yield so Python's `for k, v in it:`
     # loop variable drops its reference to the previous batch's last tensor
@@ -780,6 +965,8 @@ def fast_safetensors_weights_iterator(
         free_slots.put(slot)
 
     try:
+        producer.start()
+        producer_started = True
         while True:
             if pending_release is not None and ring_slots == 1:
                 _release_slot(*pending_release)
@@ -863,10 +1050,15 @@ def fast_safetensors_weights_iterator(
                 leftover.slot.buf = None
                 leftover.slot.cuda_event = None
                 free_slots.put(leftover.slot)
-        producer.join(timeout=10.0)
-        for s in all_slots:
-            s.buf = None
-            s.cuda_event = None
+        if producer_started:
+            producer.join(timeout=10.0)
+        _return_ring_slots(
+            all_slots,
+            slot_bytes,
+            use_pinned,
+            cuda_device,
+            allow_cache=(not producer_started) or (not producer.is_alive()),
+        )
         if pbar is not None:
             pbar.close()
 

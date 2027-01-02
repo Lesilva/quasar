@@ -2126,6 +2126,15 @@ def hc_norm_mix_prefill(
 _PREWARMED_HC_KEYS: set[tuple[int, int, int, int]] = set()
 
 
+def _fast_prewarm_enabled() -> bool:
+    return os.environ.get("QUASAR_FAST_PREWARM", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def prewarm(
     device: torch.device,
     *,
@@ -2155,11 +2164,43 @@ def prewarm(
     R = int(hc_lowrank or 0)
     if hs <= 0 or hc != 4 or R <= 0 or (hs % 128 != 0) or (R % 64 != 0):
         return []
+    aux_active = bool(with_aux and prefill_hc_dflash_aux_enabled())
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, hs, R, int(bool(with_aux)))
+    key = (dev_idx, hs, R, int(aux_active))
     if key in _PREWARMED_HC_KEYS:
         return []
 
+    cache_tag = f"hc_mix_prefill_hs{hs}_r{R}_aux{int(aux_active)}"
+    cache_fp = f"v=1|hs={hs}|hc={hc}|r={R}|aux={int(aux_active)}|pdl={int(bool(PDL))}"
+    fast_prewarm = _fast_prewarm_enabled()
+    _wg_cache = None
+    cache_hit = False
+    if fast_prewarm:
+        try:
+            from quasar.kernels import wide_gemm as _wg_cache
+
+            cache_hit = _wg_cache.is_prewarm_cache_valid(
+                device, cache_tag, fingerprint=cache_fp
+            )
+            if not cache_hit and not aux_active:
+                # aux=1 compiles a strict superset of aux=0 specializations.
+                sup_tag = f"hc_mix_prefill_hs{hs}_r{R}_aux1"
+                sup_fp = f"v=1|hs={hs}|hc={hc}|r={R}|aux=1|pdl={int(bool(PDL))}"
+                cache_hit = _wg_cache.is_prewarm_cache_valid(
+                    device, sup_tag, fingerprint=sup_fp
+                )
+        except Exception:
+            _wg_cache = None
+            cache_hit = False
+
+    # Even when QUASAR_FAST_PREWARM=1 hits a valid disk cache, still execute the
+    # tiny M=65/128 dummy launches (ZERO Triton compilation — disk cache hit!) so
+    # Triton calls cuModuleLoadData to make all `.cubin`s GPU-resident BEFORE KV
+    # pool allocation and serving start (eliminating post-startup low-VRAM Triton
+    # warnings and live C2 TTFT spikes).
+    import time
+
+    t0 = time.perf_counter()
     warmed: list[str] = []
     K = hc * hs
     norm_w = torch.zeros((K,), dtype=torch.bfloat16, device=device)
@@ -2178,6 +2219,7 @@ def prewarm(
             (128, 128, "sk2_even"),
             (65, 128, "sk2_odd"),
             (128, 640, "sk1_even"),
+            (65, 640, "sk1_odd"),
             (128, 2048, "raw1536_even"),
             (65, 2048, "raw1536_odd"),
             (128, 4096, "raw3072_even"),
@@ -2221,6 +2263,28 @@ def prewarm(
             warmed.append(label)
         torch.cuda.synchronize(device)
         _PREWARMED_HC_KEYS.add(key)
+        if cache_hit:
+            import logging
+
+            logging.getLogger(__name__).info(
+                "Quasar: preloaded cached hc_mix_prefill Triton cubins in %.0f ms "
+                "(QUASAR_FAST_PREWARM=1, hs=%d, R=%d, aux=%s, plans=%d)",
+                (time.perf_counter() - t0) * 1e3,
+                hs,
+                R,
+                aux_active,
+                len(warmed),
+            )
+        elif fast_prewarm and warmed:
+            if _wg_cache is None:
+                try:
+                    from quasar.kernels import wide_gemm as _wg_cache
+                except Exception:
+                    _wg_cache = None
+            if _wg_cache is not None:
+                _wg_cache.mark_prewarm_cache_valid(
+                    device, cache_tag, fingerprint=cache_fp
+                )
     finally:
         del norm_w, w_down, s_down, w_up, s_up, inject_w
     return warmed

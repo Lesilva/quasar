@@ -59,10 +59,10 @@ By contrast, pinning the entire `150.2 GiB` Engram table in RAM (`--ple-io pinne
 
 All planning and streaming primitives live in [`quasar/runtime/deepseek41_offload.py`](../quasar/runtime/deepseek41_offload.py):
 
-### 3.1 Direct-NVMe Engram Streamer (`DirectNvmeEngramReader`)
+### 3.1 Direct-NVMe Engram Streamer (`DirectNvmeEngramReader` & `qf_pread_engram_direct_into_pinned`)
 
-- **Zero mandatory RAM / VRAM**: Opens flat `.engram.bin` / `.ple.bin` tables with `os.O_RDONLY`, optionally enabling page-aligned `O_DIRECT` reads (via page-aligned `mmap` buffers + POSIX `pread`) to bypass the Linux page cache and prevent double-buffering pressure on Host RAM, with transparent fallback to standard `os.pread` on filesystems that reject `O_DIRECT`.
-- **C++ GIL-free parallel I/O**: Automatically dispatches to `qfuse_ext.qf_pread_ranges_parallel` when the AOT extension is built, with a multi-threaded `os.pread` fallback.
+- **Zero mandatory RAM / VRAM**: Opens flat `.engram.bin` / `.ple.bin` tables with `os.O_RDONLY`, optionally enabling page-aligned `O_DIRECT` reads to bypass the Linux page cache and prevent double-buffering pressure on Host RAM, with transparent fallback to standard `os.pread` on filesystems that reject `O_DIRECT`.
+- **C++ zero-copy `O_DIRECT` gather (`qf_pread_engram_direct_into_pinned`)**: When the AOT `qfuse_ext` extension is built, `DirectNvmeEngramReader` can gather scattered or coalesced Engram rows directly from NVMe into a caller-provided CUDA-pinned destination tensor using page-aligned `O_DIRECT` I/O (`qf_pread_engram_direct_into_pinned`) with the Python GIL released, eliminating intermediate page-cache double-buffering and extra CPU memcpy hops; falls back cleanly to `qfuse_ext.qf_pread_ranges_parallel` and multi-threaded `os.pread` when `O_DIRECT` is unavailable.
 - **Extent coalescing & batch deduplication**: Repeated token IDs within a micro-batch are deduplicated before disk access, and contiguous missed row IDs are coalesced into sequential NVMe reads.
 - **Bounded LRU hot-row cache**: Thread-safe `OrderedDict` cache capped by `max_cache_bytes` keeps frequent vocabulary rows in RAM while returning a single contiguous pinned/CPU `torch.Tensor` ready for `non_blocking=True` H2D copy.
 
@@ -70,21 +70,31 @@ All planning and streaming primitives live in [`quasar/runtime/deepseek41_offloa
 
 - Follows the Hyperflare `#695` design: pinning the compact `63 MiB` DSpark transition table directly in GDDR7 eliminates host round-trips during speculative drafting, keeping draft-step latency sub-millisecond while consuming `< 0.07%` of a 96 GB card.
 
-### 3.3 2-Slot Temporary Forecast Prefetch Ring (`DirectOneShadowSlotManager`)
+### 3.3 2-Slot Temporary Forecast Prefetch Ring (`DirectOneShadowSlotManager` & `AsyncShadowSlotStreamer`)
 
 - Follows the Hyperflare `#934` pattern for cold MoE experts:
   - Maintains two temporary shadow slots per MoE layer (`slot_expert_id[2]`) with monotonic LRU generation counters (`slot_generation[2]`).
   - **Hot expert protection**: Hot resident and shared experts are tracked separately and are **never evicted** by speculative forecast prefetches.
   - **Single PCIe crossing guarantee**: A cold expert prefetched during forecast (`prefetch_forecast(expert_id)`) lands in the LRU shadow slot (1 PCIe H2D transfer); when the layer executes (`resolve_for_execute(expert_id)`), it hits the shadow slot with **0 additional PCIe transfers**.
   - **Zero GPU-host sync in hot path**: Slot lookup, LRU eviction, and promotion threshold bookkeeping (`commit_promotion`) execute purely on host-side O(1) metadata without stalling CUDA streams.
+- **PCIe Gen5 Layer-Ahead H2D Overlap (`AsyncShadowSlotStreamer`)**: Wraps `DirectOneShadowSlotManager` with a dedicated non-blocking CUDA H2D copy stream and per-slot CUDA events so predicted cold experts for layer `L + 1` stream from pinned Host RAM into the 2-slot GDDR7 shadow ring in parallel with compute on layer `L`. On execution, the compute stream synchronizes only on the target slot's event (`wait_event`) rather than stalling the host CPU, hiding PCIe Gen5 transfer latency behind MLA/shared-expert compute.
 
-### 3.4 Roadmap to Native SM120 `TrellisMX` / `PRQ` / `BVT v4` Kernels
+### 3.4 SM120 Native Low-Bit MoE Decode, `deepseek_v4` CUTLASS Routing & Packed NVFP4 PLE
 
-The current release ships the complete placement planner, Direct-NVMe Engram streamer, 2-slot forecast prefetch manager, and `--ple-io direct` CLI wiring. Upcoming kernel milestones targeting SM120 (RTX PRO 6000 / 5090):
+Quasar pairs the single-96 GB placement runtime with concrete SM120 silicon kernels and SGLang runtime patches:
 
-1. **Fused SM120 dequant + MMA MoE kernels** for `1.75–2.65 bpw` TrellisMX / BVT v4 / PRQ packed weights (eliminating intermediate FP16 weight materialization in shared memory).
-2. **Async PCIe Gen5 copy-stream overlap** integrating `DirectOneShadowSlotManager` directly into SGLang's layer-ahead MoE router dispatch.
-3. **Zero-copy `io_uring` / GPUDirect Storage fast path** behind `DirectNvmeEngramReader` for multi-request concurrent Engram fetches.
+1. **2.25 bpw SM120 Codebook Decode Prototype (`qf_moe_trellis2b_decode_sm120`)**:
+   - Native SM120 CUDA decode kernel prototype for `2.25 bpw` trellis/codebook-quantized routed MoE experts (`~103.5 GiB` total for 395B routed experts, fitting `60.5%` hot experts directly in 96 GB GDDR7 alongside 128K MLA KV cache).
+   - Unpacks compact codebook indices and per-group scales on the fly inside registers/shared memory during decode GEMV, avoiding intermediate FP16/BF16 expert weight materialization in VRAM.
+2. **SM120/SM121 `deepseek_v4` Hybrid NVFP4 MoE Routing (`patches/sglang/0071`)**:
+   - Ports upstream SGLang `#56604` (`arg_groups/model_overrides/deepseek_v4.py`, `arg_groups/moe_hook.py`): when `--moe-runner-backend auto` is used with hybrid FP8+NVFP4 `deepseek_v4` checkpoints (`nvfp4_moe_meta` present), SGLang now routes cleanly to `flashinfer_cutlass` on SM110/SM120/SM121 (RTX PRO 6000, RTX 5090, DGX Spark) instead of failing in `TrtllmGenBatchedGemmRunner` on SM100-only cubins, while preserving `flashinfer_trtllm_routed` on SM100 and respecting explicit `--moe-runner-backend` overrides.
+   - Updates `moe_hook.py` so `flashinfer_cutlass` accepts `quantization="fp8"` on non-SM100 CUDA GPUs whenever `nvfp4_moe_meta` is present.
+3. **Packed NVFP4 PLE (`ngram_embedding`) & `--hicache-mamba-size` (`patches/sglang/0071`)**:
+   - Ports upstream SGLang `#63253`: supports packed NVFP4 PLE tables (`uint8` E2M1 weights + per-block-16 `float8_e4m3fn` scales + scalar FP32 `weight_scale_2`, ~2× smaller than FP8 PLE) via branchless fused Triton kernels (`nvfp4_embedding_lookup` and `nvfp4_embedding_gather_pinned`) across GPU-resident, pinned-host, and file-backed offload modes while keeping 100% compatibility with FP8 PLE warm-boot caches.
+   - Ports upstream SGLang `#50956`: adds `--hicache-mamba-size` for independent host Mamba-state pool sizing on hybrid models.
+4. **Remaining Production Milestones**:
+   - End-to-end checkpoint conversion & multi-token prefill/verify kernels for full `1.75–2.65 bpw` TrellisMX / PRQ / BVT v4 weights.
+   - Multi-request `io_uring` / GPUDirect Storage fast path behind `DirectNvmeEngramReader` for high-concurrency Engram streaming.
 
 ---
 

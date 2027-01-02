@@ -1,21 +1,32 @@
-# Quasar 0064: Wide Lossless Suffix Copy-Verify (16-32 tok) & Mistral 5 64K FR-Spec
-# - Wide Lossless Copy/Suffix Verification (0.000000 KLD) in EAGLEWorkerV2:
+# Quasar 0064: Wide Lossless Suffix Copy-Verify (16-32 tok), Redundant-Draft Skip,
+# DFlash2 Wide Suffix Verify (<= 16 on GDN ReplaySSM), & Mistral 5 64K FR-Spec
+# - Wide Lossless Copy/Suffix Verification & Redundant-Draft Skip (0.000000 KLD)
+#   in EAGLEWorkerV2 and DFlashWorkerV2:
 #   - Env controls: QUASAR_WIDE_SUFFIX_VERIFY (default 1),
-#     QUASAR_WIDE_SUFFIX_MAX_TOKENS (default 16, up to 32),
-#     QUASAR_WIDE_SUFFIX_MIN_MATCH (default 8).
-#   - On bs==1 strictly greedy decode (no logprobs/grammar/logits_edit), when
-#     SuffixOverlapTracker finds a contiguous exact continuation of length
-#     L >= max(min_match, num_draft_tokens + 2), skips the autoregressive MTP
-#     draft loop (0 draft forwards) and verifies W = min(L + 1, safe_cap)
-#     tokens in one target forward with exact KV/SSM/GDN/GDP/PLE commit.
+#     QUASAR_WIDE_SUFFIX_MAX_TOKENS (default 16, up to 32 on EAGLE Transformer, <= 16 on DFlash2),
+#     QUASAR_WIDE_SUFFIX_MIN_MATCH (default 8),
+#     QUASAR_SUFFIX_RENAME_COPY (default 1),
+#     QUASAR_SUFFIX_SKIP_REDUNDANT_DRAFT (default 1),
+#     QUASAR_SUFFIX_SKIP_MIN_CONTEXT (default 4).
+#   - On strictly greedy decode (no logprobs/grammar/logits_edit/watermark/sampling_mask),
+#     when SuffixOverlapTracker finds a high-confidence contiguous exact or rename-aware
+#     continuation (match_context_len >= 4) covering the entire draft window for ALL
+#     active requests (1 <= bs <= 16), skips the redundant draft-model forward pass while
+#     preserving 100% draft-KV synchronization (EAGLE _draft_extend_for_decode and DFlash2
+#     _append_target_hidden_decode run unconditionally after target verification).
+#   - On bs==1 greedy decode, supports Wide Lossless Suffix Copy-Verify:
+#     * EAGLEWorkerV2: widens to W = min(L + 1, safe_cap) (<= 8 GDP, <= 16 GDN ReplaySSM, <= 32 Transformer).
+#     * DFlashWorkerV2: selects strictly within captured verify CUDA graph widths (up to W <= 16 on
+#       GDN ReplaySSM when captured with >= 3.0 GB free VRAM, or existing adaptive/block widths) with
+#       zero CPU-GPU sync overhead and exact KV/ReplaySSM/draft_kv_ring commit.
 #   - Hardware & pool safety caps (zero OOB risk):
 #     * GDP (NemoChonk / Mistral 5): hard-capped at W <= 8 matching
 #       quasar/csrc/qf_gdp_sm120.cu constexpr int kMaxSteps = 8.
 #     * GDN ReplaySSM (Qwen4 / Agent-Venus): capped at W <= 16 matching
 #       quasar/csrc/qf_gdn_verify_sm120.cu max_spec_len <= 16 & record_len=16.
-#     * Pure Transformer: supports up to W <= 32.
+#     * Pure Transformer: supports up to W <= 32 (EAGLE) / W <= 16 (DFlash2).
 #     * Live runtime inspection of intermediate_ssm, intermediate_conv_window,
-#       replayssm_*, PLE scratch, verify_mask capacity, and per-step kv_headroom.
+#       replayssm_*, PLE scratch, verify_mask capacity, draft_kv_ring, and per-step kv_headroom.
 # - Mistral 5 / NemoChonk 64K Coding/Multilingual FR-Spec Draft Vocab Map:
 #   - Opt-in via QUASAR_MISTRAL5_FRSPEC_64K=1 (or auto; default 0).
 #   - Uses quasar.tools.frspec_map.get_or_build_frspec_map to slice only the
@@ -56,6 +67,646 @@ index 3c6c4b86..f3b8bc4e 100644
          torch.cuda.empty_cache()
  
      def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 85f23385..08f66957 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -857,6 +857,12 @@ class DFlashWorkerV2(BaseSpecWorker):
+     _split_accept_group = None
+     _selector_sampler_cls = _SelectorDraftSampler
+     _suffix_tracker: Optional[Any] = None
++    _wide_suffix_pool_cap: Optional[int] = None
++    _wide_pos_offsets_cache: Optional[dict] = None
++    _wide_draft_tokens_buf: Optional[torch.Tensor] = None
++    _wide_accept_tokens_bufs: Optional[List[torch.Tensor]] = None
++    _wide_accept_tokens_width: int = 0
++    _wide_accept_tokens_slot: int = 0
+ 
+     @property
+     def has_bound_runtime(self) -> bool:
+@@ -1862,11 +1868,18 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._init_aux_graph_runner()
+ 
+     def _init_adaptive_verify_target_states(self) -> None:
+-        """Capture secondary target-verify states for adaptive uniform widths K < B."""
+-        if self._adaptive_verify_controller is None:
+-            return
++        """Capture secondary target-verify states for adaptive widths K < B and
++        wide lossless suffix copy-verify widths W <= 16 (strictly captured CUDA graphs)."""
+         target_model_runner = self._target_worker.model_runner
+         full_width = int(self.block_size)
++        wide_cap = (
++            self._get_wide_suffix_pool_cap()
++            if self._can_capture_wide_suffix_state()
++            else full_width
++        )
++        wide_suffix_width = wide_cap if wide_cap > full_width else 0
++        if self._adaptive_verify_controller is None and wide_suffix_width <= full_width:
++            return
+         self._adaptive_verify_target_states = {
+             full_width: (
+                 target_model_runner.attn_backend,
+@@ -1878,14 +1891,19 @@ class DFlashWorkerV2(BaseSpecWorker):
+             and target_model_runner.decode_cuda_graph_runner
+             is not getattr(target_model_runner, "eager_runner", None)
+         )
+-        for width in self._adaptive_verify_config.candidate_widths:
+-            width = int(width)
+-            if (
+-                width >= full_width
+-                or width < 2
+-                or width in self._adaptive_verify_target_states
+-            ):
++        widths_to_init: List[int] = []
++        if self._adaptive_verify_controller is not None:
++            for w in self._adaptive_verify_config.candidate_widths:
++                w = int(w)
++                if 2 <= w < full_width and w not in widths_to_init:
++                    widths_to_init.append(w)
++        if wide_suffix_width > full_width and wide_suffix_width not in widths_to_init:
++            widths_to_init.append(wide_suffix_width)
++
++        for width in widths_to_init:
++            if width == full_width or width < 2 or width in self._adaptive_verify_target_states:
+                 continue
++            is_wide_width = width > full_width
+             try:
+                 if has_target_graphs and is_cuda():
+                     available_mem = self._tp_sync.available_memory_gb(
+@@ -1894,13 +1912,16 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         self.gpu_id,
+                         group=get_parallel().tp_group,
+                     )
+-                    if available_mem < 2.0:
++                    min_free_gb = 3.0 if is_wide_width else 2.0
++                    if available_mem < min_free_gb:
+                         if self._target_tp_rank == 0:
+                             logger.warning(
+-                                "DFLASH adaptive verify skipping width=%d graph "
+-                                "capture (only %.2f GB GPU memory free).",
++                                "DFLASH %s verify skipping width=%d graph "
++                                "capture (only %.2f GB GPU memory free; need >= %.1f GB).",
++                                "wide-suffix" if is_wide_width else "adaptive",
+                                 width,
+                                 available_mem,
++                                min_free_gb,
+                             )
+                         continue
+                 with get_spec().override(speculative_num_draft_tokens=width):
+@@ -1924,18 +1945,22 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     attn_backend_k,
+                     graph_runner_k,
+                 )
++                if is_wide_width and self.draft_kv_ring is not None:
++                    self.draft_kv_ring.warm_block_locs(1, width)
+                 if self._target_tp_rank == 0:
+                     logger.info(
+-                        "DFLASH adaptive verify initialized target state for "
++                        "DFLASH %s verify initialized target state for "
+                         "width=%d (cuda_graph=%s).",
++                        "wide-suffix" if is_wide_width else "adaptive",
+                         width,
+                         graph_runner_k is not None,
+                     )
+             except Exception as exc:
+                 if self._target_tp_rank == 0:
+                     logger.warning(
+-                        "DFLASH adaptive verify failed to initialize target state "
++                        "DFLASH %s verify failed to initialize target state "
+                         "for width=%d (skipping width): %s",
++                        "wide-suffix" if is_wide_width else "adaptive",
+                         width,
+                         exc,
+                     )
+@@ -3989,7 +4014,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         full_width = int(self.block_size)
+         if self._fused_kv_helper is not None:
+-            max_aux_rows = max(buckets) * full_width
++            max_aux_width = max(
++                [full_width, *(int(w) for w in self._adaptive_verify_target_states.keys())]
++            )
++            max_aux_rows = max(buckets) * max_aux_width
+             pre_cap = max(
+                 int(getattr(self.server_args, "chunked_prefill_size", 0) or 0),
+                 max_aux_rows,
+@@ -4194,6 +4222,191 @@ class DFlashWorkerV2(BaseSpecWorker):
+         except Exception:
+             return None
+ 
++    @staticmethod
++    def _wide_suffix_verify_enabled() -> bool:
++        return (
++            os.environ.get("QUASAR_WIDE_SUFFIX_VERIFY", "1").strip().lower()
++            not in ("0", "false", "no", "off", "")
++        )
++
++    @staticmethod
++    def _wide_suffix_max_tokens() -> int:
++        raw = os.environ.get("QUASAR_WIDE_SUFFIX_MAX_TOKENS", "16").strip()
++        try:
++            val = int(raw) if raw else 16
++        except ValueError:
++            val = 16
++        return max(4, min(16, val))
++
++    @staticmethod
++    def _wide_suffix_min_match() -> int:
++        raw = os.environ.get("QUASAR_WIDE_SUFFIX_MIN_MATCH", "8").strip()
++        try:
++            val = int(raw) if raw else 8
++        except ValueError:
++            val = 8
++        return max(1, val)
++
++    def _can_capture_wide_suffix_state(self) -> bool:
++        return (
++            self._wide_suffix_verify_enabled()
++            and self.corrector is None
++            and self._megakernel_dflash_runtime is None
++            and self._verify_planner is None
++            and get_parallel().tp_group.world_size == 1
++            and get_parallel().pp_size == 1
++            and not get_parallel().attn_dp_enabled
++        )
++
++    def _get_wide_suffix_pool_cap(self) -> int:
++        """Compute & cache the exact safe max wide-suffix verify width for DFlash2.
++
++        Hardware & pool safety invariants (ZERO out-of-bounds risk):
++          - Respects ``max_speculative_num_draft_tokens()`` (KV decode-ahead & tail slots).
++          - GDP (NemoChonk / Mistral 5): hard-capped at ``8`` (``kMaxSteps = 8``).
++          - GDN ReplaySSM (Qwen4 / Agent-Venus): hard-capped at ``16`` matching
++            ``qf_gdn_verify_sm120.cu`` and live ReplaySSM ring ``record_len``.
++          - Inspects live Mamba / GDN / GDP / PLE scratch buffers, ``draft_kv_ring``,
++            and compact draft window limits.
++        """
++        if self._wide_suffix_pool_cap is not None:
++            return self._wide_suffix_pool_cap
++
++        base_w = int(self.block_size)
++        if not self._wide_suffix_verify_enabled() or base_w < 2:
++            self._wide_suffix_pool_cap = base_w
++            return base_w
++
++        from sglang.srt.runtime_context import max_speculative_num_draft_tokens
++
++        cap = self._wide_suffix_max_tokens()
++        max_spec = max_speculative_num_draft_tokens()
++        if max_spec is not None and max_spec > 0:
++            cap = min(cap, int(max_spec))
++
++        target_runner = getattr(self._target_worker, "model_runner", None)
++        if target_runner is None:
++            self._wide_suffix_pool_cap = base_w
++            return base_w
++
++        target_attn = getattr(target_runner, "attn_backend", None)
++        linear_backend = getattr(target_attn, "linear_attn_backend", None) or target_attn
++        linear_cls = type(linear_backend).__name__ if linear_backend is not None else ""
++        target_hf_cfg = (
++            getattr(target_runner.model_config, "hf_text_config", None)
++            or getattr(target_runner.model_config, "hf_config", None)
++        )
++        is_gdp = (
++            "GDP" in linear_cls
++            or hasattr(target_hf_cfg, "gdp_num_heads")
++            or getattr(target_hf_cfg, "model_type", "")
++            in ("mistral_large_5", "mistral_large_5_text", "nemotron_shortcut")
++        )
++        if is_gdp:
++            cap = min(cap, 8)
++        elif "GDN" in linear_cls:
++            cap = min(cap, 16)
++
++        if self.draft_kv_ring is not None:
++            cap = min(cap, int(self.draft_kv_ring.span), int(self.draft_kv_ring.rows_per_req))
++        if self.use_compact_draft_cache and self.draft_window_size is not None:
++            cap = min(cap, int(self.draft_window_size))
++
++        kv_pool = getattr(target_runner, "token_to_kv_pool", None)
++        router = getattr(kv_pool, "layer_router", None) if kv_pool is not None else None
++        if router is not None:
++            try:
++                from sglang.srt.mem_cache.kv.decl import (
++                    NGRAM_PART,
++                    SHORT_CONV_PART,
++                    STATE_PART,
++                )
++
++                mamba_pool = router.part_view(STATE_PART)
++                if mamba_pool is not None:
++                    mc = getattr(mamba_pool, "mamba_cache", None)
++                    if mc is not None:
++                        inter_ssm = getattr(mc, "intermediate_ssm", None)
++                        if inter_ssm is not None and inter_ssm.ndim >= 3:
++                            cap = min(cap, int(inter_ssm.shape[2]))
++                        inter_conv = getattr(mc, "intermediate_conv_window", None) or ()
++                        for cw in inter_conv:
++                            if cw is not None and cw.ndim >= 3:
++                                cap = min(cap, int(cw.shape[2]))
++                        rg = getattr(mc, "replayssm_g", None)
++                        if rg is not None and rg.ndim >= 4:
++                            rlen = int(rg.shape[3])
++                            eff_rlen = rlen // 2 if rg.ndim >= 5 else rlen
++                            cap = min(cap, eff_rlen)
++                        rrawv = getattr(mc, "replayssm_rawv", None)
++                        if rrawv is not None and rrawv.ndim >= 4:
++                            cap = min(cap, int(rrawv.shape[3]))
++                sc_pool = router.part_view(SHORT_CONV_PART)
++                if sc_pool is not None:
++                    inter_sc = getattr(sc_pool, "intermediate_conv_state", None)
++                    if inter_sc is not None and inter_sc.ndim >= 3:
++                        cap = min(cap, int(inter_sc.shape[2]))
++                ng_pool = router.part_view(NGRAM_PART)
++                if ng_pool is not None:
++                    inter_ng = getattr(ng_pool, "intermediate_context", None)
++                    if inter_ng is not None and inter_ng.ndim >= 2:
++                        cap = min(cap, int(inter_ng.shape[1]))
++            except Exception:
++                cap = min(cap, base_w)
++
++        cap = max(base_w, cap)
++        self._wide_suffix_pool_cap = cap
++        return cap
++
++    def _get_captured_suffix_verify_widths(self) -> List[int]:
++        """Return sorted verify widths strictly within captured verify CUDA graph states."""
++        base_w = int(self.block_size)
++        if not self._adaptive_verify_target_states:
++            return [base_w]
++        target_runner = getattr(self._target_worker, "model_runner", None)
++        has_graphs = (
++            target_runner is not None
++            and target_runner.decode_cuda_graph_runner is not None
++            and target_runner.decode_cuda_graph_runner
++            is not getattr(target_runner, "eager_runner", None)
++        )
++        widths = []
++        for w, (_, runner_k) in self._adaptive_verify_target_states.items():
++            w_int = int(w)
++            if w_int < 2:
++                continue
++            if w_int == base_w or not has_graphs or runner_k is not None:
++                widths.append(w_int)
++        if base_w not in widths and base_w >= 2:
++            widths.append(base_w)
++        widths.sort()
++        return widths
++
++    def _get_wide_pos_offsets(self, width: int) -> torch.Tensor:
++        if self._wide_pos_offsets_cache is None:
++            self._wide_pos_offsets_cache = {}
++        cached = self._wide_pos_offsets_cache.get(width)
++        if cached is None:
++            cached = build_block_pos_offsets(length=width, device=self.device)
++            self._wide_pos_offsets_cache[width] = cached
++        return cached
++
++    def _next_wide_accept_tokens_buf(self, bs: int, width: int) -> torch.Tensor:
++        if (
++            self._wide_accept_tokens_bufs is None
++            or self._wide_accept_tokens_width < width
++            or int(self._wide_accept_tokens_bufs[0].shape[0]) < bs
++        ):
++            cap_bs = max(1, int(bs))
++            self._wide_accept_tokens_bufs = [
++                torch.empty((cap_bs, width), dtype=torch.int64, device=self.device)
++                for _ in range(2)
++            ]
++            self._wide_accept_tokens_width = width
++        slot = self._wide_accept_tokens_slot
++        self._wide_accept_tokens_slot = (slot + 1) % 2
++        return self._wide_accept_tokens_bufs[slot][:bs, :width]
++
+     def _try_suffix_draft_next(
+         self,
+         *,
+@@ -4201,17 +4414,47 @@ class DFlashWorkerV2(BaseSpecWorker):
+         bs: int,
+         block_size: int,
+     ) -> Optional[torch.Tensor]:
+-        """Try 0-KLD unanimous 3-gram suffix drafting for bs==1 greedy decode."""
++        """Try 0-KLD lossless suffix drafting, rename-aware copy, wide suffix verify
++        (strictly within captured verify CUDA graph widths, <= 16 on GDN ReplaySSM),
++        and full-batch redundant-draft skip for greedy DFlash2.
++
++        Draft KV safety invariant:
++          - Skipping ``draft_model_runner.forward`` only skips ephemeral noise-block
++            draft attention.
++          - Step 3 (``_append_target_hidden_decode``) unconditionally runs after
++            target verify and materializes the exact committed target hidden states
++            into the draft KV cache (or ``draft_kv_ring``).
++        """
++        try:
++            from quasar.runtime.suffix_proposer import (
++                suffix_skip_min_context,
++                suffix_skip_redundant_draft_enabled,
++            )
++
++            if not suffix_skip_redundant_draft_enabled():
++                return None
++            min_ctx = suffix_skip_min_context()
++        except Exception:
++            min_ctx = 4
++
++        sampling_info = batch.sampling_info
+         if (
+-            bs != 1
++            bs < 1
++            or bs > 16
+             or block_size < 2
+             or not batch.reqs
+-            or len(batch.reqs) != 1
+-            or not batch.sampling_info.facts.all_greedy
++            or len(batch.reqs) != bs
++            or not sampling_info.facts.all_greedy
++            or sampling_info.facts.edits_logits
+             or batch.return_logprob
+             or batch.has_grammar
+             or SIMULATE_ACC_LEN > 0
++            or batch.hisparse_coordinator is not None
++            or getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
++            or getattr(sampling_info, "watermark", None) is not None
++            or bool(getattr(sampling_info.facts, "watermark", False))
+             or self.corrector is not None
++            or self._verify_planner is not None
+             or self._megakernel_dflash_runtime is not None
+             or get_parallel().attn_dp_enabled
+             or get_parallel().tp_group.world_size != 1
+@@ -4222,11 +4465,68 @@ class DFlashWorkerV2(BaseSpecWorker):
+         if tracker is None:
+             return None
+         vocab_size = int(getattr(self.model_runner.model_config, "vocab_size", 0) or 0)
++
++        if bs > 1:
++            return tracker.try_propose_batch_cuda(
++                batch.reqs,
++                needed=block_size - 1,
++                vocab_size=vocab_size,
++                device=self.device,
++                min_match_context=min_ctx,
++            )
++
++        req = batch.reqs[0]
++        captured_widths = self._get_captured_suffix_verify_widths()
++        pool_cap = self._get_wide_suffix_pool_cap()
++        eff_max_w = block_size
++        if pool_cap > block_size:
++            kv_info = getattr(req, "kv", None)
++            kv_alloc = int(getattr(kv_info, "kv_allocated_len", 0) or 0)
++            kv_commit = int(getattr(kv_info, "kv_committed_len", 0) or 0)
++            req_seqlen = int(getattr(req, "seqlen", 0) or 0)
++            row_width = int(self.model_runner.req_to_token_pool.req_to_token.shape[1])
++            prev_max_accept = max(
++                int(block_size),
++                int(getattr(tracker, "_prev_max_accept", 0) or 0),
++            )
++            worst_cur_len = max(kv_commit, req_seqlen) + prev_max_accept
++            kv_headroom = min(kv_alloc, row_width) - worst_cur_len
++            eff_max_w = max(block_size, min(pool_cap, kv_headroom))
++
++        allowed_widths = [w for w in captured_widths if w <= eff_max_w]
++        if not allowed_widths:
++            allowed_widths = [block_size]
++
++        max_probe = max(allowed_widths) - 1
++        avail_l, _, _ = tracker.probe_request(
++            req,
++            max_needed=max_probe,
++            min_match_context=min_ctx,
++        )
++        if avail_l <= 0:
++            return None
++
++        min_wide_l = max(self._wide_suffix_min_match(), block_size + 2)
++        min_sub_w = min(block_size, max(4, self._wide_suffix_min_match()))
++        chosen_w = 0
++        for w in reversed(allowed_widths):
++            if avail_l < w - 1:
++                continue
++            if w > block_size and avail_l < min_wide_l:
++                continue
++            if w < block_size and w < min_sub_w:
++                continue
++            chosen_w = w
++            break
++        if chosen_w < 2:
++            return None
++
+         return tracker.try_propose_cuda(
+-            batch.reqs[0],
+-            needed=block_size - 1,
++            req,
++            needed=chosen_w - 1,
+             vocab_size=vocab_size,
+             device=self.device,
++            min_match_context=min_ctx,
+         )
+ 
+     def _should_skip_draft_forward(self, batch: ScheduleBatch) -> bool:
+@@ -4647,6 +4947,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         accept_tokens,
+                         new_seq_lens,
+                     ) = self._next_accept_bonus_buffers(bs)
++                    if effective_width > int(self.block_size):
++                        accept_tokens = self._next_wide_accept_tokens_buf(
++                            bs, effective_width
++                        )
+                     _compute_dflash_accept_bonus_triton_unchecked(
+                         candidates=candidates,
+                         target_top1=target_predict,
+@@ -4693,6 +4997,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 _, accept_lens, _, accept_tokens, new_seq_lens = (
+                     self._next_accept_bonus_buffers(bs)
+                 )
++                if effective_width > int(self.block_size):
++                    accept_tokens = self._next_wide_accept_tokens_buf(
++                        bs, effective_width
++                    )
+                 dflash_commit_block(
+                     candidates=candidates,
+                     num_correct_drafts=num_correct_drafts,
+@@ -5631,43 +5939,89 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     lm_head=lm_head,
+                 ).view(bs, int(self.block_size) - 1)
+ 
+-        draft_tokens = self._draft_block_tokens_buf[:bs]
+-        if not (
+-            bs == 1
+-            and self._batched_small_copy
+-            and try_small_copy(
+-                [draft_tokens[:, 0], draft_tokens[:, 1:]], [block_ids[:, 0], draft_next]
+-            )
+-        ):
+-            draft_tokens[:, 0].copy_(block_ids[:, 0])
+-            draft_tokens[:, 1:].copy_(draft_next)
+-
+         if suffix_draft_next is not None:
+-            verify_width = min(
+-                int(self.block_size), int(suffix_draft_next.shape[1]) + 1
+-            )
++            verify_width = int(suffix_draft_next.shape[1]) + 1
+         else:
+             verify_width = self._select_adaptive_verify_width(batch=batch, bs=bs)
+-        (
+-            verify_draft_tokens,
+-            verify_positions,
+-            verify_cache_loc_2d,
+-            verify_cache_loc,
+-            verify_iteration_ids,
+-            verify_ring_block_locs,
+-        ) = self._slice_verify_window_for_width(
+-            verify_width=verify_width,
+-            batch=batch,
+-            draft_input=draft_input,
+-            prefix_lens=prefix_lens,
+-            draft_tokens=draft_tokens,
+-            positions_2d=positions_2d,
+-            positions=positions,
+-            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+-            verify_out_cache_loc=verify_out_cache_loc,
+-            iteration_ids=iteration_ids,
+-            ring_block_locs=ring_block_locs,
+-        )
++
++        if suffix_draft_next is not None and verify_width > block_size:
++            if (
++                self._wide_draft_tokens_buf is None
++                or int(self._wide_draft_tokens_buf.shape[1]) < verify_width
++            ):
++                self._wide_draft_tokens_buf = torch.empty(
++                    (1, verify_width), dtype=torch.long, device=device
++                )
++            verify_draft_tokens = self._wide_draft_tokens_buf[:1, :verify_width]
++            verify_draft_tokens[:, 0].copy_(block_ids[:, 0])
++            verify_draft_tokens[:, 1:].copy_(suffix_draft_next)
++            draft_tokens = verify_draft_tokens
++            verify_positions = (
++                prefix_lens.unsqueeze(1) + self._get_wide_pos_offsets(verify_width)
++            ).reshape(-1)
++            verify_cache_loc = assign_extend_cache_locs_func(
++                req_pool_indices=batch.req_pool_indices,
++                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
++                start_offset=prefix_lens,
++                end_offset=prefix_lens + verify_width,
++                batch_size=1,
++                draft_token_num=verify_width,
++                device=device,
++            )
++            verify_cache_loc_2d = verify_cache_loc.view(1, verify_width)
++            verify_iteration_ids = self.target_worker.model_runner.runner_ids.plan(
++                req_pool_indices=batch.req_pool_indices,
++                seq_lens=prefix_lens,
++                seq_lens_cpu=(
++                    batch.seq_lens_cpu
++                    if batch.seq_lens_cpu is not None
++                    else draft_input.nxt_kv_lens_cpu
++                ),
++                write_virtual=verify_cache_loc,
++                read_extent=verify_width,
++            )
++            verify_ring_block_locs = (
++                self.draft_kv_ring.block_locs(
++                    batch.req_pool_indices, verify_positions, verify_width
++                )
++                if self.draft_kv_ring is not None
++                else None
++            )
++        else:
++            draft_tokens = self._draft_block_tokens_buf[:bs]
++            draft_next_w = int(draft_next.shape[1])
++            if not (
++                bs == 1
++                and draft_next_w == block_size - 1
++                and self._batched_small_copy
++                and try_small_copy(
++                    [draft_tokens[:, 0], draft_tokens[:, 1:]],
++                    [block_ids[:, 0], draft_next],
++                )
++            ):
++                draft_tokens[:, 0].copy_(block_ids[:, 0])
++                draft_tokens[:, 1 : 1 + draft_next_w].copy_(draft_next)
++
++            (
++                verify_draft_tokens,
++                verify_positions,
++                verify_cache_loc_2d,
++                verify_cache_loc,
++                verify_iteration_ids,
++                verify_ring_block_locs,
++            ) = self._slice_verify_window_for_width(
++                verify_width=verify_width,
++                batch=batch,
++                draft_input=draft_input,
++                prefix_lens=prefix_lens,
++                draft_tokens=draft_tokens,
++                positions_2d=positions_2d,
++                positions=positions,
++                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
++                verify_out_cache_loc=verify_out_cache_loc,
++                iteration_ids=iteration_ids,
++                ring_block_locs=ring_block_locs,
++            )
+ 
+         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+             batch,
+@@ -5858,7 +6212,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 accept = self._verify_epilogue.read_accept(bs)
+             else:
+                 accept = self._accept_block(
+-                    candidates=draft_tokens,
++                    candidates=verify_draft_tokens,
+                     next_token_logits=(
+                         None if argmax_on_shard or sparse_on_shard else logits
+                     ),
+@@ -5892,6 +6246,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             elif (
+                 self._adaptive_verify_controller is not None
+                 and self._draft_confidence is None
++                and suffix_draft_next is None
+                 and SIMULATE_ACC_LEN <= 0
+             ):
+                 self._adaptive_verify_controller.observe_accept_lens(
+@@ -6012,7 +6367,11 @@ class DFlashWorkerV2(BaseSpecWorker):
+             can_run_cuda_graph=can_run_cuda_graph,
+             next_draft_input=next_draft_input,
+             side_stream_done=self._aux_done if self._aux_pending else None,
+-            speculative_num_draft_tokens=int(self.block_size),
++            speculative_num_draft_tokens=(
++                int(accept.tokens.shape[1])
++                if accept.tokens.ndim == 2
++                else int(self.block_size)
++            ),
+             # The non-overlap (sync) scheduler path advances batch.seq_lens
+             # from the result; overlap carries it via next_draft_input instead.
+             new_seq_lens=accept.new_seq_lens,
+@@ -6083,10 +6442,15 @@ class DFlashWorkerV2(BaseSpecWorker):
+             or len(self._adaptive_verify_target_states) <= 1
+         ):
+             return full_width
++        available_widths = tuple(
++            w for w in sorted(self._adaptive_verify_target_states.keys()) if w <= full_width
++        )
++        if len(available_widths) <= 1:
++            return full_width
+         plan = self._adaptive_verify_controller.choose_width(
+             batch_size=bs,
+             confidence=self._draft_confidence,
+-            available_widths=tuple(sorted(self._adaptive_verify_target_states.keys())),
++            available_widths=available_widths,
+         )
+         return int(plan.width)
+ 
+@@ -6154,7 +6518,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+     def _use_adaptive_verify_target_state(self, *, verify_width: int, active: bool):
+         if (
+             not active
+-            or verify_width >= int(self.block_size)
++            or verify_width == int(self.block_size)
+             or verify_width not in self._adaptive_verify_target_states
+         ):
+             yield
 diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
 index 0fcf87cd..178a9427 100644
 --- a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
@@ -90,19 +741,20 @@ index 6882183b..c460d046 100644
      # build_tree_kernel uses seq_lens_sum only to size the (non-preallocated)
      # FULL_MASK tree mask; over-size is safe. Skip per-iter .sum().item() D2H via UB.
 diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
-index 301e1a43..a405758f 100644
+index 301e1a43..e36ad64f 100644
 --- a/python/sglang/srt/speculative/eagle_worker_v2.py
 +++ b/python/sglang/srt/speculative/eagle_worker_v2.py
-@@ -204,6 +204,8 @@ class EagleDraftWorker:
+@@ -204,6 +204,9 @@ class EagleDraftWorker:
      cuda_graph_runner: Optional[BaseRunner] = None
      cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
      _suffix_tracker = None
 +    _wide_suffix_pool_cap: Optional[int] = None
 +    _wide_topk1_chain_cache: Optional[dict] = None
++    _draft_is_mambaish: Optional[bool] = None
  
      # Always-present draft dispatch. init_attention_backends resolves it before
      # graph capture; the class default keeps __new__-based test harnesses on stock.
-@@ -447,6 +449,99 @@ class EagleDraftWorker:
+@@ -447,6 +450,99 @@ class EagleDraftWorker:
              self.index_share_for_mtp_iteration and self.dsa_seed_topk_width is not None
          )
  
@@ -202,7 +854,7 @@ index 301e1a43..a405758f 100644
      def init_token_map(self):
          # Load hot token ids
          if self.speculative_algorithm.is_eagle3():
-@@ -458,7 +553,7 @@ class EagleDraftWorker:
+@@ -458,7 +554,7 @@ class EagleDraftWorker:
          elif get_spec().speculative_token_map is not None:
              self.hot_token_id = load_token_map(get_spec().speculative_token_map)
          else:
@@ -211,7 +863,7 @@ index 301e1a43..a405758f 100644
  
      def init_lm_head(self):
          from sglang.srt.lora.layers import unwrap_lora_layer
-@@ -873,17 +968,184 @@ class EagleDraftWorker:
+@@ -873,29 +969,237 @@ class EagleDraftWorker:
          except Exception:
              return None
  
@@ -379,19 +1031,53 @@ index 301e1a43..a405758f 100644
 +            )
 +        return cap
 +
++    def _is_draft_mambaish(self) -> bool:
++        if self._draft_is_mambaish is None:
++            try:
++                from sglang.srt.configs.hybrid_arch import mambaish_config
++
++                self._draft_is_mambaish = (
++                    mambaish_config(self.draft_runner.model_config) is not None
++                )
++            except Exception:
++                self._draft_is_mambaish = False
++        return bool(self._draft_is_mambaish)
++
      def _try_suffix_draft_tokens(
          self, batch: ScheduleBatch
      ) -> Optional[torch.Tensor]:
 -        """Try 0-KLD unanimous 3-gram suffix drafting for bs==1 greedy NEXTN/Eagle.
-+        """Try 0-KLD unanimous 3-gram suffix drafting (and wide copy-verify) for bs==1 greedy NEXTN/Eagle.
- 
-         Draft KV stays 100% in sync because ``_draft_extend_for_decode`` still runs
+-
+-        Draft KV stays 100% in sync because ``_draft_extend_for_decode`` still runs
 -        after full target verification on every decode step.
-+        after full target verification on every decode step using the actual
-+        verified width ``W``.
++        """Try 0-KLD lossless suffix drafting, rename-aware copy, wide copy-verify,
++        and full-batch redundant-draft skip for greedy NEXTN/Eagle.
++
++        Draft KV safety invariant:
++          - Draft model is pure non-recurrent (``not self._is_draft_mambaish()``).
++          - ``draft_forward`` only writes ephemeral speculative KV at
++            ``[seq_lens, seq_lens + num_steps - 1)``.
++          - ``_draft_extend_for_decode`` unconditionally runs after ``verify()`` on
++            every decode step and overwrites ``[seq_lens, seq_lens + W)`` with exact
++            target-conditioned draft KV, ``topk_p``, ``topk_index``, ``hidden_states``,
++            and ``dsa_topk_indices``.
          """
 +        from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 +
++        try:
++            from quasar.runtime.suffix_proposer import (
++                suffix_skip_min_context,
++                suffix_skip_redundant_draft_enabled,
++            )
++
++            if not suffix_skip_redundant_draft_enabled():
++                return None
++            min_ctx = suffix_skip_min_context()
++        except Exception:
++            min_ctx = 4
++
++        bs = len(batch.reqs) if batch.reqs else 0
++        sampling_info = batch.sampling_info
          if (
              self.topk != 1
 -            or self.speculative_num_steps <= 1
@@ -399,27 +1085,50 @@ index 301e1a43..a405758f 100644
              or self.speculative_num_draft_tokens != self.speculative_num_steps + 1
              or self._topk1_parents_prealloc is None
              or self._topk1_score_indices_prealloc is None
-@@ -894,8 +1156,11 @@ class EagleDraftWorker:
-             or len(batch.reqs) != 1
-             or len(batch.seq_lens) != 1
-             or not batch.sampling_info.facts.all_greedy
-+            or batch.sampling_info.facts.edits_logits
+             or self.draft_runtime is not eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
+             or self.draft_runner.canary_manager is not None
++            or self._is_draft_mambaish()
+             or batch.forward_mode.is_idle()
+-            or not batch.reqs
+-            or len(batch.reqs) != 1
+-            or len(batch.seq_lens) != 1
+-            or not batch.sampling_info.facts.all_greedy
++            or bs < 1
++            or bs > 16
++            or bs != len(batch.seq_lens)
++            or bs > int(self._topk1_parents_prealloc.shape[0])
++            or bs > int(self._topk1_score_indices_prealloc.shape[0])
++            or not sampling_info.facts.all_greedy
++            or sampling_info.facts.edits_logits
              or batch.return_logprob
              or batch.has_grammar
 +            or SIMULATE_ACC_LEN > 0
 +            or getattr(batch, "hisparse_coordinator", None) is not None
++            or getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
++            or getattr(sampling_info, "watermark", None) is not None
++            or bool(getattr(sampling_info.facts, "watermark", False))
              or get_parallel().attn_dp_enabled
              or get_parallel().tp_group.world_size != 1
              or get_parallel().pp_size != 1
-@@ -904,9 +1169,71 @@ class EagleDraftWorker:
-         tracker = self._get_suffix_tracker()
+@@ -905,11 +1209,68 @@ class EagleDraftWorker:
          if tracker is None:
              return None
-+        req = batch.reqs[0]
          vocab_size = int(getattr(self.target_worker.model_config, "vocab_size", 0) or 0)
 +
++        if bs > 1:
++            if self.speculative_num_steps <= 1:
++                return None
++            return tracker.try_propose_batch_cuda(
++                batch.reqs,
++                needed=self.speculative_num_steps,
++                vocab_size=vocab_size,
++                device=self.device,
++                min_match_context=min_ctx,
++            )
++
++        req = batch.reqs[0]
 +        # Wide Lossless Copy/Suffix Verification fast path (16-32 tok, or 8 tok on GDP):
-+        # When an exact contiguous suffix continuation has length
++        # When an exact or rename-aware contiguous suffix continuation has length
 +        # L >= max(min_match, num_draft_tokens + 2), verify W = min(L + 1, safe_cap)
 +        # tokens in one target forward with 0 autoregressive MTP draft forwards.
 +        pool_cap = self._get_wide_suffix_pool_cap()
@@ -441,40 +1150,23 @@ index 301e1a43..a405758f 100644
 +                int(self.speculative_num_draft_tokens) + 2,
 +            )
 +            if eff_max_w > self.speculative_num_draft_tokens:
-+                rid = getattr(req, "rid", None)
-+                prompt = tracker._req_prompt_ids(req) if rid is not None else None
-+                if rid is not None and prompt is not None:
-+                    out_ids = getattr(req, "output_ids", ())
-+                    tracker.proposer.sync_request(rid, prompt, out_ids)
-+                    inflight = int(getattr(req, "inflight_steps", 1))
-+                    max_extra = -1
-+                    if inflight <= 1:
-+                        max_extra = 0
-+                    elif inflight == 2 and getattr(tracker, "_prev_rid", None) == rid:
-+                        if len(out_ids) > int(getattr(tracker, "_prev_output_len", -1)):
-+                            max_extra = 0
-+                        elif getattr(tracker, "_prev_is_prefill", False):
-+                            max_extra = 1
-+                        elif (
-+                            getattr(tracker, "_prev_accept_lens", None) is not None
-+                            and int(getattr(tracker, "_prev_max_accept", 0) or 0) > 0
-+                        ):
-+                            max_extra = int(tracker._prev_max_accept)
-+                    if max_extra >= 0:
-+                        probe_limit = max(eff_max_w - 1, min_wide_l) + max_extra
-+                        cand = tracker.proposer.propose(rid, max_draft=probe_limit)
-+                        avail_l = len(cand) - max_extra
-+                        if avail_l >= min_wide_l:
-+                            wide_w = min(avail_l + 1, eff_max_w)
-+                            if wide_w > self.speculative_num_draft_tokens:
-+                                wide_toks = tracker.try_propose_cuda(
-+                                    req,
-+                                    needed=wide_w - 1,
-+                                    vocab_size=vocab_size,
-+                                    device=self.device,
-+                                )
-+                                if wide_toks is not None:
-+                                    return wide_toks
++                avail_l, _, _ = tracker.probe_request(
++                    req,
++                    max_needed=max(eff_max_w - 1, min_wide_l),
++                    min_match_context=min_ctx,
++                )
++                if avail_l >= min_wide_l:
++                    wide_w = min(avail_l + 1, eff_max_w)
++                    if wide_w > self.speculative_num_draft_tokens:
++                        wide_toks = tracker.try_propose_cuda(
++                            req,
++                            needed=wide_w - 1,
++                            vocab_size=vocab_size,
++                            device=self.device,
++                            min_match_context=min_ctx,
++                        )
++                        if wide_toks is not None:
++                            return wide_toks
 +
 +        if self.speculative_num_steps <= 1:
 +            return None
@@ -484,7 +1176,11 @@ index 301e1a43..a405758f 100644
              needed=self.speculative_num_steps,
              vocab_size=vocab_size,
              device=self.device,
-@@ -925,10 +1252,22 @@ class EagleDraftWorker:
++            min_match_context=min_ctx,
+         )
+ 
+     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
+@@ -925,10 +1286,23 @@ class EagleDraftWorker:
              target_translator=self.target_worker.model_runner.runner_ids,
              num_draft_tokens=self.speculative_num_draft_tokens,
          )
@@ -495,8 +1191,9 @@ index 301e1a43..a405758f 100644
          if suffix_draft_tokens is not None:
 -            parent_list = self._topk1_parents_prealloc[:1]
 -            top_scores_index = self._topk1_score_indices_prealloc[:1]
++            suffix_bs = int(suffix_draft_tokens.shape[0])
 +            proposed_steps = int(suffix_draft_tokens.shape[1])
-+            if proposed_steps > self.speculative_num_steps:
++            if suffix_bs == 1 and proposed_steps > self.speculative_num_steps:
 +                is_wide_suffix = True
 +                verify_num_steps = proposed_steps
 +                verify_num_draft_tokens = proposed_steps + 1
@@ -504,12 +1201,12 @@ index 301e1a43..a405758f 100644
 +                    verify_num_steps
 +                )
 +            else:
-+                parent_list = self._topk1_parents_prealloc[:1]
-+                top_scores_index = self._topk1_score_indices_prealloc[:1]
++                parent_list = self._topk1_parents_prealloc[:suffix_bs]
++                top_scores_index = self._topk1_score_indices_prealloc[:suffix_bs]
              draft_tokens = suffix_draft_tokens
              draft_probs = None
          else:
-@@ -1000,13 +1339,13 @@ class EagleDraftWorker:
+@@ -1000,13 +1374,13 @@ class EagleDraftWorker:
              draft_probs,
              target_worker=self.target_worker,
              topk=self.topk,
@@ -527,7 +1224,7 @@ index 301e1a43..a405758f 100644
              # Verify and draft extend write the window the draft planned.
              verify_input.iteration_ids = iteration_ids
              verify_input.prepared_out_cache_loc = iteration_ids.write_virtual
-@@ -1569,6 +1908,11 @@ class EagleDraftWorker:
+@@ -1569,6 +1943,11 @@ class EagleDraftWorker:
          iteration_ids: Optional[IterationIds] = None,
      ):
          self.draft_runtime.note_draft_extend()
@@ -539,7 +1236,7 @@ index 301e1a43..a405758f 100644
          # Cast to int64 before entering plan stream to avoid cross-stream
          # synchronization issues with .to() inside the plan stream context.
          if batch_result.prepared_draft_extend_inputs is not None:
-@@ -1582,7 +1925,7 @@ class EagleDraftWorker:
+@@ -1582,7 +1961,7 @@ class EagleDraftWorker:
                  prepare_draft_extend_inputs(
                      batch_result.accept_lens,
                      batch_result.next_token_ids,
@@ -548,7 +1245,7 @@ index 301e1a43..a405758f 100644
                  )
              )
          else:
-@@ -1590,8 +1933,8 @@ class EagleDraftWorker:
+@@ -1590,8 +1969,8 @@ class EagleDraftWorker:
              select_index = (
                  torch.arange(
                      0,
@@ -559,7 +1256,7 @@ index 301e1a43..a405758f 100644
                      device=self.device,
                  )
                  + batch_result.accept_lens
-@@ -1608,8 +1951,8 @@ class EagleDraftWorker:
+@@ -1608,8 +1987,8 @@ class EagleDraftWorker:
              num_accept_tokens=batch_result.accept_lens,
              # Draft-extend fills the whole tree width (num_draft_tokens) per req,
              # not num_steps + 1, so DP MLP-sync padding stays consistent for topk > 1.
@@ -570,7 +1267,7 @@ index 301e1a43..a405758f 100644
          )
          # Prepare for draft extend in a separate stream
          if self.plan_stream:
-@@ -1621,7 +1964,7 @@ class EagleDraftWorker:
+@@ -1621,7 +2000,7 @@ class EagleDraftWorker:
                  draft_extend_input,
                  batch,
                  next_token_ids,
@@ -579,7 +1276,7 @@ index 301e1a43..a405758f 100644
                  self.draft_runner,
                  self.cuda_graph_runner_for_draft_extend,
                  return_hidden_states_before_norm=False,
-@@ -2050,7 +2394,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
+@@ -2050,7 +2429,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                      self._draft_worker._suffix_tracker.record_decode_step(
                          batch.reqs,
                          batch_output.accept_lens,
@@ -591,7 +1288,7 @@ index 301e1a43..a405758f 100644
                      )
              # Publish before draft_extend so the fence is at verify-end.
              if on_publish is not None:
-@@ -2550,6 +2897,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
+@@ -2550,6 +2932,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
          # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
          # every request allows it, in the post-verify graphs and the eager verify
          max_top_k = compact_verify_max_top_k(batch)
@@ -604,7 +1301,7 @@ index 301e1a43..a405758f 100644
          return run_eagle_verify(
              batch,
              speculative_runtime_hooks=self._speculative_runtime_hooks,
-@@ -2560,7 +2912,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
+@@ -2560,7 +2948,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
              plan_stream=self.plan_stream,
              plan_stream_ctx=self.plan_stream_ctx,
              topk=self.topk,
@@ -614,10 +1311,10 @@ index 301e1a43..a405758f 100644
              finalize_tree_path=True,
              sampling_barrier=self.target_worker.sampling_barrier,
 diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
-index 08dd58f7..f07d9c5d 100644
+index 08dd58f7..5e59de97 100644
 --- a/python/sglang/srt/speculative/spec_info.py
 +++ b/python/sglang/srt/speculative/spec_info.py
-@@ -344,24 +344,128 @@ class SpeculativeAlgorithm(Enum):
+@@ -344,24 +344,130 @@ class SpeculativeAlgorithm(Enum):
          self, server_args: ServerArgs
      ) -> Optional[int]:
          """Return the largest draft-token width this algorithm may use."""
@@ -662,7 +1359,7 @@ index 08dd58f7..f07d9c5d 100644
 -        return max(candidate_steps) + 1
 +        if (
 +            wide_flag not in ("0", "false", "no", "off", "")
-+            and self.is_eagle()
++            and (self.is_eagle() or self.is_dflash())
 +            and base_max >= 2
 +            and getattr(cfg, "speculative_eagle_topk", 1) in (None, 1)
 +            and getattr(cfg, "tp_size", 1) == 1
@@ -676,6 +1373,8 @@ index 08dd58f7..f07d9c5d 100644
 +                wide_max = max(4, min(32, int(raw_max) if raw_max else 16))
 +            except ValueError:
 +                wide_max = 16
++            if self.is_dflash():
++                wide_max = min(wide_max, 16)
 +
 +            # Hardware & SSM-pool safety caps:
 +            # - GDP (NemoChonk / Mistral 5): qf_gdp_sm120.cu defines kMaxSteps = 8.

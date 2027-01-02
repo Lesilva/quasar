@@ -92,6 +92,7 @@ _MIB = float(1024 ** 2)
 _EXT_TRIED = False
 _QF_PREAD_RANGES_FN = None
 _QF_ALLOC_PINNED_U8_FN = None
+_QF_PREAD_ENGRAM_DIRECT_FN = None
 _LIBC_PREAD_TRIED = False
 _LIBC_PREAD_FN = None
 
@@ -117,7 +118,7 @@ def _load_libc_pread():
 
 def _load_qf_io_ops():
     """Load optional ``qf_pread_ranges_parallel`` / ``qf_alloc_pinned_u8`` from ``qfuse_ext``."""
-    global _EXT_TRIED, _QF_PREAD_RANGES_FN, _QF_ALLOC_PINNED_U8_FN
+    global _EXT_TRIED, _QF_PREAD_RANGES_FN, _QF_ALLOC_PINNED_U8_FN, _QF_PREAD_ENGRAM_DIRECT_FN
     if _EXT_TRIED:
         return _QF_PREAD_RANGES_FN, _QF_ALLOC_PINNED_U8_FN
     _EXT_TRIED = True
@@ -130,10 +131,18 @@ def _load_qf_io_ops():
         if ext is not None:
             _QF_PREAD_RANGES_FN = getattr(ext, "qf_pread_ranges_parallel", None)
             _QF_ALLOC_PINNED_U8_FN = getattr(ext, "qf_alloc_pinned_u8", None)
+            _QF_PREAD_ENGRAM_DIRECT_FN = getattr(ext, "qf_pread_engram_direct_into_pinned", None)
     except Exception:
         _QF_PREAD_RANGES_FN = None
         _QF_ALLOC_PINNED_U8_FN = None
+        _QF_PREAD_ENGRAM_DIRECT_FN = None
     return _QF_PREAD_RANGES_FN, _QF_ALLOC_PINNED_U8_FN
+
+
+def _load_qf_engram_direct_op():
+    """Load optional ``qf_pread_engram_direct_into_pinned`` zero-copy C++ direct gather op."""
+    _load_qf_io_ops()
+    return _QF_PREAD_ENGRAM_DIRECT_FN
 
 
 def _routed_experts_total_gib(expert_bpw: float) -> float:
@@ -650,6 +659,7 @@ class DirectNvmeEngramReader:
         use_direct_io: bool = False,
         block_size: int = 4096,
         num_threads: int = 8,
+        merge_gap_bytes: int = 4096,
     ) -> None:
         if row_bytes <= 0:
             raise ValueError(f"row_bytes must be positive, got {row_bytes}")
@@ -663,6 +673,7 @@ class DirectNvmeEngramReader:
         self.header_bytes = int(header_bytes)
         self.block_size = int(block_size)
         self.num_threads = max(1, int(num_threads))
+        self.merge_gap_bytes = max(0, int(merge_gap_bytes))
         self.max_cache_bytes = max(0, int(max_cache_bytes))
         self.max_cache_rows = self.max_cache_bytes // self.row_bytes if self.max_cache_bytes > 0 else 0
 
@@ -995,6 +1006,165 @@ class DirectNvmeEngramReader:
             out[start : start + rb] = resolved[rid]
         return out
 
+    def _view_output_dtype(self, buf: Any, n: int, dtype: Any) -> Any:
+        if dtype is not None and torch is not None:
+            elem_size = torch.tensor([], dtype=dtype).element_size()
+            if self.row_bytes % elem_size != 0:
+                raise ValueError(
+                    f"row_bytes={self.row_bytes} is not divisible by dtype {dtype} element_size={elem_size}"
+                )
+            return buf.view(dtype).view(n, self.row_bytes // elem_size)
+        return buf
+
+    def _gather_rows_cpp_direct(
+        self,
+        row_ids: Sequence[int],
+        *,
+        pin_memory: bool,
+        dtype: Any,
+        direct_fn: Any,
+    ) -> Any:
+        """Zero-copy C++ multi-threaded O_DIRECT gather directly into pinned ``[N, row_bytes]``."""
+        if self._closed:
+            raise RuntimeError("DirectNvmeEngramReader is closed")
+        n = len(row_ids)
+        buf = self._alloc_output_buffer(n, pin_memory=pin_memory)
+        if n == 0:
+            return self._view_output_dtype(buf, 0, dtype)
+
+        ids = [int(r) for r in row_ids]
+        for rid in ids:
+            if rid < 0 or rid >= self.num_rows:
+                raise IndexError(f"Engram row_id {rid} out of bounds [0, {self.num_rows})")
+
+        # Fast path when LRU cache is disabled: zero intermediate buffers or Python copies.
+        if self.max_cache_rows == 0:
+            idx_t = torch.tensor(ids, dtype=torch.int64)
+            bytes_read = int(
+                direct_fn(
+                    self._fd,
+                    idx_t,
+                    self.row_bytes,
+                    self.header_bytes,
+                    buf,
+                    self._direct_io_active,
+                    self.num_threads,
+                    self.merge_gap_bytes,
+                )
+            )
+            unique_count = len(set(ids))
+            with self._lock:
+                self.stats.total_rows_requested += n
+                self.stats.cache_misses += unique_count
+                self.stats.dedup_hits += n - unique_count
+                self.stats.disk_reads += 1
+                self.stats.bytes_read_from_disk += bytes_read
+                self.stats.used_cpp_pread = True
+            return self._view_output_dtype(buf, n, dtype)
+
+        # Bounded LRU cache enabled: partition hits vs unique misses before C++ direct gather.
+        resolved_hits: dict[int, bytes] = {}
+        missed_unique: list[int] = []
+        missed_first_pos: dict[int, int] = {}
+        hits = 0
+        dedup = 0
+        with self._lock:
+            for pos, rid in enumerate(ids):
+                if rid in resolved_hits:
+                    dedup += 1
+                    continue
+                cached = self._cache.get(rid)
+                if cached is not None:
+                    self._cache.move_to_end(rid)
+                    resolved_hits[rid] = cached
+                    hits += 1
+                elif rid in missed_first_pos:
+                    dedup += 1
+                else:
+                    missed_first_pos[rid] = pos
+                    missed_unique.append(rid)
+
+        bytes_read = 0
+        if not missed_unique:
+            # 100% LRU cache hit: zero disk I/O
+            for i, rid in enumerate(ids):
+                src = torch.frombuffer(bytearray(resolved_hits[rid]), dtype=torch.uint8)
+                buf[i].copy_(src, non_blocking=False)
+            with self._lock:
+                self.stats.total_rows_requested += n
+                self.stats.cache_hits += hits
+                self.stats.dedup_hits += dedup
+                self.stats.used_cpp_pread = True
+            return self._view_output_dtype(buf, n, dtype)
+
+        if hits == 0:
+            # 100% cache miss: gather directly into final pinned output buffer with 0 extra copies!
+            idx_t = torch.tensor(ids, dtype=torch.int64)
+            bytes_read = int(
+                direct_fn(
+                    self._fd,
+                    idx_t,
+                    self.row_bytes,
+                    self.header_bytes,
+                    buf,
+                    self._direct_io_active,
+                    self.num_threads,
+                    self.merge_gap_bytes,
+                )
+            )
+            with self._lock:
+                for rid in missed_unique:
+                    pos = missed_first_pos[rid]
+                    self._cache[rid] = buf[pos].numpy().tobytes()
+                    self._cache.move_to_end(rid)
+                while len(self._cache) > self.max_cache_rows:
+                    self._cache.popitem(last=False)
+                self.stats.total_rows_requested += n
+                self.stats.cache_misses += len(missed_unique)
+                self.stats.dedup_hits += dedup
+                self.stats.disk_reads += 1
+                self.stats.bytes_read_from_disk += bytes_read
+                self.stats.used_cpp_pread = True
+            return self._view_output_dtype(buf, n, dtype)
+
+        # Mixed cache hits + misses: gather all unique misses via C++ direct pread into compact staging
+        miss_idx_t = torch.tensor(missed_unique, dtype=torch.int64)
+        miss_buf = torch.empty((len(missed_unique), self.row_bytes), dtype=torch.uint8)
+        bytes_read = int(
+            direct_fn(
+                self._fd,
+                miss_idx_t,
+                self.row_bytes,
+                self.header_bytes,
+                miss_buf,
+                self._direct_io_active,
+                self.num_threads,
+                self.merge_gap_bytes,
+            )
+        )
+        miss_pos_map = {rid: idx for idx, rid in enumerate(missed_unique)}
+        for i, rid in enumerate(ids):
+            m_idx = miss_pos_map.get(rid)
+            if m_idx is not None:
+                buf[i].copy_(miss_buf[m_idx], non_blocking=False)
+            else:
+                src = torch.frombuffer(bytearray(resolved_hits[rid]), dtype=torch.uint8)
+                buf[i].copy_(src, non_blocking=False)
+        with self._lock:
+            for m_idx, rid in enumerate(missed_unique):
+                self._cache[rid] = miss_buf[m_idx].numpy().tobytes()
+                self._cache.move_to_end(rid)
+            while len(self._cache) > self.max_cache_rows:
+                self._cache.popitem(last=False)
+            self.stats.total_rows_requested += n
+            self.stats.cache_hits += hits
+            self.stats.cache_misses += len(missed_unique)
+            self.stats.dedup_hits += dedup
+            self.stats.disk_reads += 1
+            self.stats.bytes_read_from_disk += bytes_read
+            self.stats.used_cpp_pread = True
+        return self._view_output_dtype(buf, n, dtype)
+
     def gather_rows(
         self,
         row_ids: Sequence[int],
@@ -1004,11 +1174,41 @@ class DirectNvmeEngramReader:
     ) -> Any:
         """Gather ``row_ids`` into a contiguous pinned/CPU tensor ready for async H2D.
 
+        Uses ``qfuse_ext.qf_pread_engram_direct_into_pinned`` automatically when
+        compiled for GIL-free zero-copy multi-threaded ``O_DIRECT`` gathering directly
+        into pinned memory, with transparent fallback to the pure-Python ``pread`` path.
+
         When ``torch`` is installed, returns a contiguous ``torch.Tensor`` of shape
         ``(len(row_ids), row_bytes)`` (dtype ``torch.uint8``, or viewed as ``dtype``
         when provided). When ``torch`` is absent (offline CLI), returns a contiguous
         ``bytearray``.
         """
+        if torch is not None:
+            direct_fn = _load_qf_engram_direct_op()
+            if direct_fn is not None:
+                if self._closed:
+                    raise RuntimeError("DirectNvmeEngramReader is closed")
+                for rid in row_ids:
+                    r_int = int(rid)
+                    if r_int < 0 or r_int >= self.num_rows:
+                        raise IndexError(
+                            f"Engram row_id {r_int} out of bounds [0, {self.num_rows})"
+                        )
+                try:
+                    return self._gather_rows_cpp_direct(
+                        row_ids,
+                        pin_memory=pin_memory,
+                        dtype=dtype,
+                        direct_fn=direct_fn,
+                    )
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "qf_pread_engram_direct_into_pinned fallback to pure-Python path: %s",
+                        exc,
+                    )
+
         raw = self.gather_rows_bytes(row_ids)
         if torch is None:
             return raw
@@ -1017,14 +1217,7 @@ class DirectNvmeEngramReader:
         if n > 0:
             src = torch.frombuffer(raw, dtype=torch.uint8).view(n, self.row_bytes)
             buf.copy_(src, non_blocking=False)
-        if dtype is not None:
-            elem_size = torch.tensor([], dtype=dtype).element_size()
-            if self.row_bytes % elem_size != 0:
-                raise ValueError(
-                    f"row_bytes={self.row_bytes} is not divisible by dtype {dtype} element_size={elem_size}"
-                )
-            return buf.view(dtype).view(n, self.row_bytes // elem_size)
-        return buf
+        return self._view_output_dtype(buf, n, dtype)
 
 
 # ---------------------------------------------------------------------------

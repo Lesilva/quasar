@@ -17,7 +17,11 @@ Environment controls:
   - ``QUASAR_MXFP4_INLINE_CSF`` (default ``"0"`` on >=90 GB GPUs; set ``"1"`` or ``"auto"``): enable inline Marlin
     ``G=64`` CSF scale decompression for both decode and prefill (``0 B`` scratch, ``0-ULP``).
   - ``QUASAR_MXFP4_C2_UNIONK_DECODE`` (default ``"1"``): Resident-Marlin Union-K
-    BF16-TC sparse FC2 dispatch for decode ``M in [32, 128]`` (0 B extra weight VRAM).
+    BF16-TC sparse FC2 dispatch for decode ``M in [32, 128]`` (0 B extra weight VRAM;
+    tunable via ``QUASAR_MXFP4_C2_UNIONK_MIN_M`` / ``QUASAR_MXFP4_C2_UNIONK_DECODE_MIN_M``).
+  - ``QUASAR_MXFP4_PREFILL_HYBRID_BM`` (default ``"1"``): Hybrid Dual-BM prefill
+    (``BM=96`` for hot experts ``cnt > 48`` + ``BM=48`` for cold experts ``cnt <= 48``)
+    at ``M >= 2048``, cleanly falling back to ``BM=48`` when set to ``"0"``.
 """
 
 from __future__ import annotations

@@ -1,3 +1,143 @@
+diff --git a/python/sglang/srt/layers/attention/sparse_mqa_backend.py b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+index 2eb97753..45259312 100644
+--- a/python/sglang/srt/layers/attention/sparse_mqa_backend.py
++++ b/python/sglang/srt/layers/attention/sparse_mqa_backend.py
+@@ -299,6 +299,31 @@ class SparseMqaAttnBackend(AttentionBackend):
+         self._kv_overlap_stream = (
+             torch.cuda.Stream() if torch.cuda.is_available() else None
+         )
++        self._fused_kv_idx_fn = None
++        self._fused_kv_idx_pdl = (
++            os.environ.get("QUASAR_SPARSE_MQA_KV_PACK_PDL", "1").strip().lower()
++            not in _QUASAR_STREAM_OVERLAP_OFF
++        )
++        self._fused_kv_idx_logged = False
++        if (
++            (getattr(pool, "is_nvfp4", False) or getattr(pool, "is_fp8", False))
++            and self.index_head_dim == 128
++            and os.environ.get("QUASAR_SPARSE_MQA_FUSED_KV_IDX", "1").strip().lower()
++            not in _QUASAR_STREAM_OVERLAP_OFF
++            and torch.cuda.is_available()
++        ):
++            major, minor = torch.cuda.get_device_capability()
++            if major == 12 and minor in (0, 1):
++                try:
++                    from quasar.runtime.moe import _load_ext
++
++                    ext = _load_ext()
++                    if ext is not None:
++                        self._fused_kv_idx_fn = getattr(
++                            ext, "qf_pack_sparse_mqa_kv_and_index_sm120", None
++                        )
++                except Exception:
++                    self._fused_kv_idx_fn = None
+ 
+     def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
+         # Verify lengths exclude the proposed tokens. Unknown host lengths
+@@ -766,6 +791,103 @@ class SparseMqaAttnBackend(AttentionBackend):
+ 
+     def _store(self, layer, forward_batch, k, v, index_k, index_norm) -> None:
+         loc = forward_batch.out_cache_loc
++        fused_fn = self._fused_kv_idx_fn
++        if (
++            fused_fn is not None
++            and index_k is not None
++            and index_norm is not None
++            and not torch.compiler.is_compiling()
++        ):
++            n_tok = int(loc.numel())
++            if n_tok == 0:
++                return
++            k_2d = k.view(-1, SPARSE_MQA_HEAD_DIM)
++            v_2d = v.view(-1, SPARSE_MQA_HEAD_DIM)
++            ik_2d = index_k.view(-1, 128) if index_k.ndim != 2 else index_k
++            w = getattr(index_norm, "weight", None)
++            b = getattr(index_norm, "bias", None)
++            w_align = 15 if (w is not None and w.dtype == torch.float32) else 7
++            if (
++                k_2d.is_cuda
++                and v_2d.is_cuda
++                and ik_2d.is_cuda
++                and loc.is_cuda
++                and k_2d.dtype == torch.bfloat16
++                and v_2d.dtype == torch.bfloat16
++                and ik_2d.dtype == torch.bfloat16
++                and loc.dtype in (torch.int32, torch.int64)
++                and k_2d.shape == (n_tok, SPARSE_MQA_HEAD_DIM)
++                and v_2d.shape == (n_tok, SPARSE_MQA_HEAD_DIM)
++                and ik_2d.shape == (n_tok, 128)
++                and k_2d.stride(1) == 1
++                and v_2d.stride(1) == 1
++                and ik_2d.stride(1) == 1
++                and (k_2d.stride(0) & 7) == 0
++                and (v_2d.stride(0) & 7) == 0
++                and (ik_2d.stride(0) & 3) == 0
++                and (k_2d.data_ptr() & 15) == 0
++                and (v_2d.data_ptr() & 15) == 0
++                and (ik_2d.data_ptr() & 7) == 0
++                and w is not None
++                and w.is_cuda
++                and w.is_contiguous()
++                and w.dtype in (torch.bfloat16, torch.float32)
++                and w.numel() == 128
++                and (w.data_ptr() & w_align) == 0
++                and (
++                    b is None
++                    or (
++                        b.is_cuda
++                        and b.is_contiguous()
++                        and b.dtype == w.dtype
++                        and b.numel() == 128
++                        and (b.data_ptr() & w_align) == 0
++                    )
++                )
++            ):
++                rows_raw = self.token_to_kv_pool.get_kv_rows(layer.layer_id)
++                rows_2d = rows_raw.view(-1, rows_raw.shape[-1])
++                index_buf = self.token_to_kv_pool.get_index_k_with_scale_buffer(
++                    layer.layer_id
++                )
++                if (
++                    rows_2d.is_cuda
++                    and index_buf.is_cuda
++                    and rows_2d.dtype in (torch.uint8, torch.float8_e4m3fn)
++                    and rows_2d.stride(1) == 1
++                    and (rows_2d.stride(0) & 15) == 0
++                    and (rows_2d.data_ptr() & 15) == 0
++                    and rows_2d.shape[1] in (288, 528)
++                    and index_buf.is_contiguous()
++                    and index_buf.dtype == torch.uint8
++                    and index_buf.ndim == 2
++                    and index_buf.shape[1] == INDEX_PAGE * 132
++                    and (index_buf.data_ptr() & 3) == 0
++                ):
++                    if (
++                        not self._fused_kv_idx_logged
++                        and not torch.cuda.is_current_stream_capturing()
++                    ):
++                        self._fused_kv_idx_logged = True
++                        logger.info(
++                            "Quasar: SM120 single-launch fused Sparse-MQA KV+Index writer active "
++                            "(row_bytes=%d, pdl=%s)",
++                            int(rows_2d.shape[1]),
++                            self._fused_kv_idx_pdl,
++                        )
++                    fused_fn(
++                        rows_2d,
++                        loc if loc.is_contiguous() else loc.contiguous(),
++                        k_2d,
++                        v_2d,
++                        index_buf,
++                        ik_2d,
++                        w,
++                        b,
++                        float(index_norm.eps),
++                        self._fused_kv_idx_pdl,
++                    )
++                    return
+         self.token_to_kv_pool.set_kv_rows(layer.layer_id, loc, k, v)
+         self.token_to_kv_pool.set_index_k_buffer(
+             layer.layer_id, loc, index_k, index_norm
 diff --git a/python/sglang/srt/models/nemotron_shortcut.py b/python/sglang/srt/models/nemotron_shortcut.py
 index 9b1e8272..ecc7e0a9 100644
 --- a/python/sglang/srt/models/nemotron_shortcut.py
